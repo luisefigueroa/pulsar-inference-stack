@@ -84,7 +84,8 @@ class Glossary(unittest.TestCase):
     def test_retired_terms_stay_out_of_messages(self):
         offenders = []
         sources = [*ROOT.glob("scripts/*.sh"), *ROOT.glob("scripts/*.py"), *ROOT.glob("cluster/*.sh"),
-                   *ROOT.glob("model_library/*.py"), ROOT / "serve.sh", ROOT / "pulsar"]
+                   *ROOT.glob("model_library/*.py"), *ROOT.glob("mcp_server/*.py"),
+                   ROOT / "serve.sh", ROOT / "pulsar"]
         for path in sources:
             name = str(path.relative_to(ROOT))
             if name in ALLOWED:

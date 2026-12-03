@@ -40,6 +40,7 @@ health answer different questions; a catalog entry does not establish local read
 
 ## Integrate with Stack
 
+- [Local MCP server](OPERATIONS.md#use-pulsar-from-an-agent): let an agent inspect and preview Stack operations.
 - [Architecture](ARCHITECTURE.md): ownership, identity, storage, and serving concepts.
 - [Public contract](CONTRACT.md): CLI operations, JSON results, and compatibility.
 - [Serving guard schema](SERVING_GUARD_SCHEMA.md): the guard document format.

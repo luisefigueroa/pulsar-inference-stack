@@ -29,6 +29,13 @@ normalization, identity, and canonical evidence verification. Workbench consumes
 its behavior through the public `pulsar` CLI, never private imports or shell
 sourcing. Compatibility is based on supported contracts, not Git equality.
 
+The optional [MCP server](OPERATIONS.md#use-pulsar-from-an-agent) is another
+caller of the public CLI. An agent harness starts it as a local process over
+standard input and output. It opens no network listener, imports no lifecycle
+code, and keeps no persistent command history. Selected CLI reads can still
+refresh their normal saved observations. Large results stay in a private
+temporary directory for the session.
+
 Schema 2 freezes the exact model snapshot, image, engine arguments, container
 settings, and geometry. Site configuration selects placement, storage locations,
 ports, served names, and credentials. An explicit execution override produces a

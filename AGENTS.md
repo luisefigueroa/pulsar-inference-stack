@@ -28,6 +28,8 @@ benchmark reorganization does not relabel their historical results.
 - `model_library/` owns manifest verification, explicit homes, prepared copies,
   pins, archives, migration, and local records. Records locate bytes; manifests
   and actual verification establish their identity. Reuse the shared schema.
+- `mcp_server/` owns the local MCP transport and read tool table. It calls the
+  public CLI and imports no lifecycle code.
 - Reuse `scripts/lib.sh` and shared adapters for confirmed node identity,
   management SSH, rank placement, and ownership. Keep control traffic, model
   transfer, and inference traffic distinct. Never infer serving geometry from
