@@ -33,7 +33,7 @@ Serve Pulsar's read-only tools to an agent harness over standard input and outpu
 
 An agent harness starts this command and talks to it; it is not typed at a terminal. Register it in the harness as a local server whose command is this checkout's pulsar file with the argument mcp.
 
-Each tool runs one pulsar command that inspects, checks or previews. No tool changes model files, a service, membership or configuration: make changes with the pulsar commands themselves.
+Each operation tool runs one pulsar command that inspects, checks or previews. Some commands save inspection or verification records. To change model files, a service, membership or configuration, use the pulsar command line.
 
 A command that takes long keeps running after its call has answered, and the agent asks for its result later. When the harness ends the session, every command still running is cancelled. Command output is kept in a private directory outside this checkout until then.
 """

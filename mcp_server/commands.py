@@ -237,12 +237,17 @@ class Commands:
         # -I and -S: the supervisor needs only the standard library, whatever the person's Python settings are.
         argv = [sys.executable, "-B", "-I", "-S", str(SUPERVISOR), str(os.getpid()), repr(self.grace),
                 self.cli, *arguments]
+        env = None
+        if operation == "start" and "--dry-run" in arguments:
+            # The operator's CLI can export its plan deliberately. An MCP preview cannot.
+            env = {key: value for key, value in os.environ.items() if key != "PULSAR_LAUNCH_PLAN_OUT"}
+            env["PULSAR_MCP_START_PREVIEW"] = "1"
         # Hold the end signals back while the new process still has this
         # server's handlers; it takes the default action before it goes on.
         held = signal.pthread_sigmask(signal.SIG_BLOCK, END_SIGNALS)
         try:
             process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=files[0], stderr=files[1],
-                                       start_new_session=True, preexec_fn=_default_signals)
+                                       env=env, start_new_session=True, preexec_fn=_default_signals)
         except OSError:
             for path in paths:
                 os.unlink(path)
