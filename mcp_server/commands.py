@@ -200,11 +200,14 @@ def parse_json(printed: bytes):
         return False, None
 
 
-def outline(value) -> dict:
-    """A mechanical outline of a saved result: the top-level keys, and the length of each list."""
+def outline(value, *, envelope: bool = False) -> dict:
+    """List keys and lengths without copying values. For an envelope, also outline result once."""
     if isinstance(value, dict):
-        return {"type": "object", "keys": list(value),
-                "list_lengths": {key: len(item) for key, item in value.items() if isinstance(item, list)}}
+        shape = {"type": "object", "keys": list(value),
+                 "list_lengths": {key: len(item) for key, item in value.items() if isinstance(item, list)}}
+        if envelope and "result" in value:
+            shape["result"] = outline(value["result"])
+        return shape
     if isinstance(value, list):
         return {"type": "list", "length": len(value)}
     kind = ("null" if value is None else "boolean" if isinstance(value, bool)
@@ -314,7 +317,8 @@ class Commands:
             saved = os.path.join(self.directory, f"{command.command_id}.{'json' if is_json else 'txt'}")
             os.replace(command.stdout, saved)
             payload.update(saved_to=saved, bytes=len(printed),
-                           outline=outline(value) if is_json else {"type": "text", "lines": len(text.splitlines())})
+                           outline=(outline(value, envelope=command.output_form == "envelope")
+                                    if is_json else {"type": "text", "lines": len(text.splitlines())}))
         elif is_json:
             payload["output"] = value
         elif printed:

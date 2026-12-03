@@ -700,10 +700,25 @@ class PrivateDirectory(Running):
         self.assertEqual(session.wait_exit(), 0)
         self.assertFalse(saved.exists())
 
+    def test_a_saved_envelope_also_outlines_its_result_one_level_down(self):
+        document = {"schema_version": 1, "ok": True,
+                    "result": {"entries": ["x" * 300] * 200, "nested": {"rows": []}, "result": {"ignored": []}}}
+        session = Session(self, steps={"contract --json": {"json": document}})
+        session.initialize()
+        answer = session.structured("pulsar_contract")
+        self.assertIsNone(answer["output"])
+        self.assertEqual(json.loads(Path(answer["saved_to"]).read_text()), document)
+        self.assertEqual(answer["outline"], {
+            "type": "object", "keys": ["schema_version", "ok", "result"], "list_lengths": {},
+            "result": {"type": "object", "keys": ["entries", "nested", "result"], "list_lengths": {"entries": 200}}})
+
     def test_outline_lists_the_top_level_keys_and_the_length_of_each_list(self):
         self.assertEqual(commands.outline({"ok": True, "result": {"rows": [1, 2]}, "rows": [], "name": "x"}),
                          {"type": "object", "keys": ["ok", "result", "rows", "name"], "list_lengths": {"rows": 0}})
         self.assertEqual(commands.outline([1, 2, 3]), {"type": "list", "length": 3})
+        for content, result in (([1, 2], {"type": "list", "length": 2}), (None, {"type": "null"})):
+            self.assertEqual(commands.outline({"result": content}, envelope=True)["result"], result)
+        self.assertNotIn("result", commands.outline({"ok": False, "error": {"details": []}}, envelope=True))
         for value, kind in (("x", "string"), (3, "number"), (0.5, "number"), (True, "boolean"), (None, "null")):
             self.assertEqual(commands.outline(value), {"type": kind})
 
