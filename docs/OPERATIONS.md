@@ -15,6 +15,7 @@ from the Stack checkout; replace angle-bracket placeholders before using them.
 - [Obtain, prepare and start](#obtain-prepare-and-start)
 - [Send your first API request](#send-your-first-api-request)
 - [Inspect a running service](#inspect-a-running-service)
+- [Use Pulsar from an agent](#use-pulsar-from-an-agent)
 - [Move, archive and restore](#move-archive-and-restore)
 - [Stop and reclaim storage](#stop-and-reclaim-storage)
 - [Troubleshooting](#troubleshooting)
@@ -1225,6 +1226,61 @@ unavailable until the matching owned recipe appears. Stop the stream to end
 sampling; model services are unaffected. Each node's sampler runs until then:
 if one ends on its own, such as when its SSH session drops, the stream writes
 an error record naming its rank, says which node it was on stderr and exits 1.
+
+## Use Pulsar from an agent
+
+On Linux, a local agent harness can start `pulsar mcp` as a Model Context
+Protocol (MCP) server over standard input and output. Register a local stdio
+server in the harness. Set its command to the absolute path of the
+`pulsar` executable in the checkout you want to use, and set its arguments
+to `["mcp"]`. For a harness that uses an `mcpServers` JSON section:
+
+```json
+{
+  "mcpServers": {
+    "pulsar": {
+      "command": "/path/to/pulsar-inference-stack/pulsar",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Use `pulsar_mcp_server_info` to confirm the CLI path and its public contract.
+Use `pulsar_models_list`, `pulsar_models_show`, or `pulsar_topology_show`
+to read saved information without contacting nodes. Live inspection tools
+name what they contact; for example, `doctor` can contact the local serving
+API and the Hugging Face Hub. An acquisition preview may also contact the Hub
+for metadata, but never downloads model files.
+
+The tools inspect, check, or preview. They cannot change model files, services,
+membership, SSH trust, or configuration. Start is always a dry run; model
+acquisition, preparation, restore, and image staging are always previews.
+Use the CLI directly to make changes. Some inspections take Stack's normal
+coordination locks or refresh saved information:
+
+| Tool | What it can save |
+| --- | --- |
+| `pulsar_inventory` | Service inventory on the controller |
+| `pulsar_topology_detect` | Cluster changes noticed when valid membership is saved |
+| `pulsar_model_budget` | Disk space and allowance observation on the controller |
+| `pulsar_model_info`, `pulsar_observe`, `pulsar_start_dry_run` | Model-file verification records on the controller and relevant prepared-file nodes |
+| `pulsar_status` | Verification records; if full observation fails, it can probe all confirmed nodes and save the fallback inventory |
+| `pulsar_model_check` | Catalog observation, storage-menu freshness and verification records; a full check can also save archive verification |
+
+A **running command** is a CLI process owned by this MCP session. A call
+waits up to 60 seconds by default. If the answer is `running`, give its
+`command_id` to `pulsar_command_get` to wait for the result, or to
+`pulsar_command_cancel` to end the inspection. A result is returned once.
+`pulsar_command_list` lists both running commands and finished ones with
+uncollected results. The server runs at most four commands at once. It ends
+its commands when the session closes, and cancellation does not undo records
+the CLI has already saved.
+
+Results can contain private paths, logs, or node details. Only enable the
+server for an agent session where that access is appropriate. See
+[MCP tool results](CONTRACT.md#mcp-tool-results) for how to read results and
+find large outputs.
 
 ## Move, archive and restore
 

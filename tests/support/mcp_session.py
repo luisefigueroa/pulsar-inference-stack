@@ -96,6 +96,8 @@ if step.get("report"):
         "sigterm": actions.get(signal.getsignal(signal.SIGTERM), "handled"),
         "sighup": actions.get(signal.getsignal(signal.SIGHUP), "handled"),
         "sigint_ignored": signal.getsignal(signal.SIGINT) is signal.SIG_IGN,
+        "mcp_start_preview": os.environ.get("PULSAR_MCP_START_PREVIEW"),
+        "launch_plan_out": os.environ.get("PULSAR_LAUNCH_PLAN_OUT"),
         "blocked": sorted(int(signum) for signum in signal.pthread_sigmask(signal.SIG_BLOCK, [])),
         "descriptors": sorted(int(name) for name in os.listdir("/proc/self/fd"))[:-1]})
 sys.stderr.write(step.get("stderr", ""))

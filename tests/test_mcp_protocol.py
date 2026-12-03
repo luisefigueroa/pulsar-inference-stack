@@ -12,8 +12,9 @@ sys.path.insert(0, str(ROOT))
 from mcp_server import protocol
 from tests.support.mcp_session import CONTRACT, TOPOLOGY, Session, spec
 
-TOOL_NAMES = ["pulsar_contract", "pulsar_topology_show", "pulsar_models_show", "pulsar_mcp_server_info",
-              "pulsar_command_get", "pulsar_command_cancel", "pulsar_command_list"]
+from mcp_server.tool_table import TOOLS
+
+TOOL_NAMES = [tool.name for tool in TOOLS]
 
 
 class Parse(unittest.TestCase):
@@ -75,6 +76,7 @@ class Handshake(unittest.TestCase):
             self.assertIn(words, opened["instructions"])
         listed = session.request("tools/list")["result"]
         self.assertEqual([tool["name"] for tool in listed["tools"]], TOOL_NAMES)
+        self.assertEqual(len(listed["tools"]), 42)
         self.assertNotIn("nextCursor", listed)  # The whole table is one page.
         for tool in listed["tools"]:
             self.assertEqual(tool["inputSchema"]["type"], "object", tool["name"])

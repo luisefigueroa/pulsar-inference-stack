@@ -186,6 +186,8 @@ contributors, and integrators, with links to provenance and design history.
 For day-to-day work, start with [Operations](docs/OPERATIONS.md) or
 [Troubleshooting](docs/OPERATIONS.md#troubleshooting).
 
+For agent access, [register the local MCP server](docs/OPERATIONS.md#use-pulsar-from-an-agent).
+
 ## Catalog and evidence
 
 The maintainer publishes schema-valid specs under `releases/`, with filenames

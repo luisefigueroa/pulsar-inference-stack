@@ -5,9 +5,12 @@ The table's output forms are literals, because the package imports nothing
 that knows the contract. These tests compare them with the contract.
 """
 import ast
+import os
+import re
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,16 +19,36 @@ from mcp_server import __main__ as server, protocol, tool_table
 from mcp_server.tool_table import Argument, Refused, Tool, operation_tool
 from scripts import integration_contract
 
-OPERATION_TOOLS = ["pulsar_contract", "pulsar_topology_show", "pulsar_models_show"]
+OPERATION_TOOLS = [tool for tool in tool_table.TOOLS if tool.operation]
 SERVER_TOOLS = ["pulsar_mcp_server_info", "pulsar_command_get", "pulsar_command_cancel", "pulsar_command_list"]
 # Every option a tool of the shipped table can put on a command line. Anything else fails.
-ALLOWED_FLAGS = {"--json"}
+ALLOWED_FLAGS = {
+    "--adopt-unrecorded", "--after", "--archive-observation", "--before", "--draft", "--dry-run",
+    "--entrypoint-json", "--estimate-id", "--evidence-root", "--file", "--full", "--historical", "--json",
+    "--manifest", "--max-host-swap-growth-bytes", "--memory-estimate-file", "--memory-estimate-id",
+    "--min-host-available-bytes", "--model-commit", "--model-id", "--node", "--nodes", "--override-file",
+    "--package", "--placement-nodes", "--plan", "--range", "--rank", "--root", "--run", "--schema-version",
+    "--service-id", "--snapshot", "--spec-file", "--staged", "--startup-timeout-seconds", "--tail",
+    "--timeout-seconds", "--verbose", "--verification-jobs",
+}
 # Options no tool may ever produce: each one changes something, or takes away a check.
 NEVER_PRODUCED = {"--yes", "--replace", "--pull-image", "--pull", "--export-tag", "--accept-memory-warn",
                   "--skip-preflight", "--follow", "--candidate", "--accept-new-host-keys", "--accept-key-change",
+                  "--pull-if-stream-incomplete",
                   "--remove-missing", "--discard-unpromoted", "--out", "--manifest-out"}
 SPEC = "0123456789abcdef" * 4
 LIFECYCLE_PACKAGES = {"model_library", "release_spec", "serving_guard"}
+PREVIEWS = {"start": "--dry-run", "model.acquire": "--plan", "model.prepare": "--plan",
+            "model.restore": "--plan", "image.stage": "--plan"}
+SAVING_TOOLS = {"start", "observe", "status", "model.info", "model.check", "model.budget",
+                "inventory", "topology.detect"}
+# These commands recognize --json in their common public wrapper; their
+# command-specific help does not repeat it. That form is in the CLI contract.
+WRAPPER_JSON_HELP = {"spec.example", "spec.freeze", "spec.verify", "spec.show", "spec.compare",
+                     "evidence.verify", "evidence.summary", "contribution.verify", "privacy.check",
+                     "privacy.commits", "start", "memory.verify", "guarded.template", "guarded.validate"}
+EXCLUSIONS = {"evidence.measurement", "evidence.evaluate", "selftest", "resources", "stop",
+              "guarded.run", "guarded.stop", "guarded.reconcile"}
 
 
 class ShippedTable(unittest.TestCase):
@@ -33,27 +56,30 @@ class ShippedTable(unittest.TestCase):
         self.tools = {tool.name: tool for tool in tool_table.TOOLS}
         self.contract = integration_contract.contract()
 
-    def test_the_table_holds_exactly_three_operation_tools_and_the_four_server_tools(self):
-        self.assertEqual([tool.name for tool in tool_table.TOOLS], OPERATION_TOOLS + SERVER_TOOLS)
-        self.assertEqual([tool.name for tool in tool_table.TOOLS if tool.operation], OPERATION_TOOLS)
+    def test_every_advertised_operation_has_one_tool_or_one_exclusion_with_a_reason(self):
+        operations = [tool.operation for tool in OPERATION_TOOLS]
+        self.assertEqual(len(operations), 38)
+        self.assertEqual(len(operations), len(set(operations)))
+        self.assertEqual(list(self.tools)[-4:], SERVER_TOOLS)
+        self.assertEqual(len(self.tools), len(tool_table.TOOLS))  # No duplicate name can hide a tool.
         self.assertEqual([tool.action for tool in tool_table.TOOLS if tool.action],
                          ["server_info", "command_get", "command_cancel", "command_list"])
         self.assertEqual({tool.grant for tool in tool_table.TOOLS}, {"read"})
+        excluded = tool_table.EXCLUDED_OPERATIONS
+        self.assertEqual(set(excluded), EXCLUSIONS)
+        self.assertTrue(all(isinstance(reason, str) and reason.strip() for reason in excluded.values()))
+        self.assertTrue(set(operations).isdisjoint(excluded))
+        self.assertEqual(set(operations) | set(excluded), set(self.contract["operations"]))
 
     def test_each_operation_tool_runs_an_operation_of_the_contract_in_its_output_form(self):
         outputs = self.contract["operation_outputs"]
-        for name in OPERATION_TOOLS:
-            tool = self.tools[name]
-            with self.subTest(tool=name):
+        for tool in OPERATION_TOOLS:
+            with self.subTest(tool=tool.name):
                 self.assertIn(tool.operation, self.contract["operations"])
                 self.assertEqual(tool.output_form, outputs[tool.operation]["form"])
-                # A command is named after its operation, with spaces for the dots.
                 self.assertEqual(" ".join(tool.command), tool.operation.replace(".", " "))
-                self.assertEqual(name, tool_table.tool_name(tool.operation, tool.fixed_flags))
+                self.assertEqual(tool.name, tool_table.tool_name(tool.operation, tool.fixed_flags))
         self.assertEqual(tool_table.tool_name("ssh-trust.check"), "pulsar_ssh_trust_check")
-        self.assertEqual(tool_table.tool_name("model.acquire", ("--plan",)), "pulsar_model_acquire_plan")
-        self.assertEqual(tool_table.tool_name("start", ("--dry-run",)), "pulsar_start_dry_run")
-        # What pulsar_mcp_server_info runs is the contract tool's own command line.
         self.assertEqual(list(server.CONTRACT_COMMAND), self.tools["pulsar_contract"].command_line({}))
         self.assertEqual(outputs["contract"]["form"], "envelope")
 
@@ -81,14 +107,27 @@ class ShippedTable(unittest.TestCase):
             fixed = [*tool.command, *tool.fixed_flags]
             self.assertEqual({word for word in fixed if word.startswith("-")} - ALLOWED_FLAGS, set(), tool.name)
 
+    def test_previews_cannot_drop_their_fixed_mode(self):
+        self.assertEqual({tool.operation: tool.fixed_flags for tool in OPERATION_TOOLS if tool.fixed_flags},
+                         {operation: (flag,) for operation, flag in PREVIEWS.items()})
+        for tool in OPERATION_TOOLS:
+            with self.subTest(tool=tool.name):
+                self.assertFalse({argument.flag for argument in tool.arguments}
+                                 & (set(PREVIEWS.values()) | {"--json"}))
+                if tool.operation in PREVIEWS:
+                    flag = PREVIEWS[tool.operation]
+                    self.assertEqual(tool.command_line({})[-2:], [flag, "--json"])
+                    with self.assertRaises(Refused):
+                        tool.checked_arguments({flag[2:].replace("-", "_"): False})
+
     def test_only_a_tool_that_saves_and_ends_nothing_is_marked_read_only(self):
         hints = {tool["name"]: tool["annotations"] for tool in map(Tool.listed, tool_table.TOOLS)}
-        for name in OPERATION_TOOLS + ["pulsar_mcp_server_info", "pulsar_command_get", "pulsar_command_list"]:
-            self.assertEqual(hints[name], {"readOnlyHint": True}, name)
-        self.assertEqual(hints["pulsar_command_cancel"], {"readOnlyHint": False, "destructiveHint": False})
-        saving = operation_tool("pulsar_inventory", "inventory", "inventory", "document", "A test entry.",
-                                saves="the inventory, on the controller")
-        self.assertIs(saving.listed()["annotations"]["readOnlyHint"], False)
+        self.assertEqual({tool.operation for tool in OPERATION_TOOLS if tool.saves}, SAVING_TOOLS)
+        saving = {tool.name for tool in OPERATION_TOOLS if tool.operation in SAVING_TOOLS}
+        saving.add("pulsar_command_cancel")
+        for name in hints:
+            expected = {"readOnlyHint": False, "destructiveHint": False} if name in saving else {"readOnlyHint": True}
+            self.assertEqual(hints[name], expected, name)
 
     def test_each_tool_is_listed_with_a_closed_schema_of_its_arguments(self):
         listed = {tool.name: tool.listed() for tool in tool_table.TOOLS}
@@ -112,14 +151,46 @@ class ShippedTable(unittest.TestCase):
         self.assertEqual((tool_table.WAIT_SECONDS_DEFAULT, tool_table.WAIT_SECONDS_MINIMUM,
                           tool_table.WAIT_SECONDS_MAXIMUM), (60, 0, 240))
 
-    def test_each_description_says_what_the_tool_reaches_and_saves(self):
-        for name in OPERATION_TOOLS:
-            description = self.tools[name].description
-            self.assertRegex(description, r"(Reaches nothing|contacts no node)", name)
-            self.assertIn("saves nothing", description, name)
-        # No description names a real place: the table is a tracked file.
+    def test_each_description_discloses_whether_it_saves_records(self):
+        for tool in OPERATION_TOOLS:
+            if tool.saves:
+                self.assertRegex(tool.description, r"(?i)(saves? |refresh(es)? )", tool.name)
+            else:
+                self.assertRegex(tool.description, r"(?i)(saves? nothing|or save records)", tool.name)
         for tool in tool_table.TOOLS:
             self.assertNotRegex(tool.description, r"/home/|\d+\.\d+\.\d+\.\d+", tool.name)
+
+
+class HelpDrift(unittest.TestCase):
+    """Check each public help page alone so that it is a small CI test."""
+
+    def check_help(self, tool):
+        with tempfile.TemporaryDirectory() as fixture:
+            cmd = [str(ROOT / "pulsar"), *tool.command, "--help"]
+            # --help never runs the command, including for wrappers that share --json.
+            if tool.operation in WRAPPER_JSON_HELP:
+                cmd.append("--json")
+            env = {"PATH": os.defpath, "HOME": fixture, "PYTHONDONTWRITEBYTECODE": "1",
+                   "NO_COLOR": "1", "COLUMNS": "128", "PULSAR_SSH": "/bin/false", "PULSAR_DOCKER": "/bin/false"}
+            result = subprocess.run(cmd, cwd=fixture, env=env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout, r"(?i)usage:")
+        mentioned = set(re.findall(r"(?<![\w-])--[a-z][\w-]*", result.stdout))
+        # Only the common JSON mode, already pinned in the contract, may be
+        # absent from a particular command's argument help.
+        if tool.operation in WRAPPER_JSON_HELP:
+            mentioned.add("--json")
+        self.assertEqual(tool.flags() - mentioned, set(), result.stdout)
+
+
+def help_check(tool):
+    def test(self):
+        self.check_help(tool)
+    return test
+
+
+for _tool in OPERATION_TOOLS:
+    setattr(HelpDrift, f"test_help_flags_{_tool.name}", help_check(_tool))
 
 
 class ArgumentRules(unittest.TestCase):
@@ -197,6 +268,38 @@ class ArgumentRules(unittest.TestCase):
         self.assertEqual(tool.flags(), {"--full", "--plan", "--json"})
         for value in ("true", 1, None, "--full"):
             self.refused(tool, {"full": value}, "argument full must be true or false")
+
+    def test_manifest_inputs_repeat_the_flag_without_allowing_relative_paths_or_options(self):
+        tool = self.tool(Argument("manifests", "manifest_inputs", "Manifest inputs.", flag="--manifest",
+                                  required=True))
+        self.assertEqual(tool.command_line(tool.checked_arguments({"manifests": ["/fixture/source.json"]})),
+                         ["fixture", "run", "--manifest", "/fixture/source.json", "--json"])
+        named = ["target=/fixture/source.json", "draft=/fixture/draft with space.json"]
+        self.assertEqual(tool.command_line(tool.checked_arguments({"manifests": named})),
+                         ["fixture", "run", "--manifest", named[0], "--manifest", named[1], "--json"])
+        for value in ([], {}, [5], ["/a", "/b"], ["target=relative"], ["target="], ["=/x"], ["--yes=/x"],
+                      ["target=/x", "target=/y"], ["/path\0invalid"]):
+            with self.subTest(value=value):
+                self.refused(tool, {"manifests": value}, "argument manifests must")
+
+    def test_selected_operation_needs_one_complete_selector_before_the_cli_runs(self):
+        tools = {tool.operation: tool for tool in OPERATION_TOOLS}
+        observe = tools["observe"]
+        acquire = tools["model.acquire"]
+        prepare = tools["model.prepare"]
+        self.refused(observe, {}, "select one of")
+        self.refused(observe, {"service_id": "--yes"}, "must be a SHA-256 digest")
+        self.refused(acquire, {"model_id": "example/model"}, "select one of")
+        self.refused(prepare, {"spec_file": "relative.json"}, "absolute path")
+        for tool, arguments, argv in (
+            (observe, {"service_id": SPEC}, ["observe", "--service-id", SPEC, "--json"]),
+            (acquire, {"model_id": "example/model", "model_commit": "main"},
+             ["model", "acquire", "--model-id", "example/model", "--model-commit", "main", "--plan", "--json"]),
+            (prepare, {"spec_file": "/fixture/spec.json", "adopt_unrecorded": True},
+             ["model", "prepare", "--spec-file", "/fixture/spec.json", "--adopt-unrecorded", "--plan", "--json"]),
+        ):
+            with self.subTest(tool=tool.name):
+                self.assertEqual(tool.command_line(tool.checked_arguments(arguments)), argv)
 
     def test_unknown_and_missing_arguments_are_refused(self):
         tool = self.tool(Argument("spec_id", "spec_id", "A spec.", required=True))

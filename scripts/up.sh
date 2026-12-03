@@ -5,6 +5,8 @@
 set -euo pipefail
 SCRIPT_NAME=up
 PLACEMENT_NODES=""
+# Capture the MCP preview restriction before lib.sh loads the user's .env.
+readonly _pulsar_mcp_start_preview="${PULSAR_MCP_START_PREVIEW:-0}"
 # shellcheck disable=SC1091
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
@@ -78,6 +80,10 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+if [ "$DRY" = 1 ] && [ "$_pulsar_mcp_start_preview" = 1 ]; then
+  # The command can report its plan, but must not export it to a configured path.
+  unset PULSAR_LAUNCH_PLAN_OUT
+fi
 # The launchers receive only the frozen estimate; suggestions they record keep
 # the operator's own estimate arguments.
 export START_BLOCKER_MEMORY_ESTIMATE_FILE="$MEMORY_ESTIMATE_FILE" START_BLOCKER_MEMORY_ESTIMATE_ID="$MEMORY_ESTIMATE_ID"

@@ -428,6 +428,47 @@ ownership on that node. Only confirmed unmatched processes appear in
 `unmanaged_gpu_processes`. A failed process lookup alone does not change
 `safe_to_stop`.
 
+### MCP tool results
+
+The [local MCP server](OPERATIONS.md#use-pulsar-from-an-agent) wraps the
+public CLI; it does not change CLI output forms or exit statuses. It exposes
+38 operations as inspection tools plus four server tools. It excludes
+`evidence.measurement` and `evidence.evaluate` (write output files), `selftest`
+(a developer check), `resources` (a stream), `stop`, and `guarded.run`,
+`guarded.stop`, and `guarded.reconcile` (change service or locator state).
+The server speaks the MCP stdio handshake for protocol revisions 2025-11-25
+and 2025-06-18. It exposes no resources, prompts, or network listener.
+
+An operation result is one object, returned as `structuredContent` and as
+the same JSON in an MCP text block. Command handles use the same object
+when waiting for or collecting the result of an operation.
+
+| Field | Meaning |
+| --- | --- |
+| `operation` | The CLI contract operation that ran. |
+| `state` | `finished`, `running`, or `cancelled`. A cancelled MCP request gets no reply. Explicit command polling or cancellation can return `cancelled`. |
+| `exit_status` | The command's exit status, or null while running. |
+| `output_form` | `envelope`, `document`, or `text`, from the CLI contract. |
+| `output` | The parsed CLI JSON unchanged, or null when it was not JSON, was saved to a file, or is not yet available. |
+| `text` | CLI text, including non-JSON output when JSON was expected, or null if absent or saved to a file. |
+| `diagnostics` | Up to the final 4,000 bytes of standard error, or null while running. |
+| `saved_to`, `bytes`, `outline` | The private output file path, the original byte count, and a structural outline when output is too large to include, or null. |
+| `command_id` | A handle for a running command, otherwise null. |
+
+A nonzero exit status, or missing or invalid JSON when JSON was expected,
+sets MCP `isError`. A nonzero status can still carry a valid report.
+Interpret an envelope by `ok` and `error.code`, and a document by its own
+status fields, as described in [Output forms](#output-forms). A tool call
+refused before it starts returns an error text block, not a command result.
+
+When standard output exceeds 32 KiB, the server saves the complete output
+and leaves `output` and `text` null. The outline lists the top-level keys
+and lengths of lists, without including their entries. For an envelope it
+also outlines `result` one level down. A top-level list shows its length,
+a scalar its type, and plain text its line count. The file is readable only
+by the local account and is normally removed when the server exits. It is not
+an MCP resource. Keep the session open to read it.
+
 ### Cluster readiness and membership
 
 `doctor --json` keeps `kind: "pulsar-doctor"` and schema version 1. Each check

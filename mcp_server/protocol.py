@@ -30,8 +30,9 @@ PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18")
 SERVER_INFO = {"name": "pulsar", "version": "1"}
 
 INSTRUCTIONS = (
-    "Every tool of this server is read-only: it inspects, checks or previews, and changes no model files, "
-    "service, membership or configuration. Make changes with the pulsar command line. "
+    "The tools are read-only for model files, services, membership and configuration: they inspect, check "
+    "or preview. Some save inspection or verification records, as their tool descriptions say. "
+    "Make changes with the pulsar command line. "
     "Read a result by its output_form. For envelope, read output.ok and output.error.code with exit_status: "
     "1 means the answer is no, and 3 means it could not be established. For document, read the document's "
     "own state, such as status, result or ok: those commands do not follow these exit statuses "

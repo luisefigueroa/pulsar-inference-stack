@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import shlex
 import signal
 import subprocess
 import sys
@@ -22,20 +23,6 @@ from tests.support.mcp_session import (CONTRACT, PULSAR, SPEC, TOPOLOGY, Session
 
 RESULT_FIELDS = ["operation", "state", "exit_status", "output_form", "output", "text", "diagnostics",
                  "saved_to", "bytes", "outline", "command_id"]
-
-# A table with one more entry, for a command that prints text: none of the
-# shipped tools does. It runs the python double like every other tool here.
-TEXT_TOOL_LAUNCHER = """\
-import sys
-sys.dont_write_bytecode = True
-sys.path.insert(0, {root!r})
-from mcp_server import __main__ as server, tool_table
-logs = tool_table.operation_tool(
-    "pulsar_logs", "logs", "logs", "text", "A test entry: the recent output of a service.",
-    arguments=(tool_table.Argument("spec_id", "spec_id", "A spec ID.", required=True),
-               tool_table.Argument("tail", "integer", "How many lines.", flag="--tail", minimum=1, maximum=1000)))
-sys.exit(server.main([], tools=(*tool_table.TOOLS, logs)))
-"""
 
 
 class Results(unittest.TestCase):
@@ -71,17 +58,15 @@ class Results(unittest.TestCase):
         self.assertIsNone(answer["text"])
 
     def test_the_output_form_decides_how_a_result_is_read(self):
-        launcher = Path(self.enterContext(tempfile.TemporaryDirectory())) / "launcher.py"
-        launcher.write_text(TEXT_TOOL_LAUNCHER.format(root=str(ROOT)))
         # The same bytes from both commands; they happen to be JSON.
         printed = json.dumps({"kind": "fixture", "line": "2026-01-01 fixture-node-1 ready"}) + "\n"
-        session = Session(self, launcher=launcher, steps={
+        session = Session(self, steps={
             f"models show {SPEC} --json": {"stdout": printed},
             f"logs {SPEC} --tail 20": {"stdout": printed},
             f"logs {SPEC}": {"stdout": "line one\nline two\n", "exit": 3}})
         session.initialize()
         listed = [tool["name"] for tool in session.request("tools/list")["result"]["tools"]]
-        self.assertEqual(listed[-1], "pulsar_logs")
+        self.assertIn("pulsar_logs", listed)
         document = session.structured("pulsar_models_show", {"spec_id": SPEC})
         self.assertEqual((document["output_form"], document["output"], document["text"]),
                          ("document", json.loads(printed), None))
@@ -98,6 +83,43 @@ class Results(unittest.TestCase):
         # A text command gets no --json; the table adds it to the others.
         self.assertEqual(session.calls(), [["models", "show", SPEC, "--json"], ["logs", SPEC, "--tail", "20"],
                                            ["logs", SPEC]])
+
+    def test_mcp_start_dry_run_does_not_pass_through_an_inherited_plan_output_path(self):
+        session = Session(self, start=False,
+                          steps={f"start {SPEC} --dry-run --json": {"report": True}})
+        session.env["PULSAR_LAUNCH_PLAN_OUT"] = str(session.home / "operator-plan.json")
+        session.start()
+        session.initialize()
+        report = session.structured("pulsar_start_dry_run", {"spec_id": SPEC})["output"]
+        self.assertEqual(report["mcp_start_preview"], "1")
+        self.assertIsNone(report["launch_plan_out"])
+        self.assertEqual(session.calls(), [["start", SPEC, "--dry-run", "--json"]])
+
+    def test_up_sanitizes_a_dotenv_plan_output_path_only_for_the_marked_preview(self):
+        # Test the real script through its first lock with no hardware or
+        # saved membership. The fixture lib simulates loading an operator .env.
+        with tempfile.TemporaryDirectory() as directory:
+            scripts = Path(directory)
+            script = scripts / "up.sh"
+            script.write_bytes((ROOT / "scripts/up.sh").read_bytes())
+            chosen = scripts / "operator-plan.json"
+            (scripts / "lib.sh").write_text(
+                f"export PULSAR_LAUNCH_PLAN_OUT={shlex.quote(str(chosen))}\n"
+                'export PULSAR_MCP_START_PREVIEW="$FIXTURE_DOTENV_MCP_VALUE"\n'
+                'acquire_model_library_lifecycle_lock() { printf "%s\\n" '
+                '"${PULSAR_LAUNCH_PLAN_OUT-unset}"; exit 0; }\n')
+            for mark, dotenv, flags, expected in (
+                ("1", "0", ["--dry-run"], "unset"),
+                ("0", "1", ["--dry-run"], str(chosen)),
+                ("1", "1", [], str(chosen)),
+            ):
+                with self.subTest(mark=mark, dotenv=dotenv, flags=flags):
+                    env = {"PATH": os.defpath, "HOME": directory, "PULSAR_MCP_START_PREVIEW": mark,
+                           "FIXTURE_DOTENV_MCP_VALUE": dotenv}
+                    result = subprocess.run(["bash", str(script), SPEC, *flags], env=env, capture_output=True,
+                                            text=True, timeout=5)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), expected)
 
     def test_output_that_is_not_json_is_reported_as_that_with_the_text(self):
         session = Session(self)
