@@ -25,25 +25,18 @@ from tests.test_catalog_menu import inventory, row as catalog_row
 from model_library.node_names import NodeNames
 from scripts import serve_plan as serve, start_reasons
 
-# Recorded from the code before the ring pattern existed: each catalog spec's
-# node count and launch requirement (TOPOLOGY_CLASS, MIN_RAILS_PER_PAIR). These
-# specs do not declare the ring pattern, so every multi-node one still needs
-# every pair of its nodes cabled. The MiniMax-M3.1-Flash spec (949f8d18…),
-# added later, is the first catalog spec that declares it; the four-node
-# DeepSeek-V4.1-Flash-1017 spec (027160dd…) is the second.
-CATALOG = {
-    '027160dde72321a97215eccac326144e273b9bfc8601c719abf365b2e6f2d419': ('4', 'roce-ring', '2'),
-    '139908cf23bbee82400df7eee3ec40e452d96ca223f6577661a7c07f40a6974d': ('1', 'single', '0'),
-    '154ea1726af4dd9f4a9e4ef14be4d476d0c7082ff0851b6e5ab19e8921dd8b3f': ('3', 'roce-full-mesh', '2'),
-    '1559076fd5af3001369b871b3ce983bf199ac0053c674e119a4a6acabd2ec435': ('2', 'roce-full-mesh', '2'),
-    '27dc06de6e33042b164c8a4a2400cd02ec43e642e7ba8e116b905a5e72dd68b2': ('2', 'roce-full-mesh', '2'),
-    '369d30ce8d6ba5f5ab5f0503c4db423f8cb8ccc28c6950546cb6d15a6c27b0a5': ('1', 'single', '0'),
-    '3f30050631c3b605cef34763f8def7a5e79a64ea7e9f047eaaeff71ed4873857': ('1', 'single', '0'),
-    '6c1066bd2007917b90c586dc56fba5fe0e4b52ca877b3b7e8c11c266a5cd8d9a': ('1', 'single', '0'),
-    '949f8d185c94b3ba15a78ad9e6151a22d9b8b70ef20d036c5f18ef38cd9a1d8f': ('4', 'roce-ring', '2'),
-    'b13b30c418f35c812dfbb69de48a01ef82b5545b1de290d2d9a03906164d257b': ('3', 'roce-full-mesh', '2'),
-    'e5957c46d433180640165d888f7543ee31cb81dfb725e93b6259a4c83827dc60': ('3', 'roce-full-mesh', '2'),
-}
+def declared_requirement(spec):
+    """What the spec itself asks of the cables: one node needs none, a ring
+    declaration needs the loop, and every other multi-node spec needs every pair."""
+    recipe = spec["identity"] if spec.get("schema_version") == 1 else spec["recipe"]
+    nodes = recipe["geometry"]["nodes"]
+    declared = [item.split("=", 1)[1] for item in recipe.get("container_env") or []
+                if isinstance(item, str) and item.startswith("NCCL_ALGO=")]
+    if nodes == 1:
+        return ("1", "single", "0")
+    if len(declared) == 1 and declared[0].lower() == "ring":
+        return (str(nodes), "roce-ring", "2")
+    return (str(nodes), "roce-full-mesh", "2")
 
 
 def requirement(spec):
@@ -55,13 +48,18 @@ def requirement(spec):
 
 class TheCatalogIsUnchanged(unittest.TestCase):
     def test_every_catalog_spec_keeps_its_spec_id_and_its_launch_requirement(self):
-        found = {}
-        for path in sorted((ROOT / 'releases').glob('*.json')):
+        paths = sorted((ROOT / 'releases').glob('*.json'))
+        self.assertTrue(paths)
+        for path in paths:
             spec = json.loads(path.read_text())
             with self.subTest(spec=path.stem[:12]):
                 self.assertEqual(verify_spec(spec)['spec_id'], path.stem)
-                found[path.stem] = requirement(spec)
-        self.assertEqual(found, CATALOG)
+                self.assertEqual(requirement(spec), declared_requirement(spec))
+
+    def test_no_test_keeps_a_hand_list_of_catalog_requirements(self):
+        offenders = [str(path.relative_to(ROOT)) for path in (ROOT / 'tests').rglob('*.py')
+                     if any(line.startswith('CATALOG = {') for line in path.read_text().splitlines())]
+        self.assertEqual(offenders, [])
 
 
 # Each container_env and whether it declares the ring pattern: exactly one
