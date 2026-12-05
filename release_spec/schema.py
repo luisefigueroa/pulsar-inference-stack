@@ -30,7 +30,6 @@ THRESHOLD_OPERATORS = frozenset({"<", "<=", ">", ">=", "=="})
 FABRIC_LOCAL = "local"
 FABRIC_ROCE_V2 = "roce-v2"
 
-# Copied from scripts/model_identity.py (do not import it).
 HF_MODEL_ID_RE = re.compile(r"^[^/\s]+/[^/\s]+$")
 HF_COMMIT_RE = re.compile(r"^[0-9a-f]{40,64}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")

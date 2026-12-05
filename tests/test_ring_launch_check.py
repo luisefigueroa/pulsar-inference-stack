@@ -47,7 +47,7 @@ class TheRequirementSteersOnlyTheGate(unittest.TestCase):
 
     def test_no_label_plan_or_record_carries_it(self):
         for path, text in sources():
-            if path.name in ('model_identity.py', 'topology_manifest.py', 'cluster_status.py',
+            if path.name in ('topology_manifest.py', 'cluster_status.py',
                              'cluster_overview.py', 'release_consumer.py'):
                 continue
             with self.subTest(path=path.name):
@@ -69,12 +69,10 @@ class TheRequirementSteersOnlyTheGate(unittest.TestCase):
         self.assertEqual(readers, {'scripts/release_consumer.py', 'scripts/lib.sh', 'scripts/serve_plan.py',
                                    'scripts/services_page.py'})
 
-    def test_the_profile_contract_builder_that_names_it_has_no_caller(self):
-        callers = [path.name for path, text in sources()
-                   if re.search(r'append_loaded_profile_contract_args|build_profile_contract', text)]
-        self.assertEqual(sorted(callers), ['lib.sh', 'model_identity.py'])
-        lib = (ROOT / 'scripts/lib.sh').read_text()
-        self.assertEqual(lib.count('append_loaded_profile_contract_args'), 1, 'defined, never called')
+    def test_the_unused_profile_contract_builder_is_gone(self):
+        names = re.compile(r'append_loaded_profile_contract_args|build_profile_contract')
+        callers = [str(path.relative_to(ROOT)) for path, text in sources() if names.search(text)]
+        self.assertEqual(callers, [])
 
 
 def gate(fixture, *placements, min_rails=2):
