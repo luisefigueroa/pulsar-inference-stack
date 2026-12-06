@@ -150,6 +150,12 @@ pin an upstream vLLM nightly that Pulsar does not mirror. If upstream removes
 the pinned digest, a fresh pull will fail. An existing verified copy may still
 be usable via the staging options above. Do not substitute a newer nightly.
 
+The [Qwen4-35B-A3B-FP8 spec](docs/IMAGE_PROVENANCE_VLLM_QWEN4_63A160DA.md#catalog-image)
+pins an upstream vLLM image named by the mutable tag `qwen4`, which Pulsar
+does not mirror. If upstream removes the pinned digest, a fresh pull will fail.
+An existing verified copy may still be usable via the staging options above.
+Do not substitute another image that the tag names later.
+
 ### 5. Start, use, and stop the service
 
 Configure any API authentication before starting; see
