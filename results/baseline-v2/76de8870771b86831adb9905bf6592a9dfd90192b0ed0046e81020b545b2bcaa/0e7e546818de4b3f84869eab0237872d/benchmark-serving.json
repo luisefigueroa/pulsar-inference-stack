@@ -1,0 +1,64 @@
+{
+  "benchmark-serving": {
+    "explicit_request_count": null,
+    "input_tokens": 512,
+    "levels": [
+      {
+        "aggregate_tps": "60.853441",
+        "completion": "complete",
+        "concurrency": 1,
+        "decode_tps_p50": "63.358905",
+        "measured_request_count": 4,
+        "reason": "completed",
+        "requested_request_count": 4,
+        "ttft_p50_ms": "166.262397",
+        "ttft_p95_ms": "211.517821",
+        "wall_s": "16.827315"
+      },
+      {
+        "aggregate_tps": "110.777092",
+        "completion": "complete",
+        "concurrency": 2,
+        "decode_tps_p50": "59.782993",
+        "measured_request_count": 4,
+        "reason": "completed",
+        "requested_request_count": 4,
+        "ttft_p50_ms": "355.872022",
+        "ttft_p95_ms": "362.631652",
+        "wall_s": "9.243788"
+      },
+      {
+        "aggregate_tps": "177.399341",
+        "completion": "complete",
+        "concurrency": 4,
+        "decode_tps_p50": "50.07072",
+        "measured_request_count": 8,
+        "reason": "completed",
+        "requested_request_count": 8,
+        "ttft_p50_ms": "580.960954",
+        "ttft_p95_ms": "635.083699",
+        "wall_s": "11.544575"
+      },
+      {
+        "aggregate_tps": "171.169131",
+        "completion": "complete",
+        "concurrency": 8,
+        "decode_tps_p50": "48.993546",
+        "measured_request_count": 16,
+        "reason": "completed",
+        "requested_request_count": 16,
+        "ttft_p50_ms": "6438.149075",
+        "ttft_p95_ms": "7171.614908",
+        "wall_s": "23.929548"
+      }
+    ],
+    "output_tokens": 256,
+    "prompt_style": "synthetic"
+  },
+  "completion": "complete",
+  "kind": "pulsar-validator-measurement",
+  "operation": "benchmark-serving",
+  "program": "validate/bench_serve.py",
+  "reason": "completed",
+  "schema_version": 1
+}

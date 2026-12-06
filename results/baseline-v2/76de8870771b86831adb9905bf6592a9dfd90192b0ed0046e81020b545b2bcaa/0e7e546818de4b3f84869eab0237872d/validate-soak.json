@@ -1,0 +1,16 @@
+{
+  "completion": "complete",
+  "kind": "pulsar-validator-measurement",
+  "operation": "validate-soak",
+  "program": "validate/soak.py",
+  "reason": "completed",
+  "schema_version": 1,
+  "validate-soak": {
+    "completed_requests": 1071,
+    "concurrency": 8,
+    "duration_seconds": "3603.123227",
+    "ended_at": "2026-12-04T19:24:36.294919Z",
+    "request_error_count": 0,
+    "started_at": "2026-12-04T18:24:33.171692Z"
+  }
+}
