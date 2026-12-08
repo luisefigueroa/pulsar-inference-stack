@@ -22,7 +22,7 @@ collect() {
     python3 -u "$REPO_DIR/scripts/resource_sample.py" "${args[@]}"
   else
     require_topology_ssh_trust >/dev/null || return 2
-    ssh_node "$index" python3 -u - "${args[@]}" <"$REPO_DIR/scripts/resource_sample.py"
+    PULSAR_SSH_NODE_STDIN=1 ssh_node "$index" python3 -u - "${args[@]}" <"$REPO_DIR/scripts/resource_sample.py"
   fi
 }
 collect | python3 "$REPO_DIR/scripts/resource_relay.py" --lock "$relay_lock" --rank "${fields[0]}"
