@@ -1,0 +1,146 @@
+{
+  "error_codes": [],
+  "gates": [
+    {
+      "ended_at": "2026-12-04T18:13:17.154261Z",
+      "name": "verify-snapshot-manifest",
+      "rc": 0,
+      "started_at": "2026-12-04T18:13:12.651615Z"
+    },
+    {
+      "ended_at": "2026-12-04T18:13:23.435160Z",
+      "name": "serve-smoke",
+      "rc": 0,
+      "started_at": "2026-12-04T18:13:17.154336Z"
+    },
+    {
+      "ended_at": "2026-12-04T18:15:54.723624Z",
+      "name": "run-gates",
+      "rc": 0,
+      "started_at": "2026-12-04T18:13:23.435173Z"
+    },
+    {
+      "ended_at": "2026-12-04T18:24:33.127301Z",
+      "name": "evaluate-gsm8k",
+      "rc": 0,
+      "started_at": "2026-12-04T18:15:54.723638Z"
+    },
+    {
+      "ended_at": "2026-12-04T19:24:41.449139Z",
+      "name": "validate-soak",
+      "rc": 0,
+      "started_at": "2026-12-04T18:24:33.127313Z"
+    }
+  ],
+  "input_sha256": {
+    "dataset": "ee7b8da9e381df27b9e3f7758a159ab2bdaa4dbaa910546cbbc47e0cb44e4f59",
+    "policy": "a4b3095c26e9b2636b7406d73b1ed4a310673fe75e3a862d2f5a41c0b9ecbdb0"
+  },
+  "kind": "pulsar-baseline-run",
+  "measurement_sha256": {
+    "benchmark-serving": "111824c82d39e04a949cb08021e819de985f710347f8826cab83d218b52f9b8b",
+    "compare-captures": "ad356bd8b6f26c9747449bf525e155f3f988cb746db84ec90ed046f7e7092cda",
+    "evaluate-gsm8k": "75009fdda48312b5761dfc31f2e27482c2adb3757a751aa8b9c3a06cdefa191c",
+    "serve-smoke": "f2cd6734c413bc9646ffa09e1d4ad70a012881b99d8d1db61ad8f220851f58b9",
+    "validate-soak": "ceb3e6fbc5d86775b7225eb309f2fedd4c6f9d21a924e6caf8367dad73ef38b0",
+    "verify-snapshot-manifest": "62e62473e4cef4852f1f1f1ac2b27faac383c106957a2a2f3fefab73c08fab5c"
+  },
+  "observation_complete": true,
+  "outcome": "pass",
+  "policy_digest": "a4b3095c26e9b2636b7406d73b1ed4a310673fe75e3a862d2f5a41c0b9ecbdb0",
+  "ranks_after": [
+    {
+      "boot_witness": "df4a7a64f0b616804ccd64d2c01c8ecafae036fcd1d6d40f3637427951869bd3",
+      "container_configuration": {
+        "accelerator_access": "all",
+        "cpu_limit_nanos": 0,
+        "devices": [],
+        "healthcheck": {
+          "interval_seconds": 30,
+          "path": "/health",
+          "retries": 3,
+          "start_period_seconds": 3600,
+          "timeout_seconds": 5
+        },
+        "ipc_mode": "host",
+        "memory_limit_bytes": 0,
+        "network_mode": "bridge",
+        "restart_max_retries": 0,
+        "restart_policy": "no",
+        "shm_size_bytes": null,
+        "ulimits": {
+          "memlock": {
+            "hard": -1,
+            "soft": -1
+          },
+          "stack": {
+            "hard": 67108864,
+            "soft": 67108864
+          }
+        }
+      },
+      "files_verified": true,
+      "image_digest": "sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286",
+      "owned": true,
+      "rank": 0,
+      "running": true,
+      "snapshot_manifest_id": "730f2e2b9d70fefe0c9e2b8a5b5c714effd46e360e2f2ae06d172bdd2d77378f",
+      "spec_id": "76de8870771b86831adb9905bf6592a9dfd90192b0ed0046e81020b545b2bcaa"
+    }
+  ],
+  "ranks_before": [
+    {
+      "boot_witness": "df4a7a64f0b616804ccd64d2c01c8ecafae036fcd1d6d40f3637427951869bd3",
+      "container_configuration": {
+        "accelerator_access": "all",
+        "cpu_limit_nanos": 0,
+        "devices": [],
+        "healthcheck": {
+          "interval_seconds": 30,
+          "path": "/health",
+          "retries": 3,
+          "start_period_seconds": 3600,
+          "timeout_seconds": 5
+        },
+        "ipc_mode": "host",
+        "memory_limit_bytes": 0,
+        "network_mode": "bridge",
+        "restart_max_retries": 0,
+        "restart_policy": "no",
+        "shm_size_bytes": null,
+        "ulimits": {
+          "memlock": {
+            "hard": -1,
+            "soft": -1
+          },
+          "stack": {
+            "hard": 67108864,
+            "soft": 67108864
+          }
+        }
+      },
+      "files_verified": true,
+      "image_digest": "sha256:63a160daa7b2c7eac713d2097c6d84d52d4ccf9a935788acdd610a563d39d286",
+      "owned": true,
+      "rank": 0,
+      "running": true,
+      "snapshot_manifest_id": "730f2e2b9d70fefe0c9e2b8a5b5c714effd46e360e2f2ae06d172bdd2d77378f",
+      "spec_id": "76de8870771b86831adb9905bf6592a9dfd90192b0ed0046e81020b545b2bcaa"
+    }
+  ],
+  "run_id": "0e7e546818de4b3f84869eab0237872d",
+  "same_boot": true,
+  "schema_version": 3,
+  "spec_id": "76de8870771b86831adb9905bf6592a9dfd90192b0ed0046e81020b545b2bcaa",
+  "stack_observers": [
+    {
+      "stack_commit": "970c47b5dd40a9c08d25249c239bf1119228c9d6",
+      "working_tree_dirty": false
+    },
+    {
+      "stack_commit": "970c47b5dd40a9c08d25249c239bf1119228c9d6",
+      "working_tree_dirty": false
+    }
+  ],
+  "workbench_commit": "3984dd401d9be85fe4ee55bce086b52ae076d19f"
+}
