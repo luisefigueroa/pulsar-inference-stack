@@ -181,7 +181,7 @@ for physical in "${missing[@]}"; do
         [ -z "$id" ] || [ "$id" = "$source_image_id" ] || die "destination export tag changed before transfer"
       done <<<"$ids"
     fi
-    "$PULSAR_DOCKER" save "$export_image" | ssh_node "$physical" 'docker load' >&2
+    "$PULSAR_DOCKER" save "$export_image" | PULSAR_SSH_NODE_STDIN=1 ssh_node "$physical" 'docker load' >&2
     if [ -n "$EXPORT_TAG" ]; then
       [ "$(verify_export_source)" = "$source_image_id" ] || die 'export source changed during transfer'
     fi

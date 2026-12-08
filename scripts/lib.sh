@@ -1342,11 +1342,17 @@ ssh_node_command() {
   SSH_NODE_COMMAND=("$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host")
 }
 
+# Standard input stays with the caller. OpenSSH would read it, and a caller
+# that still needs those bytes loses them. PULSAR_SSH_NODE_STDIN=1 sends it.
 ssh_node() {
   local rank="${1:?rank required}"; shift
   local -a SSH_NODE_COMMAND=()
   ssh_node_command "$rank"
-  "${SSH_NODE_COMMAND[@]}" "$@"
+  if [ -n "${PULSAR_SSH_NODE_STDIN:-}" ]; then
+    "${SSH_NODE_COMMAND[@]}" "$@"
+  else
+    "${SSH_NODE_COMMAND[@]}" "$@" </dev/null
+  fi
 }
 
 # Resolve a physical target for a one-node profile. The selector is intentionally
@@ -1779,7 +1785,7 @@ runtime_context_for_rank() {
   if [ "$index" = 0 ]; then
     python3 "$REPO_DIR/scripts/runtime-context.py"
   else
-    ssh_node "$index" python3 - <"$REPO_DIR/scripts/runtime-context.py"
+    PULSAR_SSH_NODE_STDIN=1 ssh_node "$index" python3 - <"$REPO_DIR/scripts/runtime-context.py"
   fi
 }
 

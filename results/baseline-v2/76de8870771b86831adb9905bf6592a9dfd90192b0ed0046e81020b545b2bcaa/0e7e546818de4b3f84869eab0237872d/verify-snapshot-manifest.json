@@ -1,0 +1,17 @@
+{
+  "completion": "complete",
+  "kind": "pulsar-validator-measurement",
+  "operation": "verify-snapshot-manifest",
+  "program": "validate/verify_snapshot_manifest.py",
+  "reason": "completed",
+  "schema_version": 1,
+  "verify-snapshot-manifest": {
+    "expected_file_count": 55,
+    "extra_file_count": 0,
+    "manifest_id": "730f2e2b9d70fefe0c9e2b8a5b5c714effd46e360e2f2ae06d172bdd2d77378f",
+    "matched_file_count": 55,
+    "mismatched_file_count": 0,
+    "missing_file_count": 0,
+    "spec_id": "76de8870771b86831adb9905bf6592a9dfd90192b0ed0046e81020b545b2bcaa"
+  }
+}
