@@ -951,6 +951,13 @@ the pinned digest, a fresh pull will fail, including a pull to add the missing
 pinned name. An existing copy may still be usable if it passes the exact
 reference check on the selected nodes. Do not substitute a newer nightly.
 
+The [Qwen4-35B-A3B-FP8 spec](IMAGE_PROVENANCE_VLLM_QWEN4_63A160DA.md#catalog-image)
+pins an upstream vLLM image named by the mutable tag `qwen4`, which Pulsar does
+not mirror. If upstream removes the pinned digest, a fresh pull will fail,
+including a pull to add the missing pinned name. An existing copy may still be
+usable if it passes the exact reference check on the selected nodes. Do not
+substitute another image that the tag names later.
+
 ### Check prerequisites and start
 
 If the service should require authentication, configure `VLLM_API_KEY` (or
