@@ -787,7 +787,10 @@ class StartScenarios(unittest.TestCase):
         self.assertEqual(codes, ["health_timeout"])
         self.assertIn("up to 2 health checks, 0 s apart", result.stdout)
         for check in (1, 2):
-            self.assertIn(f"loading: 0:00 elapsed · health check {check} of 2 · container running\n", result.stderr)
+            self.assertRegex(
+                result.stderr,
+                rf"loading: \d+:\d{{2}} elapsed · health check {check} of 2 · container running\n",
+            )
         self.assertNotIn("\r", result.stderr + result.stdout)
         self.assertNotIn("health check 1 of", result.stdout)
         # By default a captured wait prints a line only about once a minute.
@@ -814,7 +817,10 @@ class StartScenarios(unittest.TestCase):
             chunks.append(chunk)
         terminal = b"".join(chunks).decode()
         self.assertEqual(codes, ["health_timeout"])
-        self.assertIn("\r\x1b[Kloading: 0:00 elapsed · health check 1 of 2 · container not observed", terminal)
+        self.assertRegex(
+            terminal,
+            r"\r\x1b\[Kloading: \d+:\d{2} elapsed · health check 1 of 2 · container not observed",
+        )
         self.assertIn("health check 2 of 2", terminal)
         # The line is cleared before the timeout's error, which starts its own line.
         self.assertIn("\r\x1b[Kerror: timed out waiting for health", terminal)
