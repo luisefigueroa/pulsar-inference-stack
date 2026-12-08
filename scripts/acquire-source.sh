@@ -31,7 +31,7 @@ SH
     raw=$(bash -c "$command" <"$REPO_DIR/scripts/hf_source_inventory.py") || return $?
   else
     require_topology_ssh_trust >/dev/null || return 2
-    raw=$(ssh_node "$rank" "$command" <"$REPO_DIR/scripts/hf_source_inventory.py") || return $?
+    raw=$(PULSAR_SSH_NODE_STDIN=1 ssh_node "$rank" "$command" <"$REPO_DIR/scripts/hf_source_inventory.py") || return $?
   fi
   printf '%s' "$raw" | PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -c '
 import json,sys
