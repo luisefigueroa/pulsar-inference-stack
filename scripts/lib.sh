@@ -846,37 +846,6 @@ recipe_ring_pattern() {
   [ "$count" = 1 ] && [ "${value,,}" = ring ]
 }
 
-append_loaded_profile_contract_args() {
-  local target_name="${1:?target array name required}" item
-  local -n target="$target_name"
-  target+=(
-    --model-id "$MODEL"
-    --served-name "$SERVED_NAME"
-    --image "$IMAGE"
-    --nodes "$NODES"
-    --port "$PORT"
-    --gpu-mem-util "$GPU_MEM_UTIL"
-    --recommended-spec "$RECOMMENDED_SPEC"
-    --profile-purpose "$PROFILE_PURPOSE"
-    --topology-class "$TOPOLOGY_CLASS"
-    --min-rails-per-pair "$MIN_RAILS_PER_PAIR"
-    "--weights-gib=$WEIGHTS_GIB"
-    "--weights-ram-gib=$WEIGHTS_RAM_GIB"
-    "--kv-gib=$KV_GIB"
-    "--overhead-gib=$OVERHEAD_GIB"
-    "--mem-min-free-gib=$MEM_MIN_FREE_GIB"
-  )
-  for item in ${ENGINE_ARGS[@]+"${ENGINE_ARGS[@]}"}; do
-    target+=("--engine-arg=$item")
-  done
-  for item in ${CONTAINER_ENV[@]+"${CONTAINER_ENV[@]}"}; do
-    target+=("--container-env=$item")
-  done
-  for item in ${SPEC_DECODE_ARGS[@]+"${SPEC_DECODE_ARGS[@]}"}; do
-    target+=("--spec-decode-arg=$item")
-  done
-}
-
 model_source_kind() {
   # hf | nfs
   case "${MODEL:-}" in

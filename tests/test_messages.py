@@ -74,7 +74,7 @@ RETIRED = re.compile(r"\b[Pp]rofiles?\b|\bconf=|(?<!served-)model-name|[Hh]ot st
 # variables or continuation lines, away from the helper that prints them.
 STRING = re.compile(r"\"[^\"]*\"|'[^']*'")
 # Identifiers and legacy explanations, not operator wording.
-ALLOWED = {"scripts/model_identity.py", "model_library/migration_views.py", "scripts/release_consumer.py"}
+ALLOWED = {"model_library/migration_views.py", "scripts/release_consumer.py"}
 # Messages that explain a removed legacy concept by its old name.
 LEGACY_LINES = ("REMOVED_LIST_VALIDATED_MESSAGE=",)
 DOCSTRING = ('"' * 3, "'" * 3)
