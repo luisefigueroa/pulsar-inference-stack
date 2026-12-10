@@ -3,6 +3,7 @@
 import argparse
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,44 @@ def run(args, **options):
 def configured(key):
     value = subprocess.check_output(["git", "config", "--type=bool", "--default=false", key])
     return value.strip() == b"true"
+
+
+def commit_checked_tree(root, directory, env, message):
+    """Keep configured hooks and reject a changed tree before Git updates the branch."""
+    hooks = Path(subprocess.check_output(
+        ["git", "rev-parse", "--path-format=absolute", "--git-path", "hooks"], text=True).strip())
+    guarded = Path(directory) / "hooks"
+    guarded.mkdir()
+    # Forward using the original path: hooks may load files relative to their own script.
+    if hooks.is_dir():
+        for hook in hooks.iterdir():
+            if hook.name != "reference-transaction" and hook.is_file() and os.access(hook, os.X_OK):
+                wrapper = guarded / hook.name
+                wrapper.write_text("#!/bin/sh\nexec " + shlex.quote(str(hook)) + ' "$@"\n')
+                wrapper.chmod(0o700)
+    guard = guarded / "reference-transaction"
+    guard.write_text("""#!/usr/bin/env python3
+import os, subprocess, sys
+data = sys.stdin.buffer.read()
+if sys.argv[1] == "prepared":
+    for line in data.splitlines():
+        old, new, ref = line.split(b" ", 2)
+        if ref == b"HEAD" or ref == os.fsencode(os.environ["CHECKED_COMMIT_REF"]):
+            tree = subprocess.check_output(["git", "rev-parse", "--verify", new + b"^{tree}"]).strip()
+            if tree != os.fsencode(os.environ["CHECKED_COMMIT_TREE"]):
+                sys.exit("The proposed commit differs from the checked files.")
+original = os.environ["CHECKED_COMMIT_ORIGINAL_HOOK"]
+if os.access(original, os.X_OK):
+    sys.exit(subprocess.run([original, *sys.argv[1:]], input=data).returncode)
+""")
+    guard.chmod(0o700)
+    branch = subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], text=True, stdout=subprocess.PIPE)
+    if branch.returncode not in (0, 1):
+        branch.check_returncode()
+    tree = subprocess.check_output(["git", "write-tree"], env=env, text=True).strip()
+    commit_env = dict(env, CHECKED_COMMIT_TREE=tree, CHECKED_COMMIT_REF=branch.stdout.strip() or "HEAD",
+                      CHECKED_COMMIT_ORIGINAL_HOOK=str(hooks / "reference-transaction"))
+    run(["git", "-c", f"core.hooksPath={guarded}", "commit", "-m", message], cwd=root, env=commit_env)
 
 
 def main():
@@ -81,7 +120,7 @@ def main():
             sys.exit("The index must contain changes only to the named files.")
         run(["git", "diff", "--cached", "--check"], env=env)
         run([sys.executable, str(root / "scripts/check_publishable_privacy.py"), "--staged"], env=env)
-        run(["git", "commit", "-m", args.message], env=env)
+        commit_checked_tree(root, directory, env, args.message)
 
 
 if __name__ == "__main__":
