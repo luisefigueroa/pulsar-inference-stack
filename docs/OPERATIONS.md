@@ -1834,7 +1834,9 @@ needs, which the operator approves once.
    from saved records and one service inventory, which the menu reuses while
    it is under a minute old.
 3. **The machine.** For a one-node start, only reachable machines with working
-   Docker and sufficient cold-start memory appear. Each choice shows available memory,
+   Docker and sufficient cold-start memory appear. The menu allows 15 seconds per
+   node for the memory check. It skips a node that times out and checks the next one.
+   Each choice shows available memory,
    occupancy and any memory warning. The cursor prefers an idle node. Among equally
    eligible nodes, it prefers the recorded files location. Start repeats the selected
    node's checks before launch. File preparation alone can still target a busy node. On a saved ring, a two-node recipe asks which

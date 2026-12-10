@@ -47,6 +47,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import sys
 import subprocess
 from typing import Any
@@ -580,6 +581,28 @@ def _card(parts: list[str], width: int) -> list[str]:
     return [line.replace(KEEP, " ") for line in lines]
 
 
+NODE_MEMORY_CHECK_SECONDS = 15
+
+
+def node_memory_check(repo: Path, spec: str, node: str) -> tuple[int, str]:
+    command = [str(repo / "scripts/check-memory.sh"), spec, "--node", node, "--cold-start", "--json"]
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          start_new_session=True, text=True) as probe:
+        try:
+            output, _ = probe.communicate(timeout=NODE_MEMORY_CHECK_SECONDS)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+            # SSH and shell children share this group. Stop them before checking the next node.
+            try:
+                os.killpg(probe.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            probe.communicate()
+            if isinstance(error, KeyboardInterrupt):
+                raise
+            return 3, ""
+        return probe.returncode, output
+
+
 def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, repo: Path, width: int, catalog: list[dict]) -> list[str]:
     """Prefer machines that can start now. Otherwise offer an explicit stop of a running service."""
     import textwrap
@@ -597,17 +620,16 @@ def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, repo: Path
         node = observation.get("node_id")
         if node not in names.order or observation.get("probe_status") != "ok" or not observation.get("confirmed"):
             continue
-        result = subprocess.run([str(repo / "scripts/check-memory.sh"), row["spec_id"], "--node", node,
-                                 "--cold-start", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
-        if result.returncode in (-2, 130):
+        status, output = node_memory_check(repo, row["spec_id"], node)
+        if status in (-signal.SIGINT, 130):
             raise KeyboardInterrupt
-        if result.returncode not in (0, 1, 2):
+        if status not in (0, 1, 2):
             continue
         try:
-            check = json.loads(result.stdout)
+            check = json.loads(output)
             free = float(check["head_available_gib"])
             if (check["kind"] != "pulsar-memory-check" or check["mode"] != "cold-start"
-                    or check["result"] != {0: "pass", 1: "fail", 2: "warn"}[result.returncode]
+                    or check["result"] != {0: "pass", 1: "fail", 2: "warn"}[status]
                     or not isfinite(free) or free < 0):
                 continue
         except (KeyError, TypeError, ValueError):

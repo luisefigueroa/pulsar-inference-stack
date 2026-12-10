@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -75,6 +76,22 @@ def everything(state, other=OTHER):
 
 
 class Readiness(unittest.TestCase):
+    def test_one_hung_machine_does_not_hide_other_eligible_machines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "scripts").mkdir()
+            probe = repo / "scripts/check-memory.sh"
+            probe.write_text("#!/bin/sh\nif [ \"$3\" = n0 ]; then sleep 10; exit 3; fi\n"
+                             """printf '%s\\n' '{"kind":"pulsar-memory-check","mode":"cold-start","result":"pass","head_available_gib":100}'\n""")
+            probe.chmod(0o700)
+            state = checked(geometry={"nodes": 1, "tp": 1, "pp": 1})
+            with mock.patch.object(serve, "NODE_MEMORY_CHECK_SECONDS", 0.3):
+                started = time.monotonic()
+                lines = serve.eligible_node_lines(state, NAMES, inventory(), repo, 80, [])
+                self.assertLess(time.monotonic() - started, 6)
+            self.assertFalse(any(line.startswith("node\tn0\t") for line in lines))
+            self.assertTrue(any(line.startswith("node\tn1\t") for line in lines))
+
     def phrase(self, state, *, service=None, archive="configured", order=("n0", "n1", "n2")):
         return serve.readiness(state, order=list(order), archive_location=archive, sizes=SIZES, service=service)
 
