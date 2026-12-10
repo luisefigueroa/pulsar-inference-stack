@@ -240,7 +240,7 @@ Check or stage the spec's pinned image on its serving nodes; staging never start
   --plan            Preview the stage without changing any node
   --yes             Apply the stage that --plan previewed
   --pull            Pull the exact pinned digest from its registry instead of copying
-  --export-tag TAG  Copy a verified local tag in the pinned image's repository; never pulls
+  --export-tag TAG  Copy a full repository:tag verified against the pinned digest and image ID
   --node NODE       One-node spec: the serving node, by hostname or node ID
   --spec-file FILE  Use an explicit workbench candidate
   --json            Print the result as JSON

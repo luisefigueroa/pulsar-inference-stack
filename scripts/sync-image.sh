@@ -3,7 +3,7 @@
 # the exact digest only with --pull-if-stream-incomplete, which start passes when
 # --pull-image grants pulling.
 set -euo pipefail
-if [ "${1:-}" = --help ] || [ "${1:-}" = -h ]; then echo "Usage: pulsar image stage SPEC [--spec-file FILE] [--node NODE | --placement-nodes LIST] [--plan | --yes] [--pull | --pull-if-stream-incomplete | --export-tag TAG] [--json]"; exit 0; fi
+if [ "${1:-}" = --help ] || [ "${1:-}" = -h ]; then echo "Usage: pulsar image stage SPEC [--spec-file FILE] [--node NODE | --placement-nodes LIST] [--plan | --yes] [--pull | --pull-if-stream-incomplete | --export-tag repository:tag] [--json]"; exit 0; fi
 SCRIPT_NAME=sync-image
 PLACEMENT_NODES=""
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
@@ -40,8 +40,8 @@ load_conf "$NAME"
 export_image="$IMAGE"
 source_image_id=""
 verify_export_source() {
-  local inspected
-  inspected=$("$PULSAR_DOCKER" image inspect "$IMAGE" "$EXPORT_TAG") || die "export tag or pinned image is unavailable"
+  local tag="${1:-$EXPORT_TAG}" inspected
+  inspected=$("$PULSAR_DOCKER" image inspect "$IMAGE" "$tag") || die "export tag or pinned image is unavailable"
   printf '%s' "$inspected" | python3 -c '
 import json,re,sys
 image,tag=sys.argv[1:]
@@ -57,9 +57,26 @@ for row in rows:
   raise SystemExit("export tag does not resolve to the pinned digest")
 if rows[0]["Id"]!=rows[1]["Id"]:raise SystemExit("export tag image differs from pinned image")
 print(rows[0]["Id"])
-' "$IMAGE" "$EXPORT_TAG"
+' "$IMAGE" "$tag"
+}
+matching_export_tag() {
+  local candidate tags
+  tags=$("$PULSAR_DOCKER" image inspect --format '{{range .RepoTags}}{{println .}}{{end}}' "$IMAGE" 2>/dev/null) || return 1
+  while IFS= read -r candidate; do
+    [[ "$candidate" == "${IMAGE%@*}:"* ]] || continue
+    if verify_export_source "$candidate" >/dev/null 2>&1; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done <<<"$tags"
+  return 1
 }
 if [ -n "$EXPORT_TAG" ]; then
+  if [[ "$EXPORT_TAG" != "${IMAGE%@*}:"* ]]; then
+    hint=""
+    if tag=$(matching_export_tag); then hint=" Use --export-tag $tag."; fi
+    usage_die "--export-tag requires the full repository:tag in the pinned repository.$hint"
+  fi
   source_image_id=$(verify_export_source) || die "export tag identity check failed"
   export_image="$EXPORT_TAG"
 fi
@@ -97,7 +114,7 @@ fi
 # pull_name_command — the stage that adds the pinned name where a copy did not
 # keep it: the operator's selection with --pull and --yes, never a fallback or
 # export mode.
-pull_name_command() {
+stage_name_command() {
   local -a flags=() kept=(${selection_flags[@]+"${selection_flags[@]}"})
   local i=0
   while [ "$i" -lt "${#kept[@]}" ]; do
@@ -108,8 +125,8 @@ pull_name_command() {
     esac
     i=$((i + 1))
   done
-  printf './pulsar image stage %s --pull --yes\n' \
-    "$(python3 -c 'import shlex,sys; print(shlex.join(sys.argv[1:]))' "$NAME" ${flags[@]+"${flags[@]}"})"
+  printf './pulsar image stage %s --yes\n' \
+    "$(python3 -c 'import shlex,sys; print(shlex.join(sys.argv[1:]))' "$NAME" ${flags[@]+"${flags[@]}"} "$@")"
 }
 if [ "$PLAN" = 1 ]; then
   if [ "$mode" = stream-from-controller ] && [ -z "$EXPORT_TAG" ] \
@@ -117,8 +134,10 @@ if [ "$PLAN" = 1 ]; then
     # Said on stderr: stdout is the preview's JSON.
     if [ "$PULL_FALLBACK" = 1 ]; then
       warn "a copy from this machine can arrive without the pinned name, on a node whose Docker uses the containerd image store; --pull-if-stream-incomplete then calls the registry on that node to add the name, reusing the content the copy brought"
+    elif tag=$(matching_export_tag); then
+      warn "a copy can arrive without the pinned name. Use $(stage_name_command --export-tag "$tag") for a verified named export."
     else
-      warn "a copy from this machine can arrive without the pinned name, on a node whose Docker uses the containerd image store; staging then ends with the content there and the name missing, and $(pull_name_command) adds the name: it contacts the registry and reuses the content already there"
+      warn "a copy from this machine can arrive without the pinned name, on a node whose Docker uses the containerd image store; staging then ends with the content there and the name missing, and $(stage_name_command --pull) adds the name: it contacts the registry and reuses the content already there"
     fi
   fi
   printf '%s' "$report" | python3 -c 'import json,sys; d=json.load(sys.stdin);d["operation"]="stage-image";d.update(mode=sys.argv[1],export_reference=sys.argv[2],source_image_id=sys.argv[3] or None);print(json.dumps(d,indent=2))' "$mode" "$export_image" "$source_image_id"
@@ -147,8 +166,13 @@ if [ "$YES" != 1 ]; then
       why=" This node lacks it too, so staging must pull the exact digest from its registry."
       suggested+=(--pull)
     elif [ -n "$renamed_nodes" ]; then
-      why=" A pull adds the pinned name and reuses the content already there."
-      suggested+=(--pull)
+      if tag=$(matching_export_tag); then
+        why=" A verified named export can add the pinned name."
+        suggested+=(--export-tag "$tag")
+      else
+        why=" A pull adds the pinned name and reuses the content already there."
+        suggested+=(--pull)
+      fi
     fi
   fi
   found=""
@@ -201,7 +225,10 @@ if ! "$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json >/dev/n
         else still_missing+="${still_missing:+, }$(human_node_name "$physical") (rank $rank)"; fi
       done <<<"$lacking"
       if [ -n "$arrived" ] && [ -z "$still_missing" ]; then
-        die "the image content arrived on $arrived, but Docker there did not record the pinned name, so the pinned image is not established yet. Next: $(pull_name_command), which contacts the registry to add the pinned name and reuses the content already there"
+        if tag=$(matching_export_tag); then
+          die "the image content arrived on $arrived without the pinned name. Next: $(stage_name_command --export-tag "$tag"), which copies the verified local tag without registry access"
+        fi
+        die "the image content arrived on $arrived, but Docker there did not record the pinned name, so the pinned image is not established yet. Next: $(stage_name_command --pull), which contacts the registry to add the pinned name and reuses the content already there"
       fi
     fi
     die "staging did not establish the pinned digest on every node; rerun with --pull to pull the exact digest"

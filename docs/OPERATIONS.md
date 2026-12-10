@@ -937,9 +937,10 @@ It does not start or replace a service. Without `--pull` it copies the image
 from this machine. On a node whose Docker uses the containerd image store, a
 copy can arrive without the pinned name; the `--plan` preview warns of this on
 stderr. Staging then exits 1 and says the content arrived on those nodes and
-only the pinned name is missing, with the next command: the same selection with
-`--pull --yes`, which contacts the registry, adds the name and reuses the
-content already there. For a verified image held on the
+only the pinned name is missing. When the controller holds a verified local
+tag, the message recommends `--export-tag repository:tag --yes` with the
+same placement. Otherwise it recommends `--pull --yes`, which requires
+registry access on the destination. For a verified image held on the
 controller, `--export-tag TAG` instead of `--pull` selects a named export to
 the other serving nodes. The tag must be in the pinned image's repository and
 resolve to that exact digest and image ID. A destination tag conflict fails;

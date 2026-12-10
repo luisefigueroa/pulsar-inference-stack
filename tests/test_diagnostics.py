@@ -32,6 +32,8 @@ if args[:2]==['image','inspect']:
  if (mode in ('missing-pull','missing-ref-after-load') and rank==1 and not (root/'pulled').exists()) or (mode=='lost-and-missing' and rank==2) or (mode=='missing-controller' and rank==0):sys.exit(1)
  if mode in ('named-success','export-tag-collision','export-tag-unobservable','export-tag-drift','export-ref-missing') and rank>0 and not (root/('loaded-'+str(rank))).exists():sys.exit(1)
  image=json.loads((root/'image.json').read_text())
+ if '--format' in args and '.RepoTags' in args[args.index('--format')+1]:
+  print('\\n'.join(image.get('RepoTags',[])));sys.exit(0)
  # other-name: rank 1 holds the pinned content only under a local name, found by its digest.
  if mode in ('other-name','other-name-controller') and rank==(1 if mode=='other-name' else 0) and not (root/'pulled').exists():
   if not args[-1].startswith('sha256:'):sys.exit(1)
@@ -381,6 +383,27 @@ ssh_node() {{
         result=self.run_tool('sync-image.sh',[spec_id,*selection,'--pull','--yes'],'untagged-after-load')
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertEqual((self.root/'mutations').read_text(),'pull 1\n')
+
+    def test_staging_recommends_a_verified_full_local_tag(self):
+        tag = self.spec['source']['image_repository'] + ':staging-test'
+        image_path = self.root/'image.json'
+        image = json.loads(image_path.read_text())
+        image['RepoTags'] = ['other/image:no', tag]
+        image_path.write_text(json.dumps(image))
+        for mode, flags in [('untagged-after-load', ['--yes']), ('untagged-after-load', ['--plan']),
+                            ('ok', ['--export-tag', 'staging-test', '--plan'])]:
+            with self.subTest(flags=flags):
+                result = self.run_tool('sync-image.sh', [self.spec['spec_id'], *flags], mode)
+                self.assertIn('--export-tag ' + tag, ' '.join(result.stderr.split()))
+                self.assertNotIn('--pull --yes', result.stderr)
+                if 'staging-test' in flags:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('repository:tag', result.stderr)
+        help_result = self.run_tool('sync-image.sh', ['--help'])
+        self.assertIn('repository:tag', help_result.stdout)
+        help_result = subprocess.run([str(ROOT/'pulsar'), 'image', 'stage', '--help'],
+                                     env=self.env, text=True, capture_output=True)
+        self.assertIn('repository:tag', help_result.stdout)
 
     def test_start_pull_permission_pulls_the_digest_a_stream_lost(self):
         result=self.run_tool('sync-image.sh',[self.spec['spec_id'],'--yes','--pull-if-stream-incomplete'],'missing-ref-after-load')
