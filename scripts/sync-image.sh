@@ -188,6 +188,9 @@ for physical in "${missing[@]}"; do
   fi
 done
 if ! "$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json >/dev/null; then
+  if [ "$NODES" = 1 ] && [ "$SINGLE_NODE_REMOTE" = 1 ] && [ "$PULL" = 0 ] && [ "$PULL_FALLBACK" != 1 ]; then
+    warn "Offline staging requires a destination store that retains the pinned digest. An explicit pull needs registry access."
+  fi
   if [ "$PULL" != 0 ] || [ "$PULL_FALLBACK" != 1 ]; then
     if [ "$PULL" = 0 ] && [ -z "$EXPORT_TAG" ]; then
       # A copy whose content arrived but whose pinned name Docker did not keep
@@ -204,7 +207,7 @@ if ! "$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json >/dev/n
         die "the image content arrived on $arrived, but Docker there did not record the pinned name, so the pinned image is not established yet. Next: $(pull_name_command), which contacts the registry to add the pinned name and reuses the content already there"
       fi
     fi
-    die "staging did not establish the pinned digest on every node; rerun with --pull to pull the exact digest if the destination has registry access"
+    die "staging did not establish the pinned digest on every node; rerun with --pull to pull the exact digest"
   fi
   report=$("$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json || true)
   mapfile -t still < <(printf '%s' "$report" | python3 -c 'import json,sys; [print(r["topology_index"]) for r in json.load(sys.stdin)["ranks"] if r["state"] in ("missing","other-name")]' 2>/dev/null)

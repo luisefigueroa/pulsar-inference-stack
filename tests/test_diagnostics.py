@@ -32,10 +32,6 @@ if args[:2]==['image','inspect']:
  if (mode in ('missing-pull','missing-ref-after-load') and rank==1 and not (root/'pulled').exists()) or (mode=='lost-and-missing' and rank==2) or (mode=='missing-controller' and rank==0):sys.exit(1)
  if mode in ('named-success','export-tag-collision','export-tag-unobservable','export-tag-drift','export-ref-missing') and rank>0 and not (root/('loaded-'+str(rank))).exists():sys.exit(1)
  image=json.loads((root/'image.json').read_text())
- if mode.startswith('remote-offline'):
-  if rank==1 and not (root/'loaded-1').exists():sys.exit(1)
-  if (rank==0 and mode=='remote-offline-unverified') or (rank==1 and mode=='remote-offline-lost-digest'):
-   image['RepoDigests']=[]
  # other-name: rank 1 holds the pinned content only under a local name, found by its digest.
  if mode in ('other-name','other-name-controller') and rank==(1 if mode=='other-name' else 0) and not (root/'pulled').exists():
   if not args[-1].startswith('sha256:'):sys.exit(1)
@@ -44,6 +40,10 @@ if args[:2]==['image','inspect']:
  if mode=='untagged-after-load' and rank==1 and not (root/'pulled').exists():
   if not (root/'loaded-1').exists() or not args[-1].startswith('sha256:'):sys.exit(1)
   image.update(Id=args[-1],RepoTags=[],RepoDigests=[])
+ if mode.startswith('remote-offline'):
+  if rank==1 and not (root/'loaded-1').exists():sys.exit(1)
+  if (rank==0 and mode=='remote-offline-unverified') or (rank==1 and mode=='remote-offline-lost-digest'):
+   image['RepoDigests']=[]
  if mode=='wrong-image' and rank==1:image['RepoDigests']=['example/image@sha256:'+'f'*64]
  if mode=='legacy-image-id-only':image['RepoDigests']=[]
  if mode=='wrong-repository':image['RepoDigests']=['other/repository@'+image['RepoDigests'][0].split('@')[1]]
@@ -412,26 +412,6 @@ ssh_node() {{
         self.assertEqual([item for item in mutations if item.startswith('load')],['load 1','load 2'])
         self.assertEqual((self.root/'saved-references').read_text().splitlines(), [tag, tag])
 
-    def test_offline_stream_from_controller_to_a_remote_single_node(self):
-        self.spec, self.path, *_ = fixture(self.root, 1)
-        args = [self.spec['spec_id'], '--node', 'node-1', '--yes', '--json']
-        for mode, expected in [('remote-offline', 0), ('remote-offline-unverified', 1),
-                               ('remote-offline-lost-digest', 1)]:
-            with self.subTest(mode=mode):
-                for name in ('mutations', 'loaded-1'):
-                    (self.root/name).unlink(missing_ok=True)
-                result = self.run_tool('sync-image.sh', args, mode)
-                self.assertEqual(result.returncode, expected, result.stderr)
-                if mode == 'remote-offline-unverified':
-                    self.assertIn('controller', result.stderr)
-                    self.assertFalse((self.root/'mutations').exists())
-                else:
-                    self.assertCountEqual((self.root/'mutations').read_text().splitlines(), ['save 0', 'load 1'])
-                if expected == 0:
-                    self.assertEqual(json.loads(result.stdout)['ranks'][0]['topology_index'], 1)
-                if mode == 'remote-offline-lost-digest':
-                    self.assertIn('registry access', result.stderr)
-
     def test_named_export_stages_only_two_selected_ranks_of_three_members(self):
         self.spec, self.path, *_ = fixture(self.root, 2)
         tag = self.spec['source']['image_repository']+':staging-test'
@@ -634,6 +614,26 @@ port_free() { printf '%s %s\n' "$1" "${2:-local}" >>"$DIAG_ROOT/checked-ports"; 
         result=self.run_tool('sync-image.sh',[self.spec['spec_id'],'--export-tag',tag,'--yes'],'export-tag-drift')
         self.assertNotEqual(result.returncode,0)
         self.assertCountEqual((self.root/'mutations').read_text().splitlines(),['save 0','load 1'])
+
+    def test_offline_stream_from_controller_to_a_remote_single_node(self):
+        self.spec, self.path, *_ = fixture(self.root, 1)
+        args = [self.spec['spec_id'], '--node', 'node-1', '--yes', '--json']
+        for mode, expected in [('remote-offline', 0), ('remote-offline-unverified', 1),
+                               ('remote-offline-lost-digest', 1)]:
+            with self.subTest(mode=mode):
+                for name in ('mutations', 'loaded-1'):
+                    (self.root/name).unlink(missing_ok=True)
+                result = self.run_tool('sync-image.sh', args, mode)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if mode == 'remote-offline-unverified':
+                    self.assertIn('controller', result.stderr)
+                    self.assertFalse((self.root/'mutations').exists())
+                else:
+                    self.assertCountEqual((self.root/'mutations').read_text().splitlines(), ['save 0', 'load 1'])
+                if expected == 0:
+                    self.assertEqual(json.loads(result.stdout)['ranks'][0]['topology_index'], 1)
+                if mode == 'remote-offline-lost-digest':
+                    self.assertIn('registry access', result.stderr)
 
     def test_public_image_check_help_and_already_present_json(self):
         for args in (['image','check',self.spec['spec_id'],'--json'],
