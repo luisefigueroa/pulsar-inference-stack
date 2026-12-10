@@ -581,13 +581,14 @@ def _card(parts: list[str], width: int) -> list[str]:
 
 
 def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, repo: Path, width: int, catalog: list[dict]) -> list[str]:
-    """Offer observable machines that pass the same cold-start admission check as Start."""
+    """Prefer machines that can start now. Otherwise offer an explicit stop of a running service."""
     import textwrap
     from math import isfinite
     nodes = inventory.get("nodes") or {}
-    occupied = {rank.get("node") for service in inventory.get("services") or []
-                for rank in service.get("ranks") or []
-                if rank.get("running", service.get("state") != "stale")}
+    running = {(rank.get("node"), service.get("conf")) for service in inventory.get("services") or []
+               for rank in service.get("ranks") or []
+               if rank.get("running", service.get("state") == "running") is True}
+    occupied = {key for key, _ in running}
     occupied.update(p.get("node") for field in ("unmanaged_gpu_processes", "unknown_gpu_processes")
                     for p in inventory.get(field) or [])
     available = {}
@@ -613,7 +614,7 @@ def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, repo: Path
             continue
         if check["result"] == "fail":
             stops, notes = services_in_the_way(inventory, row, [node], catalog)
-            if stops and not any(note.blocks for note in notes):
+            if any((key, stop["conf"]) in running for stop in stops) and not any(note.blocks for note in notes):
                 needs_stop[node] = (True, False, free)
             continue
         available[node] = (key in occupied, check["result"] == "warn", free)

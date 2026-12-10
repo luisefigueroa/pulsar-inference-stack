@@ -854,6 +854,18 @@ class Sources(Harness):
         self.assertEqual(result.returncode, 130, result.stderr)
         self.assertEqual(self.ran(), [])
 
+    def test_stopped_ranks_cannot_release_cold_start_memory(self):
+        self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home=HOME, local_state="ready"))
+        capture = inventory((OTHER, "stopped", ["head", "w1", "w2"]))
+        for rank in capture["services"][0]["ranks"]:
+            rank["running"] = False
+        self.inventory(capture)
+        for node in ("n0", "n1", "n2"):
+            (self.fixtures / f"low-memory-{node}").touch()
+        result = self.run_menu(["0", "Back"])
+        self.assertIn("No confirmed node passed", result.stderr)
+        self.assertEqual(self.ran(), [])
+
     def test_eligible_idle_machine_is_recommended_and_other_service_is_never_stopped(self):
         self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home={**HOME, "node_id": "n2"},
                              local_state="ready"))
