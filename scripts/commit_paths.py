@@ -94,6 +94,9 @@ def main():
             if len(candidates) > 1:
                 parser.error("ambiguous path spelling in the index")
             indexed = next(iter(candidates), path)
+            if path != indexed and not os.path.lexists(path):
+                if indexed not in deleted or os.path.lexists(indexed):
+                    parser.error("the named file spelling does not exist")
             if path != indexed and os.path.lexists(path):
                 # A case-sensitive worktree can hold two distinct files even
                 # when its Git configuration treats their names as equivalent.

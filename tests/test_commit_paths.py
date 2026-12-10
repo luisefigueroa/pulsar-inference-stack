@@ -62,6 +62,12 @@ sys.exit(1 if b'sensitive' in data else 0)
             git("restore", "--staged", "--", "other")
             git("config", "core.ignorecase", "true")
             # A user may type a different case for a deletion already in the index.
+            if not (root / "SELECTED").exists():
+                file.write_text("unstaged work\n")
+                self.assertNotEqual(commit("SELECTED", "deleted").returncode, 0)
+                self.assertEqual(git("rev-parse", "HEAD"), base)
+                self.assertEqual(git("show", ":selected"), "safe\n")
+                file.write_text("safe\n")
             collision = root / "DELETED"
             collision.write_text("distinct")
             if not deleted.exists():
