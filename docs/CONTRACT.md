@@ -418,6 +418,8 @@ could not be observed.
 
 From 2026-12-10, each observed inventory node has a `containers` list covering every Docker container, including exited containers.
 Each entry reports `id`, `name`, `image`, `status`, `managed` (verified Stack ownership), and `service` (included in the service inventory).
+Authorized MCP inventory readers receive the same document as CLI readers.
+An unrelated container with no usable Docker state reports `unknown`.
 An empty list means Docker found none. A null list means the reading was unavailable or incomplete.
 Older saved inventory documents can omit the field. Human output counts containers outside the service inventory, and `--verbose` lists them.
 Only the existing service workflow can authorize a stop.

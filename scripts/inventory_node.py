@@ -56,15 +56,20 @@ def container_record(data):
     cmd = config.get("Cmd") or []
     command_text = " ".join(str(arg) for arg in cmd).lower()
     managed = str(labels.get("io.pulsar.gb10.managed", "")).lower() == "true"
-    state = data["State"]
-    running = state["Running"]
-    if not isinstance(running, bool):
-        raise ValueError("invalid Docker running state")
-    summary = dict(id=data["Id"], name=name, image=image,
-                   status=state.get("Status") or ("running" if running else "exited"))
+    state = data.get("State")
+    state = state if isinstance(state, dict) else {}
+    running = state.get("Running")
+    status = state.get("Status")
+    if not isinstance(status, str) or not status:
+        status = "unknown"
+        if isinstance(running, bool):
+            status = "running" if running else "exited"
+    summary = dict(id=data["Id"], name=name, image=image, status=status)
     if not (managed or "vllm" in name.lower() or "vllm" in image.lower() or "vllm" in command_text
             or "--served-model-name" in command_text or "--model" in cmd):
         return summary
+    if not isinstance(running, bool):
+        raise ValueError("invalid Docker running state")
     return dict(summary, cmd=cmd if isinstance(cmd, list) else [], labels=labels, running=running)
 
 

@@ -23,6 +23,15 @@ class NodeSample(unittest.TestCase):
             self.assertIn("Docker is unavailable", result.stderr)
             self.assertFalse((root / "gpu.called").exists())
 
+    def test_unrelated_container_state_does_not_hide_observed_services(self):
+        data = {"Id": "b", "Name": "/builder", "Config": {"Image": "builder"}, "State": {"Status": "paused"}}
+        self.assertEqual(node.container_record(data)["status"], "paused")
+        data["State"] = {}
+        self.assertEqual(node.container_record(data)["status"], "unknown")
+        data["Config"]["Image"] = "vllm"
+        with self.assertRaises((ValueError, KeyError)):
+            node.container_record(data)
+
     def test_collects_service_details_and_summarizes_every_other_container(self):
         managed = {"Id": "a", "Name": "/model", "Config": {"Image": "engine", "Cmd": [],
                    "Labels": {"io.pulsar.gb10.managed": "true", "unrelated": "ignored"}},
