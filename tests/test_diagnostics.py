@@ -110,6 +110,7 @@ probe_node_json_for_rank() {{
 }}
 ssh_node() {{
  local rank="$1" cmd="$2"
+ if [ "$DIAG_MODE" = remote-offline-unreachable ] && [ -e "$DIAG_ROOT/loaded-1" ]; then return 255; fi
  if [ "$DIAG_MODE" = lost-and-missing ] && [ "$rank" = 1 ]; then return 255; fi
  [ "$cmd" != true ] || return 0
  case "$cmd" in
@@ -619,7 +620,7 @@ port_free() { printf '%s %s\n' "$1" "${2:-local}" >>"$DIAG_ROOT/checked-ports"; 
         self.spec, self.path, *_ = fixture(self.root, 1)
         args = [self.spec['spec_id'], '--node', 'node-1', '--yes', '--json']
         for mode, expected in [('remote-offline', 0), ('remote-offline-unverified', 1),
-                               ('remote-offline-lost-digest', 1)]:
+                               ('remote-offline-lost-digest', 1), ('remote-offline-unreachable', 1)]:
             with self.subTest(mode=mode):
                 for name in ('mutations', 'loaded-1'):
                     (self.root/name).unlink(missing_ok=True)
@@ -633,7 +634,10 @@ port_free() { printf '%s %s\n' "$1" "${2:-local}" >>"$DIAG_ROOT/checked-ports"; 
                 if expected == 0:
                     self.assertEqual(json.loads(result.stdout)['ranks'][0]['topology_index'], 1)
                 if mode == 'remote-offline-lost-digest':
-                    self.assertIn('registry access', result.stderr)
+                    self.assertIn('could not verify the pinned image', result.stderr)
+                if mode == 'remote-offline-unreachable':
+                    self.assertIn('unreachable', result.stderr)
+                    self.assertNotIn('destination store', result.stderr)
 
     def test_public_image_check_help_and_already_present_json(self):
         for args in (['image','check',self.spec['spec_id'],'--json'],
