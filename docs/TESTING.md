@@ -164,3 +164,11 @@ locators: freezing, launch compatibility, and launch planning reject them while
 existing frozen specs remain readable. N-gram and MTP configurations without a
 model field retain their exact argument tokens through freezing and launch
 planning. Reauthoring with named manifests produces a distinct schema-3 spec.
+
+## Branch privacy checks
+
+Branch pushes and pull requests run `python3 scripts/check_branch_privacy.py --base origin/main --head HEAD`.
+The check scans the tip, changed content in intermediate commits, and commit metadata.
+Failures report a commit, a Git object ID and a rule. To locate the affected path locally, use `git ls-tree -r <commit>`.
+Keep matching text out of issue descriptions and CI logs. Remove exposed data from the branch history and rotate any real credential.
+For a false positive, use synthetic fixture data or submit a narrowly tested scanner correction.
