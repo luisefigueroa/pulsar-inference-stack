@@ -20,6 +20,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 import integration_contract
+from tests.support.launcher_session import launcher_session
 from scripts import public_cli, start_blockers, start_checks
 
 SPEC = "ab" * 32
@@ -43,7 +44,7 @@ warn() { echo "warning: $*" >&2; }
 error_line() { echo "error: $*" >&2; }
 acquire_model_library_lifecycle_lock() {
   # "hang": start is still waiting for the lock when it is interrupted.
-  [ "${FIXTURE_LOCK:-}" != hang ] || { touch "$FIXTURE_DIR/lock-waiting"; sleep 30; }
+  [ "${FIXTURE_LOCK:-}" != hang ] || { bash -c ': >"$FIXTURE_DIR/lock-waiting"; exec sleep 30'; }
 }
 acquire_model_library_hot_lock() { :; }
 release_model_library_locks() { touch "$FIXTURE_DIR/locks-released"; }
@@ -88,9 +89,8 @@ LIB += LOAD_PROGRESS
 # The real status-word helpers, so up.sh's check rows keep their wiring.
 LIB += _source_lib[_source_lib.index('# Status words in check rows take'):_source_lib.index('print_hanging() {')]
 IMAGE = r'''#!/usr/bin/env bash
-touch "$FIXTURE_DIR/image-checked"
-# "hang": a check still running when start is interrupted.
-if [ "$FIXTURE_IMAGE" = hang ]; then sleep 30; fi
+: >"$FIXTURE_DIR/image-checked"
+if [ "$FIXTURE_IMAGE" = hang ]; then exec sleep 30; fi
 state="$FIXTURE_IMAGE"; [ ! -e "$FIXTURE_DIR/synced" ] || state=ok
 # "crash": the check itself failed and printed no report.
 if [ "$state" = crash ]; then echo "error: cannot read the selected spec" >&2; exit 3; fi
@@ -102,9 +102,8 @@ case " $* " in *" --json "*) printf '{"state":"%s","ranks":[%s]}\n' "$state" "$r
 [ "$state" = ok ]
 '''
 WEIGHTS = r'''#!/usr/bin/env bash
-touch "$FIXTURE_DIR/weights-checked"
-# "hang": a check still running when start is interrupted.
-if [ "$FIXTURE_WEIGHTS_RC" = hang ]; then sleep 30; fi
+: >"$FIXTURE_DIR/weights-checked"
+if [ "$FIXTURE_WEIGHTS_RC" = hang ]; then exec sleep 30; fi
 [ "$FIXTURE_WEIGHTS_RC" != 3 ] || echo "error: cannot resolve the prepared copies" >&2
 exit "$FIXTURE_WEIGHTS_RC"
 '''
@@ -114,20 +113,22 @@ case " $* " in *" --json "*) echo '{"reason":"fixture-host: available 10 GiB << 
 [ "$FIXTURE_MEMORY_RC" != 3 ] || echo "error: cannot read available memory on spark-2" >&2
 exit "$FIXTURE_MEMORY_RC"
 '''
-LAUNCHER = ('#!/usr/bin/env bash\necho "${0##*/} $*" >>"$FIXTURE_DIR/launched"\n'
+LAUNCHER = ('#!/usr/bin/env bash\n'
             'env | grep "^START_BLOCKER_MEMORY_ESTIMATE" | sort >>"$FIXTURE_DIR/launch-env" || true\n'
-            # "hang": a launcher still running when start is interrupted.
-            '[ "${FIXTURE_LAUNCH:-}" != hang ] || sleep 30\n')
+            'echo "${0##*/} $*" >>"$FIXTURE_DIR/launched"\n'
+            '[ "${FIXTURE_LAUNCH:-}" != hang ] || exec sleep 30\n')
 CURL = r'''#!/usr/bin/env bash
 url="${*: -1}"
 case "$url" in
-  */health) touch "$FIXTURE_DIR/health-polled"; [ "${FIXTURE_HEALTH:-ok}" = ok ] ;;
+  */health) : >"$FIXTURE_DIR/health-polled"
+    [ "${FIXTURE_INTERRUPT_MARKER:-}" != health-polled ] || exec sleep 30
+    [ "${FIXTURE_HEALTH:-ok}" = ok ] ;;
   */v1/completions)
-    touch "$FIXTURE_DIR/smoke-sent"
+    : >"$FIXTURE_DIR/smoke-sent"
     out=""
     while [ $# -gt 0 ]; do [ "$1" != -o ] || out="$2"; shift; done
     case "${FIXTURE_SMOKE:-200}" in
-      hang) sleep 30 ;;
+      hang) exec sleep 30 ;;
       timeout) echo "curl: (28) Operation timed out after 120001 milliseconds with 0 bytes received" >&2; exit 28 ;;
       200) printf '{"choices":[{"text":" 4"}]}' >"$out"; printf 200 ;;
       *) printf '{"error":"engine failure"}' >"$out"; printf '%s' "$FIXTURE_SMOKE" ;;
@@ -855,15 +856,17 @@ class Interrupts(unittest.TestCase):
         return env
 
     def interrupt(self, command, marker, signum=signal.SIGINT, **fixture):
-        process = subprocess.Popen(command, env=self.env(**fixture), text=True, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, start_new_session=True)
-        deadline = time.monotonic() + 30
-        while not (self.root / marker).exists() and process.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.05)
-        time.sleep(0.2)
-        os.killpg(process.pid, signum)  # a terminal's Ctrl-C reaches the whole foreground group
-        stdout, stderr = process.communicate(timeout=30)
-        return process.returncode, stdout, stderr, start_blockers.read(self.scenario.blockers)
+        env = self.env(**fixture)
+        env["FIXTURE_INTERRUPT_MARKER"] = marker
+        with launcher_session(command, env=env, text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as process:
+            deadline = time.monotonic() + 30
+            while not (self.root / marker).exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue((self.root / marker).exists(), f"launcher missed {marker}")
+            os.killpg(process.pid, signum)
+            stdout, stderr = process.communicate(timeout=30)
+            return process.returncode, stdout, stderr, start_blockers.read(self.scenario.blockers)
 
     def start(self, marker, signum=signal.SIGINT, **fixture):
         return self.interrupt(["bash", str(self.root / "scripts/up.sh"), SPEC], marker, signum, **fixture)

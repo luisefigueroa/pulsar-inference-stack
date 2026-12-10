@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from tests.support.launcher_session import launcher_session
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 from release_spec import pretty_json_bytes
@@ -194,17 +195,17 @@ container_state_exact() { echo running; }
         env={**env,'PATH':f"{binaries}:{env['PATH']}",'PULSAR_SSH':str(binaries/'ssh'),
              'PULSAR_DOCKER':str(binaries/'docker-run'),'PULSAR_START_BLOCKERS_FILE':str(blockers),
              'WAIT_ATTEMPTS':'100','WAIT_SECONDS':'10','LOAD_PROGRESS_LOG_SECONDS':'0'}
-        process=subprocess.Popen(['bash',str(ROOT/'cluster/start-cluster.sh'),spec['spec_id'],'--skip-preflight'],
-                                 cwd=ROOT,env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-                                 start_new_session=True)
-        marker=root/('ssh-running' if phase=='launching' else 'health-waiting')
-        deadline=time.monotonic()+30
-        while not marker.exists() and process.poll() is None and time.monotonic()<deadline:
-            time.sleep(.05)
-        # A terminal's Ctrl-C, and --json cancellation's SIGTERM, reach the whole process group.
-        os.killpg(process.pid,signum)
-        stdout,stderr=process.communicate(timeout=30)
-        return process.returncode,stdout,stderr,start_blockers.read(blockers)
+        with launcher_session(['bash',str(ROOT/'cluster/start-cluster.sh'),spec['spec_id'],'--skip-preflight'],
+                                 cwd=ROOT,env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as process:
+            marker=root/('ssh-running' if phase=='launching' else 'health-waiting')
+            deadline=time.monotonic()+30
+            while not marker.exists() and process.poll() is None and time.monotonic()<deadline:
+                time.sleep(.05)
+            self.assertTrue(marker.exists(), f'launcher missed {marker.name}')
+            # A terminal's Ctrl-C, and --json cancellation's SIGTERM, reach the whole process group.
+            os.killpg(process.pid,signum)
+            stdout,stderr=process.communicate(timeout=30)
+            return process.returncode,stdout,stderr,start_blockers.read(blockers)
 
     def test_an_interrupted_cluster_launch_says_what_it_left_and_removes_nothing(self):
         for phase,signum,node,rank,detail in (
