@@ -275,7 +275,7 @@ choose_node() {
   # What runs on each pair, from the capture the list used; nothing when it failed.
   [ -n "$INVENTORY_ERROR" ] || [ ! -s "$INVENTORY" ] || inventory=(--inventory "$INVENTORY")
   local rows
-  rows=$(printf '%s' "$CATALOG" | serve_plan nodes --spec-id "$spec" --pairs "${eligibility[@]}" "${inventory[@]}") || return 1
+  rows=$(printf '%s' "$CATALOG" | serve_plan nodes --spec-id "$spec" --pairs "${eligibility[@]}" "${inventory[@]}") || return $?
   while IFS=$'\t' read -r kind first second; do
     case "$kind" in
       unavailable) printf '%s\n' "$first" >&2; return 1 ;;

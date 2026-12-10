@@ -597,6 +597,8 @@ def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, repo: Path
             continue
         result = subprocess.run([str(repo / "scripts/check-memory.sh"), row["spec_id"], "--node", node,
                                  "--cold-start", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        if result.returncode in (-2, 130):
+            raise KeyboardInterrupt
         if result.returncode not in (0, 2):
             continue
         try:
@@ -1981,6 +1983,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 sys.stdout.write(text)
         return 0
+    except KeyboardInterrupt:
+        return 130
     except (ValueError, OSError, KeyError, TypeError, IndexError) as exc:
         from scripts.terminal_format import error_line
         error_line(exc, tag="serve plan")

@@ -837,6 +837,14 @@ class Sources(Harness):
                       " ".join(result.stdout.split()))
         self.assertEqual(self.ran(), [f"start {SPEC}"])
 
+    def test_interrupt_during_machine_eligibility_exits_the_menu(self):
+        self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home=HOME, local_state="ready"))
+        probe = self.root / "scripts/check-memory.sh"
+        probe.write_text("#!/bin/sh\nexit 130\n")
+        result = self.run_menu(["0", "Back"])
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(self.ran(), [])
+
     def test_eligible_idle_machine_is_recommended_and_other_service_is_never_stopped(self):
         self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home={**HOME, "node_id": "n2"},
                              local_state="ready"))
