@@ -125,7 +125,7 @@ JSON fields, and container labels retain their existing names. The menu's
 | service inventory | What `./pulsar inventory` observed on every node: Pulsar services, their containers and memory, at one time. The home menu's Serving line shows the last saved one with its age; Running services… and Check the cluster now save a new one. |
 | storage budget | What `./pulsar model budget` observed where each node keeps prepared copies: disk free, the reserve, Pulsar files and what it can still copy. The home menu's Disk line shows the last saved one with its age; Models and disk space… and Check the cluster now save a new one. |
 | membership | The nodes you confirmed for this checkout and saved. A saved node may not be reachable now; `./pulsar topology check` tests each one. |
-| changes noticed | What the last discovery saw against saved membership: machines found that are not members, members that did not answer, and changed addresses or links. Every discovery saves it with its time, and the last Check the cluster now keeps its findings beside it; it changes nothing by itself. Cluster… → Review what changed… shows it and saves a change after one question. |
+| changes noticed | What the last discovery saw against saved membership: machines found that are not members, members that did not answer, and changed addresses or links. Discovery saves it with its time, except during a configuration preview, and the last Check the cluster now keeps its findings beside it; it changes nothing by itself. Cluster… → Review what changed… shows it and saves a change after one question. |
 | SSH trust | The SSH host identities Pulsar records for each member after you confirm them. Pulsar does not install login keys; key-based SSH login must already work. |
 | fabric | The RoCE (RDMA) links between nodes, which multi-node recipes need. `./pulsar topology check` tests every pair of cabled nodes. |
 | full mesh | A cluster in which every node is cabled to every other. Three machines in a loop are a full mesh. A multi-node recipe serves on the first nodes in saved order, or on any nodes named with `--placement-nodes`, in that order. |
@@ -431,7 +431,7 @@ incomplete; a partial scan cannot silently remove them. Invalid saved state also
 blocks automatic replacement. Investigate identity, trust or connectivity before
 retrying. The saved configuration remains untouched.
 
-Every discovery that runs against valid saved membership (`detect`, `configure`
+Except for `configure --plan`, discovery against valid saved membership (`detect`, `configure`
 and setup's review) saves what it noticed, so a later screen can show it
 without probing: the **changes noticed** record, `.pulsar/cluster-changes.json`
 beside the saved inventory and storage budget. It holds when it was observed,
@@ -502,7 +502,11 @@ SSH identities, so every node, not only a new one, is enrolled again with
 
 A confirmed node that does not answer keeps membership from being saved, because
 Pulsar cannot tell a node that is down from one that is gone. When it is gone,
-`./pulsar topology configure --remove-missing` saves membership without it. The
+`./pulsar topology configure --remove-missing --plan` previews retirement. It
+reports the missing identity, the risk of a service remaining there, and affected
+storage. It checks reachable nodes without changing membership, SSH trust or
+saved observations. Inspect the identity, then run
+`./pulsar topology configure --remove-missing` to confirm. The
 flag leaves out only confirmed nodes that did not answer discovery; a member
 that answered but no longer qualifies still blocks the save. Each node left out
 is asked once more who it is, at its saved address: if it answers with its own
