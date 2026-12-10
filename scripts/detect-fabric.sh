@@ -414,17 +414,10 @@ impact_args=(--new "$verified" --state-root "$PULSAR_MODEL_LIBRARY_DIR")
 python3 "$REPO_DIR/scripts/topology_storage_impact.py" "${impact_args[@]}" \
   || die "managed storage impact could not be inspected; topology was not changed"
 echo
-"$MANIFEST_TOOL" render-save "$verified" "$CLUSTER_TOPOLOGY_FILE"
-if [ -n "$unanswered_list" ]; then
-  print_hanging "Left out    " "$unanswered_list, which did not answer."
-  unanswered_pronoun=it
-  [ "${#unanswered_names[@]}" = 1 ] || unanswered_pronoun=them
-  print_hanging "Services    " "Pulsar cannot ask $unanswered_list whether a Pulsar service runs there. It saves without $unanswered_pronoun only because --remove-missing was given."
-fi
-
 if [ "$PLAN" = 1 ]; then
   echo "PREVIEW ONLY"
   if [ -n "$unanswered_list" ]; then
+    print_hanging "Services    " "Pulsar cannot ask $unanswered_list whether a Pulsar service runs there."
     for i in "${!unanswered_ids[@]}"; do
       print_hanging "Missing node  " "${unanswered_names[i]} (${unanswered_ids[i]})"
     done
@@ -432,6 +425,14 @@ if [ "$PLAN" = 1 ]; then
   print_hanging "Services    " "The responding nodes passed the managed-service check."
   print_hanging "Membership  " "A changed membership requires new SSH enrollment and inspection of its prepared copies and services. No files were changed."
   exit 0
+fi
+
+"$MANIFEST_TOOL" render-save "$verified" "$CLUSTER_TOPOLOGY_FILE"
+if [ -n "$unanswered_list" ]; then
+  print_hanging "Left out    " "$unanswered_list, which did not answer."
+  unanswered_pronoun=it
+  [ "${#unanswered_names[@]}" = 1 ] || unanswered_pronoun=them
+  print_hanging "Services    " "Pulsar cannot ask $unanswered_list whether a Pulsar service runs there. It saves without $unanswered_pronoun only because --remove-missing was given."
 fi
 
 node_count=$(python3 -c 'import json,sys

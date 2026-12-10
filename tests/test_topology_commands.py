@@ -1099,6 +1099,8 @@ class TopologyCommands(unittest.TestCase):
         for words in ('PREVIEW ONLY', 'fixture-rank-1 (fixture-node-1)', 'Managed storage impact',
                       'cannot ask fixture-rank-1', 'responding nodes passed'):
             self.assertIn(words, output)
+        for phrase in ('SAVE CLUSTER MEMBERSHIP', 'It saves without', 'Left out fixture-rank-1'):
+            self.assertNotIn(phrase, output)
         f.env['TOPOLOGY_ACTIVE'] = '2'
         blocked = f.run('topology', 'configure', '--remove-missing', '--plan')
         self.assertNotEqual(blocked.returncode, 0)
