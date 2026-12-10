@@ -121,6 +121,11 @@ ssh_node() {{
 ''')
         self.env={**os.environ,'BASH_ENV':str(envfile),'DIAG_ROOT':str(self.root),'DIAG_MODE':'ok','PULSAR_DOCKER':str(tool),'PULSAR_NVIDIA_SMI':str(gpu),'PULSAR_SPEC_FILE':str(self.path),'PULSAR_RELEASES_ROOT':str(self.root/'releases'),'PULSAR_OVERLAY_PATH':str(self.root/'absent'),'VLLM_IMAGE_MAINLINE':'example/image','PULSAR_HOME_ROOT':str(self.root/'homes'),'PULSAR_HOT_ROOT':str(self.root/'views'),'PULSAR_COLD_ROOT':'','VLLM_EXTRA_ARGS':'','EXTRA_ENV':'','COLUMNS':'48','NO_COLOR':'1'}
 
+        # Start and weight checks must use only this test's library and locks.
+        self.env['PULSAR_MODEL_LIBRARY_DIR'] = str(self.root / 'diagnostic-library')
+        self.env.pop('PULSAR_MODEL_LIBRARY_LOCK_FILE', None)
+        self.env.pop('PULSAR_MODEL_LIBRARY_HOT_LOCK_FILE', None)
+
     def run_tool(self,name,args=(),mode='ok',extra=None):
         return subprocess.run(['bash',str(ROOT/'scripts'/name),*args],env={**self.env,'DIAG_MODE':mode,**(extra or {})},cwd=ROOT,text=True,capture_output=True)
 
