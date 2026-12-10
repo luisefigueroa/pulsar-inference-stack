@@ -115,7 +115,7 @@ kv_fixed=0
 [ -n "$kv_bytes" ] && kv_fixed=1
 if [ -n "${KV_GIB:-}" ]; then
   kv_basis=profile_estimate
-  kv_description="profile estimate of ${kv} GiB per rank"
+  kv_description="configured estimate of ${kv} GiB per rank"
 elif [ "$kv_fixed" = 1 ]; then
   kv_basis=kv_cache_memory_bytes
   kv_description="--kv-cache-memory-bytes reserves ${kv} GiB per rank"
