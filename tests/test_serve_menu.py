@@ -209,7 +209,9 @@ def build_root(root: Path, menus=("serve-menu.sh", "cluster-review.sh"), *, gum:
     pulsar = root / "pulsar"
     pulsar.write_text(PULSAR_DOUBLE)
     pulsar.chmod(0o755)
-    for name, body in (("node-prerequisites.sh", 'echo "prerequisites $1" >> "$PULSAR_LOG"; cat "$FIXTURES/hf.json"'),
+    for name, body in (("check-memory.sh", 'if [ -f "$FIXTURES/low-memory-$3" ]; then exit 1; fi; '
+                                          """echo '{"kind":"pulsar-memory-check","mode":"cold-start","result":"pass","head_available_gib":100}'"""),
+                       ("node-prerequisites.sh", 'echo "prerequisites $1" >> "$PULSAR_LOG"; cat "$FIXTURES/hf.json"'),
                        ("with-connect-card.sh", 'exec "$@"'),
                        ("cluster-overview.sh", 'echo "cluster check" >> "$PULSAR_LOG"')):
         script = scripts / name
@@ -822,6 +824,24 @@ class Sources(Harness):
                       " ".join(result.stdout.split()))
         self.assertEqual(self.ran(), [f"start {SPEC}"])
 
+    def test_eligible_idle_machine_is_recommended_and_other_service_is_never_stopped(self):
+        self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home={**HOME, "node_id": "n2"},
+                             local_state="ready"))
+        self.inventory(inventory((OTHER, "running", ["head", "w1"])))
+        self.fixture("prepare-plan", envelope(prepare_plan(("n2", "reuse"))))
+        self.fixture("image-plan", envelope(image_plan((2, "ok"))))
+        self.fixture("start-plan", envelope({"checks": []}))
+        (self.root / "fixtures" / "low-memory-n1").touch()
+        result = self.run_menu(["0", "1", "Go ahead", "Back"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        menu = " ".join(self.menus()[1])
+        self.assertNotIn("spark-2", menu)
+        self.assertIn("spark-3", menu)
+        self.assertIn("idle", menu)
+        self.assertIn("occupied", menu)
+        self.assertIn("Which machine should serve org/model?\t1", self.default_log.read_text().splitlines())
+        self.assertEqual(self.ran(), [f"start {SPEC} --node spark-3"])
+
     def test_a_one_node_recipe_asks_its_machine_starting_where_its_files_are(self):
         self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home={**HOME, "node_id": "n1"},
                              local_state="ready"))
@@ -831,8 +851,10 @@ class Sources(Harness):
         self.fixture("start-plan", envelope({"checks": []}))
         result = self.run_menu(["0", "1", "Go ahead", "Back"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.menus()[1], ["Which machine should serve org/model?", "spark-1",
-                                           "spark-2 — its model files are here", "spark-3", "Back"])
+        menu = " ".join(self.menus()[1])
+        for host in ("spark-1", "spark-2", "spark-3"):
+            self.assertIn(f"{host} · 100 GiB available", menu)
+        self.assertIn("Docker OK · idle", menu)
         self.assertIn("Which machine should serve org/model?\t1", self.default_log.read_text().splitlines())
         self.assertIn(f"start {SPEC} --node spark-2 --dry-run --json", self.commands())
         self.assertEqual(self.ran(), [f"start {SPEC} --node spark-2"])

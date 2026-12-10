@@ -269,17 +269,21 @@ read_cards() {
 # A choice too wide continues on "line" rows. Returns 1 on Back, 130 on Ctrl-C.
 choose_node() {
   local spec="$1" kind first second title="" default="" start="" index
-  local -a ids=() labels=() inventory=()
+  local -a ids=() labels=() inventory=() eligibility=()
+  [ "$MODE" = ready ] || eligibility=(--eligible)
   # What runs on each pair, from the capture the list used; nothing when it failed.
   [ -n "$INVENTORY_ERROR" ] || [ ! -s "$INVENTORY" ] || inventory=(--inventory "$INVENTORY")
+  local rows
+  rows=$(printf '%s' "$CATALOG" | serve_plan nodes --spec-id "$spec" --pairs "${eligibility[@]}" "${inventory[@]}") || return 1
   while IFS=$'\t' read -r kind first second; do
     case "$kind" in
+      unavailable) printf '%s\n' "$first" >&2; return 1 ;;
       title) title=$first ;;
       default) default=$first ;;
       node) ids+=("$first"); labels+=("$second") ;;
       line) [ "${#labels[@]}" -eq 0 ] || labels[-1]+=$'\n'"$first" ;;
     esac
-  done < <(printf '%s' "$CATALOG" | serve_plan nodes --spec-id "$spec" --pairs "${inventory[@]}")
+  done <<<"$rows"
   [ "${#ids[@]}" -gt 0 ] || return 0
   for index in "${!ids[@]}"; do [ "${ids[$index]}" != "$default" ] || start=$index; done
   index=$(PULSAR_CHOOSE_DEFAULT="$start" choose_index "$title" "${labels[@]}" "Back") || return $?
@@ -542,6 +546,19 @@ run_plan() {
   total=${#indexes[@]}
   for index in "${indexes[@]}"; do
     kind=${kinds[$index]} rc=0 verdict=same reason=""
+    # Single-node Start checks memory again. Refresh Docker visibility too.
+    if [ "$kind" = start ] && [ -n "$NODE" ] && [[ "$NODE" != *,* ]]; then
+      forget_inventory
+      capture_inventory || return $?
+      if [ -n "$INVENTORY_ERROR" ] || ! python3 -c '
+import json, sys
+d=json.load(open(sys.argv[1]))
+raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")=="ok" for n in d["nodes"].values()))
+' "$INVENTORY" "$NODE"; then
+        failed=$index halted="the selected node could not be rechecked before start"
+        break
+      fi
+    fi
     # Its own preview, now that its turn has come.
     if [ "$kind" = stop ]; then
       capture_inventory || return $?

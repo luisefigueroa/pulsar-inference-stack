@@ -48,6 +48,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import subprocess
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -577,6 +578,55 @@ def _card(parts: list[str], width: int) -> list[str]:
             lines.extend(textwrap.wrap(part, width, initial_indent=hang, subsequent_indent=hang,
                                        break_long_words=True, break_on_hyphens=False))
     return [line.replace(KEEP, " ") for line in lines]
+
+
+def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, repo: Path, width: int) -> list[str]:
+    """Offer observable machines that pass the same cold-start admission check as Start."""
+    import textwrap
+    from math import isfinite
+    nodes = inventory.get("nodes") or {}
+    occupied = {rank.get("node") for service in inventory.get("services") or []
+                for rank in service.get("ranks") or []
+                if rank.get("running", service.get("state") != "stale")}
+    occupied.update(p.get("node") for field in ("unmanaged_gpu_processes", "unknown_gpu_processes")
+                    for p in inventory.get(field) or [])
+    available = {}
+    for key, observation in nodes.items():
+        node = observation.get("node_id")
+        if node not in names.order or observation.get("probe_status") != "ok" or not observation.get("confirmed"):
+            continue
+        result = subprocess.run([str(repo / "scripts/check-memory.sh"), row["spec_id"], "--node", node,
+                                 "--cold-start", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        if result.returncode not in (0, 2):
+            continue
+        try:
+            check = json.loads(result.stdout)
+            free = float(check["head_available_gib"])
+            if (check["kind"] != "pulsar-memory-check" or check["mode"] != "cold-start"
+                    or check["result"] not in ("pass", "warn") or not isfinite(free) or free < 0):
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        available[node] = (key in occupied, check["result"] == "warn", free)
+    if not available:
+        return ["unavailable\tNo confirmed node passed the Docker and cold-start memory checks."]
+    preferred = recorded_node(row)
+    default = min((n for n in names.order if n in available),
+                  key=lambda n: (*available[n][:2], n != preferred, -available[n][2]))
+    lines = [f"title\tWhich machine should serve {clean(row['model_id'])}?", f"default\t{default}"]
+    for node in names.order:
+        if node not in available:
+            continue
+        busy, warn, free = available[node]
+        label = f"{names(node)} · {free:g} GiB available · Docker OK · {'occupied' if busy else 'idle'}"
+        if warn:
+            label += " · memory warning"
+        if node == default:
+            label += " · recommended"
+        parts = textwrap.wrap(label, width=max(16, width - 4))
+        lines.append(f"node\t{node}\t{parts[0]}")
+        lines.extend(f"line\t{part}" for part in parts[1:])
+    return lines
 
 
 def node_lines(row: dict, order: list[str], names: NodeNames, *, width: int) -> list[str]:
@@ -1695,6 +1745,7 @@ def main(argv: list[str] | None = None) -> int:
     nodes.add_argument("--spec-id", required=True)
     nodes.add_argument("--pairs", action="store_true",
                        help="a two-node recipe on a ring: its neighbouring pairs (Serve a model…'s question)")
+    nodes.add_argument("--eligible", action="store_true", help="check one-node cold-start capacity")
     nodes.add_argument("--inventory", help="the captured service inventory, for what runs on each pair")
     previews = sub.add_parser("previews")
     compose_ = sub.add_parser("compose")
@@ -1791,7 +1842,11 @@ def main(argv: list[str] | None = None) -> int:
             entries = _entries(sys.stdin)
             row = _row(entries, args.spec_id)
             if row["geometry"]["nodes"] == 1:
-                print("\n".join(node_lines(row, names.order, names, width=width)))
+                if args.eligible:
+                    inventory = load_json(args.inventory)
+                    print("\n".join(eligible_node_lines(row, names, inventory or {}, args.repo_root, width)))
+                else:
+                    print("\n".join(node_lines(row, names.order, names, width=width)))
             elif args.pairs and asks_for_a_pair(row, names):
                 pairs = ring_pairs(_saved_topology(args.repo_root))
                 inventory = load_json(args.inventory)
