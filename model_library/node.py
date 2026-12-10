@@ -103,6 +103,63 @@ def adopt_view(request: dict, store: Store, root: Path, manifest: dict, identity
     return {'home': home, 'view': record}
 
 
+def staged_files(previous, view_identity, request, view_root, manifest, *, prepare):
+    """Inspect the recorded stage. Only Prepare can remove an incomplete expected file."""
+    import hashlib
+    import re
+    from .integrity import directory, file_at, file_names, metadata
+    if (any(previous.get(k)!=v for k,v in view_identity.items() if k!='schema_version')
+            or previous.get('schema_version',1)!=view_identity['schema_version']
+            or previous.get('rank')!=request['rank'] or previous.get('topology_id')!=request['topology_id']
+            or previous.get('pinned') is not False or previous.get('destination')!=str(view_destination(view_root, view_identity))):
+        raise StorageError('incomplete preparation differs; inspect before retrying')
+    stage=Path(previous['stage'])
+    if stage.parent!=view_root or not re.fullmatch(r'\.pending-[0-9a-f]{32}',stage.name):
+        raise StorageError('incomplete preparation escapes managed storage')
+    with directory(stage) as fd:
+        observed=os.fstat(fd)
+        if [observed.st_dev,observed.st_ino]!=previous['hub_identity']:
+            raise StorageError('incomplete preparation directory was replaced')
+    if previous['path']!=str(payload(stage,manifest)):
+        raise StorageError('incomplete preparation snapshot path differs')
+    root = payload(stage, manifest)
+    expected = {item['path']: item for item in manifest['files']}
+    directories = {str(parent) for name in expected for parent in Path(name).parents}
+    complete = []
+    incomplete = []
+    replace_size = replace_allocated = 0
+    with directory(root) as fd:
+        names = file_names(fd, allowed_directories=directories)
+        if set(names) - expected.keys():
+            raise StorageError('unrecognized files in pending staging; inspect it before retrying')
+        for name in names:
+            with file_at(fd, name) as source:
+                info = os.fstat(source)
+                if info.st_nlink != 1:
+                    raise StorageError('pending staging contains a linked file')
+                matches = info.st_size == expected[name]['size']
+                if matches:
+                    with os.fdopen(os.dup(source), 'rb') as handle:
+                        matches = hashlib.file_digest(handle, 'sha256').hexdigest() == expected[name]['sha256']
+                if metadata(os.fstat(source)) != metadata(info):
+                    raise StorageError('pending file changed during verification')
+                if matches:
+                    complete.append(name)
+                else:
+                    replace_size += min(info.st_size, expected[name]['size'])
+                    replace_allocated += min(info.st_blocks * 512, expected[name]['size'])
+                    incomplete.append((name, metadata(info)))
+        if prepare:
+            for name, fingerprint in incomplete:
+                path = root / name
+                with directory(path.parent) as parent:
+                    if metadata(os.stat(path.name, dir_fd=parent, follow_symlinks=False)) != fingerprint:
+                        raise StorageError('pending file changed before retry')
+                    os.unlink(path.name, dir_fd=parent)
+                    os.fsync(parent)
+    return complete, {'replace_size': replace_size, 'replace_allocated': replace_allocated}
+
+
 def run(request: dict) -> dict:
     if sys.version_info < (3, 11):
         raise StorageError('node storage operations require Python 3.11 or newer')
@@ -272,7 +329,14 @@ def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path)
         try:
             dest.lstat()
         except FileNotFoundError:
-            return {'path': str(dest), 'state': 'missing', 'recorded': destination_recorded(node_store, dest)}
+            result = {'path': str(dest), 'state': 'missing', 'recorded': destination_recorded(node_store, dest)}
+            previous = node_store.get('transactions', view_record_key(view_identity))
+            if previous and 'rank' in request:
+                complete, sizes = staged_files(previous, view_identity, request, view_root, manifest, prepare=False)
+                complete = set(complete)
+                result.update(sizes)
+                result['retained_bytes'] = sum(item['size'] for item in manifest['files'] if item['path'] in complete)
+            return result
         result = {'path': str(dest), 'state': 'present', 'recorded': destination_recorded(node_store, dest)}
         if request.get('adopt') is True and not result['recorded']:
             reason = adoption_mismatch(dest, manifest)
@@ -315,23 +379,8 @@ def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path)
                                + UNRECORDED_DESTINATION_FIX)
         previous = node_store.get('transactions',view_record_key(view_identity))
         if previous is not None:
-            from .integrity import directory
-            import re
-            if (any(previous.get(k)!=v for k,v in view_identity.items() if k!='schema_version')
-                    or previous.get('schema_version',1)!=view_identity['schema_version']
-                    or previous.get('rank')!=request['rank'] or previous.get('topology_id')!=request['topology_id']
-                    or previous.get('pinned') is not False or previous.get('destination')!=str(dest)):
-                raise StorageError('incomplete preparation differs; inspect before retrying')
-            stage=Path(previous['stage'])
-            if stage.parent!=view_root or not re.fullmatch(r'\.pending-[0-9a-f]{32}',stage.name):
-                raise StorageError('incomplete preparation escapes managed storage')
-            with directory(stage) as fd:
-                observed=os.fstat(fd)
-                if [observed.st_dev,observed.st_ino]!=previous['hub_identity']:
-                    raise StorageError('incomplete preparation directory was replaced')
-            if previous['path']!=str(payload(stage,manifest)):
-                raise StorageError('incomplete preparation snapshot path differs')
-            return previous
+            complete, _ = staged_files(previous, view_identity, request, view_root, manifest, prepare=True)
+            return {**previous, 'complete_files': complete}
         stage=begin_staging(dest.parent)
         ensure_directory(payload(stage,manifest))
         result={**({'schema_version':2} if request.get('view_schema')==2 else {}),

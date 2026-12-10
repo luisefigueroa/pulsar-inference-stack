@@ -252,6 +252,47 @@ class UnrecordedDestination(unittest.TestCase):
         (payload(dest,self.manifest)/'weights.bin').write_bytes(b'data')
         return dest
 
+    def test_retry_only_reuses_verified_bytes_of_its_recorded_stage(self):
+        first = node.run(self.request('begin-view'))
+        target = Path(first['path']) / 'weights.bin'
+        for content in (b'd', b'bad!', b'data'):
+            with self.subTest(content=content):
+                target.write_bytes(content)
+                plan = node.run(self.request('view-destination'))
+                good = content == b'data'
+                self.assertEqual(plan['retained_bytes'], 4 if good else 0)
+                self.assertEqual(target.read_bytes(), content)
+                retry = node.run(self.request('begin-view'))
+                self.assertEqual(retry['stage'], first['stage'])
+                self.assertEqual(retry['complete_files'], ['weights.bin'] if good else [])
+                self.assertEqual(target.exists(), good)
+        target.write_bytes(b'bad!')
+        with self.assertRaisesRegex(StorageError, 'SHA-256'):
+            node.run(self.request('publish-view', stage=first['stage']))
+        self.assertFalse(Path(first['destination']).exists())
+
+    def test_retry_refuses_a_changed_stage_or_an_unexpected_file(self):
+        record = node.run(self.request('begin-view'))
+        root = Path(record['path'])
+        (root / 'weights.bin').write_bytes(b'd')
+        empty = root / 'unexpected-folder'
+        empty.mkdir()
+        for op in ('view-destination', 'begin-view'):
+            with self.assertRaisesRegex(StorageError, 'unexpected snapshot directory'):
+                node.run(self.request(op))
+            self.assertEqual((root / 'weights.bin').read_bytes(), b'd')
+        empty.rmdir()
+        (root / 'extra').write_bytes(b'keep')
+        for op in ('view-destination', 'begin-view'):
+            with self.assertRaisesRegex(StorageError, 'unrecognized files'):
+                node.run(self.request(op))
+        self.assertEqual((root / 'extra').read_bytes(), b'keep')
+        stage = Path(record['stage'])
+        stage.rename(stage.with_name('saved-stage'))
+        stage.mkdir()
+        with self.assertRaisesRegex(StorageError, 'directory was replaced'):
+            node.run(self.request('begin-view'))
+
     def test_missing_destination_is_reported_without_creating_node_state(self):
         result = node.run(self.request('view-destination'))
         self.assertEqual(result, {'path':str(self.view_root/('b'*64)),'state':'missing','recorded':False})
