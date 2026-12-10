@@ -1808,7 +1808,7 @@ require_topology_rewrite_idle() {
     warn "cannot validate topology membership before rewrite: $manifest"
     return 1
   fi
-  while IFS=$'\t' read -r kind rank node_id hostname ssh_host \
+  while IFS=$'\t' read -r -u 3 kind rank node_id hostname ssh_host \
       control_ip control_if hcas rdma_ifs; do
     [ "$kind" = NODE ] || continue
     running=""
@@ -1853,7 +1853,7 @@ require_topology_rewrite_idle() {
       warn "rank $rank ($hostname) has running stack-managed containers"
       return 1
     fi
-  done <<<"$rows"
+  done 3<<<"$rows" </dev/null
 }
 
 # Inspect / list probe codes (not remove codes):

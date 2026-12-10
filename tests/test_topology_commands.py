@@ -203,10 +203,13 @@ class TopologyCommands(unittest.TestCase):
             ssh = root / 'ssh-with-stdin'
             ssh.write_text('#!/bin/sh\ncat >/dev/null\nexec "$TOPOLOGY_FIXTURE/bin/ssh" "$@"\n')
             ssh.chmod(0o755)
+            docker = root / 'docker-with-stdin'
+            docker.write_text('#!/bin/sh\ncat >/dev/null\nexec "$TOPOLOGY_FIXTURE/bin/docker" "$@"\n')
+            docker.chmod(0o755)
             for failure in (None, 'TOPOLOGY_ACTIVE', 'TOPOLOGY_UNREACHABLE'):
                 with self.subTest(nodes=count, failure=failure):
                     f.log.unlink(missing_ok=True)
-                    env = dict(f.env, PULSAR_SSH=str(ssh))
+                    env = dict(f.env, PULSAR_SSH=str(ssh), PULSAR_DOCKER=str(docker))
                     if failure:
                         env[failure] = str(count - 1)
                     result = subprocess.run(
