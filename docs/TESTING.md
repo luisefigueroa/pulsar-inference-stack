@@ -164,3 +164,10 @@ locators: freezing, launch compatibility, and launch planning reject them while
 existing frozen specs remain readable. N-gram and MTP configurations without a
 model field retain their exact argument tokens through freezing and launch
 planning. Reauthoring with named manifests produces a distinct schema-3 spec.
+
+
+## Commit selected files
+
+From the repository root, run `python3 scripts/commit_paths.py -m "Commit message" -- path/to/file`.
+Name each file, including deletions. The helper checks the staged content and whitespace before committing.
+If a check fails, inspect `git diff --cached`, correct the finding, then run the same command again.
