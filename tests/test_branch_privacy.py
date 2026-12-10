@@ -1,5 +1,7 @@
 """Scan branch history, including content removed before the branch tip."""
+import os
 import subprocess
+import textwrap
 import sys
 import tempfile
 import unittest
@@ -37,3 +39,31 @@ class BranchPrivacy(unittest.TestCase):
             self.assertIn(bad, result.stderr)
             self.assertIn("github-token", result.stderr)
             self.assertNotIn(fake, result.stdout + result.stderr)
+
+    def test_default_branch_without_previous_tip_scans_reachable_history(self):
+        workflow = SCANNER.parents[1] / ".github/workflows/branch-privacy.yml"
+        run_step = textwrap.dedent(workflow.read_text().split("        run: |\n")[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def git(*args):
+                subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "Example")
+            git("config", "user.email", "example@example.org")
+            file = root / "example"
+            file.write_text("gh" + "p_" + "A" * 36)
+            git("add", "example")
+            git("commit", "-qm", "Initial")
+            file.write_text("safe")
+            git("commit", "-qam", "Update")
+            git("update-ref", "refs/remotes/origin/main", "HEAD")
+            (root / "scripts").mkdir()
+            (root / "scripts/check_branch_privacy.py").symlink_to(SCANNER)
+            for before in ("0" * 40, "1" * 40):
+                with self.subTest(before=before):
+                    result = subprocess.run(["bash", "-e", "-c", run_step], cwd=root,
+                        env={**os.environ, "BEFORE": before, "AFTER": "HEAD", "DEFAULT_BRANCH": "main",
+                             "GITHUB_REF_NAME": "main"}, text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("github-token", result.stderr)

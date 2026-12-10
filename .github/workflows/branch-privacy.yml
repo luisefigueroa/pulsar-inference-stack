@@ -22,7 +22,7 @@ jobs:
           args=(--head "$AFTER")
           if [[ "$BEFORE" != 0000000000000000000000000000000000000000 ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
             args+=(--base "$BEFORE")
-          elif git show-ref --verify --quiet "refs/remotes/origin/$DEFAULT_BRANCH"; then
+          elif [[ "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]] && git show-ref --verify --quiet "refs/remotes/origin/$DEFAULT_BRANCH"; then
             args+=(--base "refs/remotes/origin/$DEFAULT_BRANCH")
           fi
           python3 scripts/check_branch_privacy.py "${args[@]}"
