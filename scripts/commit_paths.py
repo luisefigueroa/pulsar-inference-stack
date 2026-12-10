@@ -50,10 +50,12 @@ if sys.argv[1] == "prepared":
             base = os.fsencode(os.environ["CHECKED_COMMIT_BASE"])
             if old.strip(b"0") and old != base:
                 sys.exit("HEAD changed while checking the staged files.")
-            parents = subprocess.check_output(["git", "show", "-s", "--format=%P", new]).strip().split()
-            if parents[:1] != ([base] if base else []):
+            obj = subprocess.check_output(["git", "--no-replace-objects", "cat-file", "commit", new])
+            headers = obj.partition(b"\\n\\n")[0].splitlines()
+            parent = next((line[7:] for line in headers if line.startswith(b"parent ")), b"")
+            if parent != base:
                 sys.exit("HEAD changed while checking the staged files.")
-            tree = subprocess.check_output(["git", "rev-parse", "--verify", new + b"^{tree}"]).strip()
+            tree = headers[0].removeprefix(b"tree ")
             if tree != os.fsencode(os.environ["CHECKED_COMMIT_TREE"]):
                 sys.exit("The proposed commit differs from the checked files.")
 original = os.environ["CHECKED_COMMIT_ORIGINAL_HOOK"]
@@ -116,6 +118,10 @@ def main():
                     parser.error("ambiguous path spelling in the index")
                 canonical.add(path)
                 if path in deleted and candidates & tracked:
+                    live_alias = any(os.path.lexists(item) and os.path.samestat(os.lstat(path), os.lstat(item))
+                                     for item in candidates & tracked) if os.path.lexists(path) else False
+                    if os.path.lexists(path) and not live_alias:
+                        parser.error("the deleted spelling exists as a distinct file")
                     renamed_deletions.add(path)
                 continue
             indexed = next(iter(candidates), path)

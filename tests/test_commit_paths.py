@@ -94,7 +94,7 @@ sys.exit(1 if b'sensitive' in data else 0)
             self.assertEqual(git("diff", "--cached", "--name-only"), "")
 
     def test_explicit_case_rename_and_concurrent_branch_change(self):
-        for scenario in ("rename", "concurrent", "switch"):
+        for scenario in ("rename", "recreated", "concurrent", "switch", "signature-display"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 def git(*args):
@@ -124,9 +124,18 @@ sys.exit(1 if b'sensitive' in data else 0)
                     checker.write_text(checker.read_text() + "import subprocess\n"
                                        "subprocess.run(['git','switch','-qc','other-branch'],check=True)\n")
                     paths = ["selected"]
+                elif scenario == "signature-display":
+                    git("config", "log.showSignature", "true")
+                    (root / "selected").write_text("new")
+                    paths = ["selected"]
                 else:
                     git("mv", "old.txt", "OLD.txt")
                     paths = ["old.txt", "OLD.txt"]
+                    if scenario == "recreated":
+                        if (root / "old.txt").exists():
+                            continue
+                        (root / "old.txt").write_text("new bytes")
+
                 checker.chmod(0o700)
                 def commit(named):
                     return subprocess.run([sys.executable, str(ROOT / "scripts/commit_paths.py"), "-m", "Example",
@@ -138,6 +147,14 @@ sys.exit(1 if b'sensitive' in data else 0)
                     result = commit(paths)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(git("ls-tree", "--name-only", "HEAD").splitlines(), ["OLD.txt", "other"])
+                elif scenario == "signature-display":
+                    result = commit(paths)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(git("show", "HEAD:selected"), "new")
+                elif scenario == "recreated":
+                    self.assertNotEqual(commit(paths).returncode, 0)
+                    self.assertEqual(git("rev-parse", "HEAD"), base)
+                    self.assertEqual((root / "old.txt").read_text(), "new bytes")
                 elif scenario == "switch":
                     self.assertNotEqual(commit(paths).returncode, 0)
                     self.assertEqual(git("rev-parse", "HEAD"), base)
