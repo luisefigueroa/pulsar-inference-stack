@@ -535,7 +535,12 @@ log "waiting for ${HEALTH_BASE}/health (cold load can take ~10 min;" \
   "up to $WAIT_LIMIT health checks, ${WAIT_SECONDS:-10} s apart)"
 HEALTH_HOSTS=()
 for ((rank=0; rank<NODES; rank++)); do HEALTH_HOSTS+=("$(role_host "$rank")"); done
-wait_for_start_health "$HEALTH_BASE" "$WAIT_LIMIT" "${WAIT_SECONDS:-10}" cluster "${HEALTH_HOSTS[@]}"
+wait_for_start_health "$HEALTH_BASE" "$WAIT_LIMIT" "${WAIT_SECONDS:-10}" cluster "${HEALTH_HOSTS[@]}" || {
+  probe_status=$?
+  cluster_abort "the launch stopped unexpectedly (health probe exit $probe_status)"
+  cluster_failure health_probe_failed 0 --detail "probe exit $probe_status" --no-command --note "The cluster's containers were removed."
+  exit 1
+}
 case "$HEALTH_OUTCOME" in
   healthy)
     CLUSTER_PHASE=verifying

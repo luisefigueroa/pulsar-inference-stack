@@ -1175,6 +1175,7 @@ START_CHOICES = {
     "model_files_not_ready": ("files",),
     "memory_insufficient": ("inventory",), "port_in_use": ("inventory",),
     "service_exists": ("status", "stop"),
+    "health_probe_failed": ("status", "logs", "stop"),
     "smoke_test_failed": ("status", "logs", "stop"), "health_timeout": ("status", "logs", "stop"),
     "container_exited": ("status", "logs", "stop"),
     "image_check_failed": ("verbose",), "model_files_check_failed": ("verbose",),

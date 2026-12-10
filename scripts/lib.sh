@@ -156,7 +156,21 @@ wait_for_start_health() {
   # Defer a signal across the fork and PID assignment. The trap can then
   # stop the probe group even when cancellation arrives between the two.
   HEALTH_WAIT_STARTING=1
-  poll_start_health "$@" </dev/null >"$HEALTH_WAIT_RESULT" &
+  # Only the launcher holds the pipe open. If it dies during a blocked probe,
+  # EOF wakes the guard even when SIGKILL prevented the launcher trap from running.
+  coproc HEALTH_PROBE {
+    set +m
+    trap '' TTOU  # Progress writes to the launcher's terminal with tostop enabled.
+    local group=$BASHPID guard
+    (
+      IFS= read -r _ || :
+      rm -f -- "$HEALTH_WAIT_RESULT"
+      kill -KILL -- "-$group"
+    ) <&0 >/dev/null &
+    guard=$!
+    trap 'kill "$guard" 2>/dev/null || :; wait "$guard" 2>/dev/null || :' EXIT
+    poll_start_health "$@" </dev/null >"$HEALTH_WAIT_RESULT"
+  }
   HEALTH_WAIT_PID=$!
   [ "$monitor" = 1 ] || set +m
   HEALTH_WAIT_STARTING=0
@@ -185,11 +199,10 @@ cancel_health_wait() {
 }
 
 poll_start_health() {
-  set +m  # Keep curl, Docker, SSH and sleep in this probe group.
   local endpoint=$1 limit=$2 spacing=$3 layout=$4 started=$SECONDS check rank state=unknown text
   shift 4
   local -a hosts=("$@") states=() auth=()
-  api_auth_curl_args auth
+  api_auth_curl_args auth || return $?
   for ((check=1; check<=limit; check++)); do
     if curl -fsS --max-time 3 "${auth[@]}" "$endpoint/health" >/dev/null 2>&1; then
       load_progress_end
@@ -208,7 +221,7 @@ poll_start_health() {
     done
     if [ "$layout" = single ]; then text="container $(container_state_word "$state")"
     else text=$(rank_states_text "${states[@]}"); fi
-    load_progress "$started" "$check" "$limit" "$text"
+    load_progress "$started" "$check" "$limit" "$text" || return 1
     sleep "$spacing" || return 1
   done
   load_progress_end

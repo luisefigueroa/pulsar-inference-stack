@@ -826,7 +826,12 @@ else
   wait_attempts="${WAIT_ATTEMPTS:-$((START_HEALTH_WAIT_SECONDS / 5))}"
   log "waiting for ${SERVICE_API_BASE}/health on $(single_node_display) (cold load can take minutes;" \
     "up to $wait_attempts health checks, ${WAIT_SECONDS:-5} s apart)"
-  wait_for_start_health "$SERVICE_API_BASE" "$wait_attempts" "${WAIT_SECONDS:-5}" single "$state_host"
+  wait_for_start_health "$SERVICE_API_BASE" "$wait_attempts" "${WAIT_SECONDS:-5}" single "$state_host" || {
+    probe_status=$?
+    blocked health_probe_failed --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID" \
+      --detail "probe exit $probe_status"
+    exit 1
+  }
   case "$HEALTH_OUTCOME" in
     healthy) ;;
     exited)

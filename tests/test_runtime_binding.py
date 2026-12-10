@@ -190,6 +190,8 @@ container_state_exact() { echo running; }
             # answered by the trap, and the launcher goes on checking.
             'sleep':f'#!/usr/bin/env bash\n[ ! -e {root}/polled-once ] || : >{root}/health-waiting\n'
                     f'exec {real_sleep} "$@"\n'}
+        if phase == 'probe-failure':
+            doubles['curl'] = '#!/usr/bin/env bash\npgid=$(ps -o pgid= -p "$$"); kill -KILL -- "-${pgid// /}"\n'
         for name,body in doubles.items():
             (binaries/name).write_text(body);(binaries/name).chmod(0o755)
         blockers=root/'blockers.jsonl'
@@ -200,6 +202,9 @@ container_state_exact() { echo running; }
         process=subprocess.Popen(['bash',str(ROOT/'cluster/start-cluster.sh'),spec['spec_id'],'--skip-preflight'],
                                  cwd=ROOT,env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
                                  start_new_session=True)
+        if phase == 'probe-failure':
+            stdout, stderr = process.communicate(timeout=15)
+            return process.returncode, stdout, stderr, start_blockers.read(blockers)
         marker=root/{'launching':'ssh-running', 'loading':'health-waiting', 'probing':'probe-running'}[phase]
         deadline=time.monotonic()+30
         while not marker.exists() and process.poll() is None and time.monotonic()<deadline:
@@ -237,6 +242,80 @@ container_state_exact() { echo running; }
                     # TUI-31: the wait reports each rank's container state.
                     self.assertIn('health check 1 of 100 · all 2 ranks running\n',stderr)
                     self.assertIn('up to 100 health checks, 10 s apart',stdout)
+
+    def test_launcher_death_stops_a_blocked_health_probe(self):
+        import signal
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            command = """
+. scripts/lib.sh
+poll_start_health() {
+  echo "$BASHPID" > "$TMPDIR/worker"
+  sleep 30
+}
+wait_for_start_health
+"""
+            with subprocess.Popen(['bash', '-c', command], cwd=ROOT, env={**os.environ, 'TMPDIR': tmp},
+                                  start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as parent:
+                worker = None
+                try:
+                    for _ in range(100):
+                        marker = root / 'worker'
+                        if marker.exists() and marker.read_text().strip():
+                            worker = int(marker.read_text())
+                            break
+                        time.sleep(.03)
+                    self.assertIsNotNone(worker)
+                    parent.kill()
+                    parent.communicate(timeout=5)  # The blocked probe must also close stderr.
+                    worker = None
+                    self.assertFalse(list(root.glob('pulsar-health.*')))
+                finally:
+                    if worker:
+                        try:
+                            os.killpg(worker, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    if parent.poll() is None:
+                        parent.kill()
+
+    def test_background_health_progress_with_terminal_tostop(self):
+        import pty
+        import signal
+        import termios
+        primary, terminal = pty.openpty()
+        self.addCleanup(os.close, primary)
+        self.addCleanup(os.close, terminal)
+        settings = termios.tcgetattr(terminal)
+        settings[3] |= termios.TOSTOP
+        termios.tcsetattr(terminal, termios.TCSANOW, settings)
+        command = """
+. scripts/lib.sh
+curl() { return 1; }
+container_state_exact() { echo running; }
+CONTAINER=fixture
+wait_for_start_health fixture 1 0 single local
+[[ $HEALTH_OUTCOME == timeout ]]
+"""
+        # Give the launcher its own controlling terminal and foreground group.
+        with subprocess.Popen(['bash', '-c', command], cwd=ROOT, env={**os.environ, 'TERM': 'xterm'},
+                              pass_fds=(terminal,), preexec_fn=lambda: os.login_tty(terminal)) as parent:
+            try:
+                self.assertEqual(parent.wait(timeout=5), 0)
+            finally:
+                if parent.poll() is None:
+                    os.kill(parent.pid, signal.SIGKILL)
+        self.assertIn(b'health check 1 of 1', os.read(primary, 65536))
+
+    def test_killed_cluster_probe_reports_cleanup(self):
+        status, stdout, stderr, records = self.run_scenario(2, launcher=True, interrupt='probe-failure')
+        self.assertEqual(status, 1, stdout + stderr)
+        record, = records
+        self.assertEqual((record['blocker'], record['stage'], record['cleanup']),
+                         ('health_probe_failed', 'launch', 'unconfirmed'))
+        self.assertIn('137', record['message'])
+        self.assertTrue(record['fix'].startswith('./pulsar stop '))
 
     def test_background_health_probes_cannot_consume_the_launchers_input(self):
         # A remote SSH probe must see EOF. The caller keeps its own input.

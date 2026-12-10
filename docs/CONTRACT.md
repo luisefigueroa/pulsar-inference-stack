@@ -759,7 +759,7 @@ code from `start_blocker_codes` in the contract), `stage`, `node` (hostname) and
 - `stage` is `check` when start refused before launching anything, and
   `launch` when a launch was attempted after the checks passed:
   `container_start_failed`, `smoke_test_failed`, `health_timeout`,
-  `container_exited` and `service_stopped`. `service_id` names that service.
+  `health_probe_failed`, `container_exited` and `service_stopped`. `service_id` names that service.
 - `fix` is one command that can be run as written, or null when no command
   resolves the blocker (`guard_unsupported`, `historical_spec`, launch
   records whose containers were confirmed removed, and `fabric_incomplete`
@@ -805,6 +805,10 @@ record and nothing was started.
 
 Change note, 2026-10-29: `start --json` gained `checks`, in `result` and in
 `error` beside `details`; nothing else changed.
+
+A health worker that exits without a result produces `health_probe_failed`.
+Its message includes the probe exit status. A one-node launch leaves the service
+in place and suggests `status`. A multi-node launch reports its cleanup result.
 
 Change note, 2026-09-29: blocker records gained `stage`, `node_id`, `note` and
 `service_id`; `fix` became a runnable command or null (it was prose for
