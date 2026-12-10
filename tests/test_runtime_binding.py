@@ -174,6 +174,9 @@ container_state_exact() { echo running; }
 ''')
         binaries=root/'bin';binaries.mkdir()
         real_sleep=shutil.which('sleep')
+        if phase == 'probing':
+            with envfile.open('a') as stream:
+                stream.write(f'container_state_exact() {{ : >"$FIXTURE_ROOT/probe-running"; exec {real_sleep} 30; }}\n')
         doubles={
             # A remote docker run that hangs in the launching phase.
             'ssh':f'#!/usr/bin/env bash\n: >{root}/ssh-running\n'
@@ -197,13 +200,19 @@ container_state_exact() { echo running; }
         process=subprocess.Popen(['bash',str(ROOT/'cluster/start-cluster.sh'),spec['spec_id'],'--skip-preflight'],
                                  cwd=ROOT,env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
                                  start_new_session=True)
-        marker=root/('ssh-running' if phase=='launching' else 'health-waiting')
+        marker=root/{'launching':'ssh-running', 'loading':'health-waiting', 'probing':'probe-running'}[phase]
         deadline=time.monotonic()+30
         while not marker.exists() and process.poll() is None and time.monotonic()<deadline:
             time.sleep(.05)
         # A terminal's Ctrl-C, and --json cancellation's SIGTERM, reach the whole process group.
-        os.killpg(process.pid,signum)
-        stdout,stderr=process.communicate(timeout=30)
+        try:
+            self.assertTrue(marker.exists(), f'launcher failed to reach {phase}')
+            os.killpg(process.pid,signum)
+            stdout,stderr=process.communicate(timeout=30)
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
         return process.returncode,stdout,stderr,start_blockers.read(blockers)
 
     def test_an_interrupted_cluster_launch_says_what_it_left_and_removes_nothing(self):
@@ -228,6 +237,18 @@ container_state_exact() { echo running; }
                     # TUI-31: the wait reports each rank's container state.
                     self.assertIn('health check 1 of 100 · all 2 ranks running\n',stderr)
                     self.assertIn('up to 100 health checks, 10 s apart',stdout)
+
+    def test_interrupt_during_container_probe_reports_the_running_service(self):
+        import signal
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=signum.name):
+                status, _, stderr, records = self.run_scenario(2, launcher=True, interrupt='probing', signum=signum)
+                self.assertEqual(status, 128 + signum, stderr)
+                record, = records
+                self.assertEqual(record['blocker'], 'start_interrupted')
+                self.assertIn('loading on all 2 ranks', record['message'])
+                self.assertIn('Nothing was removed', record['note'])
+                self.assertNotIn('removing launch-tracked IDs', stderr)
 
     def test_required_snapshots_through_public_observation_and_launcher(self):
         for nodes in (1,2):
