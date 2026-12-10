@@ -111,9 +111,7 @@ if [ -n "$EXPORT_TAG" ]; then
     done <<<"$ids"
   done
 fi
-# pull_name_command — the stage that adds the pinned name where a copy did not
-# keep it: the operator's selection with --pull and --yes, never a fallback or
-# export mode.
+# Preserve placement and spec-file selection when changing transfer mode.
 stage_name_command() {
   local -a flags=() kept=(${selection_flags[@]+"${selection_flags[@]}"})
   local i=0
@@ -125,7 +123,7 @@ stage_name_command() {
     esac
     i=$((i + 1))
   done
-  printf './pulsar image stage %s --yes\n' \
+  printf './pulsar image stage %s\n' \
     "$(python3 -c 'import shlex,sys; print(shlex.join(sys.argv[1:]))' "$NAME" ${flags[@]+"${flags[@]}"} "$@")"
 }
 if [ "$PLAN" = 1 ]; then
@@ -135,9 +133,9 @@ if [ "$PLAN" = 1 ]; then
     if [ "$PULL_FALLBACK" = 1 ]; then
       warn "a copy from this machine can arrive without the pinned name, on a node whose Docker uses the containerd image store; --pull-if-stream-incomplete then calls the registry on that node to add the name, reusing the content the copy brought"
     elif tag=$(matching_export_tag); then
-      warn "a copy can arrive without the pinned name. Use $(stage_name_command --export-tag "$tag") for a verified named export."
+      warn "a copy can arrive without the pinned name. Use $(stage_name_command --export-tag "$tag" --yes) for a verified named export."
     else
-      warn "a copy from this machine can arrive without the pinned name, on a node whose Docker uses the containerd image store; staging then ends with the content there and the name missing, and $(stage_name_command --pull) adds the name: it contacts the registry and reuses the content already there"
+      warn "a copy from this machine can arrive without the pinned name, on a node whose Docker uses the containerd image store; staging then ends with the content there and the name missing, and $(stage_name_command --pull --yes) adds the name: it contacts the registry and reuses the content already there"
     fi
   fi
   printf '%s' "$report" | python3 -c 'import json,sys; d=json.load(sys.stdin);d["operation"]="stage-image";d.update(mode=sys.argv[1],export_reference=sys.argv[2],source_image_id=sys.argv[3] or None);print(json.dumps(d,indent=2))' "$mode" "$export_image" "$source_image_id"
@@ -157,6 +155,7 @@ if [ "$YES" != 1 ]; then
     else renamed_nodes+="$(human_node_name "$physical") (rank $rank), "; renamed=$((renamed + 1)); fi
     [ "$physical" != 0 ] || controller="$lacking"
   done <<<"$lacking_rows"
+  retry_mode=()
   why="" suggested=(${selection_flags[@]+"${selection_flags[@]}"})
   if [ "$PULL" = 0 ] && [ -z "$EXPORT_TAG" ] && [ -n "$lacking_rows" ]; then
     # Without --pull, staging copies from this node; when this node lacks the
@@ -164,14 +163,14 @@ if [ "$YES" != 1 ]; then
     # while a pull records the pinned name over content already there.
     if [ "$controller" = missing ]; then
       why=" This node lacks it too, so staging must pull the exact digest from its registry."
-      suggested+=(--pull)
+      retry_mode=(--pull)
     elif [ -n "$renamed_nodes" ]; then
       if tag=$(matching_export_tag); then
-        why=" A verified named export can add the pinned name."
-        suggested+=(--export-tag "$tag")
+        why=" Try a verified named export; Docker must retain the pinned reference."
+        retry_mode=(--export-tag "$tag")
       else
         why=" A pull adds the pinned name and reuses the content already there."
-        suggested+=(--pull)
+        retry_mode=(--pull)
       fi
     fi
   fi
@@ -180,7 +179,9 @@ if [ "$YES" != 1 ]; then
   verb=holds; [ "$renamed" -le 1 ] || verb=hold
   [ -z "$renamed_nodes" ] || found+="${found:+; }${renamed_nodes%, } $verb the pinned content only under another name"
   suggestion=$(python3 -c 'import shlex,sys; print(shlex.join(sys.argv[1:]))' "$NAME" ${suggested[@]+"${suggested[@]}"})
-  die "$found; nothing was staged.$why Next: ./pulsar image stage $suggestion --plan, then rerun it with --yes"
+  command="./pulsar image stage $suggestion --plan"
+  if [ "${#retry_mode[@]}" -gt 0 ]; then command=$(stage_name_command "${retry_mode[@]}" --plan); fi
+  die "$found; nothing was staged.$why Next: $command, then rerun it with --yes"
 fi
 if [ "$PULL" = 0 ]; then
   # Docker save/load can omit registry references. A stream never falls back to
@@ -226,10 +227,13 @@ if ! "$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json >/dev/n
       done <<<"$lacking"
       if [ -n "$arrived" ] && [ -z "$still_missing" ]; then
         if tag=$(matching_export_tag); then
-          die "the image content arrived on $arrived without the pinned name. Next: $(stage_name_command --export-tag "$tag"), which copies the verified local tag without registry access"
+          die "the image content arrived on $arrived without the pinned name. Next: $(stage_name_command --export-tag "$tag" --yes), which tries the verified local tag without registry access and checks the pinned reference afterward"
         fi
-        die "the image content arrived on $arrived, but Docker there did not record the pinned name, so the pinned image is not established yet. Next: $(stage_name_command --pull), which contacts the registry to add the pinned name and reuses the content already there"
+        die "the image content arrived on $arrived, but Docker there did not record the pinned name, so the pinned image is not established yet. Next: $(stage_name_command --pull --yes), which contacts the registry to add the pinned name and reuses the content already there"
       fi
+    fi
+    if [ -n "$EXPORT_TAG" ]; then
+      die "Docker did not retain the pinned repository digest after named export. This destination needs registry access or an image store that preserves the pinned reference. No pull was attempted."
     fi
     die "staging did not establish the pinned digest on every node; rerun with --pull to pull the exact digest"
   fi

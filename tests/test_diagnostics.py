@@ -399,6 +399,12 @@ ssh_node() {{
                 if 'staging-test' in flags:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn('repository:tag', result.stderr)
+        gated = self.run_tool('sync-image.sh', [self.spec['spec_id'], '--pull-if-stream-incomplete'], 'other-name')
+        command = ' '.join(gated.stderr.split()).split('Next: ')[1].split(', then')[0]
+        self.assertNotIn('--pull-if-stream-incomplete', command)
+        next_plan = self.run_tool('sync-image.sh', shlex.split(command)[3:], 'other-name')
+        self.assertEqual(next_plan.returncode, 0, next_plan.stderr)
+        self.assertEqual(json.loads(next_plan.stdout)['export_reference'], tag)
         help_result = self.run_tool('sync-image.sh', ['--help'])
         self.assertIn('repository:tag', help_result.stdout)
         help_result = subprocess.run([str(ROOT/'pulsar'), 'image', 'stage', '--help'],
@@ -489,6 +495,7 @@ ssh_node() {{
             env={**self.env, 'DIAG_MODE': 'export-ref-missing'}, cwd=ROOT, text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(json.loads(result.stdout)['ok'])
+        self.assertIn('did not retain the pinned repository digest', result.stdout + result.stderr)
         self.assertNotIn('pull', (self.root/'mutations').read_text())
 
     def test_guarded_dry_plan_admits_the_remote_head_and_checks_its_ports(self):
