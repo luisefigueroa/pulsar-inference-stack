@@ -426,8 +426,8 @@ _ui_wrap() {
 # columns and may carry styles; a menu with cards pages so its title stays on
 # screen and each page starts with a model's name or a single-line choice
 # where it can (see _ui_card_page). Single-line menus are drawn as before.
-# PULSAR_CHOOSE_DEFAULT=N starts the cursor on option N, except in a menu with
-# cards. Returns 1 on Esc or cancel and 130 on Ctrl-C, so a nested menu can
+# PULSAR_CHOOSE_DEFAULT=N starts the cursor on option N.
+# Returns 1 on Esc or cancel and 130 on Ctrl-C, so a nested menu can
 # step back on Esc and leave entirely on Ctrl-C.
 choose_index() {
   local header="$1"
@@ -474,6 +474,10 @@ choose_index() {
     title=$(_ui_wrap "$columns" "$header")
     extra=$(($(printf '%s\n' "$title" | wc -l) - 1))
   fi
+  if [[ "$default" =~ ^[0-9]+$ ]] && [ "$default" -lt "$#" ]; then
+    # Gum splits --selected at commas; a backslash keeps one in the label.
+    initial=(--selected="${labels[$default]//,/\\,}")
+  fi
   if [ "$cards" = 1 ]; then
     # Options are separated by the record separator, so they may hold
     # newlines; a trailing separator would be an empty option, which Gum
@@ -484,10 +488,6 @@ choose_index() {
       height=$(_ui_card_page "$((rows - extra))" "${labels[@]}")
     fi
   else
-    if [[ "$default" =~ ^[0-9]+$ ]] && [ "$default" -lt "$#" ]; then
-      # Gum splits --selected at commas; a backslash keeps one in the label.
-      initial=(--selected="${labels[$default]//,/\\,}")
-    fi
     # Gum adds 5 rows around the list: padding and the two-line header, and
     # one more for each row the title wrapped onto.
     if rows=$(_ui_terminal_rows); then

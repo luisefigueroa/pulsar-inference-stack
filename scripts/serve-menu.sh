@@ -270,7 +270,8 @@ read_cards() {
 choose_node() {
   local spec="$1" kind first second title="" default="" start="" index
   local -a ids=() labels=() inventory=() eligibility=()
-  [ "$MODE" = ready ] || eligibility=(--eligible)
+  # Switching previews the memory available after its selected service stops.
+  [ "$MODE" != serve ] || eligibility=(--eligible)
   # What runs on each pair, from the capture the list used; nothing when it failed.
   [ -n "$INVENTORY_ERROR" ] || [ ! -s "$INVENTORY" ] || inventory=(--inventory "$INVENTORY")
   local rows

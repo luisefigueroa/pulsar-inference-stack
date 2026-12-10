@@ -465,6 +465,19 @@ class Switch(Harness):
         self.assert_plain_choices()
         self.assert_no_unapproved_authority()
 
+    def test_one_node_switch_can_plan_a_stop_on_a_full_machine(self):
+        self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home={**HOME, "node_id": "n0"},
+                             local_state="ready"),
+                     checked(spec_id=OTHER, model_id="org/other", home=HOME, local_state="ready"))
+        for node in ("n0", "n1", "n2"):
+            (self.fixtures / f"low-memory-{node}").touch()
+        self.fixture("prepare-plan", envelope(prepare_plan(("n0", "reuse"))))
+        self.fixture("image-plan", envelope(image_plan((0, "ok"))))
+        self.fixture("start-plan", start_blocked("memory_insufficient"), rc=1)
+        result = self.run_menu(["0", "0", "Go ahead", "Back"], "--switch-from", OTHER)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ran(), [f"stop {OTHER}", f"start {SPEC} --node spark-1"])
+
     def test_cancel_changes_nothing(self):
         result = self.run_menu(["0", "Cancel", "Back"])
         self.assertEqual(result.returncode, 0, result.stderr)
