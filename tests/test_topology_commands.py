@@ -194,6 +194,32 @@ class TopologyCommands(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(f.path.read_bytes(), before)
 
+    def test_idle_guard_visits_every_node_when_ssh_reads_standard_input(self):
+        for count in (2, 3, 4):
+            root = self.fixture.root / f'mesh-{count}'
+            root.mkdir()
+            f = Fixture(root, nodes=count)
+            # OpenSSH forwards stdin to its remote command by default.
+            ssh = root / 'ssh-with-stdin'
+            ssh.write_text('#!/bin/sh\ncat >/dev/null\nexec "$TOPOLOGY_FIXTURE/bin/ssh" "$@"\n')
+            ssh.chmod(0o755)
+            for failure in (None, 'TOPOLOGY_ACTIVE', 'TOPOLOGY_UNREACHABLE'):
+                with self.subTest(nodes=count, failure=failure):
+                    f.log.unlink(missing_ok=True)
+                    env = dict(f.env, PULSAR_SSH=str(ssh))
+                    if failure:
+                        env[failure] = str(count - 1)
+                    result = subprocess.run(
+                        ['bash', '-c', '. scripts/lib.sh; require_topology_rewrite_idle "$CLUSTER_TOPOLOGY_FILE"'],
+                        cwd=ROOT, env=env, capture_output=True, text=True, timeout=10)
+                    hosts = [args[args.index('--') + 1] for tool, args in f.calls() if tool == 'ssh']
+                    self.assertEqual(hosts, [f'alias-{rank}' for rank in range(1, count)])
+                    if failure:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(f'rank {count - 1}', result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_explicit_configuration_saves_but_does_not_enroll_trust(self):
         f = self.fixture
         result = f.run('topology', 'configure', '--yes')

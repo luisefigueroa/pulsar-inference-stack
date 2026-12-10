@@ -1844,7 +1844,7 @@ require_topology_rewrite_idle() {
       printf -v remote_query 'docker ps -q --filter %q' \
         "label=${PULSAR_MANAGED_LABEL}=true"
       if ! running=$(ssh_control_endpoint "$ssh_host" "$control_ip" \
-          "$remote_query" 2>/dev/null); then
+          "$remote_query" </dev/null 2>/dev/null); then
         warn "cannot query rank $rank Docker on $ssh_host before topology rewrite"
         return 1
       fi
