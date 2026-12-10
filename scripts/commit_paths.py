@@ -28,7 +28,12 @@ def main():
                 or (path.is_dir() and not path.is_symlink())):
             parser.error("name individual repository-relative files")
         paths.add(os.fsencode(path))
-    run(["git", "--literal-pathspecs", "add", "--", *args.paths])
+    # An already staged deletion is absent from both the index and the tree.
+    deleted = set(subprocess.check_output(
+        ["git", "diff", "--cached", "--no-renames", "--diff-filter=D", "--name-only", "-z"]).split(b"\0"))
+    restage = [path for path in paths if path not in deleted or os.path.lexists(path)]
+    if restage:
+        run(["git", "--literal-pathspecs", "add", "--", *sorted(restage)])
     # Snapshot the exact index so another git add cannot put unchecked bytes
     # into this commit. The real index keeps staged work, including on failure.
     location = subprocess.check_output(["git", "rev-parse", "--git-path", "index"], text=True).strip()
