@@ -137,7 +137,7 @@ runs the existing syntax, catalog and privacy checks without unit tests. See
 [validation selection](docs/TESTING.md#select-checks-for-the-change).
 
 Public CI runs the checks and the full unit-test suite, in shards, on every pull
-request and on manual dispatch; there is no push trigger. Its `selftest` job
+request and on manual dispatch. Branch pushes run the separate privacy scan. Its `selftest` job
 passes only when every other job did and is the check the `main` ruleset
 requires, so keep its name. CI is standalone and must not depend on private
 repository access.
