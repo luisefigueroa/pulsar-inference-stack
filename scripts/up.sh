@@ -769,11 +769,22 @@ fi
 
 # Tell open storage menus that container references can change during launch.
 storage_overview_changed service
-if [ -z "${PULSAR_LAUNCH_PLAN_OUT:-}" ]; then
-  trap 'rm -f "${PLAN_FILE:-}"; storage_overview_changed service' EXIT
-else
-  trap 'storage_overview_changed service' EXIT
-fi
+finish_start() {
+  local rc=$1 detail=""
+  if [ "$rc" != 0 ] && [ "$NODES" = 1 ] && [ "$BLOCKER_COUNT" = 0 ]; then
+    case "$START_PHASE" in
+      loading) detail="after detached launch and before health was confirmed" ;;
+      testing) detail="after the service passed its health check and before its test completion was confirmed" ;;
+    esac
+    if [ -n "$detail" ]; then
+      start_blocker start_incomplete --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" \
+        --service-id "$SERVICE_ID" --detail "$detail (exit $rc)" || true
+    fi
+  fi
+  if [ -z "${PULSAR_LAUNCH_PLAN_OUT:-}" ]; then rm -f -- "${PLAN_FILE:-}"; fi
+  storage_overview_changed service
+}
+trap 'finish_start "$?"' EXIT
 # --- launch ---
 if [ -n "${PULSAR_MEMORY_ESTIMATE_JSON:-}" ]; then
   launch_flags+=(--memory-estimate-frozen "$PULSAR_MEMORY_ESTIMATE_JSON")

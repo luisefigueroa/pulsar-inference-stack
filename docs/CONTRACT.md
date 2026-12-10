@@ -758,7 +758,7 @@ code from `start_blocker_codes` in the contract), `stage`, `node` (hostname) and
 
 - `stage` is `check` when start refused before launching anything, and
   `launch` when a launch was attempted after the checks passed:
-  `container_start_failed`, `smoke_test_failed`, `health_timeout`,
+  `container_start_failed`, `start_incomplete`, `smoke_test_failed`, `health_timeout`,
   `container_exited` and `service_stopped`. `service_id` names that service.
 - `fix` is one command that can be run as written, or null when no command
   resolves the blocker (`guard_unsupported`, `historical_spec`, launch
@@ -802,6 +802,9 @@ on an interrupt. `fix` is the status command, and `note` names the stop command
 that removes the service; with `--replace` it also says the previous service
 was removed, or may have been. Interrupted before launch, `details` has no
 record and nothing was started.
+
+Change note, 2026-12-10: An unexpected one-node Start exit after detached launch reports
+`start_incomplete`, the last confirmed phase, the node, the service ID and its ownership-checked stop command.
 
 Change note, 2026-10-29: `start --json` gained `checks`, in `result` and in
 `error` beside `details`; nothing else changed.

@@ -728,6 +728,19 @@ class StartScenarios(unittest.TestCase):
                          ["START_BLOCKER_MEMORY_ESTIMATE_FILE=/tmp/estimate.json",
                           "START_BLOCKER_MEMORY_ESTIMATE_ID=" + "e" * 64])
 
+    def test_unexpected_exit_after_single_node_launch_names_the_service_and_recovery(self):
+        # Fail an ordinary shell operation after detached start has succeeded.
+        with (self.root/'scripts/lib.sh').open('a') as stream:
+            stream.write('\nmktemp() { case "$*" in *pulsar-smoke.*) return 73;; esac; command mktemp "$@"; }\n')
+        result, codes = self.start(image="ok")
+        self.assertEqual(result.returncode, 73, result.stderr)
+        self.assertEqual(codes, ["start_incomplete"])
+        record, = self.records
+        self.assertEqual((record["node_id"], record["service_id"]), ("node-0", SERVICE_ID))
+        self.assertIn("passed its health check", record["message"])
+        self.assertEqual(record["fix"], "./pulsar stop abababababab --node spark-1")
+        self.assertFalse(self.ran("docker-calls"))
+
     def test_health_wait_outcomes_are_recorded(self):
         for container, code, fix in (("running", "health_timeout", "./pulsar stop abababababab --node spark-1"),
                                      ("exited", "container_exited", "./pulsar stop abababababab --node spark-1"),
