@@ -113,6 +113,16 @@ mml=$(parse_max_model_len)
 kv_bytes=$(parse_kv_cache_bytes)
 kv_fixed=0
 [ -n "$kv_bytes" ] && kv_fixed=1
+if [ -n "${KV_GIB:-}" ]; then
+  kv_basis=profile_estimate
+  kv_description="profile estimate of ${kv} GiB per rank"
+elif [ "$kv_fixed" = 1 ]; then
+  kv_basis=kv_cache_memory_bytes
+  kv_description="--kv-cache-memory-bytes reserves ${kv} GiB per rank"
+else
+  kv_basis=weight_heuristic
+  kv_description="weight-based estimate of ${kv} GiB per rank; the engine sizes its cache at startup"
+fi
 
 # --- already serving this model? ---
 cname=$(container_name_for "$NAME" "$NODES")
@@ -293,6 +303,7 @@ if [ "$JSON" = 1 ]; then
   PLACEMENT_HOSTNAME_V="${SINGLE_NODE_HOSTNAME:-}" \
   PLACEMENT_SSH_V="${SINGLE_NODE_SSH_HOST:-}" \
   PLACEMENT_REMOTE_V="${SINGLE_NODE_REMOTE:-0}" \
+  KV_BASIS_V="$kv_basis" \
   ENGINE_UTILIZATION_V="$utilization" \
   ENGINE_TOTALS_V="$(IFS=,; printf '%s' "${rank_total[*]}")" \
   ENGINE_NEEDS_V="$(IFS=,; printf '%s' "${rank_engine_need[*]}")" \
@@ -318,7 +329,7 @@ document=dict(schema_version=1,kind="pulsar-memory-check",model=name,result=resu
  weights_gib_total=float(weights),weights_gib_per_rank=float(w_rank),kv_gib=float(kv),overhead_gib=float(overhead),
  buffer_gib=float(buffer),spike_gib=float(spike),hard_floor_gib=float(floor),head_available_gib=available[0],
  worker_available_gib=available[1] if n>1 else None,placement=placement,rank_available_gib=ranks,
- max_model_len=mml or None,kv_fixed=kv_fixed=="1",note=note,reason=reason.strip())
+ max_model_len=mml or None,kv_basis=os.environ["KV_BASIS_V"],kv_fixed=kv_fixed=="1",note=note,reason=reason.strip())
 number=lambda v: float(v) if v else None
 utilization=os.environ.get("ENGINE_UTILIZATION_V") or None
 document["gpu_memory_utilization"]=float(utilization) if utilization else None
@@ -334,6 +345,10 @@ if os.environ.get('PULSAR_MEMORY_ESTIMATE_JSON'):
   f=round(round(w,2)+float(kv)+float(overhead),2)
   row.update(weights_gib=round(w,2),footprint_gib=f,need_start_gib=round(f+float(spike),2),
              projected_residual_gib=round(row['available_gib']-f,2))
+for row in ranks:
+ engine_need=row['engine_startup_need_gib']
+ estimated_start=row.get('need_start_gib', document['need_start_gib'])
+ row['cold_start_target_gib']=max(estimated_start,engine_need) if engine_need is not None else None
 print(json.dumps(document,indent=2))
 PY
 else
@@ -341,6 +356,7 @@ else
     estimate_summary=$(python3 -c 'import json,os; d=json.loads(os.environ["PULSAR_MEMORY_ESTIMATE_JSON"]); print(d["estimate_id"][:12]+" · "+d["estimate"]["basis"])')
     print_hanging "INFO  memory estimate  " "$estimate_summary"
   fi
+  print_hanging "INFO  KV cache  " "$kv_description"
   engine_summary=""
   [ -z "${rank_engine_need[0]}" ] || engine_summary=" · engine needs ${rank_engine_need[0]} GiB free at its startup"
   if [ "${QUIET:-0}" = 1 ]; then
