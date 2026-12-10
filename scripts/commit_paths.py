@@ -7,10 +7,16 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 
 def run(args, **options):
     return subprocess.run(args, check=True, **options)
+
+
+def configured(key):
+    value = subprocess.check_output(["git", "config", "--type=bool", "--default=false", key])
+    return value.strip() == b"true"
 
 
 def main():
@@ -31,6 +37,31 @@ def main():
     # An already staged deletion is absent from both the index and the tree.
     deleted = set(subprocess.check_output(
         ["git", "diff", "--cached", "--no-renames", "--diff-filter=D", "--name-only", "-z"]).split(b"\0"))
+    ignore_case = configured("core.ignorecase")
+    precompose = configured("core.precomposeunicode")
+    def spelling(path):
+        name = unicodedata.normalize("NFC", os.fsdecode(path)) if precompose else os.fsdecode(path)
+        raw = os.fsencode(name)
+        return raw.lower() if ignore_case else raw
+
+    if ignore_case or precompose:
+        tracked = subprocess.check_output(["git", "ls-files", "--cached", "-z"]).split(b"\0")
+        by_spelling = {}
+        for path in set(tracked) | deleted:
+            by_spelling.setdefault(spelling(path), set()).add(path)
+        canonical = set()
+        for path in paths:
+            candidates = by_spelling.get(spelling(path), set())
+            if len(candidates) > 1:
+                parser.error("ambiguous path spelling in the index")
+            indexed = next(iter(candidates), path)
+            if path != indexed and os.path.lexists(path):
+                # A case-sensitive worktree can hold two distinct files even
+                # when its Git configuration treats their names as equivalent.
+                if not os.path.lexists(indexed) or not os.path.samestat(os.lstat(path), os.lstat(indexed)):
+                    parser.error("named file differs from the indexed spelling")
+            canonical.add(indexed)
+        paths = canonical
     restage = [path for path in paths if path not in deleted or os.path.lexists(path)]
     if restage:
         run(["git", "--literal-pathspecs", "add", "--", *sorted(restage)])
@@ -44,7 +75,9 @@ def main():
         env = dict(os.environ, GIT_INDEX_FILE=str(snapshot))
         staged = subprocess.check_output(["git", "diff", "--cached", "--no-renames", "--name-only", "-z"], env=env)
         selected = set(staged.split(b"\0")) - {b""}
-        if not selected or selected - paths:
+        named = {spelling(path) for path in paths}
+        matched = {spelling(path) for path in selected}
+        if not selected or len(matched) != len(selected) or matched - named:
             sys.exit("The index must contain changes only to the named files.")
         run(["git", "diff", "--cached", "--check"], env=env)
         run([sys.executable, str(root / "scripts/check_publishable_privacy.py"), "--staged"], env=env)

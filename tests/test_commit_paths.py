@@ -60,7 +60,15 @@ sys.exit(1 if b'sensitive' in data else 0)
             self.assertNotEqual(commit("selected", "deleted").returncode, 0)
             self.assertEqual(git("rev-parse", "HEAD"), base)
             git("restore", "--staged", "--", "other")
-            result = commit("selected", "deleted")
+            git("config", "core.ignorecase", "true")
+            # A user may type a different case for a deletion already in the index.
+            collision = root / "DELETED"
+            collision.write_text("distinct")
+            if not deleted.exists():
+                self.assertNotEqual(commit("selected", "DELETED").returncode, 0)
+                self.assertEqual(git("rev-parse", "HEAD"), base)
+            collision.unlink()
+            result = commit("selected", "DELETED")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"), "deleted\nselected\n")
             self.assertEqual(git("diff", "--cached", "--name-only"), "")
