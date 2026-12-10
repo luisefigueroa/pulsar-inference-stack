@@ -56,15 +56,16 @@ def container_record(data):
     cmd = config.get("Cmd") or []
     command_text = " ".join(str(arg) for arg in cmd).lower()
     managed = str(labels.get("io.pulsar.gb10.managed", "")).lower() == "true"
-    if not (managed or "vllm" in name.lower() or "vllm" in image.lower() or "vllm" in command_text
-            or "--served-model-name" in command_text or "--model" in cmd):
-        return None
     state = data["State"]
     running = state["Running"]
     if not isinstance(running, bool):
         raise ValueError("invalid Docker running state")
-    return dict(id=data["Id"], name=name, image=image, cmd=cmd if isinstance(cmd, list) else [], labels=labels,
-                running=running, status=state.get("Status") or ("running" if running else "exited"))
+    summary = dict(id=data["Id"], name=name, image=image,
+                   status=state.get("Status") or ("running" if running else "exited"))
+    if not (managed or "vllm" in name.lower() or "vllm" in image.lower() or "vllm" in command_text
+            or "--served-model-name" in command_text or "--model" in cmd):
+        return summary
+    return dict(summary, cmd=cmd if isinstance(cmd, list) else [], labels=labels, running=running)
 
 
 def host_pids(docker, container_id):
@@ -80,7 +81,7 @@ def host_pids(docker, container_id):
 def collect(docker="docker", smi="nvidia-smi", meminfo="/proc/meminfo", *, local=False):
     memory = memory_gib(meminfo)
     sample = dict(mem_available_gib=memory.get("MemAvailable:"), mem_total_gib=memory.get("MemTotal:"),
-                  gpu_processes=[], containers=[], docker_status="unavailable")
+                  gpu_processes=[], containers=[], other_containers=[], docker_status="unavailable")
     docker_available = output(docker, "info") is not None
     if local and not docker_available:
         return sample
@@ -100,9 +101,11 @@ def collect(docker="docker", smi="nvidia-smi", meminfo="/proc/meminfo", *, local
             record = container_record(inspected[0])
         except (ValueError, KeyError, IndexError, TypeError, AttributeError):
             return sample
-        if record is not None:
+        if "labels" in record:
             record["host_pids"] = host_pids(docker, container_id) if record["running"] else []
             sample["containers"].append(record)
+        else:
+            sample["other_containers"].append(record)
     sample["docker_status"] = "ok"
     return sample
 
@@ -134,6 +137,10 @@ def read_sample(path):
             continue
         if not isinstance(pids, list) or not all(type(pid) is int for pid in pids):
             raise ValueError("invalid container processes")
+    others = sample.get("other_containers", [])
+    if not isinstance(others, list) or not all(isinstance(row, dict) and all(
+            isinstance(row.get(key), str) for key in ("id", "name", "image", "status")) for row in others):
+        raise ValueError("invalid other container")
     for row in processes:
         if (not isinstance(row, dict) or type(row["pid"]) is not int or not isinstance(row["process_name"], str)
                 or row["status"] != "ok" or (row["used_memory_mib"] is not None and type(row["used_memory_mib"]) is not int)):

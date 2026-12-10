@@ -416,6 +416,12 @@ its report as the result. So read the document's own `status`, `result`, `ok`
 or `probe_status`: exit 1 alone does not tell a known "no" from a node that
 could not be observed.
 
+From 2026-12-10, each observed inventory node has a `containers` list covering every Docker container, including exited containers.
+Each entry reports `id`, `name`, `image`, `status`, `managed` (verified Stack ownership), and `service` (included in the service inventory).
+An empty list means Docker found none. A null list means the reading was unavailable or incomplete.
+Older saved inventory documents can omit the field. Human output counts containers outside the service inventory, and `--verbose` lists them.
+Only the existing service workflow can authorize a stop.
+
 For service inventory, Docker must report a Boolean running state for each
 relevant container. An incomplete local container inventory exits 1.
 An incomplete remote inventory sets that node's `probe_status` to `docker-error`

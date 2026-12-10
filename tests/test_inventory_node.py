@@ -23,7 +23,7 @@ class NodeSample(unittest.TestCase):
             self.assertIn("Docker is unavailable", result.stderr)
             self.assertFalse((root / "gpu.called").exists())
 
-    def test_collects_only_relevant_containers_and_keeps_unattributed_gpu_processes(self):
+    def test_collects_service_details_and_summarizes_every_other_container(self):
         managed = {"Id": "a", "Name": "/model", "Config": {"Image": "engine", "Cmd": [],
                    "Labels": {"io.pulsar.gb10.managed": "true", "unrelated": "ignored"}},
                    "State": {"Running": True, "Status": "running"}}
@@ -32,7 +32,10 @@ class NodeSample(unittest.TestCase):
             ("smi", "--query-compute-apps=pid,process_name,used_gpu_memory",
              "--format=csv,noheader,nounits"): "45, engine, 13 MiB\n90, training, [N/A]\n",
             ("docker", "info"): "ok",
-            ("docker", "ps", "-aq"): "a\nb",
+            ("docker", "ps", "-aq"): "a\nb\nc\nd",
+            ("docker", "inspect", "c"): json.dumps([dict(other, Id="c", Name="/compiler", State={"Running": False, "Status": "exited"})]),
+            ("docker", "inspect", "d"): json.dumps([dict(other, Id="d", Name="/vllm-test")]),
+            ("docker", "top", "d", "-eo", "pid"): "PID\n",
             ("docker", "inspect", "a"): json.dumps([managed]),
             ("docker", "inspect", "b"): json.dumps([other]),
             ("docker", "top", "a", "-eo", "pid"): "PID\n45\n",
@@ -44,7 +47,12 @@ class NodeSample(unittest.TestCase):
                 sample = node.collect("docker", "smi", meminfo)
             self.assertEqual((sample["mem_available_gib"], sample["mem_total_gib"]), (0.5, 1))
             self.assertEqual(sample["docker_status"], "ok")
-            container, = sample["containers"]
+            container, vllm = sample["containers"]
+            self.assertEqual(vllm["id"], "d")
+            self.assertEqual(sample["other_containers"], [
+                dict(id="b", name="builder", image="builder", status="running"),
+                dict(id="c", name="compiler", image="builder", status="exited"),
+            ])
             self.assertEqual(container["id"], "a")
             self.assertEqual(container["host_pids"], [45])
             self.assertEqual(container["labels"], {"io.pulsar.gb10.managed": "true"})
