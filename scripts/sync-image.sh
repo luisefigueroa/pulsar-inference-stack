@@ -161,7 +161,7 @@ fi
 if [ "$PULL" = 0 ]; then
   # Docker save/load can omit registry references. A stream never falls back to
   # a registry pull unless the caller passed --pull-if-stream-incomplete.
-  "$PULSAR_DOCKER" image inspect "$IMAGE" >/dev/null 2>&1 || die "controller lacks pinned image; choose --pull --yes or acquire it explicitly"
+  controller_holds_pinned_image || die "controller cannot verify the exact pinned ARM64 image; acquire the pinned image on the controller or explicitly pull it on the destination"
 fi
 # A node that holds the pinned content under another name gets no second copy
 # when a pull may follow (--pull-if-stream-incomplete): the pull adds the name
@@ -204,7 +204,7 @@ if ! "$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json >/dev/n
         die "the image content arrived on $arrived, but Docker there did not record the pinned name, so the pinned image is not established yet. Next: $(pull_name_command), which contacts the registry to add the pinned name and reuses the content already there"
       fi
     fi
-    die "staging did not establish the pinned digest on every node; rerun with --pull to pull the exact digest"
+    die "staging did not establish the pinned digest on every node; rerun with --pull to pull the exact digest if the destination has registry access"
   fi
   report=$("$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json || true)
   mapfile -t still < <(printf '%s' "$report" | python3 -c 'import json,sys; [print(r["topology_index"]) for r in json.load(sys.stdin)["ranks"] if r["state"] in ("missing","other-name")]' 2>/dev/null)

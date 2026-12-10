@@ -945,6 +945,13 @@ the other serving nodes. The tag must be in the pinned image's repository and
 resolve to that exact digest and image ID. A destination tag conflict fails;
 the export never falls back to a registry pull. See the [image contract](CONTRACT.md#documents-and-identity).
 
+For a remote one-node service, `pulsar image stage SPEC --node NODE --yes`
+streams the exact image from the controller, including registry-published images.
+The controller must report the pinned repository digest and ARM64 image identity.
+The destination must report that same repository digest after loading.
+An image store that drops this metadata can make offline staging impossible.
+In that case staging fails. An explicit registry pull needs registry access on that destination.
+
 The [Inkling 2 Mini specs](IMAGE_PROVENANCE_VLLM_NIGHTLY_647A7686.md#catalog-image)
 pin an upstream vLLM nightly that Pulsar does not mirror. If upstream removes
 the pinned digest, a fresh pull will fail, including a pull to add the missing
