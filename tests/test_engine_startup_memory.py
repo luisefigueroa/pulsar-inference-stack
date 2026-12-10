@@ -63,6 +63,16 @@ mem_total_gib_remote() { echo 121.69; }
             extra={f"TEST_MEM_{rank}": str(value) for rank, value in memory.items()})
         return result, json.loads(result.stdout)
 
+    def test_configured_cache_estimate_takes_precedence_over_the_byte_flag(self):
+        self.spec = self.recipe("0.8", 2 * GIB)
+        with Path(self.base.env["BASH_ENV"]).open("a") as out:
+            out.write('\neval "$(declare -f load_conf | sed 1s/load_conf/catalog_load_conf/)"\n'
+                      'load_conf() { catalog_load_conf "$@" && KV_GIB=3; }\n')
+        result, value = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((value["kv_basis"], value["kv_gib"], value["kv_fixed"]), ("profile_estimate", 3, False))
+        self.assertNotIn("3 GiB/rank", value["note"])
+
     def test_cache_basis_and_cold_start_target(self):
         for cache_bytes, basis in ((None, "weight_heuristic"), (2 * GIB, "kv_cache_memory_bytes")):
             with self.subTest(basis=basis):

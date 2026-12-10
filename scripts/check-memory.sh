@@ -112,11 +112,11 @@ mml=$(parse_max_model_len)
 [ -n "$OVERRIDE_LEN" ] && mml="$OVERRIDE_LEN"
 kv_bytes=$(parse_kv_cache_bytes)
 kv_fixed=0
-[ -n "$kv_bytes" ] && kv_fixed=1
 if [ -n "${KV_GIB:-}" ]; then
   kv_basis=profile_estimate
   kv_description="configured estimate of ${kv} GiB per rank"
-elif [ "$kv_fixed" = 1 ]; then
+elif [ -n "$kv_bytes" ]; then
+  kv_fixed=1
   kv_basis=kv_cache_memory_bytes
   kv_description="--kv-cache-memory-bytes reserves ${kv} GiB per rank"
 else
