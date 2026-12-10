@@ -209,7 +209,8 @@ def build_root(root: Path, menus=("serve-menu.sh", "cluster-review.sh"), *, gum:
     pulsar = root / "pulsar"
     pulsar.write_text(PULSAR_DOUBLE)
     pulsar.chmod(0o755)
-    for name, body in (("check-memory.sh", 'if [ -f "$FIXTURES/low-memory-$3" ]; then exit 1; fi; '
+    for name, body in (("check-memory.sh", 'if [ -f "$FIXTURES/low-memory-$3" ]; then '
+                                          """echo '{"kind":"pulsar-memory-check","mode":"cold-start","result":"fail","head_available_gib":12}'; exit 1; fi; """
                                           """echo '{"kind":"pulsar-memory-check","mode":"cold-start","result":"pass","head_available_gib":100}'"""),
                        ("node-prerequisites.sh", 'echo "prerequisites $1" >> "$PULSAR_LOG"; cat "$FIXTURES/hf.json"'),
                        ("with-connect-card.sh", 'exec "$@"'),
@@ -465,7 +466,13 @@ class Switch(Harness):
         self.assert_plain_choices()
         self.assert_no_unapproved_authority()
 
+    def test_ordinary_one_node_serve_can_offer_an_explicit_stop_on_a_full_machine(self):
+        self.assert_full_node_plan()
+
     def test_one_node_switch_can_plan_a_stop_on_a_full_machine(self):
+        self.assert_full_node_plan("--switch-from", OTHER)
+
+    def assert_full_node_plan(self, *options):
         self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home={**HOME, "node_id": "n0"},
                              local_state="ready"),
                      checked(spec_id=OTHER, model_id="org/other", home=HOME, local_state="ready"))
@@ -474,8 +481,10 @@ class Switch(Harness):
         self.fixture("prepare-plan", envelope(prepare_plan(("n0", "reuse"))))
         self.fixture("image-plan", envelope(image_plan((0, "ok"))))
         self.fixture("start-plan", start_blocked("memory_insufficient"), rc=1)
-        result = self.run_menu(["0", "0", "Go ahead", "Back"], "--switch-from", OTHER)
+        result = self.run_menu(["0", "0", "Go ahead", "Back"], *options)
         self.assertEqual(result.returncode, 0, result.stderr)
+        if not options:
+            self.assertIn("stop required", " ".join(self.menus()[1]))
         self.assertEqual(self.ran(), [f"stop {OTHER}", f"start {SPEC} --node spark-1"])
 
     def test_cancel_changes_nothing(self):

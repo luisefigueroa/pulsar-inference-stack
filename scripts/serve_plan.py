@@ -580,7 +580,7 @@ def _card(parts: list[str], width: int) -> list[str]:
     return [line.replace(KEEP, " ") for line in lines]
 
 
-def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, repo: Path, width: int) -> list[str]:
+def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, repo: Path, width: int, catalog: list[dict]) -> list[str]:
     """Offer observable machines that pass the same cold-start admission check as Start."""
     import textwrap
     from math import isfinite
@@ -591,6 +591,7 @@ def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, repo: Path
     occupied.update(p.get("node") for field in ("unmanaged_gpu_processes", "unknown_gpu_processes")
                     for p in inventory.get(field) or [])
     available = {}
+    needs_stop = {}
     for key, observation in nodes.items():
         node = observation.get("node_id")
         if node not in names.order or observation.get("probe_status") != "ok" or not observation.get("confirmed"):
@@ -599,17 +600,26 @@ def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, repo: Path
                                  "--cold-start", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
         if result.returncode in (-2, 130):
             raise KeyboardInterrupt
-        if result.returncode not in (0, 2):
+        if result.returncode not in (0, 1, 2):
             continue
         try:
             check = json.loads(result.stdout)
             free = float(check["head_available_gib"])
             if (check["kind"] != "pulsar-memory-check" or check["mode"] != "cold-start"
-                    or check["result"] not in ("pass", "warn") or not isfinite(free) or free < 0):
+                    or check["result"] != {0: "pass", 1: "fail", 2: "warn"}[result.returncode]
+                    or not isfinite(free) or free < 0):
                 continue
         except (KeyError, TypeError, ValueError):
             continue
+        if check["result"] == "fail":
+            stops, notes = services_in_the_way(inventory, row, [node], catalog)
+            if stops and not any(note.blocks for note in notes):
+                needs_stop[node] = (True, False, free)
+            continue
         available[node] = (key in occupied, check["result"] == "warn", free)
+    # If no machine can start now, preserve the existing explicit Stop-then-Start plan.
+    if not available:
+        available = needs_stop
     if not available:
         return ["unavailable\tNo confirmed node passed the Docker and cold-start memory checks."]
     preferred = recorded_node(row)
@@ -621,6 +631,8 @@ def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, repo: Path
             continue
         busy, warn, free = available[node]
         label = f"{names(node)} · {free:g} GiB available · Docker OK · {'occupied' if busy else 'idle'}"
+        if node in needs_stop:
+            label += " · stop required; memory rechecked afterward"
         if warn:
             label += " · memory warning"
         if node == default:
@@ -1846,7 +1858,9 @@ def main(argv: list[str] | None = None) -> int:
             if row["geometry"]["nodes"] == 1:
                 if args.eligible:
                     inventory = load_json(args.inventory)
-                    print("\n".join(eligible_node_lines(row, names, inventory or {}, args.repo_root, width)))
+                    catalog = [{"spec_id": e["spec_id"], "model_id": e["model_id"], "nodes": e["geometry"]["nodes"]}
+                               for e in entries]
+                    print("\n".join(eligible_node_lines(row, names, inventory or {}, args.repo_root, width, catalog)))
                 else:
                     print("\n".join(node_lines(row, names.order, names, width=width)))
             elif args.pairs and asks_for_a_pair(row, names):
