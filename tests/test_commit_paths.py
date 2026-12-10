@@ -92,3 +92,57 @@ sys.exit(1 if b'sensitive' in data else 0)
             self.assertIn("committed", (root / "hook-states").read_text().splitlines())
             self.assertEqual(git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"), "deleted\nselected\n")
             self.assertEqual(git("diff", "--cached", "--name-only"), "")
+
+    def test_explicit_case_rename_and_concurrent_branch_change(self):
+        for scenario in ("rename", "concurrent", "switch"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                def git(*args):
+                    return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+                git("init", "-q")
+                git("config", "user.name", "Example")
+                git("config", "user.email", "example@example.org")
+                git("config", "core.ignorecase", "true")
+                (root / "old.txt").write_text("old")
+                (root / "other").write_text("original")
+                git("add", "old.txt", "other")
+                git("commit", "-qm", "Initial")
+                base = git("rev-parse", "HEAD")
+                scripts = root / "scripts"
+                scripts.mkdir()
+                checker = scripts / "check_publishable_privacy.py"
+                checker.write_text("#!/usr/bin/env python3\n")
+                if scenario == "concurrent":
+                    (root / "other").write_text("concurrent")
+                    (root / "selected").write_text("change")
+                    checker.write_text(checker.read_text() + "import os, subprocess\n"
+                        "env=dict(os.environ); env.pop('GIT_INDEX_FILE', None)\n"
+                        "subprocess.run(['git','commit','-qm','Concurrent','--','other'],env=env,check=True)\n")
+                    paths = ["selected"]
+                elif scenario == "switch":
+                    (root / "selected").write_text("change")
+                    checker.write_text(checker.read_text() + "import subprocess\n"
+                                       "subprocess.run(['git','switch','-qc','other-branch'],check=True)\n")
+                    paths = ["selected"]
+                else:
+                    git("mv", "old.txt", "OLD.txt")
+                    paths = ["old.txt", "OLD.txt"]
+                checker.chmod(0o700)
+                def commit(named):
+                    return subprocess.run([sys.executable, str(ROOT / "scripts/commit_paths.py"), "-m", "Example",
+                                           "--", *named], cwd=root, env={**os.environ, "PULSAR_STACK_EXECUTABLE": str(checker)},
+                                          capture_output=True, text=True)
+                if scenario == "rename":
+                    self.assertNotEqual(commit(paths[:1]).returncode, 0)
+                    self.assertEqual(git("rev-parse", "HEAD"), base)
+                    result = commit(paths)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(git("ls-tree", "--name-only", "HEAD").splitlines(), ["OLD.txt", "other"])
+                elif scenario == "switch":
+                    self.assertNotEqual(commit(paths).returncode, 0)
+                    self.assertEqual(git("rev-parse", "HEAD"), base)
+                    self.assertEqual(git("branch", "--show-current"), "other-branch")
+                else:
+                    self.assertNotEqual(commit(paths).returncode, 0)
+                    self.assertEqual(git("log", "-1", "--format=%s"), "Concurrent")
+                    self.assertEqual(git("show", "HEAD:other"), "concurrent")
