@@ -41,7 +41,10 @@ export_image="$IMAGE"
 source_image_id=""
 verify_export_source() {
   local tag="${1:-$EXPORT_TAG}" inspected
-  inspected=$("$PULSAR_DOCKER" image inspect "$IMAGE" "$tag") || die "export tag or pinned image is unavailable"
+  inspected=$("$PULSAR_DOCKER" image inspect "$IMAGE" "$tag") || {
+    error_line "export tag or pinned image is unavailable"
+    return 1
+  }
   printf '%s' "$inspected" | python3 -c '
 import json,re,sys
 image,tag=sys.argv[1:]

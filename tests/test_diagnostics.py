@@ -47,6 +47,7 @@ if args[:2]==['image','inspect']:
  if mode=='wrong-repository':image['RepoDigests']=['other/repository@'+image['RepoDigests'][0].split('@')[1]]
  if mode=='export-ref-missing' and rank>0:image['RepoDigests']=[]
  if len(args)==4 and '--format' not in args:
+  if args[-1].endswith(':removed-tag'):sys.exit(1)
   tagged=dict(image)
   if mode=='export-tag-mismatch' or (mode=='export-tag-drift' and (root/'loaded-1').exists()):tagged['Id']='sha256:'+'f'*64
   print(json.dumps([image,tagged]));sys.exit(0)
@@ -388,7 +389,7 @@ ssh_node() {{
         tag = self.spec['source']['image_repository'] + ':staging-test'
         image_path = self.root/'image.json'
         image = json.loads(image_path.read_text())
-        image['RepoTags'] = ['other/image:no', tag]
+        image['RepoTags'] = ['other/image:no', self.spec['source']['image_repository'] + ':removed-tag', tag]
         image_path.write_text(json.dumps(image))
         for mode, flags in [('untagged-after-load', ['--yes']), ('untagged-after-load', ['--plan']),
                             ('ok', ['--export-tag', 'staging-test', '--plan'])]:
