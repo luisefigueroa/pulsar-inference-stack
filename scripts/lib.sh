@@ -156,7 +156,7 @@ wait_for_start_health() {
   # Defer a signal across the fork and PID assignment. The trap can then
   # stop the probe group even when cancellation arrives between the two.
   HEALTH_WAIT_STARTING=1
-  poll_start_health "$@" >"$HEALTH_WAIT_RESULT" &
+  poll_start_health "$@" </dev/null >"$HEALTH_WAIT_RESULT" &
   HEALTH_WAIT_PID=$!
   [ "$monitor" = 1 ] || set +m
   HEALTH_WAIT_STARTING=0

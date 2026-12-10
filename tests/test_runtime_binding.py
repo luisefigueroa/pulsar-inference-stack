@@ -238,6 +238,22 @@ container_state_exact() { echo running; }
                     self.assertIn('health check 1 of 100 · all 2 ranks running\n',stderr)
                     self.assertIn('up to 100 health checks, 10 s apart',stdout)
 
+    def test_background_health_probes_cannot_consume_the_launchers_input(self):
+        # A remote SSH probe must see EOF. The caller keeps its own input.
+        command = """
+. scripts/lib.sh
+poll_start_health() {
+  if read -r unexpected; then return 17; fi
+  printf 'healthy 0 running\n'
+}
+wait_for_start_health || exit $?
+read -r value && printf '%s' "$value"
+"""
+        result = subprocess.run(['bash', '-c', command], cwd=ROOT, input='operator input\n',
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'operator input')
+
     def test_interrupt_during_container_probe_reports_the_running_service(self):
         import signal
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
