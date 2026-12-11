@@ -20,9 +20,11 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           args=(--head "$AFTER")
-          if [[ "$BEFORE" != 0000000000000000000000000000000000000000 ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+          if [[ "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]]; then
+            if git show-ref --verify --quiet "refs/remotes/origin/$DEFAULT_BRANCH"; then
+              args+=(--base "refs/remotes/origin/$DEFAULT_BRANCH")
+            fi
+          elif git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
             args+=(--base "$BEFORE")
-          elif [[ "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]] && git show-ref --verify --quiet "refs/remotes/origin/$DEFAULT_BRANCH"; then
-            args+=(--base "refs/remotes/origin/$DEFAULT_BRANCH")
           fi
           python3 scripts/check_branch_privacy.py "${args[@]}"

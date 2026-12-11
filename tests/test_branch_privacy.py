@@ -51,19 +51,20 @@ class BranchPrivacy(unittest.TestCase):
             git("init", "-q", "-b", "main")
             git("config", "user.name", "Example")
             git("config", "user.email", "example@example.org")
+            git("commit", "--allow-empty", "-qm", "Base")
+            git("update-ref", "refs/remotes/origin/main", "HEAD")
             file = root / "example"
             file.write_text("gh" + "p_" + "A" * 36)
             git("add", "example")
             git("commit", "-qm", "Initial")
             file.write_text("safe")
             git("commit", "-qam", "Update")
-            git("update-ref", "refs/remotes/origin/main", "HEAD")
             (root / "scripts").mkdir()
             (root / "scripts/check_branch_privacy.py").symlink_to(SCANNER)
-            for before in ("0" * 40, "1" * 40):
+            for before, branch in (("0" * 40, "main"), ("1" * 40, "main"), ("HEAD^", "topic")):
                 with self.subTest(before=before):
                     result = subprocess.run(["bash", "-e", "-c", run_step], cwd=root,
                         env={**os.environ, "BEFORE": before, "AFTER": "HEAD", "DEFAULT_BRANCH": "main",
-                             "GITHUB_REF_NAME": "main"}, text=True, capture_output=True)
+                             "GITHUB_REF_NAME": branch}, text=True, capture_output=True)
                     self.assertEqual(result.returncode, 1, result.stderr)
                     self.assertIn("github-token", result.stderr)
