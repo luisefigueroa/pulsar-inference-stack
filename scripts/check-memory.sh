@@ -347,7 +347,8 @@ if os.environ.get('PULSAR_MEMORY_ESTIMATE_JSON'):
              projected_residual_gib=round(row['available_gib']-f,2))
 for row in ranks:
  engine_need=row['engine_startup_need_gib']
- estimated_start=row.get('need_start_gib', document['need_start_gib'])
+ rank_footprint=row.get('footprint_gib', document['footprint_gib'])
+ estimated_start=max(float(floor), round(rank_footprint+max(float(buffer),float(spike)),2))
  row['cold_start_target_gib']=max(estimated_start,engine_need) if engine_need is not None else None
 print(json.dumps(document,indent=2))
 PY

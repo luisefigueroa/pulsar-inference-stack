@@ -86,6 +86,13 @@ mem_total_gib_remote() { echo 121.69; }
                 if cache_bytes is not None:
                     self.assertEqual(value["kv_gib"], 2)
 
+    def test_estimate_dominated_target_passes_the_buffer_check(self):
+        (self.root / "estimate.json").write_text(json.dumps(document(self.spec, [90, 90, 90])))
+        _, value = self.check()
+        targets = {str(i): row["cold_start_target_gib"] for i, row in enumerate(value["rank_available_gib"])}
+        result, value = self.check(**targets)
+        self.assertEqual(result.returncode, 0, value["reason"])
+
     def test_below_the_engines_need_is_a_failure(self):
         result, value = self.check(**{"0": 90.74})
         self.assertEqual(result.returncode, 1, result.stderr)
