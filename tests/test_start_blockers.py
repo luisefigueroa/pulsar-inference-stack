@@ -741,6 +741,15 @@ class StartScenarios(unittest.TestCase):
         self.assertEqual(record["fix"], "./pulsar stop abababababab --node spark-1")
         self.assertFalse(self.ran("docker-calls"))
 
+    def test_unexpected_exit_after_cluster_health_names_the_service(self):
+        with (self.root/'scripts/lib.sh').open('a') as stream:
+            stream.write('\nmktemp() { case "$*" in *pulsar-smoke.*) return 73;; esac; command mktemp "$@"; }\n')
+        result, codes = self.start("--skip-preflight", image="ok", nodes=2)
+        self.assertEqual(result.returncode, 73, result.stderr + result.stdout)
+        self.assertEqual(codes, ["start_incomplete"])
+        self.assertIn("./pulsar stop ", self.records[0]["fix"])
+        self.assertNotIn("--node", self.records[0]["fix"])
+
     def test_health_wait_outcomes_are_recorded(self):
         for container, code, fix in (("running", "health_timeout", "./pulsar stop abababababab --node spark-1"),
                                      ("exited", "container_exited", "./pulsar stop abababababab --node spark-1"),

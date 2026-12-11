@@ -804,7 +804,7 @@ was removed, or may have been. Interrupted before launch, `details` has no
 record and nothing was started.
 
 Change note, 2026-12-10: An unexpected one-node Start exit after detached launch reports
-`start_incomplete`, the last confirmed phase, the node, the service ID and its ownership-checked stop command.
+`start_incomplete`, the last confirmed phase, the node, the service ID and its ownership-checked stop command. This also covers a multi-node service after its launcher returns healthy and before the test completion is confirmed.
 
 Change note, 2026-10-29: `start --json` gained `checks`, in `result` and in
 `error` beside `details`; nothing else changed.

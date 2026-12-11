@@ -1691,7 +1691,7 @@ start says so. After launch, start releases its locks while the service loads,
 so `stop`, `status` and model-file work are not blocked; the containers'
 references protect their files. READY is printed only after a test completion
 succeeds. A launch failure prints a `FAILED` line (`container_start_failed`,
-`smoke_test_failed`, `health_timeout`, `container_exited` or
+`start_incomplete`, `smoke_test_failed`, `health_timeout`, `container_exited` or
 `service_stopped`) that says what remains: a failed test completion leaves the
 service running, a one-node service keeps its container for its logs, and a
 multi-node start that never became healthy removes its containers. Where a
@@ -2514,7 +2514,7 @@ lead to it:
 | `model_files_not_ready` | Download, Restore or Prepare, as the saved records indicate |
 | `memory_insufficient`, `port_in_use` | Stop, for each Pulsar-managed service on the serving nodes, named with its nodes, port and GPU memory from one service inventory the menu takes first; then Open Live service inventory |
 | `service_exists` | Live status; Stop |
-| `smoke_test_failed`, `health_timeout`, `container_exited` | Live status; Service logs; Stop |
+| `start_incomplete`, `smoke_test_failed`, `health_timeout`, `container_exited` | Live status; Service logs; Stop |
 | A failed launch whose containers may remain (`cleanup` is `unconfirmed`) | Live status; Stop, added to the choices above |
 | `image_check_failed`, `model_files_check_failed`, `memory_check_failed`, `preflight_failed` | Rerun the checks with full diagnostics (`start --dry-run --verbose`) |
 
