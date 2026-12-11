@@ -270,15 +270,27 @@ read_cards() {
 choose_node() {
   local spec="$1" kind first second title="" default="" start="" index
   local -a ids=() labels=() inventory=() eligibility=()
-  # Switching previews the memory available after its selected service stops.
-  [ "$MODE" != serve ] || eligibility=(--eligible)
+  # Only Serve filters machines. Switch and Restart recheck memory in the start preview.
   # What runs on each pair, from the capture the list used; nothing when it failed.
   [ -n "$INVENTORY_ERROR" ] || [ ! -s "$INVENTORY" ] || inventory=(--inventory "$INVENTORY")
-  local rows
+  local rows probes node rc file
+  if [ "$MODE" = serve ]; then
+    eligibility=(--eligible --inventory-error "$INVENTORY_ERROR")
+    probes=$(printf '%s' "$CATALOG" | serve_plan nodes --spec-id "$spec" --probe-nodes "${inventory[@]}") || return $?
+    while IFS=$'\t' read -r kind node; do
+      [ "$kind" = probe ] || continue
+      file=$(mktemp "$WORK/memory.XXXXXX") || return 1
+      rc=0
+      spin "Checking cold-start memory on $node…" timeout -k 1 15 "$REPO_DIR/scripts/check-memory.sh" \
+        "$spec" --node "$node" --cold-start --json </dev/null >"$file" || rc=$?
+      [ "$rc" != 130 ] || return 130
+      eligibility+=(--memory-check "$node" "$rc" "$file")
+    done <<<"$probes"
+  fi
   rows=$(printf '%s' "$CATALOG" | serve_plan nodes --spec-id "$spec" --pairs "${eligibility[@]}" "${inventory[@]}") || return $?
   while IFS=$'\t' read -r kind first second; do
     case "$kind" in
-      unavailable) printf '%s\n' "$first" >&2; return 1 ;;
+      unavailable) printf '%s\n' "$first" >&2; wait_continue "Machine selection" >&2 || return $?; return 1 ;;
       title) title=$first ;;
       default) default=$first ;;
       node) ids+=("$first"); labels+=("$second") ;;

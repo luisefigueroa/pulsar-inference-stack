@@ -846,6 +846,17 @@ class Sources(Harness):
                       " ".join(result.stdout.split()))
         self.assertEqual(self.ran(), [f"start {SPEC}"])
 
+    def test_a_timed_out_memory_check_keeps_the_next_machine_available(self):
+        self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home=HOME, local_state="ready"))
+        probe = self.root / "scripts/check-memory.sh"
+        lines = probe.read_text().splitlines(keepends=True)
+        lines.insert(1, 'if [ "$3" = n0 ]; then sleep 30; fi\n')
+        probe.write_text("".join(lines))
+        result = self.run_menu(["0", "Back", "Back"])
+        self.assertIn("Could not check", self.choose_log.read_text())
+        self.assertIn("GiB available", self.choose_log.read_text())
+        self.assertEqual(result.returncode, 0)
+
     def test_interrupt_during_machine_eligibility_exits_the_menu(self):
         self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home=HOME, local_state="ready"))
         probe = self.root / "scripts/check-memory.sh"
@@ -862,7 +873,7 @@ class Sources(Harness):
         self.inventory(capture)
         for node in ("n0", "n1", "n2"):
             (self.fixtures / f"low-memory-{node}").touch()
-        result = self.run_menu(["0", "Back"])
+        result = self.run_menu(["0", "Continue", "Back"])
         self.assertIn("No confirmed node passed", result.stderr)
         self.assertEqual(self.ran(), [])
 

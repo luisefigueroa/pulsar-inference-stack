@@ -1833,8 +1833,11 @@ needs, which the operator approves once.
    checked on … · copies recorded on …`. The phrases come
    from saved records and one service inventory, which the menu reuses while
    it is under a minute old.
-3. **The machine.** For a one-node start, only reachable machines with working
-   Docker and sufficient cold-start memory appear. The menu allows 15 seconds per
+3. **The machine.** For ordinary Serve, the chooser prefers reachable machines with working
+   Docker and sufficient cold-start memory. If none pass, a machine can still appear
+   when stopping a known service could release memory. Start then rechecks memory.
+   The chooser identifies machines it could not check and reports when none qualify.
+   Switch and Restart show the unfiltered machine list and use the later start preview. The menu allows 15 seconds per
    node for the memory check. It skips a node that times out and checks the next one.
    Each choice shows available memory,
    occupancy and any memory warning. The cursor prefers an idle node. Among equally
