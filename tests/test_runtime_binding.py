@@ -164,8 +164,17 @@ library_hot_info_for_profile() {
                     time.sleep(.02)
                 pid = int(marker.read_text())
             state = Path(f"/proc/{pid}/stat")
-            if state.exists():
-                self.assertEqual(state.read_text().split(") ")[1][0], "Z")
+            # Signal delivery can finish after the driver has been reaped.
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                try:
+                    if state.read_text().split(") ")[1].startswith("Z "):
+                        break
+                except (FileNotFoundError, ProcessLookupError):
+                    break
+                time.sleep(.01)
+            else:
+                self.fail("nested worker remained alive after session cleanup")
 
     def interrupted_launch(self,root,envfile,env,spec,phase,signum):
         """Run the real cluster launcher, send SIGNUM in PHASE, and return what it reported.
