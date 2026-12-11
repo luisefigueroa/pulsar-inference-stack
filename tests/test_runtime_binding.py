@@ -152,6 +152,21 @@ library_hot_info_for_profile() {
             result.verification_jobs=trace.read_text().splitlines() if trace.exists() else []
             return result
 
+    def test_fixture_cleanup_reaches_a_nested_session(self):
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "worker"
+            script = 'import subprocess,sys; from pathlib import Path; p=subprocess.Popen(["sleep","30"],start_new_session=True); Path(sys.argv[1]).write_text(str(p.pid)); p.wait()'
+            with launcher_session([sys.executable, "-c", script, str(marker)]):
+                for _ in range(100):
+                    if marker.exists() and marker.read_text():
+                        break
+                    time.sleep(.02)
+                pid = int(marker.read_text())
+            state = Path(f"/proc/{pid}/stat")
+            if state.exists():
+                self.assertEqual(state.read_text().split(") ")[1][0], "Z")
+
     def interrupted_launch(self,root,envfile,env,spec,phase,signum):
         """Run the real cluster launcher, send SIGNUM in PHASE, and return what it reported.
 

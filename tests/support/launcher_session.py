@@ -11,10 +11,13 @@ def launcher_session(command, **kwargs):
     try:
         yield process
     finally:
-        # A health worker can own a second process group in this same session.
-        groups = subprocess.check_output(["ps", "-eo", "sid=,pgid="], text=True)
-        for group in {int(pgid) for sid, pgid in map(str.split, groups.splitlines())
-                      if int(sid) == process.pid}:
+        # The public JSON driver launches a worker in its own session.
+        rows = subprocess.check_output(["ps", "-eo", "pid=,ppid=,sid=,pgid="], text=True)
+        processes = [tuple(map(int, row.split())) for row in rows.splitlines()]
+        owned = {pid for pid, _, sid, _ in processes if sid == process.pid} | {process.pid}
+        while children := {pid for pid, parent, _, _ in processes if parent in owned} - owned:
+            owned.update(children)
+        for group in {pgid for pid, _, _, pgid in processes if pid in owned}:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(group, signal.SIGKILL)
         process.communicate()
