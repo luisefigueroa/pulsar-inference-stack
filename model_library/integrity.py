@@ -96,7 +96,7 @@ def file_names(root_fd: int, *, allowed_directories: set[str] | None = None) -> 
             relative = f"{prefix}/{name}" if prefix else name
             if stat.S_ISDIR(st.st_mode):
                 if allowed_directories is not None and relative not in allowed_directories:
-                    raise StorageError(f"unexpected snapshot directory: {relative}")
+                    raise StorageError(f"unexpected snapshot directory: {relative!a}")
                 child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
                 try:
                     visit(child, relative)

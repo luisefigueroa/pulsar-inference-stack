@@ -91,7 +91,7 @@ prepare_snapshot() {
     if [ "$row" = null ] && [ "$node" != "$home_node" ]; then
       adopt=()
       [ "$ADOPT_UNRECORDED" != 1 ] || adopt=(adopt: true)
-      destination=$(model_node "$rank" "$(model_node_request view-destination spec_id "$SPEC_ID" node_id "$node" rank: "$slot" topology_id "$CLUSTER_TOPOLOGY_ID" "${adopt[@]}")") || die "prepared copy destination is unobservable"
+      destination=$(model_node "$rank" "$(model_node_request view-destination spec_id "$SPEC_ID" node_id "$node" rank: "$slot" topology_id "$CLUSTER_TOPOLOGY_ID" "${adopt[@]}")") || die "cannot plan the prepared copy on $(human_node_name "$rank"); inspect its destination and retained staging using the preceding error"
     fi
     printf '%s\n' "$(model_json node_id "$node" view_verified: "$verified" reuse_view: "$reuse_view" destination: "$destination")" >>"$ranks_tmp"
     roots=$(model_node "$rank" "$(model_node_request roots)") || die "node storage roots are unavailable"

@@ -112,7 +112,8 @@ def staged_files(previous, view_identity, request, view_root, manifest, *, prepa
             or previous.get('schema_version',1)!=view_identity['schema_version']
             or previous.get('rank')!=request['rank'] or previous.get('topology_id')!=request['topology_id']
             or previous.get('pinned') is not False or previous.get('destination')!=str(view_destination(view_root, view_identity))):
-        raise StorageError('incomplete preparation differs; inspect before retrying')
+        raise StorageError(f"incomplete preparation differs at {previous.get('stage')!r}; inspect the transaction with "
+                               f"./pulsar model purge {view_identity['spec_id']} --plan --json before retrying")
     stage=Path(previous['stage'])
     if stage.parent!=view_root or not re.fullmatch(r'\.pending-[0-9a-f]{32}',stage.name):
         raise StorageError('incomplete preparation escapes managed storage')
@@ -129,9 +130,14 @@ def staged_files(previous, view_identity, request, view_root, manifest, *, prepa
     incomplete = []
     replace_size = replace_allocated = 0
     with directory(root) as fd:
-        names = file_names(fd, allowed_directories=directories)
-        if set(names) - expected.keys():
-            raise StorageError('unrecognized files in pending staging; inspect it before retrying')
+        try:
+            names = file_names(fd, allowed_directories=directories)
+        except StorageError as exc:
+            raise StorageError(f"pending stage {str(stage)!r}: {exc}") from exc
+        unexpected = sorted(set(names) - expected.keys())
+        if unexpected:
+            examples = ", ".join(ascii(name) for name in unexpected[:5])
+            raise StorageError(f"unrecognized files in pending staging at {str(root)!r}: {examples}; inspect before retrying")
         for name in names:
             with file_at(fd, name) as source:
                 info = os.fstat(source)

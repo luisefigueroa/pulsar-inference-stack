@@ -278,14 +278,18 @@ class UnrecordedDestination(unittest.TestCase):
         empty = root / 'unexpected-folder'
         empty.mkdir()
         for op in ('view-destination', 'begin-view'):
-            with self.assertRaisesRegex(StorageError, 'unexpected snapshot directory'):
+            with self.assertRaisesRegex(StorageError, 'unexpected snapshot directory') as caught:
                 node.run(self.request(op))
+            self.assertIn(record['stage'], str(caught.exception))
+            self.assertIn('unexpected-folder', str(caught.exception))
             self.assertEqual((root / 'weights.bin').read_bytes(), b'd')
         empty.rmdir()
         (root / 'extra').write_bytes(b'keep')
         for op in ('view-destination', 'begin-view'):
-            with self.assertRaisesRegex(StorageError, 'unrecognized files'):
+            with self.assertRaisesRegex(StorageError, 'unrecognized files') as caught:
                 node.run(self.request(op))
+            self.assertIn(record['stage'], str(caught.exception))
+            self.assertIn('extra', str(caught.exception))
         self.assertEqual((root / 'extra').read_bytes(), b'keep')
         stage = Path(record['stage'])
         stage.rename(stage.with_name('saved-stage'))
