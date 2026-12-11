@@ -197,8 +197,10 @@ wait_for_start_health() {
 
 cancel_health_wait() {
   if [ -n "${HEALTH_WAIT_PID:-}" ]; then
+    # A suspended group must resume to deliver its pending termination.
     kill -TERM -- "-$HEALTH_WAIT_PID" 2>/dev/null || true
-    wait "$HEALTH_WAIT_PID" 2>/dev/null || true
+    kill -CONT -- "-$HEALTH_WAIT_PID" 2>/dev/null || true
+    wait -f "$HEALTH_WAIT_PID" 2>/dev/null || true
     unset HEALTH_WAIT_PID
   fi
   if [ -n "${HEALTH_WAIT_RESULT:-}" ]; then

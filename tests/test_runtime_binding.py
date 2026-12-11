@@ -243,6 +243,36 @@ container_state_exact() { echo running; }
                     self.assertIn('health check 1 of 100 · all 2 ranks running\n',stderr)
                     self.assertIn('up to 100 health checks, 10 s apart',stdout)
 
+    def test_cancel_health_wait_reaps_a_stopped_probe_group(self):
+        import signal
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "pid"
+            command = """
+. scripts/lib.sh
+set -m
+sleep 30 &
+HEALTH_WAIT_PID=$!
+echo "$HEALTH_WAIT_PID" > "$1"
+kill -STOP -- "-$HEALTH_WAIT_PID"
+while ! grep -q "^State:.*T" "/proc/$HEALTH_WAIT_PID/status"; do sleep .01; done
+set +m
+worker=$HEALTH_WAIT_PID
+cancel_health_wait
+! kill -0 "$worker" 2>/dev/null
+"""
+            with subprocess.Popen(["bash", "-c", command, "_", str(marker)], cwd=ROOT,
+                                  start_new_session=True) as process:
+                try:
+                    self.assertEqual(process.wait(timeout=3), 0)
+                finally:
+                    if marker.exists():
+                        try:
+                            os.killpg(int(marker.read_text()), signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    if process.poll() is None:
+                        process.kill()
+
     def test_suspension_pauses_health_checks_until_continue(self):
         import signal
         import time
