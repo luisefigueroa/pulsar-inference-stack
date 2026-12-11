@@ -231,7 +231,7 @@ def evaluate(args):
 COMMAND_HELP = {
     'image': """\
 usage: pulsar image check SPEC [--node NODE] [--spec-file FILE] [--json]
-       pulsar image stage SPEC [--node NODE] [--spec-file FILE] (--plan | --yes) [--pull | --export-tag TAG] [--json]
+       pulsar image stage SPEC [--node NODE] [--spec-file FILE] (--plan | --yes) [--pull | --export-tag repository:tag] [--json]
 
 Check or stage the spec's pinned image on its serving nodes; staging never starts or replaces a service.
 
@@ -240,7 +240,7 @@ Check or stage the spec's pinned image on its serving nodes; staging never start
   --plan            Preview the stage without changing any node
   --yes             Apply the stage that --plan previewed
   --pull            Pull the exact pinned digest from its registry instead of copying
-  --export-tag TAG  Copy a full repository:tag verified against the pinned digest and image ID
+  --export-tag repository:tag  Copy a full repository:tag verified against the pinned digest and image ID
   --node NODE       One-node spec: the serving node, by hostname or node ID
   --spec-file FILE  Use an explicit workbench candidate
   --json            Print the result as JSON
@@ -364,7 +364,7 @@ def dispatch(command, args):
     if command == 'image':
         if not args or args in (['--help'], ['-h']):
             return {'check': 'image check SPEC [--spec-file FILE] [--json]',
-                    'stage': 'image stage SPEC [--spec-file FILE] (--plan | --yes) [--export-tag TAG] [--json]',
+                    'stage': 'image stage SPEC [--spec-file FILE] (--plan | --yes) [--export-tag repository:tag] [--json]',
                     'scope': 'Exact images on selected confirmed serving ranks; named exports never pull.'}
         if args[0] == 'check':
             return execute('scripts/check-image.sh', [*args[1:], '--json'], json_result=True,

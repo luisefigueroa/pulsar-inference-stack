@@ -215,12 +215,11 @@ for physical in "${missing[@]}"; do
     fi
   fi
 done
-if ! "$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json >/dev/null; then
+if ! report=$("$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json); then
   if [ "$PULL" != 0 ] || [ "$PULL_FALLBACK" != 1 ]; then
     if [ "$PULL" = 0 ] && [ -z "$EXPORT_TAG" ]; then
       # A copy whose content arrived but whose pinned name Docker did not keep
       # (the containerd image store): the check finds the content by digest.
-      report=$("$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json || true)
       lacking=$(printf '%s' "$report" | python3 -c 'import json,sys; [print(r["rank"], r["topology_index"], r["state"]) for r in json.load(sys.stdin)["ranks"] if r["state"] in ("missing","other-name")]' 2>/dev/null || true)
       arrived="" still_missing=""
       while read -r rank physical lacking_state; do
@@ -236,7 +235,14 @@ if ! "$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json >/dev/n
       fi
     fi
     if [ -n "$EXPORT_TAG" ]; then
-      die "Docker did not retain the pinned repository digest after named export. This destination needs registry access or an image store that preserves the pinned reference. No pull was attempted."
+      failed=$(python3 -c 'import json,sys; [print(r["rank"], r["topology_index"], r["state"]) for r in json.load(sys.stdin)["ranks"] if not r["ok"]]' <<<"$report" 2>/dev/null) || failed=""
+      while read -r rank physical state; do
+        [ -n "$rank" ] || continue
+        reason="$state"
+        [ "$state" != other-name ] || reason="content present without the pinned repository digest"
+        error_line "$(human_node_name "$physical") (rank $rank): $reason"
+      done <<<"$failed"
+      die "named export could not verify the pinned image. No pull was attempted. Check the destination image store. If the pinned image is published, retry with: $(stage_name_command --pull --yes)"
     fi
     die "staging did not establish the pinned digest on every node; rerun with --pull to pull the exact digest"
   fi

@@ -496,7 +496,8 @@ ssh_node() {{
             env={**self.env, 'DIAG_MODE': 'export-ref-missing'}, cwd=ROOT, text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(json.loads(result.stdout)['ok'])
-        self.assertIn('did not retain the pinned repository digest', result.stdout + result.stderr)
+        self.assertIn('rank-1 (rank 1): docker-error', result.stdout + result.stderr)
+        self.assertIn('--pull --yes', result.stdout + result.stderr)
         self.assertNotIn('pull', (self.root/'mutations').read_text())
 
     def test_guarded_dry_plan_admits_the_remote_head_and_checks_its_ports(self):
