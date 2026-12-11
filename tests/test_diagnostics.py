@@ -638,7 +638,7 @@ port_free() { printf '%s %s\n' "$1" "${2:-local}" >>"$DIAG_ROOT/checked-ports"; 
 
     def test_per_node_container_list_preserves_service_actions_and_gpu_ownership(self):
         raw = self.raw_inventory()
-        row = dict(id='b', name='builder', image='build-image', status='exited')
+        row = dict(id='b' * 64, name='builder', image='build-image', status='exited')
         raw['other_containers'] = [dict(row, node='head')]
         original = json.loads(self.inventory(dict(raw, other_containers=[])).stdout)
         result = json.loads(self.inventory(raw).stdout)
@@ -649,10 +649,12 @@ port_free() { printf '%s %s\n' "$1" "${2:-local}" >>"$DIAG_ROOT/checked-ports"; 
         self.assertEqual(other, dict(row, managed=False, service=False))
         flags = ['--from-fixture', str(self.root/'inventory-raw.json')]
         brief = self.run_tool('inventory.sh', flags).stdout
-        self.assertIn('1 other container', ' '.join(brief.split()))
+        self.assertIn('1 outside the service inventory', ' '.join(brief.split()))
         self.assertNotIn('builder', brief)
         details = self.run_tool('inventory.sh', [*flags, '--verbose']).stdout
         self.assertIn('builder', details)
+        self.assertIn('b' * 12, details)
+        self.assertNotIn('b' * 13, details)
         raw['nodes']['head']['probe_status'] = 'docker-error'
         partial = json.loads(self.inventory(raw).stdout)
         self.assertIsNone(partial['nodes']['head']['containers'])

@@ -38,7 +38,7 @@ usage: pulsar inventory [--json] [--verbose] [--from-fixture path]
 
   --json            machine-readable output (schema_version=1; full inventory)
   --verbose         human mode: show every inactive unknown/legacy container
-                    plus other containers, IDs, sources, paths, and diagnostic metadata
+                    plus containers outside the service inventory, IDs, sources, paths, and diagnostic metadata
   --from-fixture    classify a pre-collected raw snapshot (no Docker/SSH/GPU)
   menu              select a published catalog service for status or confirmed stop
 EOF
@@ -1401,10 +1401,10 @@ for index, (name, block) in enumerate(display_nodes):
         field("Containers", "count unavailable", indent=2)
     else:
         others = [row for row in rows if not row["service"]]
-        field("Containers", f"{len(others)} other container{'s' if len(others) != 1 else ''}", indent=2)
+        field("Containers", f"{len(others)} outside the service inventory", indent=2)
         if verbose:
             for row in others:
-                field("", f"{row['name']} · {row['status']} · {row['image']} · {row['id']}", indent=4)
+                field("", f"{row['name']} · {row['status']} · {row['image']} · {row['id'][:12]}", indent=4)
 if verbose:
     for index, (name, block) in enumerate(display_nodes):
         field(

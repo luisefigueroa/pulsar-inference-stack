@@ -421,7 +421,7 @@ Each entry reports `id`, `name`, `image`, `status`, `managed` (verified Stack ow
 Authorized MCP inventory readers receive the same document as CLI readers.
 An unrelated container with no usable Docker state reports `unknown`.
 An empty list means Docker found none. A null list means the reading was unavailable or incomplete.
-Older saved inventory documents can omit the field. Human output counts containers outside the service inventory, and `--verbose` lists them.
+Older saved inventory documents can omit the field. Human output counts containers outside the service inventory, and `--verbose` lists them with 12-character IDs. JSON retains full IDs.
 Only the existing service workflow can authorize a stop.
 
 For service inventory, Docker must report a Boolean running state for each
