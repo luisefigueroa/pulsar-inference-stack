@@ -37,10 +37,9 @@ sys.exit(1 if b'sensitive' in data else 0)
 """
             checker.write_text(test_checker)
             checker.chmod(0o700)
-            env = dict(os.environ, PULSAR_STACK_EXECUTABLE=str(checker))
             def commit(*paths):
                 return subprocess.run([sys.executable, str(ROOT / "scripts/commit_paths.py"), "-m", "Example",
-                                       "--", *paths], cwd=root, env=env, capture_output=True, text=True)
+                                       "--", *paths], cwd=root, capture_output=True, text=True)
             file = root / "selected"
             file.write_text("sensitive\n")
             for invalid in ((), ("-A",), (".",)):
@@ -139,7 +138,7 @@ sys.exit(1 if b'sensitive' in data else 0)
                 checker.chmod(0o700)
                 def commit(named):
                     return subprocess.run([sys.executable, str(ROOT / "scripts/commit_paths.py"), "-m", "Example",
-                                           "--", *named], cwd=root, env={**os.environ, "PULSAR_STACK_EXECUTABLE": str(checker)},
+                                           "--", *named], cwd=root,
                                           capture_output=True, text=True)
                 if scenario == "rename":
                     self.assertNotEqual(commit(paths[:1]).returncode, 0)

@@ -11,8 +11,11 @@ import tempfile
 import unicodedata
 
 
-def run(args, **options):
-    return subprocess.run(args, check=True, **options)
+def run(label, args, **options):
+    result = subprocess.run(args, **options)
+    if result.returncode:
+        print(f"{label} failed (exit {result.returncode})", file=sys.stderr)
+        sys.exit(result.returncode)
 
 
 def configured(key):
@@ -66,7 +69,7 @@ if os.access(original, os.X_OK):
     tree = subprocess.check_output(["git", "write-tree"], env=env, text=True).strip()
     commit_env = dict(env, CHECKED_COMMIT_TREE=tree, CHECKED_COMMIT_REF=branch, CHECKED_COMMIT_BASE=base,
                       CHECKED_COMMIT_ORIGINAL_HOOK=str(hooks / "reference-transaction"))
-    run(["git", "-c", f"core.hooksPath={guarded}", "commit", "-m", message], cwd=root, env=commit_env)
+    run("Commit", ["git", "-c", f"core.hooksPath={guarded}", "commit", "-m", message], cwd=root, env=commit_env)
 
 
 def main():
@@ -137,7 +140,7 @@ def main():
         paths = canonical
     restage = [path for path in paths - renamed_deletions if path not in deleted or os.path.lexists(path)]
     if restage:
-        run(["git", "--literal-pathspecs", "add", "--", *sorted(restage)])
+        run("Restage", ["git", "--literal-pathspecs", "add", "--", *sorted(restage)])
     # Snapshot the exact index so another git add cannot put unchecked bytes
     # into this commit. The real index keeps staged work, including on failure.
     location = subprocess.check_output(["git", "rev-parse", "--git-path", "index"], text=True).strip()
@@ -160,8 +163,8 @@ def main():
             sys.exit("The index must contain changes only to the named files.")
         if not selected:
             sys.exit("No named file has staged changes.")
-        run(["git", "diff", "--cached", "--check"], env=env)
-        run([sys.executable, str(root / "scripts/check_publishable_privacy.py"), "--staged"], env=env)
+        run("Whitespace check", ["git", "diff", "--cached", "--check"], env=env)
+        run("Privacy check", [sys.executable, str(root / "scripts/check_publishable_privacy.py"), "--staged"], env=env)
         commit_checked_tree(root, directory, env, args.message, base, branch)
 
 
