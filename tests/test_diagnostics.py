@@ -620,7 +620,7 @@ port_free() { printf '%s %s\n' "$1" "${2:-local}" >>"$DIAG_ROOT/checked-ports"; 
         self.spec, self.path, *_ = fixture(self.root, 1)
         args = [self.spec['spec_id'], '--node', 'node-1', '--yes', '--json']
         for mode, expected in [('remote-offline', 0), ('remote-offline-unverified', 1),
-                               ('remote-offline-lost-digest', 1), ('remote-offline-unreachable', 1)]:
+                               ('remote-offline-lost-digest', 1), ('missing-ref-after-load', 1), ('remote-offline-unreachable', 1)]:
             with self.subTest(mode=mode):
                 for name in ('mutations', 'loaded-1'):
                     (self.root/name).unlink(missing_ok=True)
@@ -633,6 +633,8 @@ port_free() { printf '%s %s\n' "$1" "${2:-local}" >>"$DIAG_ROOT/checked-ports"; 
                     self.assertCountEqual((self.root/'mutations').read_text().splitlines(), ['save 0', 'load 1'])
                 if expected == 0:
                     self.assertEqual(json.loads(result.stdout)['ranks'][0]['topology_index'], 1)
+                if mode == 'missing-ref-after-load':
+                    self.assertIn('missing after staging', result.stderr)
                 if mode == 'remote-offline-lost-digest':
                     self.assertIn('could not verify the pinned image', result.stderr)
                 if mode == 'remote-offline-unreachable':

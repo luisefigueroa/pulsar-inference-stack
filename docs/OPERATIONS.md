@@ -945,7 +945,7 @@ the other serving nodes. The tag must be in the pinned image's repository and
 resolve to that exact digest and image ID. A destination tag conflict fails;
 the export never falls back to a registry pull. See the [image contract](CONTRACT.md#documents-and-identity).
 
-For a remote one-node service, `pulsar image stage SPEC --node NODE --yes`
+For a remote one-node service, `./pulsar image stage <spec-id> --node <node> --yes`
 streams the exact image from the controller, including registry-published images.
 The controller must report the pinned repository digest and ARM64 image identity.
 The destination must report that same repository digest after loading.

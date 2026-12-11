@@ -189,7 +189,7 @@ for physical in "${missing[@]}"; do
 done
 if ! report=$("$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json); then
   if [ "$NODES" = 1 ] && [ "$SINGLE_NODE_REMOTE" = 1 ] && [ "$PULL" = 0 ] && [ "$PULL_FALLBACK" != 1 ]; then
-    state=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["ranks"][0]["state"])' <<<"$report") || state=unknown
+    state=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["ranks"][0]["state"])' <<<"$report" 2>/dev/null) || state=unknown
     case "$state" in
       unreachable) die "the destination became unreachable after staging; reconnect and check the pinned image" ;;
       docker-error) die "Docker could not verify the pinned image after staging; check Docker and its image metadata on the destination" ;;
