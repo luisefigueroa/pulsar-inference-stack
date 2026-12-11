@@ -303,6 +303,7 @@ if [ "$JSON" = 1 ]; then
   PLACEMENT_HOSTNAME_V="${SINGLE_NODE_HOSTNAME:-}" \
   PLACEMENT_SSH_V="${SINGLE_NODE_SSH_HOST:-}" \
   PLACEMENT_REMOTE_V="${SINGLE_NODE_REMOTE:-0}" \
+  RANK_WEIGHTS_V="${rank_weights[*]}" RANK_FOOTPRINTS_V="${rank_footprints[*]}" RANK_START_NEEDS_V="${rank_start_needs[*]}" \
   KV_BASIS_V="$kv_basis" \
   ENGINE_UTILIZATION_V="$utilization" \
   ENGINE_TOTALS_V="$(IFS=,; printf '%s' "${rank_total[*]}")" \
@@ -338,12 +339,11 @@ for row,total,need,margin,below in zip(ranks,*(os.environ.get(k,"").split(",") f
  row.update(total_gib=number(total),engine_startup_need_gib=number(need),engine_startup_margin_gib=number(margin),
             engine_startup_below_margin=below=="1")
 if os.environ.get('PULSAR_MEMORY_ESTIMATE_JSON'):
- from release_spec.memory_estimate import weights_gib
  estimate=json.loads(os.environ['PULSAR_MEMORY_ESTIMATE_JSON'])
  document.update(memory_estimate_id=estimate['estimate_id'],memory_estimate_basis=estimate['estimate']['basis'])
- for row,w in zip(ranks,weights_gib(estimate)):
-  f=round(round(w,2)+float(kv)+float(overhead),2)
-  row.update(weights_gib=round(w,2),footprint_gib=f,need_start_gib=round(f+float(spike),2),
+ for row,w,f,start in zip(ranks, *(map(float,os.environ[key].split()) for key in
+                                   ("RANK_WEIGHTS_V","RANK_FOOTPRINTS_V","RANK_START_NEEDS_V")), strict=True):
+  row.update(weights_gib=w,footprint_gib=f,need_start_gib=start,
              projected_residual_gib=round(row['available_gib']-f,2))
 for row in ranks:
  engine_need=row['engine_startup_need_gib']

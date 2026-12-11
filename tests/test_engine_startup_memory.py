@@ -87,7 +87,7 @@ mem_total_gib_remote() { echo 121.69; }
                     self.assertEqual(value["kv_gib"], 2)
 
     def test_estimate_dominated_target_passes_the_buffer_check(self):
-        (self.root / "estimate.json").write_text(json.dumps(document(self.spec, [90, 90, 90])))
+        (self.root / "estimate.json").write_text(json.dumps(document(self.spec, [90.125, 92.375, 89.875])))
         _, value = self.check()
         targets = {str(i): row["cold_start_target_gib"] for i, row in enumerate(value["rank_available_gib"])}
         result, value = self.check(**targets)
