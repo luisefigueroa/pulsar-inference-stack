@@ -59,6 +59,11 @@ sys.exit(1 if b'sensitive' in data else 0)
             self.assertNotEqual(commit("selected", "deleted").returncode, 0)
             self.assertEqual(git("rev-parse", "HEAD"), base)
             git("restore", "--staged", "--", "other")
+            git("config", "diff.ignoreSubmodules", "all")
+            git("update-index", "--add", "--cacheinfo", f"160000,{base.strip()},module")
+            self.assertNotEqual(commit("selected", "deleted").returncode, 0)
+            self.assertEqual(git("rev-parse", "HEAD"), base)
+            git("restore", "--staged", "--", "module")
             git("config", "core.ignorecase", "true")
             # A user may type a different case for a deletion already in the index.
             if not (root / "SELECTED").exists():

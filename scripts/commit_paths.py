@@ -97,7 +97,7 @@ def main():
         paths.add(os.fsencode(path))
     # An already staged deletion is absent from both the index and the tree.
     deleted = set(subprocess.check_output(
-        ["git", "diff", "--cached", "--no-renames", "--diff-filter=D", "--name-only", "-z"]).split(b"\0"))
+        ["git", "diff", "--cached", "--ignore-submodules=none", "--no-renames", "--diff-filter=D", "--name-only", "-z"]).split(b"\0"))
     ignore_case = configured("core.ignorecase")
     precompose = configured("core.precomposeunicode")
 
@@ -149,7 +149,7 @@ def main():
         snapshot = Path(directory) / "index"
         shutil.copyfile(index, snapshot)
         env = dict(os.environ, GIT_INDEX_FILE=str(snapshot))
-        staged = subprocess.check_output(["git", "diff", "--cached", "--no-renames", "--name-only", "-z"], env=env)
+        staged = subprocess.check_output(["git", "diff", "--cached", "--ignore-submodules=none", "--no-renames", "--name-only", "-z"], env=env)
         selected = set(staged.split(b"\0")) - {b""}
         if selected - paths and precompose:
             # Git on macOS can compose a newly added path as it enters the index.
