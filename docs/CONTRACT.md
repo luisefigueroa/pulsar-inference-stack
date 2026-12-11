@@ -806,7 +806,8 @@ record and nothing was started.
 Change note, 2026-10-29: `start --json` gained `checks`, in `result` and in
 `error` beside `details`; nothing else changed.
 
-A health worker that exits without a result produces `health_probe_failed`.
+Change note, 2026-12-11: a failed health worker now produces a launch-stage
+`health_probe_failed` blocker. Previously the launcher could exit without a blocker record.
 Its message includes the probe exit status. A one-node launch leaves the service
 in place and suggests `status`. A multi-node launch reports its cleanup result.
 

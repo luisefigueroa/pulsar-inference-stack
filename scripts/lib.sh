@@ -175,13 +175,23 @@ wait_for_start_health() {
   [ "$monitor" = 1 ] || set +m
   HEALTH_WAIT_STARTING=0
   if [ -n "${HEALTH_WAIT_SIGNAL:-}" ]; then "$HEALTH_INTERRUPT_HANDLER" "$HEALTH_WAIT_SIGNAL"; fi
-  wait "$HEALTH_WAIT_PID" || rc=$?
+  # Keep the foreground launcher and the read-only probes suspended together.
+  local resumed=0
+  trap 'kill -STOP -- "-$HEALTH_WAIT_PID" 2>/dev/null || :; kill -STOP "$BASHPID"' TSTP
+  trap 'resumed=1; kill -CONT -- "-$HEALTH_WAIT_PID" 2>/dev/null || :' CONT
+  while :; do
+    resumed=0 rc=0
+    wait -f "$HEALTH_WAIT_PID" || rc=$?
+    [ "$resumed" = 1 ] && [ "$rc" -gt 128 ] || break
+  done
+  trap - TSTP CONT
   unset HEALTH_WAIT_PID
   if [ "$rc" = 0 ]; then
     read -r HEALTH_OUTCOME HEALTH_RANK HEALTH_LAST_STATE <"$HEALTH_WAIT_RESULT" || rc=1
   fi
   rm -f -- "$HEALTH_WAIT_RESULT"
   unset HEALTH_WAIT_RESULT
+  if [ "$rc" != 0 ] && [ -t 2 ] && [ "${TERM:-dumb}" != dumb ]; then printf '\r\033[K' >&2; fi
   return "$rc"
 }
 

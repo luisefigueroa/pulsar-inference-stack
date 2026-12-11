@@ -243,6 +243,42 @@ container_state_exact() { echo running; }
                     self.assertIn('health check 1 of 100 · all 2 ranks running\n',stderr)
                     self.assertIn('up to 100 health checks, 10 s apart',stdout)
 
+    def test_suspension_pauses_health_checks_until_continue(self):
+        import signal
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "polls"
+            command = """
+. scripts/lib.sh
+poll_start_health() {
+  for ((i=0; i<15; i++)); do echo poll >> "$1"; sleep .05; done
+  echo 'healthy 0 running'
+}
+wait_for_start_health "$1"
+"""
+            with subprocess.Popen(["bash", "-c", command, "_", str(marker)], cwd=ROOT,
+                                  start_new_session=True) as process:
+                try:
+                    for _ in range(100):
+                        if marker.exists():
+                            break
+                        time.sleep(.02)
+                    self.assertTrue(marker.exists())
+                    os.kill(process.pid, signal.SIGTSTP)
+                    # Observe a stopped parent before measuring worker progress.
+                    for _ in range(100):
+                        if Path(f"/proc/{process.pid}/stat").read_text().split(") ")[1].startswith("T "):
+                            break
+                        time.sleep(.01)
+                    before = marker.read_bytes()
+                    time.sleep(.2)
+                    self.assertEqual(before, marker.read_bytes())
+                    os.kill(process.pid, signal.SIGCONT)
+                    self.assertEqual(process.wait(timeout=5), 0)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+
     def test_launcher_death_stops_a_blocked_health_probe(self):
         import signal
         import time
