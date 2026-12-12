@@ -189,7 +189,7 @@ fi
 if [ "$PULL" = 0 ]; then
   # Docker save/load can omit registry references. A stream never falls back to
   # a registry pull unless the caller passed --pull-if-stream-incomplete.
-  "$PULSAR_DOCKER" image inspect "$IMAGE" >/dev/null 2>&1 || die "controller lacks pinned image; choose --pull --yes or acquire it explicitly"
+  controller_holds_pinned_image || die "controller cannot verify the exact pinned ARM64 image; acquire the pinned image on the controller or explicitly pull it on the destination"
 fi
 # A node that holds the pinned content under another name gets no second copy
 # when a pull may follow (--pull-if-stream-incomplete): the pull adds the name
@@ -216,6 +216,17 @@ for physical in "${missing[@]}"; do
   fi
 done
 if ! report=$("$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json); then
+  # A plain copy to a remote one-node placement names the state it observed. A
+  # named export reports each failed rank and the pull command below instead.
+  if [ "$NODES" = 1 ] && [ "$SINGLE_NODE_REMOTE" = 1 ] && [ "$PULL" = 0 ] && [ "$PULL_FALLBACK" != 1 ] \
+      && [ -z "$EXPORT_TAG" ]; then
+    state=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["ranks"][0]["state"])' <<<"$report" 2>/dev/null) || state=unknown
+    case "$state" in
+      unreachable) die "the destination became unreachable after staging; reconnect and check the pinned image" ;;
+      docker-error) die "Docker could not verify the pinned image after staging; check Docker and its image metadata on the destination" ;;
+      missing) die "the pinned image is missing after staging; check the destination image store. An explicit pull needs registry access." ;;
+    esac
+  fi
   if [ "$PULL" != 0 ] || [ "$PULL_FALLBACK" != 1 ]; then
     if [ "$PULL" = 0 ] && [ -z "$EXPORT_TAG" ]; then
       # A copy whose content arrived but whose pinned name Docker did not keep
