@@ -93,9 +93,13 @@ export START_BLOCKER_MEMORY_ESTIMATE_FILE="$MEMORY_ESTIMATE_FILE" START_BLOCKER_
 # confirms absence. START_PHASE says how far start got, from the first lock
 # wait on; a multi-node launch reports its own phases from cluster/start-cluster.sh.
 START_PHASE=checks
+HEALTH_INTERRUPT_HANDLER=start_interrupted
+HEALTH_WAIT_STARTING=0 HEALTH_WAIT_SIGNAL="" HEALTH_WAIT_RESULT="" HEALTH_WAIT_PID=""
 start_interrupted() {
+  if [ "${HEALTH_WAIT_STARTING:-0}" = 1 ]; then HEALTH_WAIT_SIGNAL=$1; return; fi
   local detail=""
   trap - INT TERM HUP
+  if [ -n "${HEALTH_WAIT_RESULT:-}" ]; then cancel_health_wait; fi
   load_progress_end
   case "$START_PHASE" in
     checks) printf 'Interrupted before launch; nothing was started.\n' >&2 || true ;;
@@ -821,51 +825,46 @@ else
   }
   # As long as a multi-node Start's wait (START_HEALTH_WAIT_SECONDS), checked
   # every 5 s so an exited container is seen as soon as before.
-  wait_attempts="${WAIT_ATTEMPTS:-$((START_HEALTH_WAIT_SECONDS / 5))}" wait_started=$SECONDS
+  wait_attempts="${WAIT_ATTEMPTS:-$((START_HEALTH_WAIT_SECONDS / 5))}"
   log "waiting for ${SERVICE_API_BASE}/health on $(single_node_display) (cold load can take minutes;" \
     "up to $wait_attempts health checks, ${WAIT_SECONDS:-5} s apart)"
-  ok=0 container_state=""
-  for i in $(seq 1 "$wait_attempts"); do
-    if curl -fsS --max-time 3 "${api_auth_args[@]}" "${SERVICE_API_BASE}/health" >/dev/null 2>&1; then
-      ok=1
-      break
-    fi
-    container_state=$(container_state_exact "$CONTAINER" "$state_host")
-    case "$container_state" in exited|absent) load_progress_end ;; esac
-    case "$container_state" in
-      exited)
-        error_line "the container $CONTAINER exited before it became healthy; last logs:"
-        service_log=$(mktemp "${TMPDIR:-/tmp}/pulsar-service-log.XXXXXX")
-        service_logs "${ENGINE_LOG_LINES:-400}" 2>"$service_log"
-        tail -n 80 "$service_log" >&2
-        blocked container_exited --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID"
-        engine_memory_refusal "$(single_node_display)" "$service_log" || true
-        rm -f "$service_log"
-        exit 1
-        ;;
-      absent)
-        error_line "the container $CONTAINER was removed before it became healthy"
-        blocked service_stopped --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID"
-        exit 1
-        ;;
-    esac
-    load_progress "$wait_started" "$i" "$wait_attempts" "container $(container_state_word "$container_state")"
-    sleep "${WAIT_SECONDS:-5}"
-  done
-  load_progress_end
-  if [ "$ok" != 1 ]; then
-    if [ "$container_state" = unknown ]; then
-      # Docker or SSH stopped answering: the service is not known to run.
-      error_line "timed out waiting for health; the container on $(single_node_display) could not be observed"
-      blocked health_timeout --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID" \
-        --note "Its state could not be observed when the wait ended, so it may still be running."
-    else
-      error_line "timed out waiting for health; last logs:"
-      service_logs 100
-      blocked health_timeout --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID"
-    fi
+  wait_for_start_health "$SERVICE_API_BASE" "$wait_attempts" "${WAIT_SECONDS:-5}" single "$state_host" || {
+    probe_status=$?
+    blocked health_probe_failed --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID" \
+      --detail "probe exit $probe_status"
     exit 1
-  fi
+  }
+  case "$HEALTH_OUTCOME" in
+    healthy) ;;
+    exited)
+      error_line "the container $CONTAINER exited before it became healthy; last logs:"
+      service_log=$(mktemp "${TMPDIR:-/tmp}/pulsar-service-log.XXXXXX")
+      service_logs "${ENGINE_LOG_LINES:-400}" 2>"$service_log"
+      tail -n 80 "$service_log" >&2
+      blocked container_exited --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID"
+      engine_memory_refusal "$(single_node_display)" "$service_log" || true
+      rm -f "$service_log"
+      exit 1
+      ;;
+    absent)
+      error_line "the container $CONTAINER was removed before it became healthy"
+      blocked service_stopped --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID"
+      exit 1
+      ;;
+    timeout)
+      if [ "$HEALTH_LAST_STATE" = unknown ]; then
+        # Docker or SSH stopped answering: the service is not known to run.
+        error_line "timed out waiting for health; the container on $(single_node_display) could not be observed"
+        blocked health_timeout --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID" \
+          --note "Its state could not be observed when the wait ended, so it may still be running."
+      else
+        error_line "timed out waiting for health; last logs:"
+        service_logs 100
+        blocked health_timeout --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID"
+      fi
+      exit 1 ;;
+    *) die "health probe returned an unknown outcome" ;;
+  esac
 fi
 
 # --- smoke test: READY only after the model answers a request ---
