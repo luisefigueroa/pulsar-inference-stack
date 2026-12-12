@@ -750,6 +750,45 @@ class StartScenarios(unittest.TestCase):
         self.assertIn("./pulsar stop ", self.records[0]["fix"])
         self.assertNotIn("--node", self.records[0]["fix"])
 
+    def test_unexpected_exit_while_loading_names_the_service_and_recovery(self):
+        # The container exited during the health wait; reading its logs then fails.
+        with (self.root/'scripts/lib.sh').open('a') as stream:
+            stream.write('\nmktemp() { case "$*" in *pulsar-service-log.*) return 73;; esac; command mktemp "$@"; }\n')
+        result, codes = self.start(image="ok", health="fail", container="exited")
+        self.assertEqual(result.returncode, 73, result.stderr)
+        self.assertEqual(codes, ["start_incomplete"])
+        record, = self.records
+        self.assertEqual((record["node_id"], record["service_id"]), ("node-0", SERVICE_ID))
+        self.assertIn("after detached launch and before health was confirmed (exit 73)", record["message"])
+        self.assertEqual(record["fix"], "./pulsar stop abababababab --node spark-1")
+        self.assertFalse(self.ran("docker-calls"))
+
+    def test_unexpected_exit_while_loading_clears_the_progress_line_first(self):
+        # The pause between health checks fails while the progress line is shown.
+        with (self.root/'scripts/lib.sh').open('a') as stream:
+            stream.write('\nsleep() { return 73; }\n')
+        primary, secondary = pty.openpty()
+        self.addCleanup(os.close, primary)
+        try:
+            result, codes = self.start(image="ok", health="fail", stderr=secondary, extra_env={"TERM": "xterm"})
+        finally:
+            os.close(secondary)
+        chunks = []
+        while select.select([primary], [], [], 0.2)[0]:
+            try:
+                chunk = os.read(primary, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+        terminal = b"".join(chunks).decode()
+        self.assertEqual(result.returncode, 73)
+        self.assertEqual(codes, ["start_incomplete"])
+        # The FAILED line on stdout then starts on a cleared line.
+        self.assertRegex(terminal, r"health check 1 of 2 · container running\r\x1b\[K$")
+        self.assertIn("FAILED start_incomplete: spark-1: ", result.stdout)
+
     def test_health_wait_outcomes_are_recorded(self):
         for container, code, fix in (("running", "health_timeout", "./pulsar stop abababababab --node spark-1"),
                                      ("exited", "container_exited", "./pulsar stop abababababab --node spark-1"),
