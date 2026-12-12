@@ -165,7 +165,7 @@ Home
 │   │   ├── Search by model name
 │   │   ├── Filter by machine count
 │   │   ├── Clear filters
-│   │   ├── [Recipe]…
+│   │   ├── [Catalog spec]…
 │   │   │   ├── Serve model…
 │   │   │   ├── Prepare without starting…
 │   │   │   ├── View recipe
@@ -223,7 +223,7 @@ Home
 │   ├── File inventory…
 │   │   ├── [File set]…
 │   │   │   ├── Files and locations
-│   │   │   ├── Select associated recipe…
+│   │   │   ├── Select associated spec…
 │   │   │   ├── Stop service…
 │   │   │   ├── Remove protection…
 │   │   │   ├── Remove serving copies…
@@ -335,7 +335,7 @@ Never present missing observations as successful checks.
 | Disk reserve exceeded | Storage → Free up space |
 | Unregistered files | Models → Register existing model files |
 | Failed service | Running services → Selected service |
-| Missing model files | Models → Recipe → Verify files |
+| Missing model files | Models → Browse catalog → Catalog spec → Verify files |
 | Archive unavailable | Storage → Archives → Archive location |
 | Startup failure | Help and troubleshooting → Diagnose startup problems |
 
@@ -346,7 +346,10 @@ When a warning supports selection, open the relevant workflow directly.
 Guide users from model selection to a running service. Keep the existing
 guided serving workflow and its safety checks.
 
-### 4.1 Recipe selection
+### 4.1 Selecting a model and recipe
+
+Each entry selects a serving specification (**spec**). Its **recipe** describes
+how Pulsar runs the model. Use the recipe to help users distinguish entries.
 
 ```text
 Home › Serve a model
@@ -372,12 +375,12 @@ Home › Serve a model
   ↑↓ Navigate    Enter Select    Esc Back
 ```
 
-- Group recipes by model.
-- Give each recipe one selectable entry.
+- Group catalog specs by model.
+- Give each spec one selectable entry and keep its `spec_id` with the selection.
 - Show the differences between recipes.
 - Preserve machine requirements and eligibility information.
 - Use the same local search and filter controls in Serve and Browse catalog.
-- Preserve filters when users return from a recipe.
+- Preserve filters when users return from the selected spec.
 - Explain why a recipe cannot run.
 
 Serve retains the existing cluster change check when due and the required
@@ -416,6 +419,7 @@ machine pair from the plan review screen.
 Home › Serve a model › Review plan
 
   Model          Model A
+  Selected spec  ab12cd34ef56
   Recipe         Recipe A1
   Serve on       machine-1
   Original files machine-2
@@ -487,7 +491,7 @@ Rebuild the plan after any material change. Require a new review.
 | **Prepare serving copies** | Perform the individual file preparation operation. |
 | **Start only** | Run normal startup checks against existing resources. Do not arrange missing prerequisites. |
 
-The last two operations belong under the selected recipe's Advanced operations.
+The last two operations belong under the selected spec's Advanced operations.
 
 ### 4.6 Successful start
 
@@ -564,8 +568,17 @@ Home › Running services › Model A
 | --- | --- |
 | Check health | Does the service API respond? |
 | Refresh service information | Where is this service running, and what is its current state? |
-| Verify running service | Do the recipe, containers, and model files match expectations? |
+| Verify running service | Do the recipe, containers, and model files match the effective spec recorded at launch? |
 | View logs | What is the service reporting? |
+
+The **effective spec** is the specification Pulsar recorded for the launch.
+An [override](CONTRACT.md#operator-overrides) that changes the recipe gives
+the effective spec a new ID. The selected catalog spec stays unchanged.
+Show **Modified recipe** and both IDs in this case.
+An override that changes nothing keeps the original ID.
+
+Verify the service against its recorded launch configuration.
+Never infer a missing launch record from current defaults.
 
 ### 5.3 How to connect
 
@@ -580,7 +593,7 @@ one in the example.
 | --- | --- |
 | Running and recognized | Offer all eligible operations. |
 | Stopped or exited | Offer applicable inspection, cleanup, and recovery actions. |
-| Outside the current catalog | Offer logs and an eligible safe stop. Explain the missing recipe. |
+| Outside the current catalog | Offer logs and an eligible safe stop. Explain that the spec is missing from this catalog. |
 | Unmanaged workload | Show information. Do not offer unsupported control operations. |
 | Partial inventory | Identify the machines that did not respond. |
 | Inventory unavailable | Offer Refresh services and diagnostics. |
@@ -642,7 +655,7 @@ Keep the catalog available before setup and during cluster failures.
 ```text
 Home › Models › Browse catalog
 
-  Showing all recipes
+  Showing all catalog specs
   File information from saved observations
 
   Search by model name…
@@ -668,17 +681,18 @@ results must issue no new machine probes. The user explicitly requests a live
 check. **Check model files on machines** opens the file inventory scan.
 **Refresh model information** updates the cluster file information.
 
-Retain historical recipes, published results, existing eligibility restrictions,
+Retain historical specs, published results, existing eligibility restrictions,
 withdrawal warnings, and saved file observations. Base recommendations on
 available evidence. Distinguish verified and unverified information.
 
 An incomplete saved record must not prevent an otherwise valid download or restore.
 
-### 6.2 Selected recipe
+### 6.2 Selected catalog spec
 
 ```text
 Home › Models › Browse catalog › Model A
 
+  Selected spec   ab12cd34ef56
   Recipe          Recipe A1
   Machines        1
   Files           Prepared at last check · 2 hours ago
@@ -705,11 +719,19 @@ Home › Models › Browse catalog › Model A
 Display a suggested next step when the current evidence supports one.
 A suggestion does not authorize execution.
 
+Use the same rules in the catalog and under **Serve a model → Recipe details**.
+
+- **View recipe** shows the selected spec's execution configuration.
+- **Published results** shows measurements for the selected catalog spec.
+  For a modified recipe, label those measurements as reference only.
+- **Compare recipes** identifies both specs and shows which recipe fields
+  differ. Keep the original spec selected when the user returns.
+
 #### Verify files
 
 | Action | Purpose |
 | --- | --- |
-| Check model files | Refresh saved information for the selected recipe and placement. |
+| Check model files | Refresh saved information for the selected spec and placement. |
 | Full file audit | Read and hash every required file to verify its contents. |
 | Verify backup | Recheck the archived files. |
 
@@ -718,7 +740,7 @@ navigation so users can investigate file integrity directly.
 
 ### 6.3 Advanced operations
 
-Place individual technical operations under the selected recipe. Remove the
+Place individual technical operations under the selected spec. Remove the
 separate Advanced hierarchy from Help. Keep the model, recipe, and applicable
 machine context visible.
 
@@ -742,7 +764,7 @@ Home › Models › Browse catalog › Model A › Advanced operations
 ```
 
 Preserve the existing operation previews, validation, confirmations, and
-recovery choices. When a recipe requires multiple file sets, ask which set
+recovery choices. When a spec requires multiple file sets, ask which set
 the operation affects. Prioritize missing sets during recovery.
 
 ### 6.4 Models on this cluster
@@ -790,9 +812,8 @@ Home › Models › Models on this cluster › Model A
   Back
 ```
 
-When several recipes share files, request the relevant recipe before a
-recipe-specific operation. Return to the selected model after an operation
-while it still exists.
+When several specs share files, ask which spec to use for operations that require one.
+Return to the selected model after an operation while it still exists.
 
 ### 6.5 Download a model without a recipe
 
@@ -947,10 +968,10 @@ A **file set** contains the required files for one model revision. Pulsar
 currently refers to this as a snapshot.
 
 Show the model and revision, original file location, serving copy locations,
-related recipes, registration status, protection status, and eligible cleanup actions.
+related specs, registration status, protection status, and eligible cleanup actions.
 
-If multiple recipes share the files, request the relevant recipe before cleanup.
-If no recipe applies, omit recipe-specific operations.
+If multiple specs share the files, request the relevant spec before cleanup.
+If no spec applies, omit operations that require one.
 
 ### 7.6 Archives
 
@@ -983,7 +1004,7 @@ Select model
 #### Restore workflow
 
 ```text
-Select catalog recipe
+Select catalog spec
   → Select required archived files
   → Select destination machine
   → Review restore plan
@@ -1199,8 +1220,8 @@ Home › Help and troubleshooting › Diagnose startup problems
     Back
 ```
 
-Preserve the selected recipe and machine placement across diagnosis and recovery.
-Use the same diagnosis workflow from Help, the selected catalog recipe, the
+Preserve the selected spec ID and machine placement across diagnosis and recovery.
+Use the same diagnosis workflow from Help, the selected catalog spec, the
 serving plan, and a failed start.
 
 ### 9.2 Diagnostic recovery actions
@@ -1300,10 +1321,12 @@ Use blank lines to distinguish groups. Keep destructive actions visually separat
 ### 10.5 Terminology
 
 Use consistent language across normal navigation, hints, documentation, and results.
+Follow the [Pulsar glossary](OPERATIONS.md#terms) for spec and recipe.
 
-| Current terminology | User-facing terminology |
+| Term or existing label | Wording and usage in the TUI |
 | --- | --- |
-| Spec | Recipe |
+| Spec | Use **spec** for the serving specification the operator selects. Identify it by its spec ID. |
+| Recipe | Use **recipe** for the spec's execution configuration, including the image, engine arguments, container settings, and hardware geometry. |
 | Node | Machine |
 | Topology | Cluster machines and network |
 | Fabric | Cluster network |
@@ -1460,7 +1483,7 @@ option to start that service again.
 
 ### 11.4 Preserve context without preserving authorization
 
-Maintain the user's selected recipe, model revision and file manifest, service
+Maintain the selected spec ID, model revision and file manifest, service
 identity, machine or ordered machine pair, filters, search, file set, and calling screen.
 
 Do not retain permission to execute an obsolete plan. A material change to
@@ -1553,7 +1576,7 @@ their destinations in the approved hierarchy.
 
 ### 12.4 Catalog operations
 
-These paths start from the selected recipe. **Advanced** means **Advanced operations**.
+These paths start from the selected catalog spec. **Advanced** means **Advanced operations**.
 The identifiers come from [catalog_menu.py](https://github.com/luisefigueroa/pulsar-inference-stack/blob/bd057502001356176f3496f36b8d81731b569392/model_library/catalog_menu.py#L37-L65).
 
 | Identifier | Existing action | Destination |
@@ -1586,9 +1609,9 @@ Running services provides routine access to the applicable live service operatio
 
 | Existing action | Destination |
 | --- | --- |
-| Show details | Recipe → View recipe |
-| Published results | Recipe → Published results |
-| Compare catalog specs | Recipe → Compare recipes |
+| Show details | Catalog spec → View recipe |
+| Published results | Catalog spec → Published results |
+| Compare catalog specs | Catalog spec → Compare recipes |
 | Check running services | Browse catalog → Check running services |
 | Model files and disk space | Browse catalog → Check model files on machines |
 | What the labels mean | Browse catalog → Status labels |
@@ -1598,7 +1621,7 @@ Running services provides routine access to the applicable live service operatio
 | Show full blocked preview | Recovery → Show full plan |
 | Stop named blocker | Recovery → Stop conflicting service |
 | Open inventory from blocked plan | Recovery → Detailed inventory |
-| Select recipe for cleanup | File inventory → Select associated recipe |
+| Select recipe for cleanup | File inventory → Select associated spec |
 
 ### 12.5 Models and storage plan operations
 
@@ -1627,7 +1650,7 @@ The storage plan identifiers come from [models_page.py](https://github.com/luise
 | Storage overview | Storage landing screen |
 | `m` Check and manage | Integrated Storage menu |
 | Download a model that has no recipe yet | Models → Download a model without a recipe |
-| Get a model with a recipe ready to serve | Selected recipe → Prepare without starting |
+| Get a model with a recipe ready to serve | Catalog spec → Prepare without starting |
 | Move a model to another node | Storage → Move model files |
 | Keep a model on the cluster | Selected local model → Protect serving copies |
 | Back up a model to the archive | Storage → Archives → Back up a model |
@@ -1696,7 +1719,7 @@ identifies retained improvements that can follow the primary restructuring.
 | P1 | Find a recipe in a large catalog | Share search and machine-count filters. |
 | P1 | Change machine pairs without restarting serving selection | Change plan → Serving machines |
 | P1 | Verify running services through normal navigation | Service → Verify running service |
-| P1 | Run a full model integrity audit without knowing Advanced operations | Recipe → Verify files |
+| P1 | Run a full model integrity audit without knowing Advanced operations | Catalog spec → Verify files |
 | P1 | Configure archives while performing a backup or restore | Open the shared archive editor and return. |
 | P1 | Recover existing files after controller record loss | Register existing model files |
 | P1 | Manage a downloaded model without a recipe | Models on this cluster |
@@ -1721,15 +1744,15 @@ remains unmeasured.
 | Start a model | Serve a model | Service starts after plan approval. |
 | Prepare a model for later | Models or Serve a model | Pulsar prepares required resources without starting. |
 | Find available models | Models | Catalog opens without a live cluster check. |
-| Compare two recipes offline | Models | Comparison completes without machine probes. |
+| Compare two recipes offline | Models | Comparison identifies both specs and shows recipe differences without machine probes. |
 | Find downloaded models | Models | Cluster model list identifies local files. |
 | Download a model without a recipe | Models | Correct revision reaches the selected machine. |
-| Refresh saved file information | Models | Selected recipe receives an updated observation. |
+| Refresh saved file information | Models | Selected spec receives an updated observation. |
 | Perform a full file audit | Models | User finds the audit without Advanced operations. |
 | Identify the running model | Running services | Current service and machines are visible. |
 | Find an API endpoint | Running services | Connection instructions are available. |
 | Check API health | Running services | Current health result appears. |
-| Verify the deployed service | Running services | Recipe, container, and file verification runs. |
+| Verify the deployed service | Running services | Pulsar checks the recipe, containers, and files against the recorded effective spec. |
 | Read service logs | Running services | Correct service logs appear. |
 | Restart one service | Running services | Selected placement remains correct. |
 | Stop one service | Running services | Only the selected service stops. |
@@ -1837,7 +1860,7 @@ The following capabilities remain outside the navigation redesign.
 | NAV-03 | Every ordinary submenu provides Back. |
 | NAV-04 | Esc returns one level from an ordinary submenu. |
 | NAV-05 | Cross-menu shortcuts return to the actual caller. |
-| NAV-06 | Recipe selection and filters survive a return from details. |
+| NAV-06 | The selected spec ID and filters survive a return from details or comparison. |
 | NAV-07 | Running services displays a list when exactly one service exists. |
 | NAV-08 | Help contains no unrelated operational hierarchy. |
 | NAV-09 | Storage management requires no special navigation key. |
@@ -1852,7 +1875,7 @@ The following capabilities remain outside the navigation redesign.
 | ACT-03 | Existing cluster management operations remain accessible. |
 | ACT-04 | Existing service inventory operations remain accessible. |
 | ACT-05 | Existing individual image and launch operations remain accessible. |
-| ACT-06 | Catalog comparison and published results work before setup. |
+| ACT-06 | Comparison and published results work before setup. Results stay with the selected catalog spec, even when a service runs a modified recipe. |
 | ACT-07 | Eligible models without recipes retain their management operations. |
 | ACT-08 | Guided preparation never starts or stops a service. |
 | ACT-09 | Direct command-line interfaces retain compatible behavior. |
@@ -1886,7 +1909,7 @@ The following capabilities remain outside the navigation redesign.
 | DATA-05 | Unavailable, unknown, partial, and unchecked information remain distinct. |
 | DATA-06 | Show report again reuses captured information. |
 | DATA-07 | Check again performs a new check. |
-| DATA-08 | A corrected startup problem returns to the relevant recipe and placement. |
+| DATA-08 | A corrected startup problem returns to the same spec and placement. |
 | DATA-09 | Archive configuration returns to the originating workflow. |
 | DATA-10 | Disappearing models and services return users to a valid refreshed list. |
 
@@ -1956,5 +1979,5 @@ Primary sources at the reviewed commit include the following files.
 4. Move operational controls out of Help.
 5. Make Running services the central location for deployed models.
 6. Preserve user context through related workflows and failure recovery.
-7. Retain precise individual operations under the selected recipe.
+7. Retain precise individual operations under the selected catalog spec.
 8. Make data freshness and operational consequences visible.
