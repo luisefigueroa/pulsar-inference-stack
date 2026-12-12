@@ -65,13 +65,21 @@ Pulsar Inference Stack
   Exit
 ```
 
-| Condition | Primary action |
+Read saved membership and SSH trust on each Home visit to choose the first action.
+Do not contact machines or infer progress from discovery.
+
+| Saved state | Primary action |
 | --- | --- |
-| No saved cluster | Set up this cluster… |
-| Setup incomplete | Resume cluster setup… |
-| SSH trust incomplete | Complete SSH setup… |
+| No saved membership | Set up this cluster… |
 | Invalid saved configuration | Forget invalid cluster configuration… |
-| Setup complete | Display the standard Home menu. |
+| Confirmed membership, required SSH trust incomplete | Complete SSH setup… |
+| Confirmed membership, SSH trust recorded or unnecessary | Display the configured Home menu. |
+
+Reserve **Resume cluster setup…** for a saved checkpoint that identifies the next step.
+The current format has no such checkpoint. Omit this choice.
+An unset archive location does not block setup.
+For invalid configuration, retain the [Forget safeguards](#86-forget-this-cluster),
+including the preview, refusal conditions, backup and cancellation default.
 
 Hide **View saved cluster information** when no saved information exists.
 Keep the catalog available before setup. Users can evaluate models and
@@ -619,16 +627,41 @@ Home › Running services
 **Stop all services** appears only on the Running services list within the
 new Home hierarchy.
 
-Apply these rules to both operations.
+Apply the same rules to every stop in the TUI. This includes restart, switch,
+blocker recovery, storage and membership review. A file operation must never
+stop a service implicitly.
 
-- Refresh the relevant inventory.
-- Verify Pulsar ownership.
-- Name each affected service and machine.
-- Explain which resources remain.
-- Default to cancellation.
-- Refuse execution when the required inventory is incomplete.
+**Before confirmation**
 
-Retain the existing standalone inventory command and its controls for compatibility.
+- Refresh the required inventory without using cached observations.
+- Verify Pulsar ownership. If required inventory is incomplete or targets are ambiguous, send no stop command.
+- Name each affected service and machine. Explain which resources remain.
+- Default to **Cancel**. Obtain separate approval for the stop.
+
+**At execution**
+
+After approval, the menu passes the reviewed targets to the stop operation.
+The menu holds no lifecycle lock while prompting, calling the operation or
+waiting for its result.
+
+For both individual and global stops, the stop operation owns the lock.
+
+1. It acquires its existing exclusive lifecycle lock once.
+2. Under that lock, it compares the current targets with the approved targets
+   before the first change. If the scope changed or required evidence is
+   missing, it refuses the stop without making changes.
+3. It keeps the same lock through removal. It removes only approved containers
+   and never adds new or replacement containers to the target set.
+4. It releases the lock before returning on success, refusal or failure.
+
+After a scope refusal, the menu refreshes the plan and requests a new review.
+After a partial failure, it identifies completed changes and uncertain results.
+Require inspection before retrying.
+
+Use the identity checks in [§11.4](#114-preserve-context-without-preserving-authorization).
+Preserve eligible stops and ownership checks for services outside the catalog.
+Keep direct command-line behavior unchanged, including the standalone
+inventory command and its controls.
 
 ## 6. Models
 
@@ -733,7 +766,7 @@ Use the same rules in the catalog and under **Serve a model → Recipe details**
 | --- | --- |
 | Check model files | Refresh saved information for the selected spec and placement. |
 | Full file audit | Read and hash every required file to verify its contents. |
-| Verify backup | Recheck the archived files. |
+| Verify backup | The catalog action checks all archives declared by the selected spec. |
 
 Warn users that a full audit can take substantial time. Keep it in normal
 navigation so users can investigate file integrity directly.
@@ -764,8 +797,26 @@ Home › Models › Browse catalog › Model A › Advanced operations
 ```
 
 Preserve the existing operation previews, validation, confirmations, and
-recovery choices. When a spec requires multiple file sets, ask which set
-the operation affects. Prioritize missing sets during recovery.
+recovery choices.
+
+#### File selection and operation scope
+
+A **file set** contains the required files for one model revision. Pulsar calls this a snapshot.
+Apply the same scope to each operation in Models and Storage.
+If several specs share the files, select the relevant spec before a spec operation.
+
+| Operation | Selection and preview |
+| --- | --- |
+| Download, restore, move, create a backup or remove original files | Use one file set per command. Schema 2 has one set. For schema 3, select the required set by name, such as target or draft. Show its exact revision and original location. Offer missing sets first during recovery. |
+| Guided backup or restore | List the included sets and the action for each. Check each set separately and report partial completion by set. |
+| Verify backup | Identify the named set or all declared archives. Without a selector, verify all declared archives. |
+| Prepare, check, audit, protect, remove protection or remove serving copies | Identify the selected spec and all affected sets, machines and shared files for the complete recipe. Selecting one row cannot narrow these operations. |
+| Remove a model from the cluster | List every affected spec, file set and dependency. Distinguish released references from deleted copies. Show which originals stay and which are removed. |
+| Manage files without a recipe | Match the exact manifest. Preserve eligible moves, backups, verification and removal. Omit actions that require a spec. |
+
+For example, opening the draft file set cannot limit removal of serving
+copies to that set. A protected copy or a container using the target set
+blocks removal for the recipe.
 
 ### 6.4 Models on this cluster
 
@@ -904,7 +955,8 @@ Explain space calculations in operator terminology.
 
 ### 7.3 Free up space
 
-Display concrete recovery choices directly.
+Show eligible cleanup actions directly. Selecting an action opens its preview.
+Only a separate [confirmation](#109-confirmation-screens) can authorize removal.
 
 ```text
 Home › Storage › Free up space
@@ -921,8 +973,8 @@ Home › Storage › Free up space
       Recover 85 GB on machine-2
       Original files remain available
 
-    Clear unfinished copies of Model B
-      Recover 42 GB on machine-2
+    Clear 2 unfinished copies of Model B
+      machine-2 · Space to recover is unknown
 
   Protected or unavailable
 
@@ -932,25 +984,32 @@ Home › Storage › Free up space
   Back
 ```
 
-Order eligible choices by recoverable space. Identify the affected machines.
-Show the estimated recovered space, remaining files, backup availability
-and verification, dependencies, recovery requirements, and reasons for blocked operations.
+Sort eligible choices by estimated space recovered, largest first.
+List unknown amounts last and exclude them from numeric totals.
+Label lower bounds and distinguish a measured zero from an unknown amount.
+For unfinished copies, show the recorded count even when the size is unknown.
+
+Identify affected machines, remaining files, dependencies and recovery requirements.
+Show backup availability and verification. Explain why an operation is blocked.
+Apply the [file selection rules](#file-selection-and-operation-scope) to every preview.
 
 Offer **Back up first, then remove** when the existing plan supports it.
-Rebuild the removal plan after backup. Reconfirm if the consequences change.
+If the requested backup fails or remains incomplete, report progress and delete nothing.
+After success, refresh the evidence and rebuild the removal plan.
+Require new approval if the consequences change.
 
 #### Distinct removal operations
 
 | Action | Effect |
 | --- | --- |
-| Clear unfinished copies | Remove incomplete serving copies. |
-| Remove serving copies | Retain original files. |
-| Remove original files | Remove registered originals, subject to existing checks. |
+| Clear unfinished copies | Remove only recorded unfinished copies. Refuse a preview that includes a completed copy. |
+| Remove serving copies | Check all file sets for the selected recipe. Keep originals and files still in use by other recipes. |
+| Remove original files | Remove the selected registered file set's originals, subject to existing checks. |
 | Remove model from cluster | Remove eligible serving copies and original files. |
 | Remove files without a recipe | Remove eligible files associated with their manifest. |
 | Remove protection | Permit future removal. This does not delete files. |
 
-Do not offer unsafe deletion of unregistered files.
+Never offer deletion of unregistered files. Never delete archives.
 Keep backup optional where the existing operation permits removal without one.
 Warn users about the recovery consequences.
 
@@ -964,14 +1023,12 @@ Apply the existing verification and movement safeguards.
 ### 7.5 File inventory
 
 Provide the existing detailed file inventory as a normal Storage destination.
-A **file set** contains the required files for one model revision. Pulsar
-currently refers to this as a snapshot.
+Use the [file selection rules](#file-selection-and-operation-scope) for each operation.
 
 Show the model and revision, original file location, serving copy locations,
 related specs, registration status, protection status, and eligible cleanup actions.
 
-If multiple specs share the files, request the relevant spec before cleanup.
-If no spec applies, omit operations that require one.
+Show when releasing a recipe's reference leaves a shared copy on the machine.
 
 ### 7.6 Archives
 
@@ -1022,8 +1079,8 @@ receipt when the existing restore operation can locate the files.
 ```text
 Archives are not configured.
 
-  › Set archive location…
-    Back
+    Set archive location…
+  › Back
 ```
 
 Return users to the operation they originally selected after configuration.
@@ -1133,7 +1190,10 @@ Set up this cluster
 SSH identities identify the remote machines that Pulsar trusts.
 Preserve explicit fingerprint review, confirmation, and verification.
 
-After setup, reread the saved state before selecting the next screen.
+On completion or cancellation, reread the [saved setup state](#21-home--before-cluster-setup).
+If the user cancels before saving new membership, leave the previous state intact.
+With no saved membership, start setup again on the next attempt.
+After saving, reuse confirmed membership for **Complete SSH setup…** when required.
 Offer archive configuration as an optional follow-up.
 
 ### 8.5 Settings
@@ -1212,12 +1272,12 @@ Home › Help and troubleshooting › Diagnose startup problems
   Recommended action
   Restore the missing model files.
 
-  › Restore files…
+    Restore files…
     Download files…
     Check again
     Review serving plan…
 
-    Back
+  › Back
 ```
 
 Preserve the selected spec ID and machine placement across diagnosis and recovery.
@@ -1243,9 +1303,12 @@ Show remedies according to the actual failure.
 | Unclear startup failure | Repeat startup checks with full diagnostics |
 | Corrected problem | Check again or review serving plan |
 
-Preserve the existing restricted memory-warning acknowledgment.
-Offer it only when the existing checks establish that the warning is the
-sole applicable blocker. Never make a memory override the default.
+Offer a memory-warning retry only after Start refuses solely because of that warning.
+A dry run or diagnostic result cannot authorize it. Insufficient memory or any other blocker prevents the retry.
+Require explicit acknowledgment for one retry with the same spec and ordered machines.
+Never preselect the override. Discard the acknowledgment after that attempt or a plan change. It grants no other permission.
+Require a separate choice to restart a previous service.
+Apply the [safe recovery defaults](#11-workflow-continuity-and-recovery) in both guided and catalog workflows.
 
 ## 10. Navigation and interaction specification
 
@@ -1410,12 +1473,36 @@ Confirm removal
     Show full plan
 ```
 
-If the full preview requires a report viewer, keep a concise consequence
-summary above the confirmation choices. This rule also applies to small terminals.
+Keep a concise summary above the choices, including on small terminals.
+Identify the action, target, machines, changes and retained resources.
+Keep these details visible together with the selected **Cancel** or **No**.
+
+Remove hints and blank lines first. Move long paths and details to the full
+preview. Keep similar names distinguishable without color.
+After closing the viewer or resizing the terminal, redraw the summary and
+restore the safe default. If essential details cannot fit together, disable
+approval and explain why.
+
+For example, the short view at 80 × 12 can show the same decision in fewer rows.
+
+```text
+Remove serving copies of Model A on machine-2?
+  Recover 85 GB. Keep original files and backup.
+  Backup verified yesterday.
+
+  › Cancel
+    Remove serving copies
+    Show full plan
+```
 
 ## 11. Workflow continuity and recovery
 
 Keep the user close to the task they are trying to complete.
+
+On every recovery screen, select **Back**, **Cancel** or **No** by default.
+This rule takes precedence over restoring the previous cursor position.
+Pressing Enter on the default, Esc or Ctrl+C must never retry, restart or accept an override.
+Preserve exit status `130` for interrupted prompts.
 
 ### 11.1 Successful operations
 
@@ -1454,13 +1541,13 @@ Model A could not start.
   Problem
   Another service occupies machine-1.
 
-  › Inspect conflicting service…
+    Inspect conflicting service…
     Stop Model B…
     Select another machine…
     Review full report
     Check again
 
-    Back
+  › Back
 ```
 
 ### 11.3 Interrupted operations
@@ -1489,6 +1576,12 @@ identity, machine or ordered machine pair, filters, search, file set, and callin
 Do not retain permission to execute an obsolete plan. A material change to
 machines, files, service conflicts, or operation consequences requires a new review.
 
+For [stop operations](#55-stop-operations), bind approval to the operation,
+saved cluster, exact service set and ordered placement. Compare selected and
+effective spec IDs, recorded launch plan IDs and observed container IDs where
+available. Require enough evidence to distinguish a replacement under the same
+spec ID. If the launch cannot be identified safely, refuse the stop.
+
 Reading recipe details or published results should preserve the existing plan.
 An explicit file check that changes the plan's evidence requires revalidation.
 
@@ -1510,7 +1603,7 @@ their destinations in the approved hierarchy.
 | Cluster | Home → Cluster |
 | Help and troubleshooting | Home → Help and troubleshooting |
 | Exit | Home → Exit |
-| Set up this cluster | Pre-setup Home → Set up this cluster |
+| Set up this cluster | Pre-setup Home → Set up this cluster or Complete SSH setup, according to saved membership |
 | Start over with invalid configuration | Pre-setup Home → Forget invalid cluster configuration |
 | Browse the catalog (read-only) | Pre-setup Home → Browse catalog |
 | Advanced → Catalog and storage | Models → Browse catalog |
@@ -1725,7 +1818,7 @@ identifies retained improvements that can follow the primary restructuring.
 | P1 | Manage a downloaded model without a recipe | Models on this cluster |
 | P1 | Correct a download input without repeating the entire form | Preserve valid fields between steps. |
 | P1 | Access storage management without discovering a special key | Integrate management into the Storage landing screen. |
-| P1 | Understand a confirmation after reading a long preview | Keep a consequence summary visible. |
+| P0 | Understand a confirmation after reading a long preview | Keep the consequences and safe default visible together. |
 
 ### Remaining capability gap
 
@@ -1851,12 +1944,31 @@ The following capabilities remain outside the navigation redesign.
 
 ## 16. Acceptance tests
 
+Use these cases when testing the corresponding requirements below.
+
+- **NAV-02, DATA-01, SAFE-08** — Cancel setup before saving membership. Repeat after saving but before recording SSH trust.
+  Check Home after each cancellation, completed setup and Forget. Check invalid membership separately.
+  Verify that Home sends no probes.
+- **SAFE-01, ACT-10** — In guided and catalog recovery, test Enter on the default, Esc and Ctrl+C.
+  Repeat with and without a previous stop. Verify one deliberate memory-warning retry and no inherited permission.
+- **SAFE-03, SAFE-04** — Simulate partial inventory even when the inventory command succeeds.
+  For both stop actions, verify that the menu holds no lifecycle lock during dispatch.
+  Check that the stop operation acquires the lock once and holds it from comparison through removal.
+  Verify release on success, refusal and failure before any new prompt.
+  Change membership, service set, machine order or launch identity between approval and execution.
+  Verify zero removals on a mismatch, including a replacement under the same spec ID.
+  Add a container after the final check and verify that it survives.
+- **SAFE-06, SAFE-07, DATA-05** — Enter through each file set of a two-set recipe.
+  Test a protected set and a shared copy. Verify that a failed or incomplete backup prevents the requested removal.
+  Refuse any attempt to clear a completed copy as unfinished.
+  Check order and totals with positive, zero and unknown estimates.
+
 ### 16.1 Navigation
 
 | ID | Acceptance requirement |
 | --- | --- |
 | NAV-01 | Configured Home contains the six approved destinations and Exit. |
-| NAV-02 | Pre-setup Home exposes only applicable setup, inspection, and help operations. |
+| NAV-02 | Home follows the four saved states in §2.1. Before setup it offers only applicable setup, inspection and Help actions. |
 | NAV-03 | Every ordinary submenu provides Back. |
 | NAV-04 | Esc returns one level from an ordinary submenu. |
 | NAV-05 | Cross-menu shortcuts return to the actual caller. |
@@ -1885,13 +1997,13 @@ The following capabilities remain outside the navigation redesign.
 
 | ID | Acceptance requirement |
 | --- | --- |
-| SAFE-01 | Every consequential confirmation defaults to cancellation or No. |
+| SAFE-01 | Every consequential confirmation defaults to Cancel or No. Recovery defaults never execute a change. |
 | SAFE-02 | An individual service screen cannot invoke Stop all services. |
-| SAFE-03 | A stop confirmation identifies the affected services and machines. |
-| SAFE-04 | Changed plan consequences invalidate previous authorization. |
+| SAFE-03 | A stop confirmation identifies every affected service and machine. Incomplete required inventory prevents dispatch. |
+| SAFE-04 | Changed consequences invalidate approval. The stop operation enforces the approved targets under the lifecycle lock. |
 | SAFE-05 | Missing inventory cannot appear as an empty cluster. |
-| SAFE-06 | Storage cleanup preserves protection and dependency checks. |
-| SAFE-07 | A removal preview identifies retained and deleted files. |
+| SAFE-06 | Cleanup checks protection and dependencies across all affected file sets. |
+| SAFE-07 | A removal preview distinguishes retained files, released references and deleted files for every affected spec and file set. |
 | SAFE-08 | SSH enrollment requires explicit identity review. |
 | SAFE-09 | API key information never exposes secret values. |
 | SAFE-10 | Image staging never changes its source silently. |
@@ -1906,7 +2018,7 @@ The following capabilities remain outside the navigation redesign.
 | DATA-02 | Catalog browsing initiates no live machine checks. |
 | DATA-03 | Search and filtering initiate no live checks. |
 | DATA-04 | Saved observations display their age. |
-| DATA-05 | Unavailable, unknown, partial, and unchecked information remain distinct. |
+| DATA-05 | Unavailable, unknown, partial, and unchecked information remain distinct. List unknown amounts last and exclude them from totals. |
 | DATA-06 | Show report again reuses captured information. |
 | DATA-07 | Check again performs a new check. |
 | DATA-08 | A corrected startup problem returns to the same spec and placement. |
@@ -1922,8 +2034,8 @@ Test the screens using simulated terminal dimensions.
 | `120 × 40` | Full descriptions, summaries, and grouped menus. |
 | `80 × 24` | Standard interactive layout. |
 | `44 × 24` | Compact descriptions and wrapped content. |
-| `32 × 24` | Essential actions remain understandable. |
-| `80 × 12` | Short summaries, scrolling choices, and accessible confirmation details. |
+| `32 × 24` | Keep essential actions distinct. Without color, users can distinguish **Download a model without a recipe** from **Register existing model files**. |
+| `80 × 12` | After paging or resizing, the target, machine, consequences and safe default remain visible together. Choices remain reachable by scrolling. |
 
 Also test long model and machine names, similar recipe names, large catalogs,
 output without color, unavailable machines, and empty catalogs and service lists.
@@ -1937,14 +2049,16 @@ hierarchy. Preserve their enforcement of menu coverage and user-facing terminolo
 
 | Phase | Work | Completion condition |
 | --- | --- | --- |
-| **1. Navigation foundation** | Home hierarchy, Models and Storage separation, Back behavior, screen paths, shared navigation conventions | Every existing operation has a reachable destination. |
+| **1. Navigation foundation** | Home by saved state, Models and Storage separation, Back behavior, screen paths, shared confirmations | All existing operations remain reachable. Confirmations keep consequences visible and recovery defaults are safe. |
 | **2. Models and Storage** | Catalog promotion, local models, integrated storage menu, archives, registration | Model and storage tasks work without the old Advanced hierarchy. |
 | **3. Services and serving** | Consistent service list, service details, plan labels, machine selection, post-start actions | Operators can start, use, inspect, and stop services through consistent screens. |
 | **4. Cluster and recovery** | Machine management, setup progress, diagnostic shortcuts, context-preserving recovery | Operators can resolve common problems without restarting their workflows. |
 | **5. Validation and documentation** | Terminal layouts, menu coverage, compatibility, safety tests, operator evaluation, documentation | Acceptance requirements pass and documentation matches the interface. |
 
 Preserve working command-line behavior and operational safeguards in every
-phase. Complete the new destinations before removing the legacy navigation paths.
+phase. Check each affected requirement when its route changes.
+Verify stop enforcement before moving the first stop control, even if it moves before Phase 3.
+Keep each previous route until its replacement passes the applicable checks.
 
 ## 18. Verification of the specification
 
