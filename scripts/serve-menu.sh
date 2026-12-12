@@ -10,8 +10,9 @@
 # 2. The list: each recipe with one readiness phrase (scripts/serve_plan.py
 #    list), from saved records and one service inventory, reused while it is
 #    under a minute old.
-# 3. A one-node recipe asks which machine serves it, starting where its files
-#    are. A two-node recipe on a saved ring asks which two neighbours serve
+# 3. A one-node recipe asks which machine serves it, among those that pass the
+#    Docker and cold-start memory checks, recommending an idle one. A two-node
+#    recipe on a saved ring asks which two neighbours serve
 #    it, starting on this machine and its rank-1 neighbour, the order Start
 #    uses when no machines are named; the plan then names the pair to
 #    Prepare, the image and Start (--placement-nodes) unless it is that order.
@@ -269,17 +270,36 @@ read_cards() {
 # A choice too wide continues on "line" rows. Returns 1 on Back, 130 on Ctrl-C.
 choose_node() {
   local spec="$1" kind first second title="" default="" start="" index
-  local -a ids=() labels=() inventory=()
+  local -a ids=() labels=() inventory=() eligibility=()
+  # Serve, Switch and Get a model ready offer the same machines: those that pass the Docker and
+  # cold-start memory checks, else those where a planned Stop could free memory. Switch also keeps
+  # the machine of the service it stops, to replace it in place. Restart asks no machine question:
+  # it keeps the node its service runs on, and Start checks memory itself.
   # What runs on each pair, from the capture the list used; nothing when it failed.
   [ -n "$INVENTORY_ERROR" ] || [ ! -s "$INVENTORY" ] || inventory=(--inventory "$INVENTORY")
+  local rows probes node rc file
+  eligibility=(--eligible --inventory-error "$INVENTORY_ERROR")
+  [ -z "$SWITCH_FROM" ] || eligibility+=(--stop "$SWITCH_FROM")
+  probes=$(printf '%s' "$CATALOG" | serve_plan nodes --spec-id "$spec" --probe-nodes "${inventory[@]}") || return $?
+  while IFS=$'\t' read -r kind node; do
+    [ "$kind" = probe ] || continue
+    file=$(mktemp "$WORK/memory.XXXXXX") || return 1
+    rc=0
+    spin "Checking cold-start memory on $node…" timeout -k 1 15 "$REPO_DIR/scripts/check-memory.sh" \
+      "$spec" --node "$node" --cold-start --json </dev/null >"$file" || rc=$?
+    [ "$rc" != 130 ] || return 130
+    eligibility+=(--memory-check "$node" "$rc" "$file")
+  done <<<"$probes"
+  rows=$(printf '%s' "$CATALOG" | serve_plan nodes --spec-id "$spec" --pairs "${eligibility[@]}" "${inventory[@]}") || return $?
   while IFS=$'\t' read -r kind first second; do
     case "$kind" in
+      unavailable) printf '%s\n' "$first" >&2; wait_continue "Machine selection" >&2 || return $?; return 1 ;;
       title) title=$first ;;
       default) default=$first ;;
       node) ids+=("$first"); labels+=("$second") ;;
       line) [ "${#labels[@]}" -eq 0 ] || labels[-1]+=$'\n'"$first" ;;
     esac
-  done < <(printf '%s' "$CATALOG" | serve_plan nodes --spec-id "$spec" --pairs "${inventory[@]}")
+  done <<<"$rows"
   [ "${#ids[@]}" -gt 0 ] || return 0
   for index in "${!ids[@]}"; do [ "${ids[$index]}" != "$default" ] || start=$index; done
   index=$(PULSAR_CHOOSE_DEFAULT="$start" choose_index "$title" "${labels[@]}" "Back") || return $?
@@ -542,6 +562,19 @@ run_plan() {
   total=${#indexes[@]}
   for index in "${indexes[@]}"; do
     kind=${kinds[$index]} rc=0 verdict=same reason=""
+    # Single-node Start checks memory again. Refresh Docker visibility too.
+    if [ "$kind" = start ] && [ -n "$NODE" ] && [[ "$NODE" != *,* ]]; then
+      forget_inventory
+      capture_inventory || return $?
+      if [ -n "$INVENTORY_ERROR" ] || ! python3 -c '
+import json, sys
+d=json.load(open(sys.argv[1]))
+raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")=="ok" for n in d["nodes"].values()))
+' "$INVENTORY" "$NODE"; then
+        failed=$index halted="the selected node could not be rechecked before start"
+        break
+      fi
+    fi
     # Its own preview, now that its turn has come.
     if [ "$kind" = stop ]; then
       capture_inventory || return $?

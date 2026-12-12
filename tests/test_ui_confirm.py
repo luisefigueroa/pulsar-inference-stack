@@ -261,6 +261,12 @@ if index=$(choose_index "Pick fixture option" "$@"); then printf '\\nPICKED=%s\\
         self.assertEqual(code, 0, output)
         self.assertIn("PICKED=1", output)
 
+    def test_wrapped_machine_default_is_selected_on_enter(self):
+        options = ["spark-1 · occupied\n  available", "spark-2 · idle\n  recommended", "Back"]
+        code, output = self.choose(options, b"\r", ready="recommended", default=1, columns=44)
+        self.assertEqual(code, 0, output)
+        self.assertIn("PICKED=1", output)
+
     def test_repeated_labels_stay_distinct_and_selectable(self):
         code, output = self.choose(["Same", "Same", "Other"], b"\x1b[B\r", ready="Other")
         self.assertEqual(code, 0, output)

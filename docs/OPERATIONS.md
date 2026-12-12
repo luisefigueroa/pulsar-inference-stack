@@ -206,7 +206,7 @@ below are for reading.
 | Serve: ready to start (checked … ago) | The last saved check found its files prepared on every serving node; the age is that check's. The list repeats no check, so an old age is a reason to choose **Check now** in the catalog menu or `./pulsar models check SPEC` first. Its plan is Start alone, after whatever is in the way is stopped. `check time unknown` stands for the age when the saved check's time cannot be read. |
 | Serve: needs copying to … · … | Its files are on the cluster, but not on every serving node yet: the plan copies them to that many nodes, about that much in all. A copy already there that still verifies is taken over, not copied again. On a *ring* it names the machines a copy goes to instead of counting them. |
 | Serve: needs its files checked | Its files are where it serves, but no saved check has found them prepared. The plan checks and records them; nothing is copied. |
-| Serve: ready to start on … (checked … ago) | On a saved *ring*, a recipe on one or two nodes can serve on several machines, so its phrase names the ones it is about: for a one-node recipe the machine saved records name (its home, else a prepared copy), where **Serve a model…** starts its machine question; for a two-node recipe this machine and its neighbour at rank 1, which Start uses when no machines are named. Here this saved cluster's records show their copies complete and the last saved check found the files ready. A pair is named in role order, `first + second`: the first serves the API. |
+| Serve: ready to start on … (checked … ago) | On a saved *ring*, a recipe on one or two nodes can serve on several machines, so its phrase names the ones it is about: for a one-node recipe the machine saved records name (its home, else a prepared copy); for a two-node recipe this machine and its neighbour at rank 1, which Start uses when no machines are named. Here this saved cluster's records show their copies complete and the last saved check found the files ready. A pair is named in role order, `first + second`: the first serves the API. |
 | Serve: needs its files checked on … | On a *ring*: the machines named, chosen as for `ready to start on …`, hold its files, but no saved check has found them prepared, or the copies there were recorded for an earlier saved cluster and must be taken over. The plan checks and records them; nothing is copied. |
 | Serve: needs its files checked on … or … | On a *ring*: the machines named first, chosen as for `ready to start on …`, and the other machines or pairs after them are in the same state. Each has a complete copy of its files recorded for this saved cluster, in that role order, and no saved check has found them prepared. A pair is `first + second`: the first serves the API. A one-node recipe names up to two other machines, then how many more; a two-node recipe names one other pair, then how many more. The plan for the machines you choose checks and records the copies; nothing is copied. |
 | Serve: copies recorded on … | On a *ring*, when the machines named first are not ready to start and their own copies are not recorded for this saved cluster (only the home, a copy from an earlier saved cluster, or none): saved records of this saved cluster show a complete copy of its files on these other machines, in this role order, and the first of a pair serves the API. `and N more` counts the other machines or pairs. A record is not a check: no saved check has said these copies are ready, and a plan that serves there checks them first. Copies recorded for an earlier saved cluster never count. |
@@ -1852,8 +1852,24 @@ needs, which the operator approves once.
    checked on … · copies recorded on …`. The phrases come
    from saved records and one service inventory, which the menu reuses while
    it is under a minute old.
-3. **The machine.** A one-node recipe asks which machine serves it, starting
-   on the one its files are on. On a saved ring, a two-node recipe asks which
+3. **The machine.** A one-node recipe asks which machine serves it. **Serve a
+   model…**, **Switch to another model…** and **Get a model with a recipe ready
+   to serve…** ask the same question, and it offers the reachable machines with
+   working Docker and sufficient cold-start memory. If none pass, a machine can
+   still appear, marked `stop required`, when stopping a running service the
+   plan can stop would release memory. Start then rechecks memory. Switch
+   stops the service it switches from anyway, so that service's machine appears
+   as `stop required` even when other machines pass, and the new model can
+   replace it in place. Getting a model ready stops nothing, so on such
+   a machine a Stop is still needed before the model starts there. The chooser names the machines it could not check, and says so
+   when none qualify or when running services could not be checked.
+   **Restart…** asks no machine question: it starts the service again on the
+   node it runs on, and Start runs its own checks there. The menu allows 15
+   seconds per node for the memory check. It skips a node that times out and
+   checks the next one. Each choice shows available memory, occupancy and any
+   memory warning. The cursor prefers an idle node. Among equally eligible
+   nodes, it prefers the recorded files location. Start repeats the selected
+   node's checks before launch. On a saved ring, a two-node recipe asks which
    two neighbouring machines serve it, one choice per cable: this machine
    and its neighbour at rank 1 first, which is what Start uses when no
    machines are named and where the cursor starts; then this machine and its

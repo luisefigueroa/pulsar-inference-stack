@@ -77,9 +77,8 @@ class NoPairQuestion(RingHarness):
         self.fixture("image-plan", envelope(image_plan((2, "ok"))))
         result = self.run_menu(["0", "2", "Cancel", "Back"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.menus()[1], ["Which machine should serve org/model?",
-                                           "fixture-ring-dorado — its model files are here", "fixture-ring-bravo",
-                                           "fixture-ring-echo", "fixture-ring-alpha", "Back"])
+        for host in HOSTS:
+            self.assertIn(f"{host} · 100 GiB available", " ".join(self.menus()[1]))
         self.assertIn("Which machine should serve org/model?\t0", self.default_log.read_text().splitlines())
         self.assertIn(f"start {SPEC} --node fixture-ring-echo --dry-run --json", self.commands())
         self.assertEqual(self.ran(), [])

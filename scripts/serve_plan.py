@@ -579,6 +579,78 @@ def _card(parts: list[str], width: int) -> list[str]:
     return [line.replace(KEEP, " ") for line in lines]
 
 
+def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, checks: dict, width: int, catalog: list[dict],
+                        switch_from: str | None = None) -> list[str]:
+    """Prefer machines that can start now. Otherwise offer an explicit stop of a running service.
+    SWITCH_FROM is the service Switch to another model… stops anyway: its machine stays on offer."""
+    import textwrap
+    from math import isfinite
+    nodes = inventory.get("nodes") or {}
+    running = {(rank.get("node"), service.get("conf")) for service in inventory.get("services") or []
+               for rank in service.get("ranks") or []
+               if rank.get("running", service.get("state") == "running") is True}
+    occupied = {key for key, _ in running}
+    occupied.update(p.get("node") for field in ("unmanaged_gpu_processes", "unknown_gpu_processes")
+                    for p in inventory.get(field) or [])
+    available = {}
+    needs_stop = {}
+    in_place = {}
+    unknown = set(names.order)
+    for key, observation in nodes.items():
+        node = observation.get("node_id")
+        if node not in names.order or observation.get("probe_status") != "ok" or not observation.get("confirmed"):
+            continue
+        try:
+            status, output = checks[node]
+            check = json.loads(Path(output).read_text())
+            free = float(check["head_available_gib"])
+            if (check["kind"] != "pulsar-memory-check" or check["mode"] != "cold-start"
+                    or check["result"] != {0: "pass", 1: "fail", 2: "warn"}[int(status)]
+                    or not isfinite(free) or free < 0):
+                continue
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+        unknown.discard(node)
+        if check["result"] == "fail":
+            stops, notes = services_in_the_way(inventory, row, [node], catalog)
+            freed = {stop["conf"] for stop in stops if (key, stop["conf"]) in running}
+            if freed and not any(note.blocks for note in notes):
+                needs_stop[node] = (True, False, free)
+                # Switch replaces the service it stops on its own machine, too.
+                if switch_from in freed:
+                    in_place[node] = needs_stop[node]
+            continue
+        available[node] = (key in occupied, check["result"] == "warn", free)
+    # If no machine can start now, preserve the existing explicit Stop-then-Start plan.
+    available = {**available, **in_place} if available else needs_stop
+    unobserved = ", ".join(names(n) for n in names.order if n in unknown)
+    if not available and unknown:
+        return [f"unavailable\tNo eligible machine was established. Could not check: {unobserved}."]
+    if not available:
+        return ["unavailable\tNo confirmed node passed the Docker and cold-start memory checks."]
+    preferred = recorded_node(row)
+    default = min((n for n in names.order if n in available),
+                  key=lambda n: (*available[n][:2], n != preferred, -available[n][2]))
+    lines = [f"title\tWhich machine should serve {clean(row['model_id'])}?", f"default\t{default}"]
+    if unknown:
+        lines[0] += f" Could not check: {unobserved}."
+    for node in names.order:
+        if node not in available:
+            continue
+        busy, warn, free = available[node]
+        label = f"{names(node)} · {free:g} GiB available · Docker OK · {'occupied' if busy else 'idle'}"
+        if node in needs_stop:
+            label += " · stop required; memory rechecked afterward"
+        if warn:
+            label += " · memory warning"
+        if node == default:
+            label += " · recommended"
+        parts = textwrap.wrap(label, width=max(16, width - 4))
+        lines.append(f"node\t{node}\t{parts[0]}")
+        lines.extend(f"line\t{part}" for part in parts[1:])
+    return lines
+
+
 def node_lines(row: dict, order: list[str], names: NodeNames, *, width: int) -> list[str]:
     """The machine question of a one-node recipe: a title, the node the cursor
     starts on (where its files are), then one choice per confirmed node."""
@@ -1695,6 +1767,11 @@ def main(argv: list[str] | None = None) -> int:
     nodes.add_argument("--spec-id", required=True)
     nodes.add_argument("--pairs", action="store_true",
                        help="a two-node recipe on a ring: its neighbouring pairs (Serve a model…'s question)")
+    nodes.add_argument("--memory-check", nargs=3, action="append", metavar=("NODE", "STATUS", "FILE"))
+    nodes.add_argument("--probe-nodes", action="store_true")
+    nodes.add_argument("--inventory-error")
+    nodes.add_argument("--eligible", action="store_true", help="check one-node cold-start capacity")
+    nodes.add_argument("--stop", help="with --eligible: the service Switch to another model… stops before Start")
     nodes.add_argument("--inventory", help="the captured service inventory, for what runs on each pair")
     previews = sub.add_parser("previews")
     compose_ = sub.add_parser("compose")
@@ -1791,7 +1868,23 @@ def main(argv: list[str] | None = None) -> int:
             entries = _entries(sys.stdin)
             row = _row(entries, args.spec_id)
             if row["geometry"]["nodes"] == 1:
-                print("\n".join(node_lines(row, names.order, names, width=width)))
+                if args.probe_nodes or args.eligible:
+                    inventory = load_json(args.inventory)
+                    if not isinstance(inventory, dict) or not inventory.get("nodes"):
+                        print("unavailable\tRunning services could not be checked: " + (args.inventory_error or "no usable inventory"))
+                        return 0
+                    if args.probe_nodes:
+                        for obs in inventory["nodes"].values():
+                            node = obs.get("node_id")
+                            if node in names.order and obs.get("confirmed") and obs.get("probe_status") == "ok":
+                                print("probe\t" + node)
+                        return 0
+                    catalog = [{"spec_id": e["spec_id"], "model_id": e["model_id"], "nodes": e["geometry"]["nodes"]}
+                               for e in entries]
+                    print("\n".join(eligible_node_lines(row, names, inventory, {n: (s, f) for n, s, f in args.memory_check or []}, width, catalog,
+                                                        switch_from=args.stop)))
+                else:
+                    print("\n".join(node_lines(row, names.order, names, width=width)))
             elif args.pairs and asks_for_a_pair(row, names):
                 pairs = ring_pairs(_saved_topology(args.repo_root))
                 inventory = load_json(args.inventory)
@@ -1926,6 +2019,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 sys.stdout.write(text)
         return 0
+    except KeyboardInterrupt:
+        return 130
     except (ValueError, OSError, KeyError, TypeError, IndexError) as exc:
         from scripts.terminal_format import error_line
         error_line(exc, tag="serve plan")
