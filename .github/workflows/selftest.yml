@@ -35,12 +35,12 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 scripts/check-new-specs.py --base "$BASE_SHA" --head "$HEAD_SHA" --merge-base
-      - name: Check pull-request commit metadata privacy
+      - name: Scan pull-request history for private content and metadata
         if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: python3 scripts/check_commit_privacy.py --range "$BASE_SHA..$HEAD_SHA"
+        run: python3 scripts/check_branch_privacy.py --base "$BASE_SHA" --head "$HEAD_SHA"
   tests:
     runs-on: ubuntu-latest
     strategy:

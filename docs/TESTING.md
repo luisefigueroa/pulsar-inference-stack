@@ -85,7 +85,7 @@ complete regression suite. Staged privacy, commit-metadata and contribution
 checks remain separate publication requirements.
 
 CI runs two kinds of job on every pull request and on `workflow_dispatch`: the
-checks job (checks-only mode, then the diff, changed-catalog and commit-metadata
+checks job (checks-only mode, then the diff, changed-catalog and branch-history privacy
 checks of a pull request) and the unit tests, split into shards that each run
 `scripts/parallel_unittest.py --shard INDEX/COUNT` with one process per runner
 CPU. The test durations committed in `tests/shard-durations.json` split the
@@ -96,8 +96,7 @@ earlier run or else from a run on `main`, and saves what it measured at the end;
 those only set the start order, so the slowest tests start first. Run the
 workflow on `main` by hand once to seed the durations that new pull requests
 start from. The `selftest` job passes only when the checks and every shard
-passed; it is the check the `main` ruleset requires, so keep its name. There is
-no push or scheduled trigger, and a new push to a pull request cancels the run
+passed; it is the check the `main` ruleset requires, so keep its name. The separate Branch privacy workflow runs on branch pushes. A new push to a pull request cancels the run
 for its previous commit. Workflow enablement is an operator setting, separate
 from these event rules.
 
@@ -170,3 +169,12 @@ locators: freezing, launch compatibility, and launch planning reject them while
 existing frozen specs remain readable. N-gram and MTP configurations without a
 model field retain their exact argument tokens through freezing and launch
 planning. Reauthoring with named manifests produces a distinct schema-3 spec.
+
+## Branch privacy checks
+
+Topic branch pushes and pull requests run `python3 scripts/check_branch_privacy.py --base origin/main --head HEAD`.
+On the default branch, the push scan starts at the previous tip or scans all reachable history when that tip is unavailable.
+The check scans the tip, changed content in intermediate commits, and commit metadata.
+Failures report a commit, a Git object ID and a rule. To locate the affected path locally, use `git ls-tree -r <commit>`.
+Keep matching text out of issue descriptions and CI logs. Remove exposed data from the branch history and rotate any real credential.
+For a false positive, use synthetic fixture data or submit a narrowly tested scanner correction.
