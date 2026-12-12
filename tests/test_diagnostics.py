@@ -686,6 +686,28 @@ port_free() { printf '%s %s\n' "$1" "${2:-local}" >>"$DIAG_ROOT/checked-ports"; 
                     self.assertIn('unreachable', result.stderr)
                     self.assertNotIn('destination store', result.stderr)
 
+    def test_named_export_to_a_remote_single_node_names_the_rank_and_the_pull_retry(self):
+        # The one-node messages after an offline copy are for a plain stream; a
+        # named export still reports each failed rank and the explicit pull.
+        self.spec, self.path, *_ = fixture(self.root, 1)
+        tag = self.spec['source']['image_repository']+':staging-test'
+        args = [self.spec['spec_id'], '--node', 'node-1', '--export-tag', tag, '--yes']
+        retry = f"./pulsar image stage {self.spec['spec_id']} --node node-1 --pull --yes"
+        for mode, state in [('export-ref-missing', 'docker-error'), ('missing-ref-after-load', 'missing'),
+                            ('remote-offline-unreachable', 'unreachable')]:
+            with self.subTest(mode=mode):
+                for name in ('mutations', 'loaded-1', 'saved-references'):
+                    (self.root/name).unlink(missing_ok=True)
+                result = self.run_tool('sync-image.sh', args, mode)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                # One serving rank, 0, on the node whose hostname is rank-1.
+                self.assertIn(f'rank-1 (rank 0): {state}\n', result.stderr)
+                self.assertIn('named export could not verify the pinned image. No pull was attempted.', result.stderr)
+                self.assertIn(retry, result.stderr)
+                self.assertNotIn('after staging', result.stderr)
+                self.assertCountEqual((self.root/'mutations').read_text().splitlines(), ['save 0', 'load 1'])
+                self.assertEqual((self.root/'saved-references').read_text().splitlines(), [tag])
+
     def test_public_image_check_help_and_already_present_json(self):
         for args in (['image','check',self.spec['spec_id'],'--json'],
                      ['image','stage',self.spec['spec_id'],'--plan','--json'],

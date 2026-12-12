@@ -216,7 +216,10 @@ for physical in "${missing[@]}"; do
   fi
 done
 if ! report=$("$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json); then
-  if [ "$NODES" = 1 ] && [ "$SINGLE_NODE_REMOTE" = 1 ] && [ "$PULL" = 0 ] && [ "$PULL_FALLBACK" != 1 ]; then
+  # A plain copy to a remote one-node placement names the state it observed. A
+  # named export reports each failed rank and the pull command below instead.
+  if [ "$NODES" = 1 ] && [ "$SINGLE_NODE_REMOTE" = 1 ] && [ "$PULL" = 0 ] && [ "$PULL_FALLBACK" != 1 ] \
+      && [ -z "$EXPORT_TAG" ]; then
     state=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["ranks"][0]["state"])' <<<"$report" 2>/dev/null) || state=unknown
     case "$state" in
       unreachable) die "the destination became unreachable after staging; reconnect and check the pinned image" ;;
