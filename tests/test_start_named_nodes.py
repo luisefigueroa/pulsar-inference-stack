@@ -149,6 +149,41 @@ class StartWithPreflight(Cluster):
         self.assertEqual([line for line in self.trace() if 'docker run' in line],
                          ['node-3 docker run rank 1 over ssh', 'node-2 docker run rank 0 over ssh'])
 
+    def test_replace_checks_the_fabric_and_only_replaces_the_owned_service(self):
+        c = self.cluster
+        spec, manifest = c.spec(2)
+        c.run(c.plan(spec, manifest, [0, 1]))
+        c.forget_calls()
+        blocked = c.start(spec['spec_id'])
+        self.assertIn('service_exists', blocked.stdout)
+        result = c.start(spec['spec_id'], '--replace')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('links that answered both ways', result.stdout)
+        self.assertEqual(len([row for row in self.trace() if 'docker rm by id' in row]), 2)
+
+    def test_replace_keeps_an_unrelated_cluster_container(self):
+        c = self.cluster
+        spec, manifest = c.spec(2)
+        plan = c.plan(spec, manifest, [0, 1])
+        c.run(plan)
+        c.run(plan, [1], name='vllm-cluster-' + 'e' * 64, ranks=[0])
+        c.forget_calls()
+        result = c.start(spec['spec_id'], '--replace', TMPDIR=str(c.root))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('preflight_failed', result.stdout)
+        self.assertIn('stale vllm-cluster container', result.stderr)
+        self.assertFalse(any('docker rm' in line for line in self.trace()))
+
+    def test_replace_refuses_an_unreadable_container_list_before_removal(self):
+        c = self.cluster
+        spec, manifest = c.spec(2)
+        c.run(c.plan(spec, manifest, [0, 1]))
+        c.forget_calls()
+        result = c.start(spec['spec_id'], '--replace', SERVICE_NAMES_FAIL=c.node_id(1), TMPDIR=str(c.root))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('cannot list containers', result.stderr)
+        self.assertFalse(any('docker rm' in line for line in self.trace()))
+
     def test_the_default_order(self):
         c = self.cluster
         spec, _ = c.spec(2)

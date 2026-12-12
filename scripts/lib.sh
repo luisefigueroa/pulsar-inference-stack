@@ -145,6 +145,101 @@ error_line() {
 # checks); WAIT_ATTEMPTS and WAIT_SECONDS set the count and the spacing
 # instead. A healthy service, or a container that exits, ends the wait early.
 START_HEALTH_WAIT_SECONDS=1200
+# Run only read-only health probes in a child process group. The launcher
+# waits in Bash's interruptible wait builtin throughout the polling loop.
+# The parent alone handles interruption, cleanup, and changes to the service.
+wait_for_start_health() {
+  local rc=0 monitor=0
+  HEALTH_WAIT_RESULT=$(mktemp "${TMPDIR:-/tmp}/pulsar-health.XXXXXX") || return 1
+  [[ $- != *m* ]] || monitor=1
+  set -m
+  # Defer a signal across the fork and PID assignment. The trap can then
+  # stop the probe group even when cancellation arrives between the two.
+  HEALTH_WAIT_STARTING=1
+  # Only the launcher holds the pipe open. If it dies during a blocked probe,
+  # EOF wakes the guard even when SIGKILL prevented the launcher trap from running.
+  coproc HEALTH_PROBE {
+    set +m
+    trap '' TTOU  # Progress writes to the launcher's terminal with tostop enabled.
+    local group=$BASHPID guard
+    (
+      IFS= read -r _ || :
+      rm -f -- "$HEALTH_WAIT_RESULT"
+      kill -KILL -- "-$group"
+    ) <&0 >/dev/null &
+    guard=$!
+    trap 'kill "$guard" 2>/dev/null || :; wait "$guard" 2>/dev/null || :' EXIT
+    poll_start_health "$@" </dev/null >"$HEALTH_WAIT_RESULT"
+  }
+  HEALTH_WAIT_PID=$!
+  [ "$monitor" = 1 ] || set +m
+  HEALTH_WAIT_STARTING=0
+  if [ -n "${HEALTH_WAIT_SIGNAL:-}" ]; then "$HEALTH_INTERRUPT_HANDLER" "$HEALTH_WAIT_SIGNAL"; fi
+  # Keep the foreground launcher and the read-only probes suspended together.
+  local resumed=0
+  trap 'kill -STOP -- "-$HEALTH_WAIT_PID" 2>/dev/null || :; kill -STOP "$BASHPID"' TSTP
+  trap 'resumed=1; kill -CONT -- "-$HEALTH_WAIT_PID" 2>/dev/null || :' CONT
+  while :; do
+    resumed=0 rc=0
+    wait -f "$HEALTH_WAIT_PID" || rc=$?
+    [ "$resumed" = 1 ] && [ "$rc" -gt 128 ] || break
+  done
+  trap - TSTP CONT
+  unset HEALTH_WAIT_PID
+  if [ "$rc" = 0 ]; then
+    read -r HEALTH_OUTCOME HEALTH_RANK HEALTH_LAST_STATE <"$HEALTH_WAIT_RESULT" || rc=1
+  fi
+  rm -f -- "$HEALTH_WAIT_RESULT"
+  unset HEALTH_WAIT_RESULT
+  if [ "$rc" != 0 ] && [ -t 2 ] && [ "${TERM:-dumb}" != dumb ]; then printf '\r\033[K' >&2; fi
+  return "$rc"
+}
+
+cancel_health_wait() {
+  if [ -n "${HEALTH_WAIT_PID:-}" ]; then
+    # A suspended group must resume to deliver its pending termination.
+    kill -TERM -- "-$HEALTH_WAIT_PID" 2>/dev/null || true
+    kill -CONT -- "-$HEALTH_WAIT_PID" 2>/dev/null || true
+    wait -f "$HEALTH_WAIT_PID" 2>/dev/null || true
+    unset HEALTH_WAIT_PID
+  fi
+  if [ -n "${HEALTH_WAIT_RESULT:-}" ]; then
+    rm -f -- "$HEALTH_WAIT_RESULT"
+    unset HEALTH_WAIT_RESULT
+    if [ -t 2 ] && [ "${TERM:-dumb}" != dumb ]; then printf '\r\033[K' >&2; fi
+  fi
+}
+
+poll_start_health() {
+  local endpoint=$1 limit=$2 spacing=$3 layout=$4 started=$SECONDS check rank state=unknown text
+  shift 4
+  local -a hosts=("$@") states=() auth=()
+  api_auth_curl_args auth || return $?
+  for ((check=1; check<=limit; check++)); do
+    if curl -fsS --max-time 3 "${auth[@]}" "$endpoint/health" >/dev/null 2>&1; then
+      load_progress_end
+      printf 'healthy 0 running\n'
+      return 0
+    fi
+    states=()
+    for rank in "${!hosts[@]}"; do
+      state=$(container_state_exact "$CONTAINER" "${hosts[rank]}") || return 1
+      states+=("$state")
+      case "$state" in exited|absent)
+        load_progress_end
+        printf '%s %s %s\n' "$state" "$rank" "$state"
+        return 0 ;;
+      esac
+    done
+    if [ "$layout" = single ]; then text="container $(container_state_word "$state")"
+    else text=$(rank_states_text "${states[@]}"); fi
+    load_progress "$started" "$check" "$limit" "$text" || return 1
+    sleep "$spacing" || return 1
+  done
+  load_progress_end
+  printf 'timeout 0 %s\n' "$state"
+}
+
 # load_progress STARTED CHECK LIMIT [STATE] — health-wait progress on stderr.
 # On a terminal one line is rewritten on every check: elapsed time, which
 # health check of the limit, and the observed container state. Otherwise a
@@ -1808,7 +1903,7 @@ require_topology_rewrite_idle() {
     warn "cannot validate topology membership before rewrite: $manifest"
     return 1
   fi
-  while IFS=$'\t' read -r kind rank node_id hostname ssh_host \
+  while IFS=$'\t' read -r -u 3 kind rank node_id hostname ssh_host \
       control_ip control_if hcas rdma_ifs; do
     [ "$kind" = NODE ] || continue
     running=""
@@ -1844,7 +1939,7 @@ require_topology_rewrite_idle() {
       printf -v remote_query 'docker ps -q --filter %q' \
         "label=${PULSAR_MANAGED_LABEL}=true"
       if ! running=$(ssh_control_endpoint "$ssh_host" "$control_ip" \
-          "$remote_query" 2>/dev/null); then
+          "$remote_query" </dev/null 2>/dev/null); then
         warn "cannot query rank $rank Docker on $ssh_host before topology rewrite"
         return 1
       fi
@@ -1853,7 +1948,7 @@ require_topology_rewrite_idle() {
       warn "rank $rank ($hostname) has running stack-managed containers"
       return 1
     fi
-  done <<<"$rows"
+  done 3<<<"$rows" </dev/null
 }
 
 # Inspect / list probe codes (not remove codes):

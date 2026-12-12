@@ -125,7 +125,7 @@ JSON fields, and container labels retain their existing names. The menu's
 | service inventory | What `./pulsar inventory` observed on every node: Pulsar services, their containers and memory, at one time. The home menu's Serving line shows the last saved one with its age; Running services… and Check the cluster now save a new one. |
 | storage budget | What `./pulsar model budget` observed where each node keeps prepared copies: disk free, the reserve, Pulsar files and what it can still copy. The home menu's Disk line shows the last saved one with its age; Models and disk space… and Check the cluster now save a new one. |
 | membership | The nodes you confirmed for this checkout and saved. A saved node may not be reachable now; `./pulsar topology check` tests each one. |
-| changes noticed | What the last discovery saw against saved membership: machines found that are not members, members that did not answer, and changed addresses or links. Every discovery saves it with its time, and the last Check the cluster now keeps its findings beside it; it changes nothing by itself. Cluster… → Review what changed… shows it and saves a change after one question. |
+| changes noticed | What the last discovery saw against saved membership: machines found that are not members, members that did not answer, and changed addresses or links. Discovery saves it with its time, except during a configuration preview, and the last Check the cluster now keeps its findings beside it; it changes nothing by itself. Cluster… → Review what changed… shows it and saves a change after one question. |
 | SSH trust | The SSH host identities Pulsar records for each member after you confirm them. Pulsar does not install login keys; key-based SSH login must already work. |
 | fabric | The RoCE (RDMA) links between nodes, which multi-node recipes need. `./pulsar topology check` tests every pair of cabled nodes. |
 | full mesh | A cluster in which every node is cabled to every other. Three machines in a loop are a full mesh. A multi-node recipe serves on the first nodes in saved order, or on any nodes named with `--placement-nodes`, in that order. |
@@ -431,7 +431,7 @@ incomplete; a partial scan cannot silently remove them. Invalid saved state also
 blocks automatic replacement. Investigate identity, trust or connectivity before
 retrying. The saved configuration remains untouched.
 
-Every discovery that runs against valid saved membership (`detect`, `configure`
+Except for `configure --plan`, discovery against valid saved membership (`detect`, `configure`
 and setup's review) saves what it noticed, so a later screen can show it
 without probing: the **changes noticed** record, `.pulsar/cluster-changes.json`
 beside the saved inventory and storage budget. It holds when it was observed,
@@ -502,7 +502,11 @@ SSH identities, so every node, not only a new one, is enrolled again with
 
 A confirmed node that does not answer keeps membership from being saved, because
 Pulsar cannot tell a node that is down from one that is gone. When it is gone,
-`./pulsar topology configure --remove-missing` saves membership without it. The
+`./pulsar topology configure --remove-missing --plan` previews retirement. It
+reports the missing identity, the risk of a service remaining there, and affected
+storage. It checks reachable nodes without changing membership, SSH trust or
+saved observations. Inspect the identity, then run
+`./pulsar topology configure --remove-missing` to confirm. The
 flag leaves out only confirmed nodes that did not answer discovery; a member
 that answered but no longer qualifies still blocks the save. Each node left out
 is asked once more who it is, at its saved address: if it answers with its own
@@ -1692,7 +1696,7 @@ start says so. After launch, start releases its locks while the service loads,
 so `stop`, `status` and model-file work are not blocked; the containers'
 references protect their files. READY is printed only after a test completion
 succeeds. A launch failure prints a `FAILED` line (`container_start_failed`,
-`smoke_test_failed`, `health_timeout`, `container_exited` or
+`health_probe_failed`, `smoke_test_failed`, `health_timeout`, `container_exited` or
 `service_stopped`) that says what remains: a failed test completion leaves the
 service running, a one-node service keeps its container for its logs, and a
 multi-node start that never became healthy removes its containers. Where a
@@ -1707,6 +1711,8 @@ record and says so in one line; a record that names another plan by then is
 kept, and the line says so. When a node could not be checked or a container
 remains, the record is kept, and one line says so, why, and names `./pulsar
 stop <spec-id>`, which clears it. An interrupted start removes nothing and keeps its record.
+If the health probe fails, one-node start leaves the service in place and suggests checking its status.
+Multi-node start reports whether cleanup succeeded on every rank.
 
 One multi-node start at a time launches a service: the same spec, saved
 cluster and nodes in role order, which share one record and one container
@@ -2515,7 +2521,7 @@ lead to it:
 | `model_files_not_ready` | Download, Restore or Prepare, as the saved records indicate |
 | `memory_insufficient`, `port_in_use` | Stop, for each Pulsar-managed service on the serving nodes, named with its nodes, port and GPU memory from one service inventory the menu takes first; then Open Live service inventory |
 | `service_exists` | Live status; Stop |
-| `smoke_test_failed`, `health_timeout`, `container_exited` | Live status; Service logs; Stop |
+| `health_probe_failed`, `smoke_test_failed`, `health_timeout`, `container_exited` | Live status; Service logs; Stop |
 | A failed launch whose containers may remain (`cleanup` is `unconfirmed`) | Live status; Stop, added to the choices above |
 | `image_check_failed`, `model_files_check_failed`, `memory_check_failed`, `preflight_failed` | Rerun the checks with full diagnostics (`start --dry-run --verbose`) |
 
@@ -2599,8 +2605,9 @@ snapshot checks observed different budgets, the preview retains those readings
 and uses the lowest observed headroom. Unknown readings stay **not observed**;
 negative headroom is shown as a deficit. These estimates exclude filesystem
 overhead and do not reserve space. Existing preparation checks remain authoritative.
-Copy amounts cover full snapshot payloads; already written partial staging is
-not deducted from this conservative estimate.
+For a retry, the transfer estimate excludes verified files. The allowance
+credits the sizes of incomplete files that Prepare will remove. The disk
+estimate credits only their allocated blocks, up to the expected file size.
 
 The **Model files and disk space** page shows the `./pulsar model budget`
 inspection for every confirmed node under the nodes. It shows one row
@@ -2750,8 +2757,14 @@ all declared archives, is read-only, and fails if any member does not verify.
 Preparation checks combined storage capacity before mutation. Each snapshot's
 home must belong to confirmed membership; different snapshots may have different
 homes. Every selected rank receives every required snapshot. A failed transfer
-retains its owned staging record; retry can reuse that staging and completed
-copies. Inconsistent or replaced staging requires explicit inspection.
+retains its owned staging record. Run `pulsar model prepare` again for the same
+recipe. Prepare checks the SHA-256 of each retained file that has the expected
+size. It copies only missing or incomplete files and checks the entire snapshot
+before publication. The plan counts verified retained bytes toward the copy
+budget. Direct and relayed copies leave interrupted writes under the expected
+file name. Older rsync versions of this workflow could leave a temporary file
+with a generated name after a receiver crash. Inspect unexpected files and
+move them out of staging before retrying. A replaced stage requires inspection.
 
 Pinning remains explicit and covers the recipe's known prepared copies. Neither
 freeze nor launch silently changes retention policy. Purge preserves homes and

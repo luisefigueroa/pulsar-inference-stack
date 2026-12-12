@@ -73,6 +73,8 @@ if args == ["info"]:
     sys.exit(0)
 if args[:3] == ["ps", "-a", "--format"]:
     trace("docker ps names")
+    if os.environ.get("SERVICE_NAMES_FAIL") == node:
+        sys.exit(1)
     for c in here:
         print(c["name"])
     sys.exit(0)
