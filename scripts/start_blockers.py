@@ -101,9 +101,14 @@ BLOCKERS = {
     # After the checks passed, when containers were started.
     "container_start_failed": Kind("the service container could not be started", "./pulsar doctor",
                                    note="Docker's error is shown above.", stage="launch", nothing_runs=True),
+    "start_incomplete": Kind("the start command exited unexpectedly", STOP, stage="launch", detail_inline=True,
+                             note="The container may still exist. Stop verifies its identity and checks removal."),
     "smoke_test_failed": Kind("the service started and passed its health check, but the test completion failed; "
                               "it is still running", STOP,
                               note="Its last logs are shown above, and {logs} shows more.", stage="launch"),
+    "health_probe_failed": Kind("the health probe failed before it could determine service health",
+                                "./pulsar status {spec} {candidate}{placement}",
+                                note="Check the service state before trying another start.", stage="launch"),
     "health_timeout": Kind("the service did not become healthy in time", STOP,
                            note="It is still running; its last logs are shown above, and {logs} shows more.",
                            stage="launch"),

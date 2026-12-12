@@ -20,6 +20,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 import integration_contract
+from tests.support.launcher_session import launcher_session
 from scripts import public_cli, start_blockers, start_checks
 
 SPEC = "ab" * 32
@@ -43,7 +44,7 @@ warn() { echo "warning: $*" >&2; }
 error_line() { echo "error: $*" >&2; }
 acquire_model_library_lifecycle_lock() {
   # "hang": start is still waiting for the lock when it is interrupted.
-  [ "${FIXTURE_LOCK:-}" != hang ] || { touch "$FIXTURE_DIR/lock-waiting"; sleep 30; }
+  [ "${FIXTURE_LOCK:-}" != hang ] || { bash -c ': >"$FIXTURE_DIR/lock-waiting"; exec sleep 30'; }
 }
 acquire_model_library_hot_lock() { :; }
 release_model_library_locks() { touch "$FIXTURE_DIR/locks-released"; }
@@ -88,9 +89,8 @@ LIB += LOAD_PROGRESS
 # The real status-word helpers, so up.sh's check rows keep their wiring.
 LIB += _source_lib[_source_lib.index('# Status words in check rows take'):_source_lib.index('print_hanging() {')]
 IMAGE = r'''#!/usr/bin/env bash
-touch "$FIXTURE_DIR/image-checked"
-# "hang": a check still running when start is interrupted.
-if [ "$FIXTURE_IMAGE" = hang ]; then sleep 30; fi
+: >"$FIXTURE_DIR/image-checked"
+if [ "$FIXTURE_IMAGE" = hang ]; then exec sleep 30; fi
 state="$FIXTURE_IMAGE"; [ ! -e "$FIXTURE_DIR/synced" ] || state=ok
 # "crash": the check itself failed and printed no report.
 if [ "$state" = crash ]; then echo "error: cannot read the selected spec" >&2; exit 3; fi
@@ -102,9 +102,8 @@ case " $* " in *" --json "*) printf '{"state":"%s","ranks":[%s]}\n' "$state" "$r
 [ "$state" = ok ]
 '''
 WEIGHTS = r'''#!/usr/bin/env bash
-touch "$FIXTURE_DIR/weights-checked"
-# "hang": a check still running when start is interrupted.
-if [ "$FIXTURE_WEIGHTS_RC" = hang ]; then sleep 30; fi
+: >"$FIXTURE_DIR/weights-checked"
+if [ "$FIXTURE_WEIGHTS_RC" = hang ]; then exec sleep 30; fi
 [ "$FIXTURE_WEIGHTS_RC" != 3 ] || echo "error: cannot resolve the prepared copies" >&2
 exit "$FIXTURE_WEIGHTS_RC"
 '''
@@ -114,20 +113,26 @@ case " $* " in *" --json "*) echo '{"reason":"fixture-host: available 10 GiB << 
 [ "$FIXTURE_MEMORY_RC" != 3 ] || echo "error: cannot read available memory on spark-2" >&2
 exit "$FIXTURE_MEMORY_RC"
 '''
-LAUNCHER = ('#!/usr/bin/env bash\necho "${0##*/} $*" >>"$FIXTURE_DIR/launched"\n'
+LAUNCHER = ('#!/usr/bin/env bash\n'
             'env | grep "^START_BLOCKER_MEMORY_ESTIMATE" | sort >>"$FIXTURE_DIR/launch-env" || true\n'
-            # "hang": a launcher still running when start is interrupted.
-            '[ "${FIXTURE_LAUNCH:-}" != hang ] || sleep 30\n')
+            'echo "${0##*/} $*" >>"$FIXTURE_DIR/launched"\n'
+            '[ "${FIXTURE_LAUNCH:-}" != hang ] || exec sleep 30\n')
 CURL = r'''#!/usr/bin/env bash
 url="${*: -1}"
 case "$url" in
-  */health) touch "$FIXTURE_DIR/health-polled"; [ "${FIXTURE_HEALTH:-ok}" = ok ] ;;
+  */health)
+    if [ "${FIXTURE_HEALTH:-ok}" = kill-probe ]; then
+      pgid=$(ps -o pgid= -p "$$"); kill -KILL -- "-${pgid// /}"
+    fi
+    : >"$FIXTURE_DIR/health-polled"
+    [ "${FIXTURE_INTERRUPT_MARKER:-}" != health-polled ] || exec sleep 30
+    [ "${FIXTURE_HEALTH:-ok}" = ok ] ;;
   */v1/completions)
-    touch "$FIXTURE_DIR/smoke-sent"
+    : >"$FIXTURE_DIR/smoke-sent"
     out=""
     while [ $# -gt 0 ]; do [ "$1" != -o ] || out="$2"; shift; done
     case "${FIXTURE_SMOKE:-200}" in
-      hang) sleep 30 ;;
+      hang) exec sleep 30 ;;
       timeout) echo "curl: (28) Operation timed out after 120001 milliseconds with 0 bytes received" >&2; exit 28 ;;
       200) printf '{"choices":[{"text":" 4"}]}' >"$out"; printf 200 ;;
       *) printf '{"error":"engine failure"}' >"$out"; printf '%s' "$FIXTURE_SMOKE" ;;
@@ -728,6 +733,82 @@ class StartScenarios(unittest.TestCase):
                          ["START_BLOCKER_MEMORY_ESTIMATE_FILE=/tmp/estimate.json",
                           "START_BLOCKER_MEMORY_ESTIMATE_ID=" + "e" * 64])
 
+    def test_unexpected_exit_after_single_node_launch_names_the_service_and_recovery(self):
+        # Fail an ordinary shell operation after detached start has succeeded.
+        with (self.root/'scripts/lib.sh').open('a') as stream:
+            stream.write('\nmktemp() { case "$*" in *pulsar-smoke.*) return 73;; esac; command mktemp "$@"; }\n')
+        result, codes = self.start(image="ok")
+        self.assertEqual(result.returncode, 73, result.stderr)
+        self.assertEqual(codes, ["start_incomplete"])
+        record, = self.records
+        self.assertEqual((record["node_id"], record["service_id"]), ("node-0", SERVICE_ID))
+        self.assertIn("passed its health check", record["message"])
+        self.assertEqual(record["fix"], "./pulsar stop abababababab --node spark-1")
+        self.assertFalse(self.ran("docker-calls"))
+
+    def test_unexpected_exit_after_cluster_health_names_the_service(self):
+        with (self.root/'scripts/lib.sh').open('a') as stream:
+            stream.write('\nmktemp() { case "$*" in *pulsar-smoke.*) return 73;; esac; command mktemp "$@"; }\n')
+        result, codes = self.start("--skip-preflight", image="ok", nodes=2)
+        self.assertEqual(result.returncode, 73, result.stderr + result.stdout)
+        self.assertEqual(codes, ["start_incomplete"])
+        self.assertIn("./pulsar stop ", self.records[0]["fix"])
+        self.assertNotIn("--node", self.records[0]["fix"])
+
+    def test_unexpected_exit_while_loading_names_the_service_and_recovery(self):
+        # The container exited during the health wait; reading its logs then fails.
+        with (self.root/'scripts/lib.sh').open('a') as stream:
+            stream.write('\nmktemp() { case "$*" in *pulsar-service-log.*) return 73;; esac; command mktemp "$@"; }\n')
+        result, codes = self.start(image="ok", health="fail", container="exited")
+        self.assertEqual(result.returncode, 73, result.stderr)
+        self.assertEqual(codes, ["start_incomplete"])
+        record, = self.records
+        self.assertEqual((record["node_id"], record["service_id"]), ("node-0", SERVICE_ID))
+        self.assertIn("after detached launch and before health was confirmed (exit 73)", record["message"])
+        self.assertEqual(record["fix"], "./pulsar stop abababababab --node spark-1")
+        self.assertFalse(self.ran("docker-calls"))
+
+    def test_unexpected_exit_while_loading_clears_the_progress_line_first(self):
+        # The probe shows the progress line, then sees the container exited;
+        # reading its logs then fails, so start exits with no blocker recorded.
+        with (self.root/'scripts/lib.sh').open('a') as stream:
+            stream.write('\ncontainer_state_exact() { if [ -e "$FIXTURE_DIR/state-seen" ]; then echo exited;'
+                         ' else : >"$FIXTURE_DIR/state-seen"; echo running; fi; }\n'
+                         'mktemp() { case "$*" in *pulsar-service-log.*) return 73;; esac; command mktemp "$@"; }\n')
+        primary, secondary = pty.openpty()
+        self.addCleanup(os.close, primary)
+        try:
+            result, codes = self.start(image="ok", health="fail", stderr=secondary, extra_env={"TERM": "xterm"})
+        finally:
+            os.close(secondary)
+        chunks = []
+        while select.select([primary], [], [], 0.2)[0]:
+            try:
+                chunk = os.read(primary, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+        terminal = b"".join(chunks).decode()
+        self.assertEqual(result.returncode, 73, terminal)
+        self.assertEqual(codes, ["start_incomplete"])
+        # The progress line is cleared before the next line, and the terminal
+        # ends on a new line, so the FAILED line on stdout starts its own line.
+        self.assertRegex(terminal, r"health check 1 of 2 · container running\r\x1b\[Kerror: the container ")
+        self.assertRegex(terminal, r"\n$")
+        self.assertNotIn("health check 2 of 2", terminal)
+        self.assertIn("FAILED start_incomplete: spark-1: ", result.stdout)
+
+    def test_killed_probe_group_reports_unknown_health_and_the_service(self):
+        result, codes = self.start(image="ok", health="kill-probe")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(codes, ["health_probe_failed"], result.stdout + result.stderr)
+        record, = start_blockers.read(self.blockers)
+        self.assertEqual(record["stage"], "launch")
+        self.assertIn("./pulsar status", record["fix"])
+        self.assertIn("137", record["message"])
+
     def test_health_wait_outcomes_are_recorded(self):
         for container, code, fix in (("running", "health_timeout", "./pulsar stop abababababab --node spark-1"),
                                      ("exited", "container_exited", "./pulsar stop abababababab --node spark-1"),
@@ -855,15 +936,17 @@ class Interrupts(unittest.TestCase):
         return env
 
     def interrupt(self, command, marker, signum=signal.SIGINT, **fixture):
-        process = subprocess.Popen(command, env=self.env(**fixture), text=True, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, start_new_session=True)
-        deadline = time.monotonic() + 30
-        while not (self.root / marker).exists() and process.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.05)
-        time.sleep(0.2)
-        os.killpg(process.pid, signum)  # a terminal's Ctrl-C reaches the whole foreground group
-        stdout, stderr = process.communicate(timeout=30)
-        return process.returncode, stdout, stderr, start_blockers.read(self.scenario.blockers)
+        env = self.env(**fixture)
+        env["FIXTURE_INTERRUPT_MARKER"] = marker
+        with launcher_session(command, env=env, text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as process:
+            deadline = time.monotonic() + 30
+            while not (self.root / marker).exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue((self.root / marker).exists(), f"launcher missed {marker}")
+            os.killpg(process.pid, signum)
+            stdout, stderr = process.communicate(timeout=30)
+            return process.returncode, stdout, stderr, start_blockers.read(self.scenario.blockers)
 
     def start(self, marker, signum=signal.SIGINT, **fixture):
         return self.interrupt(["bash", str(self.root / "scripts/up.sh"), SPEC], marker, signum, **fixture)

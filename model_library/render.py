@@ -58,12 +58,12 @@ def _headroom(budgets: list[dict]) -> tuple[int | None, int | None]:
     return _minimum_headroom(budgets, 'available', 'reserve'), _minimum_headroom(budgets, 'limit', 'used')
 
 
-def projected_headroom(budgets: list[dict], new_copy: int | None) -> int | None:
+def projected_headroom(budgets: list[dict], new_copy: int | None, *, replace_size=0, replace_allocated=0) -> int | None:
     """Headroom left after the planned copies, from the tighter of disk and allowance."""
     disk, allowance = _headroom(budgets)
     if disk is None or allowance is None or new_copy is None:
         return None
-    return min(disk, allowance) - new_copy
+    return min(disk + replace_allocated, allowance + replace_size) - new_copy
 
 
 def can_still_copy(budget: dict) -> int | None:
@@ -120,7 +120,7 @@ def budget_table(budgets: list[dict], names: NodeNames, width: int) -> list[str]
 
 
 def _budget_context(out: TerminalWriter, budgets: list[dict], *, new_copy: int | None = None,
-                    project: bool = False) -> None:
+                    project: bool = False, replace_size=0, replace_allocated=0) -> None:
     distinct = []
     for budget in budgets:
         if budget not in distinct:
@@ -142,7 +142,7 @@ def _budget_context(out: TerminalWriter, budgets: list[dict], *, new_copy: int |
     out.field('Disk after reserve', _headroom_text(disk))
     out.field('Copy allowance left', _headroom_text(allowance))
     if project:
-        out.field('After planned copies', _headroom_text(projected_headroom(budgets, new_copy)))
+        out.field('After planned copies', _headroom_text(projected_headroom(budgets, new_copy, replace_size=replace_size, replace_allocated=replace_allocated)))
 
 
 def preparation_estimate(plans: list[dict]) -> tuple[int | None, dict[str, dict]]:
@@ -153,6 +153,7 @@ def preparation_estimate(plans: list[dict]) -> tuple[int | None, dict[str, dict]
     every action there is a known kind. Unknown sizes stay None.
     """
     sizes = {}
+    copy_costs = {}
     placements: dict[str, dict[Any, set[str]]] = {}
     for index, plan in enumerate(plans):
         identity = plan.get('snapshot_manifest_id') or ('unknown', index)
@@ -160,19 +161,29 @@ def preparation_estimate(plans: list[dict]) -> tuple[int | None, dict[str, dict]
         size = size if _known_bytes(size) else None
         sizes[identity] = size if identity not in sizes or sizes[identity] == size else None
         for action in plan.get('actions') or []:
-            placements.setdefault(action.get('node_id', 'unknown'), {}).setdefault(identity, set()).add(action.get('action'))
+            node = action.get('node_id', 'unknown')
+            placements.setdefault(node, {}).setdefault(identity, set()).add(action.get('action'))
+            if action.get('action') == 'copy':
+                copy_costs.setdefault((node, identity), (action.get('remaining_bytes', size),
+                    action.get('replace_size', 0), action.get('replace_allocated', 0)))
     total = sum(sizes.values()) if sizes and all(size is not None for size in sizes.values()) else None
     nodes = {}
     for node, groups in placements.items():
         copy_sizes, existing_sizes = [], []
+        replace_size = replace_allocated = 0
         for identity, actions in groups.items():
             if not actions <= {'copy', 'reuse', 'home-view', 'bind', 'rebind', 'adopt'}:
                 copy_sizes.append(None); existing_sizes.append(None)
             elif 'copy' in actions:
-                copy_sizes.append(sizes[identity])
+                remaining, logical, allocated = copy_costs[node, identity]
+                copy_sizes.append(remaining if sizes[identity] is not None else None)
+                existing_sizes.append(sizes[identity] - remaining if sizes[identity] is not None and _known_bytes(remaining) else None)
+                replace_size += logical
+                replace_allocated += allocated
             else:
                 existing_sizes.append(sizes[identity])
         nodes[node] = {
+            'replace_size': replace_size, 'replace_allocated': replace_allocated,
             'new_copy': sum(copy_sizes) if all(size is not None for size in copy_sizes) else None,
             'existing': sum(existing_sizes) if all(size is not None for size in existing_sizes) else None,
             'copies': any('copy' in actions for actions in groups.values()),
@@ -190,7 +201,8 @@ def _preparation_capacity(out: TerminalWriter, plans: list[dict], names: NodeNam
         out.field('Node', names(node))
         out.field('New copy', bytes_text(estimate['new_copy']))
         out.field('Existing files used', bytes_text(estimate['existing']))
-        _budget_context(out, estimate['budgets'], new_copy=estimate['new_copy'], project=True)
+        _budget_context(out, estimate['budgets'], new_copy=estimate['new_copy'], project=True,
+                        replace_size=estimate['replace_size'], replace_allocated=estimate['replace_allocated'])
     out.emit('Estimates exclude filesystem overhead and do not reserve space; preparation rechecks its budgets.')
 
 

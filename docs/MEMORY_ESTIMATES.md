@@ -47,7 +47,20 @@ document and digest; a different effective spec is refused.
 The preflight replaces only the weight estimate for each rank. It retains the
 fixed or estimated KV reservation, runtime overhead, launch spike, preferred
 free-memory buffer, absolute available-memory floor and cold-start slack.
-Lowering context does not reduce an explicitly fixed KV reservation.
+With `--kv-cache-memory-bytes`, the KV term uses the specified bytes per rank.
+Otherwise, the estimate uses 2 GiB when the checkpoint weight rounded up to whole GiB is below
+10 GiB. Otherwise it uses 6 GiB.
+An explicit resident-weight estimate does not change that rule. The engine
+sizes its dynamic cache at startup. Lowering context does not reduce an
+explicitly fixed KV reservation.
+
+The dry run identifies the source of the KV term. Memory-check JSON reports
+`kv_basis` as `kv_cache_memory_bytes`, `weight_heuristic`, or `profile_estimate`
+when a configured estimate is supplied directly. Catalog specs never supply this reserved value. Each rank's
+`cold_start_target_gib` is the larger of its estimated startup requirement and
+its engine startup budget. An unknown engine budget makes this target null.
+The engine budget is a refusal threshold. The estimated startup requirement
+includes the larger of the launch spike and preferred free-memory buffer, and respects the hard floor.
 For nonuniform estimates, decisions use each rank's own footprint; the legacy
 scalar summary fields report maxima, and JSON rank entries show the individual
 weight, footprint, startup and projected-residual values.
