@@ -23,24 +23,11 @@ ADVANCED = ["Advanced: single operations", "Catalog and storage", "Model files a
             "Live service inventory", "Cluster topology", "Archive storage configuration", "Back"]
 sys.path.insert(0, str(ROOT))
 from tests.test_cluster_menu import FORBIDDEN  # noqa: E402
+from tests.test_setup_status import schema1, schema2_enrolled  # noqa: E402
 
 
-def node(rank, hostname, node_id):
-    return {"rank": rank, "hostname": hostname, "node_id": node_id}
-
-
-def enrolled_two_node(topology_id="a" * 64):
-    return {
-        "schema_version": 2,
-        "topology_id": topology_id,
-        "nodes": [node(0, "fixture-local", "node-0"), node(1, "fixture-remote", "node-1")],
-        "validation": {"ssh_identity_enrolled": True},
-    }
-
-
-def unenrolled_two_node():
-    return {"schema_version": 1, "topology_id": "b" * 64,
-            "nodes": [node(0, "fixture-local", "node-0"), node(1, "fixture-remote", "node-1")]}
+def enrolled_two_node():
+    return schema2_enrolled(hostnames=["fixture-local", "fixture-remote"])
 
 
 def never_checked(prefix):
@@ -260,27 +247,39 @@ class FirstRun(MenuHarness):
         self.assertNotIn("Setup step did not complete", result.stdout)
         self.assertEqual(len(self.menus()), 2)
 
-    def test_saved_membership_without_identities_is_the_same_setup_choice(self):
-        self.enroll(unenrolled_two_node())
-        result = self.run_home(["0", "Exit"], PULSAR_COLD_ROOT="")
+    def test_saved_membership_without_identities_offers_only_the_remaining_setup_step(self):
+        self.enroll(schema1(2))
+        result = self.run_home(["Complete SSH setup…", "Exit"], PULSAR_COLD_ROOT="")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.menus()[0], FIRST_RUN)
+        self.assertEqual(self.menus(), [[FIRST_RUN[0], "Complete SSH setup…", *FIRST_RUN[2:]]] * 2)
+        self.assertIn("Next: Complete SSH setup…", " ".join(result.stdout.split()))
         # Guided setup reuses the saved membership and records the identities.
         self.assertEqual(self.commands(), ["topology setup"])
 
-    def test_invalid_membership_offers_start_over_instead_of_setup(self):
+    def test_invalid_membership_offers_forget_instead_of_setup(self):
         (self.root / ".cluster-topology.json").write_text("{broken")
-        result = self.run_home(["Start over: forget this cluster…", "Exit"])
+        result = self.run_home(["Forget invalid cluster configuration…", "Exit"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.menus()[0], ["Pulsar Inference Stack", "Start over: forget this cluster…",
-                                           *FIRST_RUN[2:]])
+        self.assertEqual(self.menus()[0], [FIRST_RUN[0], "Forget invalid cluster configuration…", *FIRST_RUN[2:]])
         self.assertEqual(self.commands(), ["topology forget"])
         text = " ".join(result.stdout.split())
         self.assertIn("Saved cluster membership is invalid, and setup cannot replace it.", text)
-        self.assertIn("Next: Start over: forget this cluster…", text)
+        self.assertIn("Next: Forget invalid cluster configuration…", text)
         # After forget, home is back at the first run, offering setup.
         self.assertEqual(self.menus()[1], FIRST_RUN)
         self.assertNotIn("./pulsar topology forget", result.stdout)
+
+    def test_a_missing_platform_reference_does_not_offer_to_forget_valid_membership(self):
+        self.enroll()
+        saved = self.root / ".cluster-topology.json"
+        before = saved.read_bytes()
+        result = self.run_home(["esc"], PULSAR_PLATFORM_FILE=str(self.root / "missing.json"))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("platform reference file is missing", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse(self.choose_log.exists())
+        self.assertEqual(self.commands(), [])
+        self.assertEqual(saved.read_bytes(), before)
 
     def test_catalog_details_are_read_only_and_return_to_the_menu(self):
         result = self.run_home(["Browse the catalog (read-only)", "Exit"])
@@ -503,8 +502,10 @@ def saved_budget(saved_at=None):
                        "saved_at": saved_at or utc(datetime.now(timezone.utc)), "nodes": nodes})
 
 
-def saved_changes(topology_id="a" * 64, *, observed_at=None, missing=(), check=None, kept=False):
+def saved_changes(topology_id=None, *, observed_at=None, missing=(), check=None, kept=False):
     """A changes noticed record for the fixture membership, observed now."""
+    if topology_id is None:
+        topology_id = enrolled_two_node()["topology_id"]
     record = {"schema_version": 1, "kind": "pulsar-cluster-changes", "topology_id": topology_id,
               "observed_at": observed_at or utc(datetime.now(timezone.utc)),
               "result": "changed" if missing else "unchanged", "issues": [], "found": [], "changed": [],
@@ -711,8 +712,7 @@ class StatusBlock(MenuHarness):
     def test_the_block_fits_with_the_home_menu_on_80_by_24(self):
         # The worst case: three nodes with long names, two services, a disk
         # row per node, and more changes than Attention shows.
-        topology = enrolled_two_node()
-        topology["nodes"] = [node(index, f"gb10-spark-workstation-{index}", f"node-{index}") for index in range(3)]
+        topology = schema2_enrolled(3, hostnames=[f"gb10-spark-workstation-{index}" for index in range(3)])
         self.enroll(topology)
         document = json.loads(saved_inventory())
         second = json.loads(json.dumps(document["services"][0]))
@@ -725,7 +725,7 @@ class StatusBlock(MenuHarness):
         self.saved_budget.write_text(json.dumps({**json.loads(saved_budget()), "nodes": [
             {"node_id": f"node-{index}", "available": (300 + 70 * index) * G, "used": 50 * G, "total": 1000 * G,
              "reserve": 100 * G, "limit": 900 * G, "path": "/fixture/views"} for index in range(3)]}))
-        self.saved_changes.write_text(saved_changes(missing=["gb10-spark-workstation-2"], check=[
+        self.saved_changes.write_text(saved_changes(topology["topology_id"], missing=["gb10-spark-workstation-2"], check=[
             checked("gb10-spark-workstation-1", failures=["rsync not found; install rsync on this node"]),
             checked("gb10-spark-workstation-0", answered=False)]))
         for recorded in (True, False):
@@ -812,7 +812,7 @@ class Vocabulary(MenuHarness):
         runs = (
             (None, ["Help and troubleshooting…", "Back", "Exit"]),
             ("{broken", ["Exit"]),
-            (json.dumps(unenrolled_two_node()), ["Exit"]),
+            (json.dumps(schema1(2)), ["Exit"]),
             (json.dumps(enrolled_two_node()), ["Help and troubleshooting…", "Back", "Exit"]),
         )
         labels = []
@@ -825,10 +825,12 @@ class Vocabulary(MenuHarness):
                     path.write_text(topology)
                 result = self.run_home(answers)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.commands(), [])
                 labels += self.labels()
         # The Cluster menu, Review and Settings are checked in tests.test_cluster_menu.
         self.assertIn("Set up this cluster…", labels)
-        self.assertIn("Start over: forget this cluster…", labels)
+        self.assertIn("Complete SSH setup…", labels)
+        self.assertIn("Forget invalid cluster configuration…", labels)
         self.assertIn("Serve a model…", labels)
         self.assertEqual([label for label in labels if FORBIDDEN.search(label)], [])
 
@@ -846,10 +848,14 @@ class WithoutGum(unittest.TestCase):
     def test_each_home_names_its_commands(self):
         with tempfile.TemporaryDirectory() as temporary:
             topology = Path(temporary) / "topology.json"
-            for document, expected in ((enrolled_two_node(), "./pulsar inventory menu"),
-                                       (None, "./pulsar topology setup"),
-                                       ("{broken", "./pulsar topology forget")):
-                with self.subTest(expected=expected):
+            cases = (
+                (enrolled_two_node(), "./pulsar inventory menu", "single operations"),
+                (None, "./pulsar topology setup", "set up this cluster (next step)"),
+                (schema1(2), "./pulsar topology setup", "complete SSH setup (next step)"),
+                ("{broken", "./pulsar topology forget", "forget invalid cluster configuration (next step)"),
+            )
+            for document, expected, purpose in cases:
+                with self.subTest(purpose=purpose):
                     topology.unlink(missing_ok=True)
                     if document is not None:
                         topology.write_text(document if isinstance(document, str) else json.dumps(document))
@@ -862,6 +868,7 @@ class WithoutGum(unittest.TestCase):
                     self.assertEqual(result.returncode, 2, result.stderr)
                     self.assertIn("error: the Pulsar menu needs an interactive terminal with Gum", result.stderr)
                     self.assertIn(expected, result.stderr)
+                    self.assertIn(purpose, result.stderr)
 
 
 if __name__ == "__main__":

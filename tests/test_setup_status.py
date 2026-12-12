@@ -12,7 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts.setup_status import build, render_text
 from scripts.terminal_format import TerminalWriter
-from scripts.topology_manifest import topology_digest, topology_has_ssh_trust
+from scripts.topology_manifest import normalize_host_keys, topology_digest, topology_has_ssh_trust
+from tests.support.topology_fixture import node_probe
 
 
 def schema1(nodes):
@@ -54,8 +55,12 @@ def schema1(nodes):
     return document
 
 
-def schema2_enrolled(nodes=2):
+def schema2_enrolled(nodes=2, *, hostnames=None):
     document = schema1(nodes)
+    for rank, row in enumerate(document["nodes"]):
+        if hostnames is not None:
+            row["hostname"] = hostnames[rank]
+        row["ssh_host_keys"] = normalize_host_keys(node_probe(rank)["ssh_host_keys"], "ssh_host_keys")
     document["schema_version"] = 2
     document["validation"]["ssh_identity_enrolled"] = True
     document["topology_id"] = topology_digest(document)
@@ -80,17 +85,28 @@ class SetupStatus(unittest.TestCase):
         self.assertEqual(document["catalog"]["spec_count"], 0)
         self.assertEqual(document["archives"]["status"], "not-configured")
 
-    def test_without_membership_one_step_sets_up_membership_and_trust(self):
+    def test_setup_label_follows_saved_membership_and_ssh_trust(self):
         document = build(self.repo, {})
         self.assertEqual(document["next_action"], "set-up-topology")
         self.assertEqual(document["next_label"], "Set up this cluster…")
-        # Saved membership without identities is the same choice: setup records them.
-        self.write_topology(schema1(2))
-        document = build(self.repo, {})
-        self.assertEqual((document["next_action"], document["next_label"]), ("enroll-ssh-trust", "Set up this cluster…"))
-        # Invalid membership cannot be set up again; starting over is the way out.
-        (self.repo / ".cluster-topology.json").write_text("{")
-        self.assertEqual(build(self.repo, {})["next_label"], "Start over: forget this cluster…")
+        for nodes in (1, 2):
+            with self.subTest(nodes=nodes):
+                self.write_topology(schema1(nodes))
+                document = build(self.repo, {})
+                self.assertFalse(document["complete"])
+                self.assertEqual(document["ssh_trust"]["status"], "not-enrolled")
+                self.assertEqual(document["next_action"], "enroll-ssh-trust")
+                self.assertEqual(document["next_label"], "Complete SSH setup…")
+
+    def test_invalid_membership_cannot_offer_setup_or_configured_home(self):
+        for change in ({"topology_id": "a" * 64}, {"validation": "bad"}, {"nodes": [None]},
+                       {"validation": {**schema1(2)["validation"], "connectivity_verified": False}}):
+            with self.subTest(change=change):
+                self.write_topology({**schema1(2), **change})
+                document = build(self.repo, {})
+                self.assertFalse(document["complete"])
+                self.assertEqual(document["topology"]["status"], "invalid")
+                self.assertEqual(document["next_label"], "Forget invalid cluster configuration…")
 
     def test_catalog_counts_specs(self):
         for count, expected in ((1, "1 spec"), (2, "2 specs")):
@@ -103,13 +119,13 @@ class SetupStatus(unittest.TestCase):
                 self.assertNotIn("recipe", output.getvalue())
 
     def test_cluster_setup_completes_without_an_archive_choice(self):
-        for topology, trust in ((schema1(1), "not-required"), (schema2_enrolled(), "enrolled")):
-            with self.subTest(nodes=len(topology["nodes"])):
-                self.write_topology(topology)
+        for nodes in (1, 2):
+            with self.subTest(nodes=nodes):
+                self.write_topology(schema2_enrolled(nodes))
                 document = build(self.repo, {})
                 self.assertTrue(document["complete"])
                 self.assertNotIn("next_action", document)
-                self.assertEqual(document["ssh_trust"]["status"], trust)
+                self.assertEqual(document["ssh_trust"]["status"], "enrolled")
                 self.assertEqual(document["archives"]["status"], "not-configured")
                 self.assertFalse((self.repo / ".env").exists())
                 output = io.StringIO()
@@ -137,14 +153,15 @@ class SetupStatus(unittest.TestCase):
         self.assertEqual(document["ssh_trust"]["status"], "enrolled")
         self.assertEqual(document["archives"]["status"], "disabled")
 
-    def test_unreadable_topology_is_invalid_and_still_confirms_membership(self):
+    def test_unreadable_topology_is_invalid_and_offers_forget(self):
         (self.repo / ".cluster-topology.json").write_text("{")
         document = build(self.repo, {})
         self.assertEqual(document["topology"]["status"], "invalid")
         self.assertEqual(document["next_action"], "set-up-topology")
+        self.assertEqual(document["next_label"], "Forget invalid cluster configuration…")
 
     def test_process_empty_cold_root_is_disabled_not_a_gap(self):
-        self.write_topology(schema1(1))
+        self.write_topology(schema2_enrolled(1))
         document = build(self.repo, {"PULSAR_COLD_ROOT": ""})
         self.assertTrue(document["complete"])
         self.assertEqual(document["archives"]["status"], "disabled")

@@ -795,13 +795,11 @@ class BundledGumIntentHome(BundledGum):
 
     def fixture(self):
         from datetime import datetime, timezone
+        from tests.test_setup_status import schema2_enrolled
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        nodes = [{"rank": index, "hostname": f"fixture-node-{index + 1}", "node_id": f"node-{index}"}
-                 for index in range(3)]
-        topology_id = "a" * 64
-        (root / "topology.json").write_text(json.dumps({
-            "schema_version": 2, "topology_id": topology_id, "nodes": nodes,
-            "validation": {"ssh_identity_enrolled": True}}))
+        topology = schema2_enrolled(3, hostnames=[f"fixture-node-{index + 1}" for index in range(3)])
+        topology_id = topology["topology_id"]
+        (root / "topology.json").write_text(json.dumps(topology))
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         (root / "changes.json").write_text(json.dumps({
             "schema_version": 1, "kind": "pulsar-cluster-changes", "topology_id": topology_id,
@@ -812,6 +810,23 @@ class BundledGumIntentHome(BundledGum):
                 f'PULSAR_CLUSTER_CHANGES_FILE={root}/changes.json '
                 f'PULSAR_SERVICE_INVENTORY_FILE={root}/inventory.json PULSAR_STORAGE_BUDGET_FILE={root}/budget.json '
                 f'PULSAR_MODEL_LIBRARY_DIR={root}/model-library PULSAR_COLD_ROOT=\n')
+
+    def test_before_setup_the_primary_choice_fits_at_44_columns(self):
+        from tests.test_setup_status import schema1
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "topology.json"
+            for document, label in ((schema1(1), "Complete SSH setup…"),
+                                    ({}, "Forget invalid cluster configuration…")):
+                with self.subTest(label=label):
+                    path.write_text(json.dumps(document))
+                    script = (f'export PULSAR_FORCE_MENU=1 CLUSTER_TOPOLOGY_FILE={path} PULSAR_COLD_ROOT=\n'
+                              'exec "$REPO_DIR/scripts/home.sh"\n')
+                    code, output = self.drive(script, b"\x1b", ready=b"Help and troubleshooting", columns=44)
+                    self.assertEqual(code, 0, output)
+                    _, title, menu = ANSI_TEXT.sub("", output).partition("Pulsar Inference Stack")
+                    self.assertTrue(title, output)
+                    self.assertIn(label, menu)
+                    self.assertIn("Browse the catalog (read-only)", menu)
 
     def test_the_home_draws_its_status_above_the_six_choices_at_80_by_24(self):
         for columns in (80, 60):
@@ -840,7 +855,7 @@ class BundledGumIntentHome(BundledGum):
                 screen = "\n".join(lines)
                 self.assertNotIn("nothing selected", screen)
                 for text in ("Cluster    3 nodes · 2 of 3 answered", "Attention",
-                             "Nodes      3 · fixture-node-1", "Changes    fixture-node-3 did not answer"):
+                             "Nodes      3 · full mesh · fixture-node-1", "Changes    fixture-node-3 did not answer"):
                     self.assertIn(text, screen)
                 # Nothing extra after the last Esc: the next line is the shell's own.
                 self.assertEqual([line for line in lines if line][-1], "HOME rc=0")
@@ -850,7 +865,7 @@ class BundledGumIntentHome(BundledGum):
                                   ready=b"Start over: forget this cluster")
         self.assertEqual(code, 0, output)
         plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", output)
-        for text in ("Nodes      3 · fixture-node-1, fixture-node-2, fixture-node-3",
+        for text in ("Nodes      3 · full mesh · fixture-node-1, fixture-node-2, fixture-node-3",
                      "Changes    fixture-node-3 did not answer", "Check the cluster now", "Review what changed…",
                      "Settings… (archive location, API key)", "Back"):
             self.assertIn(text, plain)

@@ -39,8 +39,10 @@ REFERENCE = [
         ("pulsar help labels", "What the catalog's status words mean, such as not checked yet, and what to do."),
         ("pulsar help workflow", "How serving works, from download to purge, one step at a time.")]),
     ("Set up this checkout", [
-        ("pulsar", "Open the menu on a terminal with Gum. Before setup: **Set up this cluster…**, read-only "
-                   "catalog details and **Help and troubleshooting…**. After it: **Serve a model…**, **Running "
+        ("pulsar", "Open the menu on a terminal with Gum. Before setup, the first choice depends on saved "
+                   "membership and SSH identities. Home offers **Set up this cluster…**, **Complete SSH setup…** "
+                   "or a preview under **Forget invalid cluster configuration…**. Read-only catalog details and "
+                   "**Help and troubleshooting…** are available. After setup: **Serve a model…**, **Running "
                    "services…**, **Models and disk space…**, **Cluster…** and **Help and troubleshooting…**, "
                    "whose **Advanced: single operations…** keeps each single operation. Archives are optional."),
         ("pulsar topology setup", "First-use setup in five steps: this machine, finding the machines, each "
@@ -259,7 +261,8 @@ def emit_labels(writer: TerminalWriter, rows: list[tuple[str, str]]) -> None:
 
 def emit_workflow(writer: TerminalWriter) -> None:
     writer.emit("How serving works", role="heading")
-    writer.emit("**Set up this cluster…** first. Then choose **Serve a model…** and a model: Pulsar shows a plan "
+    writer.emit("Choose **Set up this cluster…** first. If membership is already saved and identities are missing, "
+                "choose **Complete SSH setup…**. Then choose **Serve a model…** and a model: Pulsar shows a plan "
                 "of the steps below that it still needs, with the *serving image* and a Stop of whatever is in "
                 "the way between Prepare and Start, and the cursor on **Cancel**. One **Go ahead** runs them in "
                 "order; each step checks first, and Pulsar stops and asks again if one would do more than the "

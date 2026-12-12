@@ -564,6 +564,25 @@ class TopologyCommands(unittest.TestCase):
         self.assertIn('Still to fix Nothing: every machine has its prerequisites.', text)
         self.assertEqual(self.gum_prompts('confirm'), ['Record these SSH identities?'])
 
+    def test_home_after_cancellation_before_and_after_saving_membership(self):
+        f = self.fixture
+        f.path.unlink(); f.config.unlink()
+        f.env.pop('NO_COLOR', None)
+        # Leave discovery, then save one machine but decline its identity.
+        # The next visit records only the identity and reaches configured Home.
+        self.use_gum(TOPOLOGY_GUM_HOME='0,0,0,esc', TOPOLOGY_GUM_REVIEW='esc,0',
+                     TOPOLOGY_CONFIRM_RC='0,1,0')
+        result, output = self.interactive(['gum'], '', '')
+        self.assertEqual(result, 0, output)
+        menus = (json.loads(line) for line in (f.root/'menus.jsonl').read_text().splitlines())
+        first_rows = [lines[0].split('\t')[0] for header, lines in menus if header == 'Pulsar Inference Stack']
+        self.assertEqual(first_rows, ['Set up this cluster…', 'Set up this cluster…',
+                                      'Complete SSH setup…', 'Serve a model…'])
+        self.assertEqual(self.gum_prompts('confirm'), ['Save cluster membership with 1 machine?',
+                                                      'Record these SSH identities?', 'Record these SSH identities?'])
+        self.assertTrue(json.loads(f.path.read_text())['validation']['ssh_identity_enrolled'])
+        self.assertTrue(f.config.is_file())
+
     def test_fresh_setup_cancel_never_reaches_enrollment(self):
         f = self.fixture
         f.path.unlink(); f.config.unlink()
