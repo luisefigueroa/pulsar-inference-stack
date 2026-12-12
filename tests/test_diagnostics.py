@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT));sys.path.insert(0,str(ROOT/'tests'))
 from test_runtime_binding import fixture
@@ -32,6 +33,8 @@ if args[:2]==['image','inspect']:
  if (mode in ('missing-pull','missing-ref-after-load') and rank==1 and not (root/'pulled').exists()) or (mode=='lost-and-missing' and rank==2) or (mode=='missing-controller' and rank==0):sys.exit(1)
  if mode in ('named-success','export-tag-collision','export-tag-unobservable','export-tag-drift','export-ref-missing') and rank>0 and not (root/('loaded-'+str(rank))).exists():sys.exit(1)
  image=json.loads((root/'image.json').read_text())
+ if '--format' in args and '.RepoTags' in args[args.index('--format')+1]:
+  print('\\n'.join(image.get('RepoTags',[])));sys.exit(0)
  # other-name: rank 1 holds the pinned content only under a local name, found by its digest.
  if mode in ('other-name','other-name-controller') and rank==(1 if mode=='other-name' else 0) and not (root/'pulled').exists():
   if not args[-1].startswith('sha256:'):sys.exit(1)
@@ -49,6 +52,7 @@ if args[:2]==['image','inspect']:
  if mode=='wrong-repository':image['RepoDigests']=['other/repository@'+image['RepoDigests'][0].split('@')[1]]
  if mode=='export-ref-missing' and rank>0:image['RepoDigests']=[]
  if len(args)==4 and '--format' not in args:
+  if args[-1].endswith(':removed-tag'):sys.exit(1)
   tagged=dict(image)
   if mode=='export-tag-mismatch' or (mode=='export-tag-drift' and (root/'loaded-1').exists()):tagged['Id']='sha256:'+'f'*64
   print(json.dumps([image,tagged]));sys.exit(0)
@@ -124,7 +128,19 @@ ssh_node() {{
  esac
 }}
 ''')
-        self.env={**os.environ,'BASH_ENV':str(envfile),'DIAG_ROOT':str(self.root),'DIAG_MODE':'ok','PULSAR_DOCKER':str(tool),'PULSAR_NVIDIA_SMI':str(gpu),'PULSAR_SPEC_FILE':str(self.path),'PULSAR_RELEASES_ROOT':str(self.root/'releases'),'PULSAR_OVERLAY_PATH':str(self.root/'absent'),'VLLM_IMAGE_MAINLINE':'example/image','PULSAR_HOME_ROOT':str(self.root/'homes'),'PULSAR_HOT_ROOT':str(self.root/'views'),'PULSAR_COLD_ROOT':'','VLLM_EXTRA_ARGS':'','EXTRA_ENV':'','COLUMNS':'48','NO_COLOR':'1'}
+        # Settings exported by the shell that runs the tests (state files, topology,
+        # libraries) must not reach the scripts under test; keep only the rest.
+        inherited={key:value for key,value in os.environ.items()
+                   if not key.startswith(('PULSAR_','CLUSTER_','DETECT_FABRIC_','_PULSAR_'))
+                   and key not in ('BASH_ENV','ENV','PYTHONPATH','GUM_BIN')}
+        self.env={**inherited,'BASH_ENV':str(envfile),'DIAG_ROOT':str(self.root),'DIAG_MODE':'ok','PULSAR_DOCKER':str(tool),'PULSAR_NVIDIA_SMI':str(gpu),'PULSAR_SPEC_FILE':str(self.path),'PULSAR_RELEASES_ROOT':str(self.root/'releases'),'PULSAR_OVERLAY_PATH':str(self.root/'absent'),'VLLM_IMAGE_MAINLINE':'example/image','PULSAR_HOME_ROOT':str(self.root/'homes'),'PULSAR_HOT_ROOT':str(self.root/'views'),'PULSAR_COLD_ROOT':'','VLLM_EXTRA_ARGS':'','EXTRA_ENV':'','COLUMNS':'48','NO_COLOR':'1'}
+
+        # Start and weight checks must use only this test's library and locks.
+        self.env['PULSAR_SELFTEST'] = '1'
+        self.env['PULSAR_COLD_STORAGE_TEST_DOTENV'] = str(self.root / 'absent-env')
+        self.env['PULSAR_MODEL_LIBRARY_DIR'] = str(self.root / 'diagnostic-library')
+        self.env.pop('PULSAR_MODEL_LIBRARY_LOCK_FILE', None)
+        self.env.pop('PULSAR_MODEL_LIBRARY_HOT_LOCK_FILE', None)
 
     def run_tool(self,name,args=(),mode='ok',extra=None):
         return subprocess.run(['bash',str(ROOT/'scripts'/name),*args],env={**self.env,'DIAG_MODE':mode,**(extra or {})},cwd=ROOT,text=True,capture_output=True)
@@ -387,6 +403,33 @@ ssh_node() {{
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertEqual((self.root/'mutations').read_text(),'pull 1\n')
 
+    def test_staging_recommends_a_verified_full_local_tag(self):
+        tag = self.spec['source']['image_repository'] + ':staging-test'
+        image_path = self.root/'image.json'
+        image = json.loads(image_path.read_text())
+        image['RepoTags'] = ['other/image:no', self.spec['source']['image_repository'] + ':removed-tag', tag]
+        image_path.write_text(json.dumps(image))
+        for mode, flags in [('untagged-after-load', ['--yes']), ('untagged-after-load', ['--plan']),
+                            ('ok', ['--export-tag', 'staging-test', '--plan'])]:
+            with self.subTest(flags=flags):
+                result = self.run_tool('sync-image.sh', [self.spec['spec_id'], *flags], mode)
+                self.assertIn('--export-tag ' + tag, ' '.join(result.stderr.split()))
+                self.assertNotIn('--pull --yes', result.stderr)
+                if 'staging-test' in flags:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('repository:tag', result.stderr)
+        gated = self.run_tool('sync-image.sh', [self.spec['spec_id'], '--pull-if-stream-incomplete'], 'other-name')
+        command = ' '.join(gated.stderr.split()).split('Next: ')[1].split(', then')[0]
+        self.assertNotIn('--pull-if-stream-incomplete', command)
+        next_plan = self.run_tool('sync-image.sh', shlex.split(command)[3:], 'other-name')
+        self.assertEqual(next_plan.returncode, 0, next_plan.stderr)
+        self.assertEqual(json.loads(next_plan.stdout)['export_reference'], tag)
+        help_result = self.run_tool('sync-image.sh', ['--help'])
+        self.assertIn('repository:tag', help_result.stdout)
+        help_result = subprocess.run([str(ROOT/'pulsar'), 'image', 'stage', '--help'],
+                                     env=self.env, text=True, capture_output=True)
+        self.assertIn('repository:tag', help_result.stdout)
+
     def test_start_pull_permission_pulls_the_digest_a_stream_lost(self):
         result=self.run_tool('sync-image.sh',[self.spec['spec_id'],'--yes','--pull-if-stream-incomplete'],'missing-ref-after-load')
         self.assertEqual(result.returncode,0,result.stderr)
@@ -471,6 +514,8 @@ ssh_node() {{
             env={**self.env, 'DIAG_MODE': 'export-ref-missing'}, cwd=ROOT, text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(json.loads(result.stdout)['ok'])
+        self.assertIn('rank-1 (rank 1): docker-error', result.stdout + result.stderr)
+        self.assertIn('--pull --yes', result.stdout + result.stderr)
         self.assertNotIn('pull', (self.root/'mutations').read_text())
 
     def test_guarded_dry_plan_admits_the_remote_head_and_checks_its_ports(self):
@@ -859,6 +904,19 @@ port_free() { printf '%s %s\n' "$1" "${2:-local}" >>"$DIAG_ROOT/checked-ports"; 
             self.assertIn('prerequisites not checked',rows[f'rank_{rank}_prerequisites']['message'])
             self.assertNotIn(f'rank_{rank}_hf_cli',rows)
         self.assertEqual(rows['hf_cli']['level'],'ok')
+
+    def test_settings_exported_by_the_shell_do_not_reach_the_scripts(self):
+        outside={'PULSAR_SERVICE_INVENTORY_FILE':str(self.root/'outside-inventory.json'),
+                 'PULSAR_MODEL_LIBRARY_LOCK_FILE':str(self.root/'outside.lock'),
+                 'CLUSTER_TOPOLOGY_FILE':str(self.root/'outside-topology.json')}
+        with unittest.mock.patch.dict(os.environ,outside):
+            self.setUp()
+        for key,value in outside.items():
+            self.assertNotEqual(self.env.get(key),value,key)
+        result=self.run_tool('doctor.sh',['--json'])
+        self.assertEqual(result.returncode,0,result.stderr)
+        for value in outside.values():
+            self.assertFalse(Path(value).exists(),value)
 
     def test_hub_request_has_a_short_timeout_and_never_prints_the_login(self):
         import importlib.util
