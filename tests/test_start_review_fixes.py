@@ -66,6 +66,10 @@ class EveryCommandBeforeTheFirstContainer(Cluster):
                 result = c.start(spec['spec_id'], '--skip-preflight', *args, SERVICE_FAILS_LOADING='1')
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('the launch stopped unexpectedly', result.stderr, (result.stdout, self.trace()))
+                records = [json.loads(line) for line in (c.root / 'blockers.jsonl').read_text().splitlines()]
+                self.assertEqual(records[-1]['blocker'], 'health_probe_failed')
+                self.assertEqual(records[-1]['cleanup'], 'removed')
+                self.assertIn('probe exit 1', records[-1]['message'])
                 trace = self.trace()
                 self.assertEqual(len([line for line in trace if 'docker run' in line]), 3, trace)
                 self.assertEqual(len([line for line in trace if 'docker rm by id' in line]), 3, trace)

@@ -532,6 +532,11 @@ machines that answered differ. A successful `ssh-trust enroll`
 rewrites only an `unchanged` record that names the membership from before
 enrollment, to the new `topology_id`, keeping `observed_at`.
 
+`topology configure --plan` runs the membership and service checks and reports
+storage impact without saving observations, membership, or SSH trust. It exits
+with status 1 on a blocker. It refuses `--yes` and `--accept-new-host-keys`.
+Combine it with `--remove-missing` to preview retirement of a missing node.
+
 `topology configure --remove-missing` saves membership without confirmed nodes
 that did not answer discovery. It refuses with exit 1 when a missing member
 answered, when a node left out answers again with its own machine ID, and when
@@ -758,8 +763,12 @@ code from `start_blocker_codes` in the contract), `stage`, `node` (hostname) and
 
 - `stage` is `check` when start refused before launching anything, and
   `launch` when a launch was attempted after the checks passed:
-  `container_start_failed`, `start_incomplete`, `smoke_test_failed`, `health_timeout`,
-  `container_exited` and `service_stopped`. `service_id` names that service.
+  `container_start_failed`, `start_incomplete`, `health_probe_failed`,
+  `smoke_test_failed`, `health_timeout`, `container_exited` and
+  `service_stopped`. `service_id` names that service. `health_probe_failed`
+  means the health wait itself failed. `start_incomplete` means Start exited
+  unexpectedly with no other blocker recorded, after its launcher returned and
+  before the test completion was confirmed.
 - `fix` is one command that can be run as written, or null when no command
   resolves the blocker (`guard_unsupported`, `historical_spec`, launch
   records whose containers were confirmed removed, and `fabric_incomplete`
@@ -803,11 +812,20 @@ that removes the service; with `--replace` it also says the previous service
 was removed, or may have been. Interrupted before launch, `details` has no
 record and nothing was started.
 
-Change note, 2026-12-10: An unexpected one-node Start exit after detached launch reports
-`start_incomplete`, the last confirmed phase, the node, the service ID and its ownership-checked stop command. This also covers a multi-node service after its launcher returns healthy and before the test completion is confirmed.
-
 Change note, 2026-10-29: `start --json` gained `checks`, in `result` and in
 `error` beside `details`; nothing else changed.
+
+Change note, 2026-12-10: new code `start_incomplete`, a launch-stage blocker:
+Start exited unexpectedly after launch and recorded no other blocker. It
+covers a one-node service while it loads or runs its test completion, and a
+multi-node service after its launcher returns healthy and before the test
+completion is confirmed. Its message names the last confirmed phase and the
+exit status, and `fix` is the ownership-checked stop command.
+
+Change note, 2026-12-11: a failed health worker now produces a launch-stage
+`health_probe_failed` blocker. Previously the launcher could exit without a blocker record.
+Its message includes the probe exit status. A one-node launch leaves the service
+in place and suggests `status`. A multi-node launch reports its cleanup result.
 
 Change note, 2026-09-29: blocker records gained `stage`, `node_id`, `note` and
 `service_id`; `fix` became a runnable command or null (it was prose for

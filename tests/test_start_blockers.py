@@ -121,7 +121,11 @@ LAUNCHER = ('#!/usr/bin/env bash\necho "${0##*/} $*" >>"$FIXTURE_DIR/launched"\n
 CURL = r'''#!/usr/bin/env bash
 url="${*: -1}"
 case "$url" in
-  */health) touch "$FIXTURE_DIR/health-polled"; [ "${FIXTURE_HEALTH:-ok}" = ok ] ;;
+  */health)
+    if [ "${FIXTURE_HEALTH:-ok}" = kill-probe ]; then
+      pgid=$(ps -o pgid= -p "$$"); kill -KILL -- "-${pgid// /}"
+    fi
+    touch "$FIXTURE_DIR/health-polled"; [ "${FIXTURE_HEALTH:-ok}" = ok ] ;;
   */v1/completions)
     touch "$FIXTURE_DIR/smoke-sent"
     out=""
@@ -764,9 +768,12 @@ class StartScenarios(unittest.TestCase):
         self.assertFalse(self.ran("docker-calls"))
 
     def test_unexpected_exit_while_loading_clears_the_progress_line_first(self):
-        # The pause between health checks fails while the progress line is shown.
+        # The probe shows the progress line, then sees the container exited;
+        # reading its logs then fails, so start exits with no blocker recorded.
         with (self.root/'scripts/lib.sh').open('a') as stream:
-            stream.write('\nsleep() { return 73; }\n')
+            stream.write('\ncontainer_state_exact() { if [ -e "$FIXTURE_DIR/state-seen" ]; then echo exited;'
+                         ' else : >"$FIXTURE_DIR/state-seen"; echo running; fi; }\n'
+                         'mktemp() { case "$*" in *pulsar-service-log.*) return 73;; esac; command mktemp "$@"; }\n')
         primary, secondary = pty.openpty()
         self.addCleanup(os.close, primary)
         try:
@@ -783,11 +790,23 @@ class StartScenarios(unittest.TestCase):
                 break
             chunks.append(chunk)
         terminal = b"".join(chunks).decode()
-        self.assertEqual(result.returncode, 73)
+        self.assertEqual(result.returncode, 73, terminal)
         self.assertEqual(codes, ["start_incomplete"])
-        # The FAILED line on stdout then starts on a cleared line.
-        self.assertRegex(terminal, r"health check 1 of 2 · container running\r\x1b\[K$")
+        # The progress line is cleared before the next line, and the terminal
+        # ends on a new line, so the FAILED line on stdout starts its own line.
+        self.assertRegex(terminal, r"health check 1 of 2 · container running\r\x1b\[Kerror: the container ")
+        self.assertRegex(terminal, r"\n$")
+        self.assertNotIn("health check 2 of 2", terminal)
         self.assertIn("FAILED start_incomplete: spark-1: ", result.stdout)
+
+    def test_killed_probe_group_reports_unknown_health_and_the_service(self):
+        result, codes = self.start(image="ok", health="kill-probe")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(codes, ["health_probe_failed"], result.stdout + result.stderr)
+        record, = start_blockers.read(self.blockers)
+        self.assertEqual(record["stage"], "launch")
+        self.assertIn("./pulsar status", record["fix"])
+        self.assertIn("137", record["message"])
 
     def test_health_wait_outcomes_are_recorded(self):
         for container, code, fix in (("running", "health_timeout", "./pulsar stop abababababab --node spark-1"),
