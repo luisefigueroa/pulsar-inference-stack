@@ -446,15 +446,19 @@ CALL = re.compile(r'choose_index\s+("(?:[^"\\]|\\.)*"|\S+)((?:\\\n|[^\n])*)')
 
 
 def menu_calls():
-    """(script, title as written, the literal labels on its line) for every choose_index call."""
+    """(script, title as written, its literal labels) for every choose_index call."""
     found = []
     for path in sorted((ROOT / "scripts").glob("*.sh")):
         if path.name == "ui.sh":
             continue
-        for match in CALL.finditer(path.read_text(encoding="utf-8")):
+        source = path.read_text(encoding="utf-8")
+        for match in CALL.finditer(source):
             # with_effect "LABEL" "EFFECT": the label is its first argument.
             rest = re.sub(r'with_effect\s+("(?:[^"\\]|\\.)*")\s+"(?:[^"\\]|\\.)*"', r"\1", match.group(2))
             literals = [text for text in re.findall(r'"((?:[^"\\]|\\.)*)"', rest) if "$" not in text]
+            # Home adds each label alongside its action before calling choose_index.
+            if path.name == "home.sh" and '"${home_labels[@]}"' in rest:
+                literals.extend(re.findall(r'^[ \t]*home_choice \w+ "([^"$]+)"', source, re.MULTILINE))
             found.append((path.name, match.group(1), literals))
     return found
 
