@@ -1810,7 +1810,8 @@ def plan_summary(action: str, row: dict, plan: dict, *, names: NodeNames | None 
                  + (f", {_count(effect['adopted'], 'folder')} no record named taken over after checking every file"
                     if effect["adopted"] else "") + ")."]
         lines += copy_route_sentences(plan, names)
-        after = [(projected_headroom(nodes[node]["budgets"], nodes[node]["new_copy"]), node) for node in copying]
+        after = [(projected_headroom(nodes[node]["budgets"], nodes[node]["new_copy"],
+                                     replace_size=nodes[node]["replace_size"], replace_allocated=nodes[node]["replace_allocated"]), node) for node in copying]
         if after and all(value is not None for value, _ in after):
             low, node = min(after, key=lambda item: item[0])
             lines.append(f"Short by about {size_text(-low)} on {names(node)}." if low < 0

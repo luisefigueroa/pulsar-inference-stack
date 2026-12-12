@@ -336,14 +336,25 @@ def preparation_plan(*, spec: dict, home: dict, node_ids: list[str], topology_id
                                       f'It cannot be taken over: {mismatch}. {UNRECORDED_MISMATCH_FIX}'
                                       if mismatch else UNRECORDED_DESTINATION_FIX, node_id, path=path))
         budget = budgets.get(node_id)
+        destination = destination or {}
+        retained = destination.get('retained_bytes', 0)
+        if type(retained) is not int or not 0 <= retained <= manifest['total_bytes']:
+            raise StorageError('invalid retained byte count')
+        needed = manifest['total_bytes'] - retained
+        replace_size = destination.get('replace_size', 0)
+        replace_allocated = destination.get('replace_allocated', 0)
+        if any(type(n) is not int or not 0 <= n <= needed for n in (replace_size, replace_allocated)):
+            raise StorageError('invalid size of incomplete staged files')
         if action == 'copy':
             if not isinstance(budget, dict) or any(not isinstance(budget.get(k), int) or isinstance(budget[k], bool) or budget[k] < 0 for k in ('available', 'reserve', 'used', 'limit')):
                 raise StorageError('every copy target requires an observable storage budget')
-            if budget['available'] - budget['reserve'] < manifest['total_bytes'] or budget['used'] + manifest['total_bytes'] > budget['limit']:
+            if budget['available'] - budget['reserve'] < needed - replace_allocated or budget['used'] + needed - replace_size > budget['limit']:
                 blockers.append(f'{node_id}: insufficient copy budget or disk space')
                 details.append(detail('insufficient-space', blockers[-1],
                                       'free space or purge unused prepared copies on this node', node_id))
         actions.append({'rank': rank, 'node_id': node_id, 'action': action,
+                        **({'remaining_bytes': needed, 'replace_size': replace_size, 'replace_allocated': replace_allocated}
+                           if action == 'copy' and (retained or replace_size or replace_allocated) else {}),
                         **({'source_view':candidate} if action == 'bind' else {}),
                         **({'path': destination['path']} if action == 'adopt' else {}),
                         **({'previous': {'topology_id': old['topology_id'], 'rank': old['rank']}}
@@ -382,11 +393,14 @@ def preparation_set_plan(spec: dict, plans: list[dict]) -> dict:
             key = (node, plan['snapshot_manifest_id'])
             if action['action'] == 'copy' and key not in counted:
                 counted.add(key)
-                totals[node] = totals.get(node, 0) + plan['total_bytes']
+                needed, replace_size, replace_allocated = totals.get(node, (0, 0, 0))
+                totals[node] = (needed + action.get('remaining_bytes', plan['total_bytes']),
+                                replace_size + action.get('replace_size', 0),
+                                replace_allocated + action.get('replace_allocated', 0))
     for plan in plans:
-        for node, needed in totals.items():
+        for node, (needed, replace_size, replace_allocated) in totals.items():
             budget = plan['budgets'][node]
-            if budget['available'] - budget['reserve'] < needed or budget['used'] + needed > budget['limit']:
+            if budget['available'] - budget['reserve'] < needed - replace_allocated or budget['used'] + needed - replace_size > budget['limit']:
                 message = f'{node}: insufficient combined snapshot copy budget or disk space'
                 if message not in blockers:
                     details.append(detail('insufficient-space', message,
