@@ -120,7 +120,11 @@ LAUNCHER = ('#!/usr/bin/env bash\n'
 CURL = r'''#!/usr/bin/env bash
 url="${*: -1}"
 case "$url" in
-  */health) : >"$FIXTURE_DIR/health-polled"
+  */health)
+    if [ "${FIXTURE_HEALTH:-ok}" = kill-probe ]; then
+      pgid=$(ps -o pgid= -p "$$"); kill -KILL -- "-${pgid// /}"
+    fi
+    : >"$FIXTURE_DIR/health-polled"
     [ "${FIXTURE_INTERRUPT_MARKER:-}" != health-polled ] || exec sleep 30
     [ "${FIXTURE_HEALTH:-ok}" = ok ] ;;
   */v1/completions)
@@ -728,6 +732,15 @@ class StartScenarios(unittest.TestCase):
         self.assertEqual((self.root / "launch-env").read_text().splitlines(),
                          ["START_BLOCKER_MEMORY_ESTIMATE_FILE=/tmp/estimate.json",
                           "START_BLOCKER_MEMORY_ESTIMATE_ID=" + "e" * 64])
+
+    def test_killed_probe_group_reports_unknown_health_and_the_service(self):
+        result, codes = self.start(image="ok", health="kill-probe")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(codes, ["health_probe_failed"], result.stdout + result.stderr)
+        record, = start_blockers.read(self.blockers)
+        self.assertEqual(record["stage"], "launch")
+        self.assertIn("./pulsar status", record["fix"])
+        self.assertIn("137", record["message"])
 
     def test_health_wait_outcomes_are_recorded(self):
         for container, code, fix in (("running", "health_timeout", "./pulsar stop abababababab --node spark-1"),
