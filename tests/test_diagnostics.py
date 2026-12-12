@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT));sys.path.insert(0,str(ROOT/'tests'))
 from test_runtime_binding import fixture
@@ -119,7 +120,12 @@ ssh_node() {{
  esac
 }}
 ''')
-        self.env={**os.environ,'BASH_ENV':str(envfile),'DIAG_ROOT':str(self.root),'DIAG_MODE':'ok','PULSAR_DOCKER':str(tool),'PULSAR_NVIDIA_SMI':str(gpu),'PULSAR_SPEC_FILE':str(self.path),'PULSAR_RELEASES_ROOT':str(self.root/'releases'),'PULSAR_OVERLAY_PATH':str(self.root/'absent'),'VLLM_IMAGE_MAINLINE':'example/image','PULSAR_HOME_ROOT':str(self.root/'homes'),'PULSAR_HOT_ROOT':str(self.root/'views'),'PULSAR_COLD_ROOT':'','VLLM_EXTRA_ARGS':'','EXTRA_ENV':'','COLUMNS':'48','NO_COLOR':'1'}
+        # Settings exported by the shell that runs the tests (state files, topology,
+        # libraries) must not reach the scripts under test; keep only the rest.
+        inherited={key:value for key,value in os.environ.items()
+                   if not key.startswith(('PULSAR_','CLUSTER_','DETECT_FABRIC_','_PULSAR_'))
+                   and key not in ('BASH_ENV','ENV','PYTHONPATH','GUM_BIN')}
+        self.env={**inherited,'BASH_ENV':str(envfile),'DIAG_ROOT':str(self.root),'DIAG_MODE':'ok','PULSAR_DOCKER':str(tool),'PULSAR_NVIDIA_SMI':str(gpu),'PULSAR_SPEC_FILE':str(self.path),'PULSAR_RELEASES_ROOT':str(self.root/'releases'),'PULSAR_OVERLAY_PATH':str(self.root/'absent'),'VLLM_IMAGE_MAINLINE':'example/image','PULSAR_HOME_ROOT':str(self.root/'homes'),'PULSAR_HOT_ROOT':str(self.root/'views'),'PULSAR_COLD_ROOT':'','VLLM_EXTRA_ARGS':'','EXTRA_ENV':'','COLUMNS':'48','NO_COLOR':'1'}
 
         # Start and weight checks must use only this test's library and locks.
         self.env['PULSAR_SELFTEST'] = '1'
@@ -836,6 +842,19 @@ port_free() { printf '%s %s\n' "$1" "${2:-local}" >>"$DIAG_ROOT/checked-ports"; 
             self.assertIn('prerequisites not checked',rows[f'rank_{rank}_prerequisites']['message'])
             self.assertNotIn(f'rank_{rank}_hf_cli',rows)
         self.assertEqual(rows['hf_cli']['level'],'ok')
+
+    def test_settings_exported_by_the_shell_do_not_reach_the_scripts(self):
+        outside={'PULSAR_SERVICE_INVENTORY_FILE':str(self.root/'outside-inventory.json'),
+                 'PULSAR_MODEL_LIBRARY_LOCK_FILE':str(self.root/'outside.lock'),
+                 'CLUSTER_TOPOLOGY_FILE':str(self.root/'outside-topology.json')}
+        with unittest.mock.patch.dict(os.environ,outside):
+            self.setUp()
+        for key,value in outside.items():
+            self.assertNotEqual(self.env.get(key),value,key)
+        result=self.run_tool('doctor.sh',['--json'])
+        self.assertEqual(result.returncode,0,result.stderr)
+        for value in outside.values():
+            self.assertFalse(Path(value).exists(),value)
 
     def test_hub_request_has_a_short_timeout_and_never_prints_the_login(self):
         import importlib.util
