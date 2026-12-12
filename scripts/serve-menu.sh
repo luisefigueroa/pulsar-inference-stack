@@ -10,8 +10,9 @@
 # 2. The list: each recipe with one readiness phrase (scripts/serve_plan.py
 #    list), from saved records and one service inventory, reused while it is
 #    under a minute old.
-# 3. A one-node recipe asks which machine serves it, starting where its files
-#    are. A two-node recipe on a saved ring asks which two neighbours serve
+# 3. A one-node recipe asks which machine serves it, among those that pass the
+#    Docker and cold-start memory checks, recommending an idle one. A two-node
+#    recipe on a saved ring asks which two neighbours serve
 #    it, starting on this machine and its rank-1 neighbour, the order Start
 #    uses when no machines are named; the plan then names the pair to
 #    Prepare, the image and Start (--placement-nodes) unless it is that order.
@@ -270,23 +271,25 @@ read_cards() {
 choose_node() {
   local spec="$1" kind first second title="" default="" start="" index
   local -a ids=() labels=() inventory=() eligibility=()
-  # Only Serve filters machines. Switch and Restart recheck memory in the start preview.
+  # Serve, Switch and Get a model ready offer the same machines: those that pass the Docker and
+  # cold-start memory checks, else those where a planned Stop could free memory. Switch also keeps
+  # the machine of the service it stops, to replace it in place. Restart asks no machine question:
+  # it keeps the node its service runs on, and Start checks memory itself.
   # What runs on each pair, from the capture the list used; nothing when it failed.
   [ -n "$INVENTORY_ERROR" ] || [ ! -s "$INVENTORY" ] || inventory=(--inventory "$INVENTORY")
   local rows probes node rc file
-  if [ "$MODE" = serve ]; then
-    eligibility=(--eligible --inventory-error "$INVENTORY_ERROR")
-    probes=$(printf '%s' "$CATALOG" | serve_plan nodes --spec-id "$spec" --probe-nodes "${inventory[@]}") || return $?
-    while IFS=$'\t' read -r kind node; do
-      [ "$kind" = probe ] || continue
-      file=$(mktemp "$WORK/memory.XXXXXX") || return 1
-      rc=0
-      spin "Checking cold-start memory on $node…" timeout -k 1 15 "$REPO_DIR/scripts/check-memory.sh" \
-        "$spec" --node "$node" --cold-start --json </dev/null >"$file" || rc=$?
-      [ "$rc" != 130 ] || return 130
-      eligibility+=(--memory-check "$node" "$rc" "$file")
-    done <<<"$probes"
-  fi
+  eligibility=(--eligible --inventory-error "$INVENTORY_ERROR")
+  [ -z "$SWITCH_FROM" ] || eligibility+=(--stop "$SWITCH_FROM")
+  probes=$(printf '%s' "$CATALOG" | serve_plan nodes --spec-id "$spec" --probe-nodes "${inventory[@]}") || return $?
+  while IFS=$'\t' read -r kind node; do
+    [ "$kind" = probe ] || continue
+    file=$(mktemp "$WORK/memory.XXXXXX") || return 1
+    rc=0
+    spin "Checking cold-start memory on $node…" timeout -k 1 15 "$REPO_DIR/scripts/check-memory.sh" \
+      "$spec" --node "$node" --cold-start --json </dev/null >"$file" || rc=$?
+    [ "$rc" != 130 ] || return 130
+    eligibility+=(--memory-check "$node" "$rc" "$file")
+  done <<<"$probes"
   rows=$(printf '%s' "$CATALOG" | serve_plan nodes --spec-id "$spec" --pairs "${eligibility[@]}" "${inventory[@]}") || return $?
   while IFS=$'\t' read -r kind first second; do
     case "$kind" in

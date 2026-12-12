@@ -1833,16 +1833,24 @@ needs, which the operator approves once.
    checked on … · copies recorded on …`. The phrases come
    from saved records and one service inventory, which the menu reuses while
    it is under a minute old.
-3. **The machine.** For ordinary Serve, the chooser prefers reachable machines with working
-   Docker and sufficient cold-start memory. If none pass, a machine can still appear
-   when stopping a known service could release memory. Start then rechecks memory.
-   The chooser identifies machines it could not check and reports when none qualify.
-   Switch and Restart show the unfiltered machine list and use the later start preview. The menu allows 15 seconds per
-   node for the memory check. It skips a node that times out and checks the next one.
-   Each choice shows available memory,
-   occupancy and any memory warning. The cursor prefers an idle node. Among equally
-   eligible nodes, it prefers the recorded files location. Start repeats the selected
-   node's checks before launch. File preparation alone can still target a busy node. On a saved ring, a two-node recipe asks which
+3. **The machine.** A one-node recipe asks which machine serves it. **Serve a
+   model…**, **Switch to another model…** and **Get a model with a recipe ready
+   to serve…** ask the same question, and it offers the reachable machines with
+   working Docker and sufficient cold-start memory. If none pass, a machine can
+   still appear, marked `stop required`, when stopping a running service the
+   plan can stop would release memory. Start then rechecks memory. Switch
+   stops the service it switches from anyway, so that service's machine appears
+   as `stop required` even when other machines pass, and the new model can
+   replace it in place. Getting a model ready stops nothing, so on such
+   a machine a Stop is still needed before the model starts there. The chooser names the machines it could not check, and says so
+   when none qualify or when running services could not be checked.
+   **Restart…** asks no machine question: it starts the service again on the
+   node it runs on, and Start runs its own checks there. The menu allows 15
+   seconds per node for the memory check. It skips a node that times out and
+   checks the next one. Each choice shows available memory, occupancy and any
+   memory warning. The cursor prefers an idle node. Among equally eligible
+   nodes, it prefers the recorded files location. Start repeats the selected
+   node's checks before launch. On a saved ring, a two-node recipe asks which
    two neighbouring machines serve it, one choice per cable: this machine
    and its neighbour at rank 1 first, which is what Start uses when no
    machines are named and where the cursor starts; then this machine and its

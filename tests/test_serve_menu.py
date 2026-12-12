@@ -483,8 +483,55 @@ class Switch(Harness):
         self.fixture("start-plan", start_blocked("memory_insufficient"), rc=1)
         result = self.run_menu(["0", "0", "Go ahead", "Back"], *options)
         self.assertEqual(result.returncode, 0, result.stderr)
-        if not options:
-            self.assertIn("stop required", " ".join(self.menus()[1]))
+        # Serve and Switch ask the same machine question: every machine is full, so each is a Stop first.
+        self.assertIn("stop required", " ".join(self.menus()[1]))
+        self.assertEqual(self.ran(), [f"stop {OTHER}", f"start {SPEC} --node spark-1"])
+
+    def machine_menus(self):
+        return [" ".join(menu) for menu in self.menus() if menu[0].startswith("Which machine should serve")]
+
+    def test_switch_and_its_change_never_offer_a_full_machine_no_stop_can_free(self):
+        # spark-3 lacks the memory and runs nothing the plan could stop. Switch's own Stop
+        # elsewhere must not stand in for it: neither machine question offers it.
+        self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home={**HOME, "node_id": "n0"},
+                             local_state="ready"),
+                     checked(spec_id=OTHER, model_id="org/other", home=HOME, local_state="ready"))
+        self.inventory(inventory((OTHER, "running", ["head", "w1"])))
+        (self.fixtures / "low-memory-n2").touch()
+        self.fixture("prepare-plan", envelope(prepare_plan(("n0", "reuse"))))
+        self.fixture("image-plan", envelope(image_plan((0, "ok"))))
+        self.fixture("start-plan", envelope({"checks": []}))
+        result = self.run_menu(["0", "0", "Change…", "Serve it on another machine…", "Back", "Cancel", "Back"],
+                               "--switch-from", OTHER)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        machines = self.machine_menus()
+        self.assertEqual(len(machines), 2, self.menus())
+        for menu in machines:
+            self.assertIn("spark-1 · 100 GiB available · Docker OK · occupied", menu)
+            self.assertIn("spark-2 · 100 GiB available", menu)
+            self.assertNotIn("spark-3", menu)
+        self.assertEqual(self.ran(), [])
+
+    def test_switch_replaces_the_service_in_place_while_another_machine_passes(self):
+        # spark-1 is full only because of org/other, which Switch stops anyway: it stays on
+        # offer beside the idle machines, and the new model replaces the old one there.
+        self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home={**HOME, "node_id": "n0"},
+                             local_state="ready"),
+                     checked(spec_id=OTHER, model_id="org/other", home=HOME, local_state="ready"))
+        self.inventory(inventory((OTHER, "running", ["head"])))
+        (self.fixtures / "low-memory-n0").touch()
+        self.fixture("prepare-plan", envelope(prepare_plan(("n0", "reuse"))))
+        self.fixture("image-plan", envelope(image_plan((0, "ok"))))
+        self.fixture("start-plan", start_blocked("memory_insufficient"), rc=1)
+        result = self.run_menu(["0", "0", "Go ahead", "Back"], "--switch-from", OTHER)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        machines = self.machine_menus()
+        self.assertEqual(len(machines), 1, self.menus())
+        self.assertIn("spark-1 · 12 GiB available · Docker OK · occupied · stop required", machines[0])
+        self.assertIn("spark-2 · 100 GiB available · Docker OK · idle · recommended", machines[0])
+        self.assertIn("spark-3 · 100 GiB available", machines[0])
+        self.assertIn("Which machine should serve org/model?\t1", self.default_log.read_text().splitlines())
+        self.assertIn("Stop org/other on spark-1; you are switching from it.", " ".join(result.stdout.split()))
         self.assertEqual(self.ran(), [f"stop {OTHER}", f"start {SPEC} --node spark-1"])
 
     def test_cancel_changes_nothing(self):
@@ -856,6 +903,45 @@ class Sources(Harness):
         self.assertIn("Could not check", self.choose_log.read_text())
         self.assertIn("GiB available", self.choose_log.read_text())
         self.assertEqual(result.returncode, 0)
+
+    def test_get_a_model_ready_offers_the_machines_serve_offers(self):
+        self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home=HOME, local_state="ready"))
+        self.inventory(NOTHING_RUNNING)
+        (self.fixtures / "low-memory-n1").touch()
+        result = self.run_menu(["0", "Back", "Back"], "--ready")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus()[0][0], "Get a model ready")
+        machines = " ".join(self.menus()[1])
+        self.assertIn("spark-1 · 100 GiB available · Docker OK · idle · recommended", machines)
+        self.assertIn("spark-3 · 100 GiB available", machines)
+        self.assertNotIn("spark-2", machines)
+        self.assertEqual(self.ran(), [])
+
+    def test_an_unreadable_inventory_is_named_and_no_machine_is_said_to_fail(self):
+        self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home=HOME, local_state="ready"))
+        (self.fixtures / "inventory.json").unlink()
+        self.fixture("inventory", rc=1)
+        (self.root / "scripts/check-memory.sh").write_text(
+            '#!/usr/bin/env bash\necho "memory-check $3" >> "$PULSAR_LOG"\nexit 3\n')
+        result = self.run_menu(["0", "Continue", "Back"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Running services could not be checked: the service inventory exited 1 without a readable "
+                      "result", result.stderr)
+        self.assertNotIn("No confirmed node passed", result.stderr)
+        self.assertIn(["Machine selection", "Continue"], self.menus())
+        # No memory check runs without an inventory to say which machines answer.
+        self.assertEqual(self.ran(), [])
+
+    def test_machines_whose_checks_could_not_run_are_named_not_said_to_fail(self):
+        self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home=HOME, local_state="ready"))
+        self.inventory(NOTHING_RUNNING)
+        (self.root / "scripts/check-memory.sh").write_text("#!/bin/sh\nexit 3\n")
+        result = self.run_menu(["0", "Continue", "Back"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("No eligible machine was established. Could not check: spark-1, spark-2, spark-3.",
+                      result.stderr)
+        self.assertNotIn("No confirmed node passed", result.stderr)
+        self.assertEqual(self.ran(), [])
 
     def test_interrupt_during_machine_eligibility_exits_the_menu(self):
         self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home=HOME, local_state="ready"))

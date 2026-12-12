@@ -579,8 +579,10 @@ def _card(parts: list[str], width: int) -> list[str]:
     return [line.replace(KEEP, " ") for line in lines]
 
 
-def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, checks: dict, width: int, catalog: list[dict]) -> list[str]:
-    """Prefer machines that can start now. Otherwise offer an explicit stop of a running service."""
+def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, checks: dict, width: int, catalog: list[dict],
+                        switch_from: str | None = None) -> list[str]:
+    """Prefer machines that can start now. Otherwise offer an explicit stop of a running service.
+    SWITCH_FROM is the service Switch to another model… stops anyway: its machine stays on offer."""
     import textwrap
     from math import isfinite
     nodes = inventory.get("nodes") or {}
@@ -592,6 +594,7 @@ def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, checks: di
                     for p in inventory.get(field) or [])
     available = {}
     needs_stop = {}
+    in_place = {}
     unknown = set(names.order)
     for key, observation in nodes.items():
         node = observation.get("node_id")
@@ -610,13 +613,16 @@ def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, checks: di
         unknown.discard(node)
         if check["result"] == "fail":
             stops, notes = services_in_the_way(inventory, row, [node], catalog)
-            if any((key, stop["conf"]) in running for stop in stops) and not any(note.blocks for note in notes):
+            freed = {stop["conf"] for stop in stops if (key, stop["conf"]) in running}
+            if freed and not any(note.blocks for note in notes):
                 needs_stop[node] = (True, False, free)
+                # Switch replaces the service it stops on its own machine, too.
+                if switch_from in freed:
+                    in_place[node] = needs_stop[node]
             continue
         available[node] = (key in occupied, check["result"] == "warn", free)
     # If no machine can start now, preserve the existing explicit Stop-then-Start plan.
-    if not available:
-        available = needs_stop
+    available = {**available, **in_place} if available else needs_stop
     unobserved = ", ".join(names(n) for n in names.order if n in unknown)
     if not available and unknown:
         return [f"unavailable\tNo eligible machine was established. Could not check: {unobserved}."]
@@ -1765,6 +1771,7 @@ def main(argv: list[str] | None = None) -> int:
     nodes.add_argument("--probe-nodes", action="store_true")
     nodes.add_argument("--inventory-error")
     nodes.add_argument("--eligible", action="store_true", help="check one-node cold-start capacity")
+    nodes.add_argument("--stop", help="with --eligible: the service Switch to another model… stops before Start")
     nodes.add_argument("--inventory", help="the captured service inventory, for what runs on each pair")
     previews = sub.add_parser("previews")
     compose_ = sub.add_parser("compose")
@@ -1874,7 +1881,8 @@ def main(argv: list[str] | None = None) -> int:
                         return 0
                     catalog = [{"spec_id": e["spec_id"], "model_id": e["model_id"], "nodes": e["geometry"]["nodes"]}
                                for e in entries]
-                    print("\n".join(eligible_node_lines(row, names, inventory, {n: (s, f) for n, s, f in args.memory_check or []}, width, catalog)))
+                    print("\n".join(eligible_node_lines(row, names, inventory, {n: (s, f) for n, s, f in args.memory_check or []}, width, catalog,
+                                                        switch_from=args.stop)))
                 else:
                     print("\n".join(node_lines(row, names.order, names, width=width)))
             elif args.pairs and asks_for_a_pair(row, names):
