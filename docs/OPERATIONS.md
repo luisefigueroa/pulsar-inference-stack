@@ -924,7 +924,7 @@ local tag, without the pinned name; the check then names that tag and still
 fails, since start needs the pinned reference. Where the image store makes the
 image ID the manifest digest, as Docker's containerd store does, the check
 finds it by digest. A pull adds the pinned name and reuses the content already
-there. If the image is missing, or present only under another name, select a
+there. A verified local tag can also supply a named export. For an image available from a registry, select a
 registry pull explicitly, review its preview, and then apply the same
 selection:
 
@@ -941,11 +941,12 @@ It does not start or replace a service. Without `--pull` it copies the image
 from this machine. On a node whose Docker uses the containerd image store, a
 copy can arrive without the pinned name; the `--plan` preview warns of this on
 stderr. Staging then exits 1 and says the content arrived on those nodes and
-only the pinned name is missing, with the next command: the same selection with
-`--pull --yes`, which contacts the registry, adds the name and reuses the
-content already there. For a verified image held on the
-controller, `--export-tag TAG` instead of `--pull` selects a named export to
-the other serving nodes. The tag must be in the pinned image's repository and
+only the pinned name is missing. When the controller holds a verified local
+tag, the message recommends `--export-tag repository:tag --yes` with the
+same placement. Otherwise it recommends `--pull --yes`, which requires
+registry access on the destination. For a verified image held on the
+controller, `--export-tag repository:tag` instead of `--pull` selects a named export to
+the other serving nodes. A bare tag is refused. The tag must be in the pinned image's repository and
 resolve to that exact digest and image ID. A destination tag conflict fails;
 the export never falls back to a registry pull. See the [image contract](CONTRACT.md#documents-and-identity).
 
@@ -2604,8 +2605,9 @@ snapshot checks observed different budgets, the preview retains those readings
 and uses the lowest observed headroom. Unknown readings stay **not observed**;
 negative headroom is shown as a deficit. These estimates exclude filesystem
 overhead and do not reserve space. Existing preparation checks remain authoritative.
-Copy amounts cover full snapshot payloads; already written partial staging is
-not deducted from this conservative estimate.
+For a retry, the transfer estimate excludes verified files. The allowance
+credits the sizes of incomplete files that Prepare will remove. The disk
+estimate credits only their allocated blocks, up to the expected file size.
 
 The **Model files and disk space** page shows the `./pulsar model budget`
 inspection for every confirmed node under the nodes. It shows one row
@@ -2755,8 +2757,14 @@ all declared archives, is read-only, and fails if any member does not verify.
 Preparation checks combined storage capacity before mutation. Each snapshot's
 home must belong to confirmed membership; different snapshots may have different
 homes. Every selected rank receives every required snapshot. A failed transfer
-retains its owned staging record; retry can reuse that staging and completed
-copies. Inconsistent or replaced staging requires explicit inspection.
+retains its owned staging record. Run `pulsar model prepare` again for the same
+recipe. Prepare checks the SHA-256 of each retained file that has the expected
+size. It copies only missing or incomplete files and checks the entire snapshot
+before publication. The plan counts verified retained bytes toward the copy
+budget. Direct and relayed copies leave interrupted writes under the expected
+file name. Older rsync versions of this workflow could leave a temporary file
+with a generated name after a receiver crash. Inspect unexpected files and
+move them out of staging before retrying. A replaced stage requires inspection.
 
 Pinning remains explicit and covers the recipe's known prepared copies. Neither
 freeze nor launch silently changes retention policy. Purge preserves homes and

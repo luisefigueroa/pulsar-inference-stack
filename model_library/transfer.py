@@ -78,7 +78,7 @@ def validate_ssh_roce_route(route_data, *, remote_ip, expected_netdev, expected_
     return dict(remote_ip=remote_ip,netdev=expected_netdev,source_ip=expected_source_ip)
 
 
-def partition_files(manifest, streams=8):
+def partition_files(manifest, streams=8, *, complete=()):
     manifest=verify_snapshot_manifest(manifest)
     if type(streams) is not int or not 1<=streams<=8:raise StorageError('transfer uses at most eight streams')
     for item in manifest['files']:
@@ -86,8 +86,14 @@ def partition_files(manifest, streams=8):
         if any(ord(c)<32 or ord(c)==127 for c in path):raise StorageError('snapshot filenames may not contain control characters')
         if str(PurePosixPath(path))!=path or path in ('.',''):
             raise StorageError('snapshot filenames must have canonical relative spelling')
-    groups=[dict(stream=i,bytes=0,files=[]) for i in range(min(streams,len(manifest['files'])))]
-    for item in sorted(manifest['files'],key=lambda f:(-f['size'],f['path'])):
+    if not isinstance(complete, (tuple, list)) or any(type(path) is not str for path in complete):
+        raise StorageError('invalid retained file list')
+    complete = set(complete)
+    if complete - {item['path'] for item in manifest['files']}:
+        raise StorageError('retained file is outside the manifest')
+    pending = [item for item in manifest['files'] if item['path'] not in complete]
+    groups=[dict(stream=i,bytes=0,files=[]) for i in range(min(streams,len(pending)))]
+    for item in sorted(pending,key=lambda f:(-f['size'],f['path'])):
         group=min(groups,key=lambda g:(g['bytes'],g['stream']))
         group['files'].append(item['path']);group['bytes']+=item['size']
     for group in groups:group['files'].sort()
@@ -200,9 +206,9 @@ def write_jump_wrappers(mapped, directory, ssh, options):
 
 
 # This small filesystem guard runs on either endpoint without a checkout.
-# Payload must already exist, be empty, and belong to the operation's unique
-# .pending-* stage. Every ancestor is opened without following links.
-STAGING_CHECK_CODE = r'''
+# Payload must exist in the operation's unique .pending-* stage. On a retry
+# only the verified files and their manifest directories may already exist. Every ancestor is opened without following links.
+_OPEN_STAGE = r'''
 import os,re,stat,sys
 from pathlib import Path
 path=Path(sys.argv[1]);revision=sys.argv[2]
@@ -214,15 +220,32 @@ fd=os.open('/',os.O_RDONLY|os.O_DIRECTORY)
 try:
  for part in path.parts[1:]:
   nxt=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd);os.close(fd);fd=nxt
- if os.listdir(fd):raise SystemExit('transfer staging snapshot must be empty')
-finally:os.close(fd)
 '''
+_CLOSE_STAGE = 'finally:os.close(fd)\n'
+STAGING_CHECK_CODE = _OPEN_STAGE + " if os.listdir(fd):raise SystemExit('transfer staging snapshot must be empty')\n" + _CLOSE_STAGE
+RESUME_CHECK_CODE = _OPEN_STAGE + r''' import json
+ complete, directories = map(set, json.loads(sys.argv[3]))
+ seen = set()
+ def visit(folder, prefix):
+  for name in os.listdir(folder):
+   relative = prefix + name
+   info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+   if relative in directories and stat.S_ISDIR(info.st_mode):
+    child = os.open(name, os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW, dir_fd=folder)
+    try: visit(child, relative + '/')
+    finally: os.close(child)
+   elif relative in complete and stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+    seen.add(relative)
+   else: raise SystemExit('unexpected entry in retained transfer staging')
+ visit(fd, '')
+ if seen != complete: raise SystemExit('verified files are missing from retained staging')
+''' + _CLOSE_STAGE
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command',choices=['map','partition','route','staging-code','stream-command','jump','hops','legs'])
-    parser.add_argument('--dir');parser.add_argument('--ssh');parser.add_argument('--options-json')
+    parser.add_argument('command',choices=['map','partition','route','staging-code','resume-code','staging-layout','stream-command','jump','hops','legs'])
+    parser.add_argument('--complete', default='[]');parser.add_argument('--dir');parser.add_argument('--ssh');parser.add_argument('--options-json')
     parser.add_argument('--topology');parser.add_argument('--source-rank',type=int);parser.add_argument('--destination-rank',type=int)
     parser.add_argument('--mode');parser.add_argument('--path');parser.add_argument('--stream',type=int)
     parser.add_argument('--out');parser.add_argument('--remote-ip');parser.add_argument('--netdev');parser.add_argument('--source-ip')
@@ -237,6 +260,11 @@ def main():
             except NoCopyRoute as exc:print(json.dumps({'passes_through':[],'refusal':str(exc)}))
         elif args.command=='route':validate_ssh_roce_route(json.load(sys.stdin),remote_ip=args.remote_ip,expected_netdev=args.netdev,expected_source_ip=args.source_ip)
         elif args.command=='staging-code':print(STAGING_CHECK_CODE)
+        elif args.command=='resume-code':print(RESUME_CHECK_CODE)
+        elif args.command=='staging-layout':
+            manifest = verify_snapshot_manifest(json.load(sys.stdin))
+            directories = {str(p) for f in manifest['files'] for p in PurePosixPath(f['path']).parents if p != PurePosixPath('.')}
+            print(json.dumps([json.loads(args.complete), sorted(directories)]))
         elif args.command=='hops':
             # A route's hops, one tab-separated row each, for the shell's route checks.
             for hop in json.load(sys.stdin).get('hops') or []:
@@ -247,9 +275,9 @@ def main():
                 print('\t'.join([str(path),hop['to_alias'],hop['to_hostname'],hop['from_hostname'],hop['to_ip']]))
         elif args.command=='stream-command':
             import shlex
-            print(shlex.join(stream_command(args.mode,args.path,json.load(sys.stdin),args.stream)))
+            print(shlex.join(stream_command(args.mode,args.path,json.load(sys.stdin),args.stream,complete=json.loads(args.complete))))
         else:
-            groups=partition_files(json.load(sys.stdin));out=Path(args.out)
+            groups=partition_files(json.load(sys.stdin),complete=json.loads(args.complete));out=Path(args.out)
             for group in groups:
                 with (out/f"stream-{group['stream']}.list").open('xb') as handle:
                     handle.write(b''.join(name.encode('ascii')+b'\0' for name in group['files']))
@@ -322,11 +350,11 @@ finally:os.close(fd)
 '''
 
 
-def stream_command(mode, path, manifest, stream):
+def stream_command(mode, path, manifest, stream, *, complete=()):
     """Build remote argv, with manifest file paths encoded as data, never code."""
     import base64
     manifest=verify_snapshot_manifest(manifest)
-    groups=partition_files(manifest)
+    groups=partition_files(manifest,complete=complete)
     if type(stream) is not int or not 0<=stream<len(groups):raise StorageError('invalid stream index')
     by_path={item['path']:item for item in manifest['files']}
     files=[by_path[path] for path in groups[stream]['files']]
