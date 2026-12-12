@@ -532,6 +532,11 @@ machines that answered differ. A successful `ssh-trust enroll`
 rewrites only an `unchanged` record that names the membership from before
 enrollment, to the new `topology_id`, keeping `observed_at`.
 
+`topology configure --plan` runs the membership and service checks and reports
+storage impact without saving observations, membership, or SSH trust. It exits
+with status 1 on a blocker. It refuses `--yes` and `--accept-new-host-keys`.
+Combine it with `--remove-missing` to preview retirement of a missing node.
+
 `topology configure --remove-missing` saves membership without confirmed nodes
 that did not answer discovery. It refuses with exit 1 when a missing member
 answered, when a node left out answers again with its own machine ID, and when
