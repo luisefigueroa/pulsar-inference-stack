@@ -1086,6 +1086,30 @@ class TopologyCommands(unittest.TestCase):
             self.assertEqual(f.run('topology', action, '--remove-missing').returncode, 2)
         self.assertEqual(f.path.read_bytes(), before)
 
+    def test_retirement_preview_shows_missing_identity_and_preserves_saved_state(self):
+        f = self.three_nodes()
+        f.env.update(TOPOLOGY_UNREACHABLE='1', TOPOLOGY_PROBE_UNREACHABLE='1')
+        changes = Path(f.env['PULSAR_CLUSTER_CHANGES_FILE'])
+        changes.parent.mkdir(parents=True, exist_ok=True)
+        changes.write_bytes(b'existing observation')
+        before = {path: path.read_bytes() for path in (f.path, f.config, changes)}
+        result = f.run('topology', 'configure', '--remove-missing', '--plan')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = ' '.join(result.stdout.split())
+        for words in ('PREVIEW ONLY', 'fixture-rank-1 (fixture-node-1)', 'Managed storage impact',
+                      'cannot ask fixture-rank-1', 'responding nodes passed'):
+            self.assertIn(words, output)
+        for phrase in ('SAVE CLUSTER MEMBERSHIP', 'It saves without', 'Left out fixture-rank-1'):
+            self.assertNotIn(phrase, output)
+        f.env['TOPOLOGY_ACTIVE'] = '2'
+        blocked = f.run('topology', 'configure', '--remove-missing', '--plan')
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn('running stack-managed containers', blocked.stderr)
+        for flag in ('--yes', '--accept-new-host-keys'):
+            invalid = f.run('topology', 'configure', '--remove-missing', '--plan', flag)
+            self.assertEqual(invalid.returncode, 2)
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+
     def test_remove_missing_drops_only_the_node_that_did_not_answer_and_keeps_the_order(self):
         f = self.three_nodes()
         f.env['TOPOLOGY_UNREACHABLE'] = '1'
