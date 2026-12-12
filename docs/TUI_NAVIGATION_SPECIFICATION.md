@@ -640,15 +640,23 @@ stop a service implicitly.
 
 **At execution**
 
-Pass the approved targets to the existing stop operation. A menu refresh alone
-cannot detect a service that changes while the operator decides.
+After approval, the menu passes the reviewed targets to the stop operation.
+The menu holds no lifecycle lock while prompting, calling the operation or
+waiting for its result.
 
-1. Acquire the lifecycle lock only after approval. Other operations that use this lock must wait until it is released.
-2. Under that lock, compare the current targets with the approved targets before the first change.
-3. If the scope changed or required evidence is missing, make no changes.
-   Release the lock. Refresh the plan and require a new review.
-4. Limit every removal to the remaining approved containers. Never include a new or replacement container.
-5. After a partial failure, identify completed changes and uncertain results. Require inspection before retrying.
+For both individual and global stops, the stop operation owns the lock.
+
+1. It acquires its existing exclusive lifecycle lock once.
+2. Under that lock, it compares the current targets with the approved targets
+   before the first change. If the scope changed or required evidence is
+   missing, it refuses the stop without making changes.
+3. It keeps the same lock through removal. It removes only approved containers
+   and never adds new or replacement containers to the target set.
+4. It releases the lock before returning on success, refusal or failure.
+
+After a scope refusal, the menu refreshes the plan and requests a new review.
+After a partial failure, it identifies completed changes and uncertain results.
+Require inspection before retrying.
 
 Use the identity checks in [§11.4](#114-preserve-context-without-preserving-authorization).
 Preserve eligible stops and ownership checks for services outside the catalog.
@@ -1944,6 +1952,9 @@ Use these cases when testing the corresponding requirements below.
 - **SAFE-01, ACT-10** — In guided and catalog recovery, test Enter on the default, Esc and Ctrl+C.
   Repeat with and without a previous stop. Verify one deliberate memory-warning retry and no inherited permission.
 - **SAFE-03, SAFE-04** — Simulate partial inventory even when the inventory command succeeds.
+  For both stop actions, verify that the menu holds no lifecycle lock during dispatch.
+  Check that the stop operation acquires the lock once and holds it from comparison through removal.
+  Verify release on success, refusal and failure before any new prompt.
   Change membership, service set, machine order or launch identity between approval and execution.
   Verify zero removals on a mismatch, including a replacement under the same spec ID.
   Add a container after the final check and verify that it survives.
