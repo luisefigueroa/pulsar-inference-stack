@@ -75,6 +75,17 @@ def everything(state, other=OTHER):
 
 
 class Readiness(unittest.TestCase):
+    def test_unavailable_probe_preserves_other_eligible_machines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = Path(tmp) / "memory.json"
+            result.write_text(json.dumps(dict(kind="pulsar-memory-check", mode="cold-start", result="pass",
+                                              head_available_gib=100)))
+            row = checked(geometry={"nodes": 1, "tp": 1, "pp": 1})
+            lines = serve.eligible_node_lines(row, NAMES, inventory(), {"n1": (0, result)}, 80, [])
+            self.assertIn("Could not check", lines[0])
+            self.assertFalse(any(line.startswith("node\tn0\t") for line in lines))
+            self.assertTrue(any(line.startswith("node\tn1\t") for line in lines))
+
     def phrase(self, state, *, service=None, archive="configured", order=("n0", "n1", "n2")):
         return serve.readiness(state, order=list(order), archive_location=archive, sizes=SIZES, service=service)
 

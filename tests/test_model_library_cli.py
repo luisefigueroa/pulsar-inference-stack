@@ -645,6 +645,34 @@ class ModelLibraryCLI(unittest.TestCase):
         self.assertGreater(len(f.events('transfer')),len(target_transfers))
         self.assertEqual(len(Store(f.state).views(spec_id=f.spec['spec_id'])),4)
 
+    def test_prepare_resumes_after_one_file_arrives(self):
+        f = self.fixture(2)
+        self.acquire_candidate(f, nodes=2)
+        f.cfg['fail_after_delivering'] = 'config.json'
+        f.save()
+        self.failure(f.run('prepare', '--yes', spec=True), 'no all-rank readiness')
+        store = Store(Path(f.cfg['nodes'][1]['view_root']) / '.pulsar-node')
+        transaction, = store.records('transactions')
+        staged = Path(transaction['path']) / 'config.json'
+        inode = staged.stat().st_ino
+        self.assertEqual([e['name'] for e in f.events('delivered')], ['config.json'])
+        transfer = f.events('transfer')[-1]
+        self.assertIn('--inplace', transfer['options'])
+        self.assertIn('--ignore-existing', transfer['options'])
+        del f.cfg['fail_after_delivering']
+        f.save()
+        plan = self.success(f.run('prepare', '--plan', spec=True))
+        self.assertEqual(plan['actions'][1]['remaining_bytes'], len(b'synthetic weights'))
+        from model_library.render import preparation_estimate
+        _, nodes = preparation_estimate([plan])
+        self.assertEqual((nodes['node-1']['new_copy'], nodes['node-1']['existing']),
+                         (len(b'synthetic weights'), staged.stat().st_size))
+        self.success(f.run('prepare', '--yes', spec=True))
+        self.assertEqual(store.records('transactions'), [])
+        view, = store.views()
+        self.assertEqual((Path(view['path']) / 'config.json').stat().st_ino, inode)
+        self.assertEqual([e['name'] for e in f.events('delivered')], ['config.json', 'weights.bin'])
+
     def test_prepare_reuses_verified_copies_and_hashes_new_destinations(self):
         for home in (0, 2):
             with self.subTest(home=home), tempfile.TemporaryDirectory(dir=self.root) as temp:

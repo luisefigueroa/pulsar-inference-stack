@@ -63,6 +63,12 @@ full suite; a passing fast check is not evidence that unit tests ran. Previous
 failures remain visible until resolved. None of this replaces public-command
 validation, contribution integrity, or live readiness at a physical-action boundary.
 
+## Commit selected files
+
+From the repository root, run `python3 scripts/commit_paths.py -m "Commit message" -- path/to/file`.
+Name each file, including deletions. The helper checks the staged content and whitespace before committing.
+If a check fails, inspect `git diff --cached`, correct the finding, then run the same command again.
+
 ## Commands and CI
 
 For example, a storage-verification change can select its affected methods and

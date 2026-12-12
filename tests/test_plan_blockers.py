@@ -384,6 +384,23 @@ class Preparation(Details):
         bare = self.plan(views=[old], containers=[container(old["hub_path"], unlabelled, running=False)])
         self.assertEqual(bare["blocker_details"][0]["fix"], f"stop the Pulsar service for spec {'ef' * 6}")
 
+    def test_retry_accounts_for_incomplete_file_size_and_disk_blocks_separately(self):
+        from model_library.render import preparation_estimate, projected_headroom
+        amount = MANIFEST['total_bytes']
+        budget_at_limit = budget(available=1, reserve=0, used=amount-1, limit=amount)
+        for allocated in (0, amount-1):
+            with self.subTest(allocated=allocated):
+                destination = {'retained_bytes': 0, 'replace_size': amount-1, 'replace_allocated': allocated}
+                plan = self.plan(observations=observed('n0', 'n1', n1={'destination': destination}),
+                                 budgets={'n1': budget_at_limit})
+                self.assertEqual(plan['eligible'], allocated != 0)
+                _, nodes = preparation_estimate([plan])
+                estimate = nodes['n1']
+                self.assertEqual(estimate['new_copy'], amount)
+                self.assertEqual(projected_headroom(estimate['budgets'], estimate['new_copy'],
+                    replace_size=estimate['replace_size'], replace_allocated=estimate['replace_allocated']),
+                    min(1 + allocated - amount, 0))
+
     def test_insufficient_space(self):
         plan = self.plan(budgets={"n1": budget(available=11)})
         self.assert_paired(plan)

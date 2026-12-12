@@ -213,10 +213,8 @@ class UiFrame(unittest.TestCase):
         self.assertEqual(given.read_text(), "\x1e".join([
             "\x1b[1morg/model\x1b[0m\n    abababababab · 3 nodes\t1",
             "  cdcdcdcdcdcd · 1 node\n\t2", "  x\n\t3", "  x (2)\n\t4", "Back\t5"]))
-        choose = self.gum_calls()[0]
-        self.assertIn("--input-delimiter=\x1e --no-strip-ansi --label-delimiter=\t --height=5 ", choose)
-        # No card caller passes a default, and Gum cannot select a card by its text.
-        self.assertNotIn("--selected=", choose)
+        self.assertIn("--input-delimiter=\x1e --no-strip-ansi --label-delimiter=\t --height=5 ", self.gum_log.read_text())
+        self.assertIn("--selected=  cdcdcdcdcdcd · 1 node", self.gum_log.read_text())
 
     def test_a_card_menu_pages_by_lines_so_the_title_stays(self):
         cards = " ".join(f"$'  org/model-{number:02d}\\n    {number:012d} · 3 nodes\\n'" for number in range(13))

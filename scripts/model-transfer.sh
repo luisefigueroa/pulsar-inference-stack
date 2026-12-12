@@ -109,6 +109,22 @@ model_transfer_route_plan() {
     "$2" "${ROUTE_PASSES:-[]}" "${ROUTE_REFUSAL:-}"
 }
 
+# Only a preparation retry supplies a list of verified retained files. An
+# ordinary copy still needs an empty private stage, even for a move.
+model_transfer_check_stage() {
+  local rank="$1" path="$2" revision="$3" manifest="$4" complete="$5" code layout
+  local -a args=("$path" "$revision")
+  if [ -n "$complete" ]; then
+    code=$(python3 -m model_library.transfer resume-code) || return 1
+    layout=$(printf '%s' "$manifest" | python3 -m model_library.transfer staging-layout --complete "$complete") || return 1
+    args+=("$layout")
+  else
+    code=$(python3 -m model_library.transfer staging-code) || return 1
+  fi
+  if [ "$rank" = 0 ]; then python3 -c "$code" "${args[@]}"
+  else ssh_node "$rank" "$(shell_join_q python3 -c "$code" "${args[@]}")"; fi
+}
+
 model_transfer() (
   set -euo pipefail
   set +m  # each setsid child keeps the PID tracked below
@@ -117,14 +133,14 @@ model_transfer() (
   local manifest="${5:?canonical manifest JSON}" transfer_map remote_rank alias expected_alias
   # Preparation supplies a stamp from this invocation and immediately publishes
   # the stage; publication owns its destination hash. Other callers stay full.
-  local source_stamp="${6:-null}" destination_verification="${7:-transfer}"
+  local source_stamp="${6:-null}" destination_verification="${7:-transfer}" complete="${8:-}"
   case "$destination_verification" in transfer|publication) ;; *) die "invalid destination verification owner" ;; esac
   local local_ip local_dev remote_ip remote_dev route shell command revision temp effective pid rc=0 hops
   local -a children=() ssh_argv=() fields=()
   [[ "$source_rank" =~ ^[0-9]+$ ]] && [[ "$destination_rank" =~ ^[0-9]+$ ]] || die "physical ranks must be nonnegative integers"
   [ "$source_rank" != "$destination_rank" ] || die "same-node copies use the local storage copy operation"
   if [ "$source_rank" != 0 ] && [ "$destination_rank" != 0 ]; then
-    model_transfer_relay "$source_rank" "$source_path" "$destination_rank" "$destination_path" "$manifest" "$source_stamp" "$destination_verification"
+    model_transfer_relay "$source_rank" "$source_path" "$destination_rank" "$destination_path" "$manifest" "$source_stamp" "$destination_verification" "$complete"
     return
   fi
   require_topology_ssh_trust >/dev/null || die "transfer requires enrolled confirmed SSH identities"
@@ -152,7 +168,7 @@ model_transfer() (
   if [ "$hops" -gt 0 ]; then
     model_transfer_rsync_folder "$temp" || die "$ROUTE_REFUSAL; nothing was copied"
   fi
-  effective=$(printf '%s' "$manifest" | python3 -m model_library.transfer partition --out "$temp") || die "invalid transfer manifest"
+  effective=$(printf '%s' "$manifest" | python3 -m model_library.transfer partition --out "$temp" --complete "${complete:-[]}") || die "invalid transfer manifest"
   revision=$(printf '%s' "$manifest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot_revision"])')
   # Prove both endpoint routes using the control plane before starting bulk SSH.
   if [ "$hops" -gt 0 ]; then
@@ -167,13 +183,7 @@ model_transfer() (
   fi
   # Verify source bytes through the existing node service; no parallel schema.
   model_node "$source_rank" "$(model_json operation verify manifest: "$manifest" path "$source_path" stamp: "$source_stamp" full: false)" >/dev/null || die "transfer source does not match manifest"
-  command=$(python3 -m model_library.transfer staging-code)
-  if [ "$destination_rank" = 0 ]; then
-    python3 -c "$command" "$destination_path" "$revision" || die "destination staging is unsafe"
-  else
-    command=$(shell_join_q python3 -c "$command" "$destination_path" "$revision")
-    ssh_node "$destination_rank" "$command" || die "destination staging is unsafe"
-  fi
+  model_transfer_check_stage "$destination_rank" "$destination_path" "$revision" "$manifest" "$complete" || die "destination staging is unsafe"
   if [ "$hops" -gt 0 ]; then
     # Each hop is one SSH connection on its own cable; the proofs run the
     # same wrappers rsync uses. rsync splits -e itself: one word (checked above).
@@ -189,12 +199,16 @@ model_transfer() (
   shell=$(shell_join_q "${ssh_argv[@]}")
   fi
   # --from0 and --protect-args preserve literal filenames and remote paths.
-  # No --delete: only named files enter an empty operation-owned snapshot.
+  # Prepare writes only missing names into private staging. A killed receiver
+  # leaves a named partial for the retry to verify. Never overwrite an entry
+  # that appeared after the check; publication must still hash the whole tree.
+  local -a prepare_options=()
+  if [ "$destination_verification" = publication ]; then prepare_options=(--inplace --ignore-existing); fi
   for ((stream=0; stream<effective; stream++)); do
     if [ "$source_rank" = 0 ]; then
-      setsid "${PULSAR_RSYNC:-rsync}" -rt --protect-args --from0 --files-from="$temp/stream-$stream.list" --timeout=120 -e "$shell" -- "$source_path/" "$alias:$destination_path/" &
+      setsid "${PULSAR_RSYNC:-rsync}" -rt "${prepare_options[@]}" --protect-args --from0 --files-from="$temp/stream-$stream.list" --timeout=120 -e "$shell" -- "$source_path/" "$alias:$destination_path/" &
     else
-      setsid "${PULSAR_RSYNC:-rsync}" -rt --protect-args --from0 --files-from="$temp/stream-$stream.list" --timeout=120 -e "$shell" -- "$alias:$source_path/" "$destination_path/" &
+      setsid "${PULSAR_RSYNC:-rsync}" -rt "${prepare_options[@]}" --protect-args --from0 --files-from="$temp/stream-$stream.list" --timeout=120 -e "$shell" -- "$alias:$source_path/" "$destination_path/" &
     fi
     children+=("$!")
   done
@@ -218,7 +232,7 @@ model_transfer_relay() (
   set -euo pipefail
   set +m
   local source_rank="${1:?}" source_path="${2:?}" destination_rank="${3:?}" destination_path="${4:?}" manifest="${5:?}"
-  local source_stamp="${6:-null}" destination_verification="${7:-transfer}"
+  local source_stamp="${6:-null}" destination_verification="${7:-transfer}" complete="${8:-}"
   case "$destination_verification" in transfer|publication) ;; *) die "invalid destination verification owner" ;; esac
   local temp effective revision role rank mapped route command local_ip local_dev remote_ip remote_dev alias rshell stream send receive pipeline pid rc=0
   local -a children=() fields=()
@@ -236,7 +250,7 @@ model_transfer_relay() (
   trap 'exit 130' INT
   trap 'exit 143' TERM
   trap 'exit 129' HUP
-  effective=$(printf '%s' "$manifest" | python3 -m model_library.transfer partition --out "$temp") || die "invalid relay manifest"
+  effective=$(printf '%s' "$manifest" | python3 -m model_library.transfer partition --out "$temp" --complete "${complete:-[]}") || die "invalid relay manifest"
   revision=$(printf '%s' "$manifest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot_revision"])')
   for role in source destination; do
     if [ "$role" = source ]; then rank="$source_rank"; else rank="$destination_rank"; fi
@@ -265,11 +279,10 @@ model_transfer_relay() (
   [ -z "${through[source]:-}" ] || log "Copies from $(human_node_name "$source_rank") pass through ${through[source]}." >&2
   [ -z "${through[destination]:-}" ] || log "Copies to $(human_node_name "$destination_rank") pass through ${through[destination]}." >&2
   model_node "$source_rank" "$(model_json operation verify manifest: "$manifest" path "$source_path" stamp: "$source_stamp" full: false)" >/dev/null || die "relay source does not match manifest"
-  command=$(python3 -m model_library.transfer staging-code)
-  ssh_node "$destination_rank" "$(shell_join_q python3 -c "$command" "$destination_path" "$revision")" || die "relay destination staging is unsafe"
+  model_transfer_check_stage "$destination_rank" "$destination_path" "$revision" "$manifest" "$complete" || die "relay destination staging is unsafe"
   for ((stream=0; stream<effective; stream++)); do
-    send=$(printf '%s' "$manifest" | python3 -m model_library.transfer stream-command --mode send --path "$source_path" --stream "$stream") || die "cannot build source stream"
-    receive=$(printf '%s' "$manifest" | python3 -m model_library.transfer stream-command --mode receive --path "$destination_path" --stream "$stream") || die "cannot build destination stream"
+    send=$(printf '%s' "$manifest" | python3 -m model_library.transfer stream-command --mode send --path "$source_path" --stream "$stream" --complete "${complete:-[]}") || die "cannot build source stream"
+    receive=$(printf '%s' "$manifest" | python3 -m model_library.transfer stream-command --mode receive --path "$destination_path" --stream "$stream" --complete "${complete:-[]}") || die "cannot build destination stream"
     pipeline="${shells[source]} -n -- $(shell_join_q "${aliases[source]}" "$send") | ${shells[destination]} -- $(shell_join_q "${aliases[destination]}" "$receive")"
     setsid bash -o pipefail -c "$pipeline" &
     children+=("$!")
