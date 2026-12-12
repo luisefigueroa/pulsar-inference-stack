@@ -763,8 +763,12 @@ code from `start_blocker_codes` in the contract), `stage`, `node` (hostname) and
 
 - `stage` is `check` when start refused before launching anything, and
   `launch` when a launch was attempted after the checks passed:
-  `container_start_failed`, `smoke_test_failed`, `health_timeout`,
-  `health_probe_failed`, `container_exited` and `service_stopped`. `service_id` names that service.
+  `container_start_failed`, `start_incomplete`, `health_probe_failed`,
+  `smoke_test_failed`, `health_timeout`, `container_exited` and
+  `service_stopped`. `service_id` names that service. `health_probe_failed`
+  means the health wait itself failed. `start_incomplete` means Start exited
+  unexpectedly with no other blocker recorded, after its launcher returned and
+  before the test completion was confirmed.
 - `fix` is one command that can be run as written, or null when no command
   resolves the blocker (`guard_unsupported`, `historical_spec`, launch
   records whose containers were confirmed removed, and `fabric_incomplete`
@@ -810,6 +814,13 @@ record and nothing was started.
 
 Change note, 2026-10-29: `start --json` gained `checks`, in `result` and in
 `error` beside `details`; nothing else changed.
+
+Change note, 2026-12-10: new code `start_incomplete`, a launch-stage blocker:
+Start exited unexpectedly after launch and recorded no other blocker. It
+covers a one-node service while it loads or runs its test completion, and a
+multi-node service after its launcher returns healthy and before the test
+completion is confirmed. Its message names the last confirmed phase and the
+exit status, and `fix` is the ownership-checked stop command.
 
 Change note, 2026-12-11: a failed health worker now produces a launch-stage
 `health_probe_failed` blocker. Previously the launcher could exit without a blocker record.

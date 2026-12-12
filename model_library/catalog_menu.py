@@ -1178,6 +1178,7 @@ START_CHOICES = {
     "health_probe_failed": ("status", "logs", "stop"),
     "smoke_test_failed": ("status", "logs", "stop"), "health_timeout": ("status", "logs", "stop"),
     "container_exited": ("status", "logs", "stop"),
+    "start_incomplete": ("status", "logs", "stop"),
     "image_check_failed": ("verbose",), "model_files_check_failed": ("verbose",),
     "memory_check_failed": ("verbose",), "preflight_failed": ("verbose",),
 }
