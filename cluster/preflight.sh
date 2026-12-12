@@ -24,8 +24,12 @@ else
   MIN_RAILS_PER_PAIR=1
 fi
 PLACEMENT_NODES=""
+replace_name=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --replace)
+      [ -n "$PROFILE" ] || { echo "error: --replace requires a spec" >&2; exit 2; }
+      replace_name=$(container_name_for "$PROFILE" "$EXPECTED_NODES") || exit 1 ;;
     --placement-nodes)
       [ -n "${2:-}" ] && [ -n "$PROFILE" ] || { echo "error: --placement-nodes needs a spec and a node list" >&2; exit 2; }
       PLACEMENT_NODES="$2"; shift ;;
@@ -184,9 +188,18 @@ done
 
 echo "[preflight] stale state"
 for ((rank = 0; rank < EXPECTED_NODES; rank++)); do
-  stale=$(node_exec "${ROLE_POSITION[$rank]}" \
-    "docker ps -a --format '{{.Names}}' | grep -c '^vllm-cluster-'" \
-    2>/dev/null || true)
+  # The trailer distinguishes an empty successful listing from missing SSH
+  # output. Compare names here; ownership is rechecked before removal.
+  if ! names=$(node_exec "${ROLE_POSITION[$rank]}" "docker ps -a --format '{{.Names}}' && echo :complete" </dev/null) ||
+      [ "${names##*$'\n'}" != :complete ]; then
+    bad "rank $rank: cannot list containers"
+    continue
+  fi
+  stale=0
+  while IFS= read -r name; do
+    [[ "$name" == vllm-cluster-* ]] && [ "$name" != "$replace_name" ] || continue
+    stale=$((stale + 1))
+  done <<<"$names"
   if [ "${stale:-0}" -eq 0 ]; then
     ok "rank $rank: no stale vllm-cluster containers"
   else

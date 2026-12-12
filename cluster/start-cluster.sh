@@ -60,12 +60,16 @@ done
 # stop removes a service after probing every rank. scripts/up.sh leaves the
 # report to this script while it runs.
 CLUSTER_PHASE=preparing LAUNCHING_RANK=0 CLUSTER_INTERRUPTED=0
+HEALTH_INTERRUPT_HANDLER=cluster_interrupted
+HEALTH_WAIT_STARTING=0 HEALTH_WAIT_SIGNAL="" HEALTH_WAIT_RESULT="" HEALTH_WAIT_PID=""
 cluster_interrupted() {
+  if [ "${HEALTH_WAIT_STARTING:-0}" = 1 ]; then HEALTH_WAIT_SIGNAL=$1; return; fi
   local detail=""
   local -a where=() noted=()
   # Read by the EXIT trap: an interruption reports and removes nothing.
   CLUSTER_INTERRUPTED=1
   trap - INT TERM HUP
+  if [ -n "${HEALTH_WAIT_RESULT:-}" ]; then cancel_health_wait; fi
   load_progress_end
   case "$CLUSTER_PHASE" in
     preparing)
@@ -173,7 +177,10 @@ log "exact spec: ${MODEL_NAME:0:12} · $NODES nodes · topology ${CLUSTER_TOPOLO
 log "model files: prepared copies · home=${WEIGHT_OWNER_ID:0:12} · identity=$LIBRARY_VIEW_IDENTITY_STATUS · revision=${LIBRARY_VIEW_REVISION:0:12}"
 log "recipe is fixed by the selected spec"
 if [ "$SKIP_PREFLIGHT" = 0 ]; then
-  cluster/preflight.sh "$MODEL_NAME" ${PLACEMENT_NODES:+--placement-nodes "$PLACEMENT_NODES"} || {
+  preflight_flags=()
+  [ -z "$PLACEMENT_NODES" ] || preflight_flags+=(--placement-nodes "$PLACEMENT_NODES")
+  [ "$REPLACE" != 1 ] || preflight_flags+=(--replace)
+  cluster/preflight.sh "$MODEL_NAME" "${preflight_flags[@]}" || {
     error_line "preflight failed — not starting (--skip-preflight overrides at your own risk)"
     exit 1
   }
@@ -518,7 +525,7 @@ CLUSTER_PHASE=loading
 # Every rank's container exists; its references protect its files from here.
 release_model_library_locks
 
-WAIT_LIMIT="${WAIT_ATTEMPTS:-$((START_HEALTH_WAIT_SECONDS / 10))}" WAIT_STARTED=$SECONDS
+WAIT_LIMIT="${WAIT_ATTEMPTS:-$((START_HEALTH_WAIT_SECONDS / 10))}"
 # Health comes from the first node's own address: the loopback address only
 # when that node is this machine, so another service listening here on the
 # same port can never answer for it.
@@ -529,12 +536,17 @@ else
 fi
 log "waiting for ${HEALTH_BASE}/health (cold load can take ~10 min;" \
   "up to $WAIT_LIMIT health checks, ${WAIT_SECONDS:-10} s apart)"
-API_AUTH_ARGS=()
-api_auth_curl_args API_AUTH_ARGS
-for _attempt in $(seq 1 "$WAIT_LIMIT"); do
-  if curl -fsS --max-time 3 "${API_AUTH_ARGS[@]}" \
-      "${HEALTH_BASE}/health" >/dev/null 2>&1; then
-    load_progress_end
+HEALTH_HOSTS=()
+for ((rank=0; rank<NODES; rank++)); do HEALTH_HOSTS+=("$(role_host "$rank")"); done
+wait_for_start_health "$HEALTH_BASE" "$WAIT_LIMIT" "${WAIT_SECONDS:-10}" cluster "${HEALTH_HOSTS[@]}" || {
+  probe_status=$?
+  cluster_abort "the launch stopped unexpectedly (health probe exit $probe_status)"
+  cluster_failure health_probe_failed 0 --detail "probe exit $probe_status" --no-command --note "The cluster's containers were removed."
+  exit 1
+}
+case "$HEALTH_OUTCOME" in
+  healthy)
+    CLUSTER_PHASE=verifying
     STARTUP_HEALTHY_NS=$(date +%s%N)
     STARTUP_HEALTHY_AT=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)
     STARTUP_ELAPSED=$(
@@ -543,7 +555,6 @@ for _attempt in $(seq 1 "$WAIT_LIMIT"); do
         "$STARTUP_STARTED_NS" "$STARTUP_HEALTHY_NS"
     )
     log "healthy · first-health=${STARTUP_ELAPSED}s."
-    CLUSTER_PHASE=verifying
     # Qualification/warmup belongs to the workbench; serving checks health only.
     # A busy model library defers this verification; it never aborts a healthy
     # cluster. PULSAR_LOCK_BUSY_EXIT marks that case apart from a mismatch.
@@ -566,42 +577,33 @@ for _attempt in $(seq 1 "$WAIT_LIMIT"); do
         ;;
     esac
     rm -f "$verify_err"
-    exit 0
-  fi
+    exit 0 ;;
+  exited)
+    rank=$HEALTH_RANK
+    error_line "the rank $rank container on $(role_name "$rank") exited before the service became healthy; last logs:"
+    # Read once, before the clean-up removes the container, deep enough to
+    # reach the engine's error above the API server's own traceback; the
+    # last 80 lines are shown, as before.
+    rank_log=$(mktemp "${TMPDIR:-/tmp}/pulsar-rank-log.XXXXXX")
+    docker_for_role "$rank" logs --tail "${ENGINE_LOG_LINES:-400}" "$CONTAINER" >"$rank_log" 2>&1 || true
+    tail -n 80 "$rank_log" >&2
+    cluster_abort "rank $rank exited during health wait"
+    cluster_failure container_exited "$rank" --no-command --note "The cluster's containers were removed; the logs are shown above."
+    engine_memory_refusal "$(role_name "$rank") (rank $rank)" "$rank_log" || true
+    rm -f "$rank_log"
+    exit 1
+    ;;
+  absent)
+    rank=$HEALTH_RANK
+    error_line "the rank $rank container on $(role_name "$rank") was removed before the service became healthy"
+    cluster_abort "rank $rank was removed during health wait"
+    cluster_failure service_stopped "$rank"
+    exit 1
+    ;;
+  timeout) ;;
+  *) die "health probe returned an unknown outcome" ;;
+esac
 
-  RANK_STATES=()
-  for ((rank = 0; rank < NODES; rank++)); do
-    rank_host=$(role_host "$rank")
-    RANK_STATES[rank]=$(container_state_exact "$CONTAINER" "$rank_host")
-    case "${RANK_STATES[rank]}" in exited|absent) load_progress_end ;; esac
-    case "${RANK_STATES[rank]}" in
-      exited)
-        error_line "the rank $rank container on $(role_name "$rank") exited before the service became healthy; last logs:"
-        # Read once, before the clean-up removes the container, deep enough to
-        # reach the engine's error above the API server's own traceback; the
-        # last 80 lines are shown, as before.
-        rank_log=$(mktemp "${TMPDIR:-/tmp}/pulsar-rank-log.XXXXXX")
-        docker_for_role "$rank" logs --tail "${ENGINE_LOG_LINES:-400}" "$CONTAINER" >"$rank_log" 2>&1 || true
-        tail -n 80 "$rank_log" >&2
-        cluster_abort "rank $rank exited during health wait"
-        cluster_failure container_exited "$rank" --no-command --note "The cluster's containers were removed; the logs are shown above."
-        engine_memory_refusal "$(role_name "$rank") (rank $rank)" "$rank_log" || true
-        rm -f "$rank_log"
-        exit 1
-        ;;
-      absent)
-        error_line "the rank $rank container on $(role_name "$rank") was removed before the service became healthy"
-        cluster_abort "rank $rank was removed during health wait"
-        cluster_failure service_stopped "$rank"
-        exit 1
-        ;;
-    esac
-  done
-  load_progress "$WAIT_STARTED" "$_attempt" "$WAIT_LIMIT" "$(rank_states_text "${RANK_STATES[@]}")"
-  sleep "${WAIT_SECONDS:-10}"
-done
-
-load_progress_end
 error_line "timed out waiting for health. Rank 0 logs:"
 # Each rank's log is read once, before the clean-up removes its container.
 declare -a rank_logs=()
