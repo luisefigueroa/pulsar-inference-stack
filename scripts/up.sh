@@ -665,8 +665,10 @@ if [ "$NODES" -gt 1 ]; then
       start_check info preflight "would run before launch"
     else
       echo "│  running cluster preflight…"
+      preflight_flags=("${PLACEMENT_ARGS[@]}")
+      [ "$REPLACE" != 1 ] || preflight_flags+=(--replace)
       if [ "$VERBOSE" = 1 ]; then
-        if "$REPO_DIR/cluster/preflight.sh" "$NAME" "${PLACEMENT_ARGS[@]}"; then
+        if "$REPO_DIR/cluster/preflight.sh" "$NAME" "${preflight_flags[@]}"; then
           start_check pass preflight "cluster OK"
         else
           start_check fail preflight "see the preflight output above"
@@ -677,7 +679,7 @@ if [ "$NODES" -gt 1 ]; then
         _pf_log=$(mktemp "${TMPDIR:-/tmp}/pulsar-preflight.XXXXXX")
         # shellcheck disable=SC2064
         trap 'rm -f "${_pf_log:-}"' RETURN
-        if "$REPO_DIR/cluster/preflight.sh" "$NAME" "${PLACEMENT_ARGS[@]}" \
+        if "$REPO_DIR/cluster/preflight.sh" "$NAME" "${preflight_flags[@]}" \
             >"$_pf_log" 2>&1; then
           echo "PASS  preflight cluster OK"
           # The links preflight pinged between the serving nodes, as it
