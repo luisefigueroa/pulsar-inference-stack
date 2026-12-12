@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from tests.support.launcher_session import launcher_session
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 from release_spec import pretty_json_bytes
@@ -151,6 +152,30 @@ library_hot_info_for_profile() {
             result.verification_jobs=trace.read_text().splitlines() if trace.exists() else []
             return result
 
+    def test_fixture_cleanup_reaches_a_nested_session(self):
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "worker"
+            script = 'import subprocess,sys; from pathlib import Path; p=subprocess.Popen(["sleep","30"],start_new_session=True); Path(sys.argv[1]).write_text(str(p.pid)); p.wait()'
+            with launcher_session([sys.executable, "-c", script, str(marker)]):
+                for _ in range(100):
+                    if marker.exists() and marker.read_text():
+                        break
+                    time.sleep(.02)
+                pid = int(marker.read_text())
+            state = Path(f"/proc/{pid}/stat")
+            # Signal delivery can finish after the driver has been reaped.
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                try:
+                    if state.read_text().split(") ")[1].startswith("Z "):
+                        break
+                except (FileNotFoundError, ProcessLookupError):
+                    break
+                time.sleep(.01)
+            else:
+                self.fail("nested worker remained alive after session cleanup")
+
     def interrupted_launch(self,root,envfile,env,spec,phase,signum):
         """Run the real cluster launcher, send SIGNUM in PHASE, and return what it reported.
 
@@ -199,26 +224,20 @@ container_state_exact() { echo running; }
         env={**env,'PATH':f"{binaries}:{env['PATH']}",'PULSAR_SSH':str(binaries/'ssh'),
              'PULSAR_DOCKER':str(binaries/'docker-run'),'PULSAR_START_BLOCKERS_FILE':str(blockers),
              'WAIT_ATTEMPTS':'100','WAIT_SECONDS':'10','LOAD_PROGRESS_LOG_SECONDS':'0'}
-        process=subprocess.Popen(['bash',str(ROOT/'cluster/start-cluster.sh'),spec['spec_id'],'--skip-preflight'],
-                                 cwd=ROOT,env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-                                 start_new_session=True)
-        if phase == 'probe-failure':
-            stdout, stderr = process.communicate(timeout=15)
-            return process.returncode, stdout, stderr, start_blockers.read(blockers)
-        marker=root/{'launching':'ssh-running', 'loading':'health-waiting', 'probing':'probe-running'}[phase]
-        deadline=time.monotonic()+30
-        while not marker.exists() and process.poll() is None and time.monotonic()<deadline:
-            time.sleep(.05)
-        # A terminal's Ctrl-C, and --json cancellation's SIGTERM, reach the whole process group.
-        try:
+        with launcher_session(['bash',str(ROOT/'cluster/start-cluster.sh'),spec['spec_id'],'--skip-preflight'],
+                                 cwd=ROOT,env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as process:
+            if phase == 'probe-failure':
+                stdout, stderr = process.communicate(timeout=15)
+                return process.returncode, stdout, stderr, start_blockers.read(blockers)
+            marker=root/{'launching':'ssh-running', 'loading':'health-waiting', 'probing':'probe-running'}[phase]
+            deadline=time.monotonic()+30
+            while not marker.exists() and process.poll() is None and time.monotonic()<deadline:
+                time.sleep(.05)
             self.assertTrue(marker.exists(), f'launcher failed to reach {phase}')
+            # A terminal's Ctrl-C, and --json cancellation's SIGTERM, reach the whole process group.
             os.killpg(process.pid,signum)
             stdout,stderr=process.communicate(timeout=30)
-        finally:
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.communicate()
-        return process.returncode,stdout,stderr,start_blockers.read(blockers)
+            return process.returncode,stdout,stderr,start_blockers.read(blockers)
 
     def test_an_interrupted_cluster_launch_says_what_it_left_and_removes_nothing(self):
         for phase,signum,node,rank,detail in (
