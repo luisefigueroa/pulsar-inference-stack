@@ -1,5 +1,4 @@
 """Verify the named-path commit boundary in an isolated Git repository."""
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -44,15 +43,22 @@ sys.exit(1 if b'sensitive' in data else 0)
             file.write_text("sensitive\n")
             for invalid in ((), ("-A",), (".",)):
                 self.assertNotEqual(commit(*invalid).returncode, 0)
-            self.assertEqual(commit("selected", "deleted").returncode, 1)
+            self.assertIn("Restage failed", commit("missing").stderr)
+            result = commit("selected", "deleted")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("Privacy check failed (exit 1)", result.stderr)
             self.assertEqual(git("diff", "--cached", "--name-only"), "deleted\nselected\n")
             file.write_text("safe\n")
             flag = root / "usage-error"
             flag.touch()
-            self.assertEqual(commit("selected", "deleted").returncode, 2)
+            result = commit("selected", "deleted")
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("Privacy check failed (exit 2)", result.stderr)
             flag.unlink()
             file.write_text("trailing  \n")
-            self.assertNotEqual(commit("selected", "deleted").returncode, 0)
+            result = commit("selected", "deleted")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Whitespace check failed", result.stderr)
             file.write_text("safe\n")
             (root / "other").write_text("other\n")
             git("add", "other")
@@ -84,7 +90,9 @@ sys.exit(1 if b'sensitive' in data else 0)
             hook = hooks / "pre-commit"
             hook.write_text("#!/bin/sh\ngit add -- other\n")
             hook.chmod(0o700)
-            self.assertNotEqual(commit("selected", "DELETED").returncode, 0)
+            result = commit("selected", "DELETED")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Commit failed", result.stderr)
             self.assertEqual(git("rev-parse", "HEAD"), base)
             hook.write_text("#!/bin/sh\necho checked > hook-ran\n")
             transaction = hooks / "reference-transaction"
