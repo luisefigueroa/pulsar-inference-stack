@@ -9,10 +9,11 @@
 # plan (scripts/serve-menu.sh); Running services… shows what runs and how to
 # reach it (scripts/services-menu.sh); Models and disk space… shows room and
 # models and answers each of its choices with a plan (scripts/models-menu.sh).
-# Today's Model files page stays under Advanced. Before setup: Set up this cluster… (or Start over: forget
-# this cluster… when saved membership is invalid), read-only catalog
-# browsing, Help and troubleshooting… and Exit. Help and troubleshooting…
-# holds Advanced: single operations…, today's menus unchanged.
+# Before setup, the first row follows saved membership and SSH identities.
+# Guided setup uses saved membership when only SSH setup remains. Invalid
+# membership goes to the Forget preview. Browsing stays read-only.
+# Help and troubleshooting… holds Advanced: single operations…, including
+# the existing Model files page.
 set -euo pipefail
 REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 if [ ! -t 0 ] && [ "${PULSAR_FORCE_MENU:-0}" != 1 ]; then exec "$REPO_DIR/pulsar" help; fi
@@ -110,8 +111,10 @@ models_and_disk_space() {
 
 SETUP_PY="${PULSAR_SETUP_STATUS_PY:-$REPO_DIR/scripts/setup_status.py}"
 status_json=$(python3 "$SETUP_PY" --repo-root "$REPO_DIR" --format json)
-read -r complete topology_state < <(printf '%s' "$status_json" | python3 -c 'import json,sys
-d=json.load(sys.stdin); print("1" if d.get("complete") else "0", d["topology"]["status"])')
+read -r complete topology_state setup_label < <(printf '%s' "$status_json" | python3 -c 'import json,sys
+d=json.load(sys.stdin)
+print("1" if d["complete"] else "0", d["topology"]["status"], d.get("next_label", ""))')
+setup_step=${setup_label%…}
 # Without Gum the menu does not open; name the commands behind its choices.
 if [ "$complete" = 1 ]; then
   require_gum "the Pulsar menu" "./pulsar models list" "serve a model: each recipe and its saved state" \
@@ -128,11 +131,11 @@ if [ "$complete" = 1 ]; then
     "./pulsar configure archive-root" "archive location setting" \
     "./pulsar help" "commands and guides (help terms, help labels, help workflow)"
 elif [ "$topology_state" = invalid ]; then
-  require_gum "the Pulsar menu" "./pulsar topology forget" "start over: forget this cluster (next step)" \
+  require_gum "the Pulsar menu" "./pulsar topology forget" "${setup_step,} (next step)" \
     "./pulsar models list" "browse the catalog" "./pulsar doctor" "diagnostics" \
     "./pulsar help" "commands and guides (help terms, help labels, help workflow)"
 else
-  require_gum "the Pulsar menu" "./pulsar topology setup" "set up this cluster (next step)" \
+  require_gum "the Pulsar menu" "./pulsar topology setup" "${setup_step,} (next step)" \
     "./pulsar models list" "browse the catalog" "./pulsar models show SPEC" "one spec's saved details" \
     "./pulsar doctor" "diagnostics" "./pulsar topology show" "saved cluster membership" \
     "./pulsar help" "commands and guides (help terms, help labels, help workflow)"
@@ -162,7 +165,10 @@ if [ "$complete" = 1 ]; then
       ;;
   esac
 else
-  status_text=$(with_width python3 "$SETUP_PY" --repo-root "$REPO_DIR" --format text)
+  # Render the same snapshot that selected the first row.
+  status_text=$(printf '%s' "$status_json" | with_width python3 -c 'import json,sys
+from scripts.setup_status import render_text
+render_text(json.load(sys.stdin))')
   status_key="$status_text"
 fi
 shown=${PULSAR_HOME_STATUS_SHOWN-}
@@ -185,9 +191,9 @@ if [ "$complete" = 1 ]; then
   home_choice cluster "Cluster…"
 else
   if [ "$topology_state" = invalid ]; then
-    home_choice forget "Start over: forget this cluster…"
+    home_choice forget "$setup_label"
   else
-    home_choice setup "Set up this cluster…"
+    home_choice setup "$setup_label"
   fi
   home_choice browse "Browse the catalog (read-only)"
 fi

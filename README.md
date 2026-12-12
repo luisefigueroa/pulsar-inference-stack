@@ -45,7 +45,9 @@ Browsing reads saved information; it does not download files or check whether a
 model is running. When you are ready to operate a recipe, choose **Set up this
 cluster…**: it checks this machine, finds the others, checks each one's
 prerequisites, then saves the cluster and records its SSH identities, each with
-its own question. After setup, the menu opens with a short status from saved
+its own question. If you saved membership but did not record SSH identities,
+choose **Complete SSH setup…** to reuse that membership.
+After setup, the menu opens with a short status from saved
 records, each with its age (the cluster, what is serving, disk room, and what
 needs attention), then offers what you came to do: **Serve a model…**, which
 shows the steps a model still needs as one plan to approve, **Running services…**, **Models and disk space…**, **Cluster…** (where **Check

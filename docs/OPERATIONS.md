@@ -183,7 +183,7 @@ below are for reading.
 | Cluster: saved check unreadable | The saved changes record could not be read. The next **Check the cluster now** replaces it. |
 | Checked: links verified, links failed | Whether the last check found working RoCE links between every pair of cabled nodes. Failed links name their fix in the check's report. |
 | Checked: SSH identities verified, SSH identities did not match | Whether each node presented the SSH identity Pulsar recorded for it at the last check. A mismatch means a reinstalled machine or a changed host key; the report says how to verify and record it again. |
-| Checked: SSH identities recorded, SSH identities not recorded | Pulsar has recorded the nodes' SSH identities (*SSH trust*), but no check has verified them yet; or it has not recorded them, and **Set up this cluster…** does. |
+| Checked: SSH identities recorded, SSH identities not recorded | Recorded SSH identities (*SSH trust*) still need verification. If identities are missing, choose **Complete SSH setup…** on Home. |
 | Changes: none noticed | The last discovery found the machines exactly as saved, with its age. |
 | Changes: did not answer | A node in saved membership did not answer the last discovery. Pulsar cannot tell whether it is down or gone; **Review what changed…** keeps it or saves the cluster without it. |
 | Changes: kept as only down | You chose to keep a node that did not answer. It stays under **Attention** until it answers, and Pulsar asks again only when a later check sees different changes. |
@@ -289,15 +289,22 @@ below are for reading.
 ### Confirm membership and SSH trust
 
 Confirmed topology determines membership and physical node identity. On a
-terminal, `./pulsar` before setup offers **Set up this cluster…**, which runs
-`./pulsar topology setup` (and also records the SSH identities when membership
-is already saved), read-only catalog browsing (`./pulsar models menu
---read-only`), **Help and troubleshooting…** and Exit. When saved membership is
-invalid, setup cannot replace it and the first choice is **Start over: forget
-this cluster…** (`./pulsar topology forget`) instead. Archives are optional and
-do not restrict navigation after cluster setup. A setup step that fails
-reports that it did not complete before the menu returns. Entering the menu
-uses saved local files; it does not probe nodes. After cluster setup, open
+terminal, `./pulsar` reads saved membership and SSH identities each time Home
+opens. The first choice depends on those records.
+
+| Saved state | First choice | Command |
+| --- | --- | --- |
+| No membership | **Set up this cluster…** | `./pulsar topology setup` |
+| Invalid membership | **Forget invalid cluster configuration…** | `./pulsar topology forget` |
+| Membership saved without SSH identities | **Complete SSH setup…** | `./pulsar topology setup` |
+
+If you cancel before saving membership, start setup again. If you cancel
+after saving, setup reuses that membership. Review and confirm the SSH
+identities, even for one machine. Once Pulsar records them, Home offers
+**Serve a model…**. Archives are optional.
+
+Home reports a failed setup step before it displays the menu again.
+Opening Home reads local files without contacting nodes. After cluster setup, open
 `./pulsar` and choose **Cluster…** (see [Cluster…](#cluster)); today's topology
 menu is under **Help and troubleshooting… → Advanced: single operations… →
 Cluster topology**. The same actions are available directly:
@@ -343,7 +350,7 @@ cannot be reached is reported as not checked, never as failed. Healthy existing
 setup is reused: with membership already saved, setup checks this machine,
 says it uses the saved membership, and goes on to step 5. Cancellation or
 failed enrollment cannot report success. This applies to single-node clusters
-too. The first-run menu's **Set up this cluster…** and the topology menu's
+too. **Set up this cluster…**, **Complete SSH setup…** and the topology menu's
 **Change membership… → First-use setup** run this same command.
 
 After discovery, review the machines found. **Add a machine by hostname or IP**
@@ -2192,13 +2199,11 @@ Without Gum the page does not open; it names the commands behind its choices.
 
 ### Before cluster setup
 
-Before setup, home prints the setup status and offers **Set up this cluster…**
-(`./pulsar topology setup`; see [Confirm membership and SSH
-trust](#confirm-membership-and-ssh-trust)), or **Start over: forget this
-cluster…** (`./pulsar topology forget`) when saved membership is invalid, then
+Home shows the [next setup step](#confirm-membership-and-ssh-trust) above
 **Browse the catalog (read-only)**, **Help and troubleshooting…** and **Exit**.
-An unset archive location is optional configuration, not an incomplete cluster
-setup.
+For invalid membership, **Forget invalid cluster configuration…** opens the
+existing preview. Review what Pulsar removes and keeps. The question starts
+on **No**. After a confirmed Forget, Home offers **Set up this cluster…** again.
 
 **Browse the catalog (read-only)** lets you select a published spec, inspect
 its summary, details and published results, or compare it with another

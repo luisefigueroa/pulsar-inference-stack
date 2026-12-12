@@ -50,6 +50,10 @@ class TopologyError(ValueError):
     pass
 
 
+class TopologyPlatformError(TopologyError):
+    """The platform reference prevents validation of saved membership."""
+
+
 def fail(message: str) -> None:
     raise TopologyError(message)
 
@@ -740,7 +744,7 @@ def validate_manifest(
     try:
         expected_gpu = load_current_platform()["gpu_name"]
     except PlatformReferenceError as exc:
-        fail(str(exc))
+        raise TopologyPlatformError(str(exc)) from exc
     for rank, node in enumerate(nodes):
         node_id = clean_text(node.get("node_id"), f"nodes[{rank}].node_id")
         if node_id in node_ids:
