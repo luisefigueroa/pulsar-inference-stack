@@ -328,13 +328,17 @@ def tool(kind, argv):
                 if alias not in [node["alias"] for node in cfg["nodes"]]:
                     raise RuntimeError("transfer used an unconfirmed alias")
                 endpoints.append(contained(path))
-        event("transfer", source=str(endpoints[0]), destination=str(endpoints[1]))
+        event("transfer", source=str(endpoints[0]), destination=str(endpoints[1]), options=[arg for arg in argv if arg in ("--inplace", "--ignore-existing")])
         if cfg.get("transfer_failure"): return 23
         for raw in listing.read_bytes().split(b"\0"):
             if not raw: continue
             relative = raw.decode(); destination = contained(endpoints[1] / relative)
             destination.parent.mkdir(parents=True, exist_ok=True)
+            if cfg.get("fail_after_delivering") and relative != cfg["fail_after_delivering"]:
+                return 0
             shutil.copyfile(contained(endpoints[0] / relative), destination)
+            event("delivered", name=relative)
+            if cfg.get("fail_after_delivering") == relative: return 23
         return 0
     if kind == "ssh":
         alias, command = argv[-2:]

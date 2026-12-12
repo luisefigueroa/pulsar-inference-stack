@@ -93,7 +93,7 @@ class TransferPlan(unittest.TestCase):
 
 
 class TransferShell(unittest.TestCase):
-    def scenario(self,nodes=2,mode='ok',pull=False,relay=False):
+    def scenario(self,nodes=2,mode='ok',pull=False,relay=False,retained=()):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);top=topology(nodes);(root/'topology.json').write_text(json.dumps(top))
             source=root/'source';source.mkdir()
@@ -111,6 +111,12 @@ class TransferShell(unittest.TestCase):
                 changed.write_bytes(b'x' * before.st_size)
                 os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns))
             dest=root/('.pending-'+'b'*32)/'snapshots'/('a'*40);dest.mkdir(parents=True)
+            if retained:
+                for name in retained:
+                    path = dest / name
+                    path.parent.mkdir(exist_ok=True, parents=True)
+                    path.write_bytes(contents[name])
+                source_arguments = 'null transfer ' + shlex.quote(json.dumps(retained))
             # The doubles write their argv under a temporary name and rename it:
             # a failed stream stops the others with SIGTERM, and one stopped
             # between creating and writing the file would leave an empty .argv.
@@ -193,6 +199,19 @@ model_transfer {1 if relay else remote if pull else 0} {shlex.quote(str(source))
             self.assertIn(f'HostName=198.51.100.{10+rank}',args)
             self.assertIn(f'HostKeyAlias={alias}',args)
         self.assertIn('controller stored no model files',result.stderr)
+
+    def test_relay_only_sends_missing_files_on_retry(self):
+        retained = ['part-0.bin', "dir/$(touch BAD); quote' space.bin"]
+        result, calls, actual, expected = self.scenario(3, relay=True, retained=retained)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(actual, expected)
+        for mode in ('send', 'receive'):
+            paths = []
+            for args in calls:
+                command = shlex.split(args[-1])
+                if command[-3] == mode:
+                    paths.extend(row['path'] for row in json.loads(base64.b64decode(command[-1])))
+            self.assertEqual(sorted(paths), sorted(set(expected) - set(retained)))
 
     def test_relay_pipeline_failure_is_not_success(self):
         for mode in ('sender-failure','receiver-failure','remote-route'):

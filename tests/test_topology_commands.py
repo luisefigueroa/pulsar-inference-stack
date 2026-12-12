@@ -194,6 +194,35 @@ class TopologyCommands(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertEqual(f.path.read_bytes(), before)
 
+    def test_idle_guard_visits_every_node_when_ssh_reads_standard_input(self):
+        for count in (2, 3, 4):
+            root = self.fixture.root / f'mesh-{count}'
+            root.mkdir()
+            f = Fixture(root, nodes=count)
+            # OpenSSH forwards stdin to its remote command by default.
+            ssh = root / 'ssh-with-stdin'
+            ssh.write_text('#!/bin/sh\ncat >/dev/null\nexec "$TOPOLOGY_FIXTURE/bin/ssh" "$@"\n')
+            ssh.chmod(0o755)
+            docker = root / 'docker-with-stdin'
+            docker.write_text('#!/bin/sh\ncat >/dev/null\nexec "$TOPOLOGY_FIXTURE/bin/docker" "$@"\n')
+            docker.chmod(0o755)
+            for failure in (None, 'TOPOLOGY_ACTIVE', 'TOPOLOGY_UNREACHABLE'):
+                with self.subTest(nodes=count, failure=failure):
+                    f.log.unlink(missing_ok=True)
+                    env = dict(f.env, PULSAR_SSH=str(ssh), PULSAR_DOCKER=str(docker))
+                    if failure:
+                        env[failure] = str(count - 1)
+                    result = subprocess.run(
+                        ['bash', '-c', '. scripts/lib.sh; require_topology_rewrite_idle "$CLUSTER_TOPOLOGY_FILE"'],
+                        cwd=ROOT, env=env, capture_output=True, text=True, timeout=10)
+                    hosts = [args[args.index('--') + 1] for tool, args in f.calls() if tool == 'ssh']
+                    self.assertEqual(hosts, [f'alias-{rank}' for rank in range(1, count)])
+                    if failure:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(f'rank {count - 1}', result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_explicit_configuration_saves_but_does_not_enroll_trust(self):
         f = self.fixture
         result = f.run('topology', 'configure', '--yes')
@@ -1085,6 +1114,30 @@ class TopologyCommands(unittest.TestCase):
         for action in ('detect', 'check', 'show', 'setup'):
             self.assertEqual(f.run('topology', action, '--remove-missing').returncode, 2)
         self.assertEqual(f.path.read_bytes(), before)
+
+    def test_retirement_preview_shows_missing_identity_and_preserves_saved_state(self):
+        f = self.three_nodes()
+        f.env.update(TOPOLOGY_UNREACHABLE='1', TOPOLOGY_PROBE_UNREACHABLE='1')
+        changes = Path(f.env['PULSAR_CLUSTER_CHANGES_FILE'])
+        changes.parent.mkdir(parents=True, exist_ok=True)
+        changes.write_bytes(b'existing observation')
+        before = {path: path.read_bytes() for path in (f.path, f.config, changes)}
+        result = f.run('topology', 'configure', '--remove-missing', '--plan')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = ' '.join(result.stdout.split())
+        for words in ('PREVIEW ONLY', 'fixture-rank-1 (fixture-node-1)', 'Managed storage impact',
+                      'cannot ask fixture-rank-1', 'responding nodes passed'):
+            self.assertIn(words, output)
+        for phrase in ('SAVE CLUSTER MEMBERSHIP', 'It saves without', 'Left out fixture-rank-1'):
+            self.assertNotIn(phrase, output)
+        f.env['TOPOLOGY_ACTIVE'] = '2'
+        blocked = f.run('topology', 'configure', '--remove-missing', '--plan')
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn('running stack-managed containers', blocked.stderr)
+        for flag in ('--yes', '--accept-new-host-keys'):
+            invalid = f.run('topology', 'configure', '--remove-missing', '--plan', flag)
+            self.assertEqual(invalid.returncode, 2)
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
 
     def test_remove_missing_drops_only_the_node_that_did_not_answer_and_keeps_the_order(self):
         f = self.three_nodes()

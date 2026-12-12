@@ -416,6 +416,14 @@ its report as the result. So read the document's own `status`, `result`, `ok`
 or `probe_status`: exit 1 alone does not tell a known "no" from a node that
 could not be observed.
 
+From 2026-12-10, each observed inventory node has a `containers` list covering every Docker container, including exited containers.
+Each entry reports `id`, `name`, `image`, `status`, `managed` (verified Stack ownership), and `service` (included in the service inventory).
+Authorized MCP inventory readers receive the same document as CLI readers.
+An unrelated container with no usable Docker state reports `unknown`.
+An empty list means Docker found none. A null list means the reading was unavailable or incomplete.
+Older saved inventory documents can omit the field. Human output counts containers outside the service inventory, and `--verbose` lists them with 12-character IDs. JSON retains full IDs.
+Only the existing service workflow can authorize a stop.
+
 For service inventory, Docker must report a Boolean running state for each
 relevant container. An incomplete local container inventory exits 1.
 An incomplete remote inventory sets that node's `probe_status` to `docker-error`
@@ -531,6 +539,11 @@ and `new`, hostname pairs) when a ring is saved or found and the cables between
 machines that answered differ. A successful `ssh-trust enroll`
 rewrites only an `unchanged` record that names the membership from before
 enrollment, to the new `topology_id`, keeping `observed_at`.
+
+`topology configure --plan` runs the membership and service checks and reports
+storage impact without saving observations, membership, or SSH trust. It exits
+with status 1 on a blocker. It refuses `--yes` and `--accept-new-host-keys`.
+Combine it with `--remove-missing` to preview retirement of a missing node.
 
 `topology configure --remove-missing` saves membership without confirmed nodes
 that did not answer discovery. It refuses with exit 1 when a missing member
@@ -758,8 +771,12 @@ code from `start_blocker_codes` in the contract), `stage`, `node` (hostname) and
 
 - `stage` is `check` when start refused before launching anything, and
   `launch` when a launch was attempted after the checks passed:
-  `container_start_failed`, `smoke_test_failed`, `health_timeout`,
-  `container_exited` and `service_stopped`. `service_id` names that service.
+  `container_start_failed`, `start_incomplete`, `health_probe_failed`,
+  `smoke_test_failed`, `health_timeout`, `container_exited` and
+  `service_stopped`. `service_id` names that service. `health_probe_failed`
+  means the health wait itself failed. `start_incomplete` means Start exited
+  unexpectedly with no other blocker recorded, after its launcher returned and
+  before the test completion was confirmed.
 - `fix` is one command that can be run as written, or null when no command
   resolves the blocker (`guard_unsupported`, `historical_spec`, launch
   records whose containers were confirmed removed, and `fabric_incomplete`
@@ -805,6 +822,18 @@ record and nothing was started.
 
 Change note, 2026-10-29: `start --json` gained `checks`, in `result` and in
 `error` beside `details`; nothing else changed.
+
+Change note, 2026-12-10: new code `start_incomplete`, a launch-stage blocker:
+Start exited unexpectedly after launch and recorded no other blocker. It
+covers a one-node service while it loads or runs its test completion, and a
+multi-node service after its launcher returns healthy and before the test
+completion is confirmed. Its message names the last confirmed phase and the
+exit status, and `fix` is the ownership-checked stop command.
+
+Change note, 2026-12-11: a failed health worker now produces a launch-stage
+`health_probe_failed` blocker. Previously the launcher could exit without a blocker record.
+Its message includes the probe exit status. A one-node launch leaves the service
+in place and suggests `status`. A multi-node launch reports its cleanup result.
 
 Change note, 2026-09-29: blocker records gained `stage`, `node_id`, `note` and
 `service_id`; `fix` became a runnable command or null (it was prose for

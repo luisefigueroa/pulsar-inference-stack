@@ -32,13 +32,13 @@ usage() {
 usage: pulsar inventory [--json] [--verbose] [--from-fixture path]
        pulsar inventory menu
 
-  Read-only inventory of vLLM-related containers on this node and every other
+  Read-only inventory of Docker containers on this node and every other
   confirmed cluster node. Reports ownership, safe_to_stop, MemAvailable, and
   best-effort GPU/unified memory via nvidia-smi + docker top (never docker stats).
 
   --json            machine-readable output (schema_version=1; full inventory)
   --verbose         human mode: show every inactive unknown/legacy container
-                    plus IDs, sources, paths, and other diagnostic metadata
+                    plus containers outside the service inventory, IDs, sources, paths, and diagnostic metadata
   --from-fixture    classify a pre-collected raw snapshot (no Docker/SSH/GPU)
   menu              select a published catalog service for status or confirmed stop
 EOF
@@ -161,7 +161,7 @@ from pathlib import Path
 from scripts.inventory_node import read_sample
 
 directory = Path(sys.argv[1])
-nodes, containers, processes = {}, [], []
+nodes, containers, other_containers, processes = {}, [], [], []
 worker_ip, worker_status, worker_reason = None, "unset", "no other nodes confirmed"
 for line in (directory / "nodes.tsv").read_text().splitlines():
     rank, name, hostname, node_id, host, control_ip, rc = line.split("\t")
@@ -183,6 +183,7 @@ for line in (directory / "nodes.tsv").read_text().splitlines():
         mem_status = "ok" if available is not None else "unavailable"
         mem_source = ("proc_meminfo" if local else "ssh_proc_meminfo") if available is not None else "unavailable"
         containers.extend(dict(row, node=name) for row in sample["containers"])
+        other_containers.extend(dict(row, node=name) for row in sample.get("other_containers", []))
         processes.extend(dict(row, node=name) for row in sample["gpu_processes"])
         status, reason = "ok", None
         if sample["docker_status"] != "ok":
@@ -204,7 +205,7 @@ if len(nodes) == 1:
                            mem_status="unset", mem_source="unset", probe_status="unset", probe_reason=worker_reason)
 print(json.dumps(dict(profiles=json.loads((directory / "profiles.json").read_text()), topology_id=sys.argv[2],
                       worker_ip=worker_ip, worker_status=worker_status, worker_reason=worker_reason or None, nodes=nodes,
-                      containers=containers, gpu_processes=processes,
+                      containers=containers, other_containers=other_containers, gpu_processes=processes,
                       service_records=json.loads((directory / "records.json").read_text()))))
 PY_SNAPSHOT
 )
@@ -1072,6 +1073,20 @@ for node, by_pid in sorted(gpu_by_node.items()):
                      "read-only diagnostic; not stack-managed — no kill action"),
         })
 
+# The per-node view reports every observed container without exposing command
+# arguments. Only service rows participate in ownership and lifecycle actions.
+by_node = defaultdict(list)
+for rec in classified:
+    by_node[rec["node"]].append(dict(id=rec["container_id"], name=rec["container_name"], image=rec["image"],
+                                     status=rec["status"], managed=rec["ownership"] == "managed", service=True))
+for row in snap.get("other_containers", []):
+    summary = {key: row[key] for key in ("id", "name", "image", "status")}
+    by_node[row["node"]].append(dict(summary, managed=False, service=False))
+for name, info in nodes_info.items():
+    rows = by_node[name]
+    info["containers"] = (sorted(rows, key=lambda row: (row["name"], row["id"]))
+                          if info.get("probe_status", "ok") == "ok" else None)
+
 inv = {
     "schema_version": SCHEMA_VERSION,
     "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1381,6 +1396,15 @@ for index, (name, block) in enumerate(display_nodes):
         f"available{status_detail}",
         indent=0,
     )
+    rows = block.get("containers")
+    if rows is None:
+        field("Containers", "count unavailable", indent=2)
+    else:
+        others = [row for row in rows if not row["service"]]
+        field("Containers", f"{len(others)} outside the service inventory", indent=2)
+        if verbose:
+            for row in others:
+                field("", f"{row['name']} · {row['status']} · {row['image']} · {row['id'][:12]}", indent=4)
 if verbose:
     for index, (name, block) in enumerate(display_nodes):
         field(

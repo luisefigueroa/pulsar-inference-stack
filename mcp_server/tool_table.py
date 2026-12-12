@@ -433,7 +433,7 @@ TOOLS = (
          "May save the controller's storage budget observation.", saves="a storage budget observation"),
     read("model.files", "Lists managed model-file locations and container references on all confirmed nodes. "
          "Does not hash model files or save records."),
-    read("inventory", "Inspects service containers and memory on all confirmed nodes. "
+    read("inventory", "Lists all Docker containers, service details, and memory on confirmed nodes. "
          "Saves the inventory on the controller.", form="document", saves="the controller inventory"),
     read("doctor", "Checks this machine, confirmed nodes and the catalog. May contact the local serving API "
          "and the Hugging Face Hub for diagnostics. Saves nothing.", form="document"),
