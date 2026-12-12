@@ -1808,7 +1808,7 @@ require_topology_rewrite_idle() {
     warn "cannot validate topology membership before rewrite: $manifest"
     return 1
   fi
-  while IFS=$'\t' read -r kind rank node_id hostname ssh_host \
+  while IFS=$'\t' read -r -u 3 kind rank node_id hostname ssh_host \
       control_ip control_if hcas rdma_ifs; do
     [ "$kind" = NODE ] || continue
     running=""
@@ -1844,7 +1844,7 @@ require_topology_rewrite_idle() {
       printf -v remote_query 'docker ps -q --filter %q' \
         "label=${PULSAR_MANAGED_LABEL}=true"
       if ! running=$(ssh_control_endpoint "$ssh_host" "$control_ip" \
-          "$remote_query" 2>/dev/null); then
+          "$remote_query" </dev/null 2>/dev/null); then
         warn "cannot query rank $rank Docker on $ssh_host before topology rewrite"
         return 1
       fi
@@ -1853,7 +1853,7 @@ require_topology_rewrite_idle() {
       warn "rank $rank ($hostname) has running stack-managed containers"
       return 1
     fi
-  done <<<"$rows"
+  done 3<<<"$rows" </dev/null
 }
 
 # Inspect / list probe codes (not remove codes):
