@@ -210,7 +210,8 @@ wait_continue() {
             "PULSAR_STORAGE_BUDGET_FILE": str(self.saved_budget),
             "PULSAR_CLUSTER_CHANGES_FILE": str(self.saved_changes),
         }
-        for name in ("PULSAR_COLD_ROOT", "CLUSTER_TOPOLOGY_FILE", "VLLM_API_KEY", "API_KEY", "PULSAR_COLOR"):
+        for name in ("PULSAR_COLD_ROOT", "CLUSTER_TOPOLOGY_FILE", "VLLM_API_KEY", "API_KEY", "PULSAR_COLOR",
+                     "PULSAR_MENU_SESSION"):
             env.pop(name, None)
         env.update(extra)
         result = subprocess.run(
@@ -242,6 +243,15 @@ class FirstRun(MenuHarness):
         self.assertIn("Cluster membership is not configured.", result.stdout)
         self.assertIn("Next: Set up this cluster…", " ".join(result.stdout.split()))
         self.assertFalse((self.root / ".env").exists())
+
+    def test_escape_and_interrupt_before_setup_run_nothing(self):
+        for key, expected in (("esc", 0), ("ctrl-c", 130)):
+            with self.subTest(key=key):
+                self.again()
+                result = self.run_home([key])
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(self.menus(), [FIRST_RUN])
+                self.assertEqual(self.commands(), [])
 
     def test_set_up_this_cluster_runs_guided_setup(self):
         result = self.run_home(["Set up this cluster…", "Exit"])
@@ -418,6 +428,34 @@ class Home(MenuHarness):
         # stay under Advanced.
         self.assertEqual(self.commands(), ["serve menu ", "services menu ", "models menu ", "cluster menu "])
         self.assertEqual(self.menus(), [HOME] * 5)
+
+    def test_services_still_opens_when_renamed_and_the_first_row_is_omitted(self):
+        # Vary the menu in the fixture copy only. A fixed index would now open Serve.
+        home = self.root / "scripts/home.sh"
+        lines = home.read_text().splitlines(keepends=True)
+        menu = "".join(line for line in lines if not line.lstrip().startswith("home_choice serve "))
+        home.write_text(menu.replace("Running services…", "Inspect services…"))
+        result = self.run_home(["Inspect services…", "esc"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus(), [[HOME[0], "Inspect services…", *HOME[3:]]] * 2)
+        self.assertEqual(self.commands(), ["services menu "])
+
+    def test_only_a_management_request_opens_the_models_menu_from_the_overview(self):
+        (self.root / "scripts/storage_overview.py").write_text(
+            'import os, sys\n'
+            'with open(os.environ["PULSAR_LOG"], "a") as log:\n'
+            '    print("overview", *sys.argv[1:], file=log)\n'
+            'sys.exit(int(os.environ["OVERVIEW_RC"]))\n')
+        for code in (0, 1, 10, 130):
+            with self.subTest(code=code):
+                self.again()
+                self.pulsar_log.write_text("")
+                result = self.run_home(["Models and disk space…", "Exit"],
+                                       PULSAR_MENU_SESSION=str(self.root), OVERVIEW_RC=str(code))
+                self.assertEqual(result.returncode, 130 if code == 130 else 0, result.stderr)
+                self.assertEqual(self.menus(), [HOME] * (1 if code == 130 else 2))
+                expected = ["overview view", "models menu "] if code == 10 else ["overview view"]
+                self.assertEqual(self.commands(), expected)
 
     def test_serve_a_model_returns_home_and_ctrl_c_there_exits(self):
         result = self.run_home(["Serve a model…"], MENU_RC="130")

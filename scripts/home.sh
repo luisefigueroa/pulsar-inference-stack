@@ -97,6 +97,17 @@ help_menu() {
   done
 }
 
+# The interactive overview returns 10 to open management. Without a menu
+# session, management reads the files and storage budget directly.
+models_and_disk_space() {
+  local rc=0
+  if [[ -n ${PULSAR_MENU_SESSION:-} ]]; then
+    python3 "$REPO_DIR/scripts/storage_overview.py" view || rc=$?
+    [ "$rc" -eq 10 ] || return "$rc"
+  fi
+  "$REPO_DIR/scripts/models-menu.sh"
+}
+
 SETUP_PY="${PULSAR_SETUP_STATUS_PY:-$REPO_DIR/scripts/setup_status.py}"
 status_json=$(python3 "$SETUP_PY" --repo-root "$REPO_DIR" --format json)
 read -r complete topology_state < <(printf '%s' "$status_json" | python3 -c 'import json,sys
@@ -158,57 +169,49 @@ shown=${PULSAR_HOME_STATUS_SHOWN-}
 unset PULSAR_HOME_STATUS_SHOWN
 [ -z "$status_text" ] || [ "$status_key" = "$shown" ] || printf '\n%s\n' "$status_text"
 
-if [ "$complete" = 1 ]; then
-  choice=$(PULSAR_CHOOSE_ESC=exit choose_index "Pulsar Inference Stack" "Serve a model…" "Running services…" \
-    "Models and disk space…" "Cluster…" "Help and troubleshooting…" "Exit") \
-    || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
-  # Each choice runs as a child; the menu returns here until Exit, Esc or Ctrl-C.
-  set +e
-  case "$choice" in
-    0) "$REPO_DIR/scripts/serve-menu.sh" ;;
-    1) "$REPO_DIR/scripts/services-menu.sh" ;;
-    2) if [[ -n ${PULSAR_MENU_SESSION:-} ]]; then
-         python3 "$REPO_DIR/scripts/storage_overview.py" view
-         overview_rc=$?
-         if [[ $overview_rc == 10 ]]; then "$REPO_DIR/scripts/models-menu.sh"; else (exit "$overview_rc"); fi
-       else
-         "$REPO_DIR/scripts/models-menu.sh"
-       fi ;;
-    3) "$REPO_DIR/scripts/cluster-menu.sh" ;;
-    4) help_menu ;;
-    *) exit 0 ;;
-  esac
-  rc=$?
-  set -e
-  [ "$rc" -ne 130 ] || exit 130
-  # Re-read local setup state; a submenu may have changed it.
-  PULSAR_HOME_STATUS_SHOWN="$status_key" exec "$REPO_DIR/scripts/home.sh"
-fi
+# Build each row with its action so neither its position nor its wording
+# determines which command runs. Help and Exit belong to both menus.
+home_actions=()
+home_labels=()
+home_choice() {
+  home_actions+=("$1")
+  home_labels+=("$2")
+}
 
-# Before setup: the next setup step and read-only inspection. Each choice
-# returns here with the setup status read again. Invalid saved membership
-# cannot be set up again; forget is the way out.
-if [ "$topology_state" = invalid ]; then
-  first="Start over: forget this cluster…"
+if [ "$complete" = 1 ]; then
+  home_choice serve "Serve a model…"
+  home_choice services "Running services…"
+  home_choice models "Models and disk space…"
+  home_choice cluster "Cluster…"
 else
-  first="Set up this cluster…"
+  if [ "$topology_state" = invalid ]; then
+    home_choice forget "Start over: forget this cluster…"
+  else
+    home_choice setup "Set up this cluster…"
+  fi
+  home_choice browse "Browse the catalog (read-only)"
 fi
-choice=$(PULSAR_CHOOSE_ESC=exit choose_index "Pulsar Inference Stack" "$first" "Browse the catalog (read-only)" \
-  "Help and troubleshooting…" "Exit") \
+home_choice help "Help and troubleshooting…"
+home_choice exit "Exit"
+
+choice=$(PULSAR_CHOOSE_ESC="exit" choose_index "Pulsar Inference Stack" "${home_labels[@]}") \
   || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
-set +e
-case "$choice:$topology_state" in
-  0:invalid) "$REPO_DIR/pulsar" topology forget ;;
-  0:*) "$REPO_DIR/pulsar" topology setup ;;
-  # Saved records only: catalog browsing probes no node.
-  1:*) catalog_menu --read-only ;;
-  2:*) help_menu ;;
-  *) exit 0 ;;
+action=${home_actions[$choice]}
+rc=0
+case "$action" in
+  serve) "$REPO_DIR/scripts/serve-menu.sh" || rc=$? ;;
+  services) "$REPO_DIR/scripts/services-menu.sh" || rc=$? ;;
+  models) models_and_disk_space || rc=$? ;;
+  cluster) "$REPO_DIR/scripts/cluster-menu.sh" || rc=$? ;;
+  forget) "$REPO_DIR/pulsar" topology forget || rc=$? ;;
+  setup) "$REPO_DIR/pulsar" topology setup || rc=$? ;;
+  browse) catalog_menu --read-only || rc=$? ;;
+  help) help_menu || rc=$? ;;
+  exit) exit 0 ;;
 esac
-rc=$?
-set -e
 [ "$rc" -ne 130 ] || exit 130
-if [ "$choice" = 0 ] && [ "$rc" -ne 0 ]; then
+if [[ $rc -ne 0 && ( $action = setup || $action = forget ) ]]; then
   printf '✗ Setup step did not complete; details above\n'
 fi
+# A submenu may have changed the saved setup state.
 PULSAR_HOME_STATUS_SHOWN="$status_key" exec "$REPO_DIR/scripts/home.sh"
