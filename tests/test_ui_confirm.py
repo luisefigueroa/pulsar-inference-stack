@@ -832,6 +832,29 @@ class BundledGumIntentHome(BundledGum):
                 self.assertIn("Browse the catalog (read-only)", menu)
                 self.assertEqual("View saved cluster information" in menu, show_saved)
 
+    def test_failed_setup_stays_visible_above_home_on_short_terminals(self):
+        from tests.test_setup_status import schema1
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "scripts").symlink_to(ROOT / "scripts")
+        pulsar = root / "pulsar"
+        pulsar.write_text('#!/bin/sh\n[ "$*" = "topology setup" ] || exit 130\nexit 1\n')
+        pulsar.chmod(0o755)
+        topology = root / "topology.json"
+        topology.write_text(json.dumps(schema1(1)))
+        script = ('export PYTHONPATH="$REPO_DIR" PULSAR_COLD_ROOT=\n'
+                  f'export CLUSTER_TOPOLOGY_FILE={shlex.quote(str(topology))}\n'
+                  f'exec {shlex.quote(str(root / "scripts/home.sh"))}\n')
+        for columns in (80, 44, 32):
+            with self.subTest(columns=columns):
+                code, output = self.drive(script, b"\r", ready=b"esc exit", columns=columns, rows=12,
+                                          then=[(b"esc exit", b"\x1b")])
+                self.assertEqual(code, 0, output)
+                screen = " ".join("\n".join(views(output, 12, columns)[-2]).split())
+                self.assertIn("✗ Setup step did not complete; details above", screen)
+                self.assertIn("Membership saved · SSH setup incomplete", screen)
+                self.assertIn("> Complete SSH setup…", screen)
+                self.assertEqual(output.count("Setup step did not complete"), 1)
+
     def test_one_saved_machine_stays_visible_on_a_short_terminal(self):
         from tests.test_setup_status import schema1
         code, output = self.drive(self.before_setup(schema1(1)), b"\x1b[B\x1b[B\r",
@@ -868,13 +891,36 @@ class BundledGumIntentHome(BundledGum):
                                           ready=b"Help and troubleshooting", columns=columns)
                 self.assertEqual(code, 0, output)
                 plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", output)
-                for text in ("Cluster    3 nodes · 2 of 3 answered", "Serving", "Disk", "Attention",
+                for text in ("Cluster    3 machines · 2 of 3 answered", "Services", "Storage", "Attention",
                              "fixture-node-3 did not answer", "Pulsar Inference Stack", "esc exit",
                              "Serve a model…", "Running services…", "Models and disk space…", "Cluster…", "Exit"):
                     self.assertIn(text, plain)
 
+    def test_home_summary_stays_visible_as_the_choices_page_on_a_short_terminal(self):
+        for color in ("unset NO_COLOR", "export NO_COLOR=1"):
+            with self.subTest(color=color):
+                script = self.fixture() + color + '\nexec "$REPO_DIR/scripts/home.sh"\n'
+                code, output = self.drive(script, b"\x1b[A", ready=b"Serve a model", rows=12,
+                                          then=[(b"Exit", b"\r")])
+                self.assertEqual(code, 0, output)
+                screens = views(output, 12, 80)
+                for screen, choice in ((screens[0], "> Serve a model…"), (screens[-2], "> Exit")):
+                    text = "\n".join(screen)
+                    for word in ("Cluster    2/3 answered", "ago", "Services   not observed yet",
+                                 "Storage    not observed yet", "Pulsar Inference Stack", "esc exit", choice):
+                        self.assertIn(word, text)
+
+    def test_narrow_home_preserves_the_summary_and_exit_hint(self):
+        code, output = self.drive(self.fixture() + 'exec "$REPO_DIR/scripts/home.sh"\n', b"\x1b",
+                                  ready=b"Help and troubleshooting", columns=32)
+        self.assertEqual(code, 0, output)
+        screen = "\n".join(views(output, 24, 32)[-2])
+        for word in ("Cluster    2/3 answered", "Services   ", "Storage    ", "Review what changed…",
+                     "Pulsar Inference Stack", "esc exit", "> Serve a model…", "  Exit"):
+            self.assertIn(word, screen)
+
     def test_esc_from_a_submenu_and_home_leaves_the_status_and_frame_and_no_gum_line(self):
-        # Home → Cluster… → Esc back home → Esc out; the status and the frame stay on screen.
+        # The updated summary follows the cluster report, even when nothing changed.
         for columns in (80, 60):
             with self.subTest(columns=columns):
                 code, output = self.drive(self.fixture() + '"$REPO_DIR/scripts/home.sh"; echo "HOME rc=$?"\n',
@@ -887,9 +933,11 @@ class BundledGumIntentHome(BundledGum):
                 lines = views(output, 60, columns)[-1]
                 screen = "\n".join(lines)
                 self.assertNotIn("nothing selected", screen)
-                for text in ("Cluster    3 nodes · 2 of 3 answered", "Attention",
+                for text in ("Cluster    3 machines · 2 of 3 answered", "Attention",
                              "Nodes      3 · full mesh · fixture-node-1", "Changes    fixture-node-3 did not answer"):
                     self.assertIn(text, screen)
+                self.assertEqual(screen.count("Cluster    3 machines"), 2)
+                self.assertGreater(screen.rindex("Cluster    3 machines"), screen.index("Changes    fixture-node-3"))
                 # Nothing extra after the last Esc: the next line is the shell's own.
                 self.assertEqual([line for line in lines if line][-1], "HOME rc=0")
 

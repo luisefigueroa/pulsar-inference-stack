@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The home status and the Cluster area's screens, from saved records only.
 
-    python3 -m scripts.cluster_status home [--now TIME] [--width N] < CATALOG_JSON
+    python3 -m scripts.cluster_status home [--now TIME] [--width N] [--max-lines N] < CATALOG_JSON
     python3 -m scripts.cluster_status frame [--now TIME] [--width N]
     python3 -m scripts.cluster_status review [--now TIME] [--width N] [--choices] [--serve]
     python3 -m scripts.cluster_status api-key [--width N]
@@ -13,10 +13,9 @@ beside them (scripts/saved_observations.py), the saved service inventory and
 storage budget, and the archive setting. Nothing here contacts a node, and a
 record that is missing or unreadable is said to be so, never read as fine.
 
-`home` prints `key<TAB>KEY` on its first line, then the status block: at most
-four labelled lines (Cluster, Serving, Disk, Attention) with their wrapped
-continuations, so the block and the six-choice home menu fit 80x24 together.
-KEY changes only with a new record, not with the ages. `review --choices`
+`home` prints the summary on every visit. When the details do not fit above
+the menu it shows counts and warning destinations instead. Only `frame`
+prints a change key so the Cluster submenu can preserve a report. `review --choices`
 prints the Review screen's choices as `ACTION<TAB>LABEL` lines.
 """
 from __future__ import annotations
@@ -37,7 +36,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from model_library.catalog import age_seconds, age_text  # noqa: E402
-from model_library.catalog_menu import LIVE_FRESH_SECONDS, SERVICE_STATES, live_inventory  # noqa: E402
+from model_library.catalog_menu import SERVICE_STATES, live_inventory  # noqa: E402
 from model_library.render import can_still_copy, short_size  # noqa: E402
 from scripts import saved_observations as saved  # noqa: E402
 from scripts.inventory_menu import project_others  # noqa: E402
@@ -62,6 +61,7 @@ REVIEW = "**Review what changed…**"
 SETTINGS = "**Settings…**"
 RUNNING = "**Running services…**"
 MODELS = "**Models and disk space…**"
+FREE = "**Free up space…**"
 FIND = "**Record model files found on the nodes…**"
 
 # The status words these screens print. Each has a row under Catalog labels
@@ -124,6 +124,17 @@ def _list(names: list[str]) -> str:
 
 def _ago(stamp: Any, now: datetime) -> str:
     return age_text(age_seconds(stamp, now))
+
+
+def _short_age(stamp: Any, now: datetime) -> str:
+    seconds = age_seconds(stamp, now)
+    if seconds is None or seconds >= 86400:
+        return age_text(seconds)
+    if seconds >= 3600:
+        return f"{seconds // 3600} hr ago"
+    if seconds >= 60:
+        return f"{seconds // 60} min ago"
+    return "<1 min ago"
 
 
 def _stamp(value: Any) -> datetime | None:
@@ -200,8 +211,13 @@ def _check(records: Records) -> dict | None:
     return changes["check"]
 
 
-def answered_text(records: Records) -> str:
+def answered_text(records: Records, *, compact: bool = False) -> str:
     """How many nodes answered the last check or discovery, and when."""
+    ago = _short_age if compact else _ago
+    if compact and (records.changes_unreadable or not records.changes):
+        if records.changes_unreadable:
+            return "check unreadable"
+        return "not checked since save" if records.stale else STATUS_WORDS["not-checked-yet"]
     if records.changes_unreadable:
         return f"saved check {STATUS_WORDS['unreadable']}; {CHECK} replaces it"
     if records.stale:
@@ -215,21 +231,27 @@ def answered_text(records: Records) -> str:
     observed = _stamp(changes["observed_at"])
     if check and checked and (observed is None or checked >= observed):
         answered = sum(1 for node in check["nodes"] if node["answered"] is True)
-        when = _ago(check["checked_at"], records.now)
+        when = ago(check["checked_at"], records.now)
         # Unknown is not absent: a node the check could not observe did not
         # fail to answer; it is counted apart.
         unknown = sum(1 for node in check["nodes"] if node["answered"] is None)
         if unknown:
-            if unknown >= len(check["nodes"]):
+            if unknown == len(check["nodes"]):
+                if compact:
+                    return f"{unknown} {STATUS_WORDS['not-observed']} · {when}"
                 return f"{STATUS_WORDS['not-observed']} at the last check {when}; {CHECK} looks again"
+            if compact:
+                return f"{answered}/{total} answered, {unknown} unknown · {when}"
             return (f"{answered} of {total} {STATUS_WORDS['answered']}, {unknown} {STATUS_WORDS['not-observed']} "
                     f"{when}")
     else:
+        when = ago(changes["observed_at"], records.now)
         if changes["result"] == "not-checked":
-            return f"{STATUS_WORDS['did-not-finish']} ({_ago(changes['observed_at'], records.now)})"
+            return f"discovery incomplete · {when}" if compact else f"{STATUS_WORDS['did-not-finish']} ({when})"
         unanswered = [item for item in changes["missing"] if not item.get("answered")]
         answered = total - len(unanswered)
-        when = _ago(changes["observed_at"], records.now)
+    if compact:
+        return f"{answered}/{total} answered · {when}"
     if answered >= total:
         return f"{STATUS_WORDS['all-answered']} {when}"
     return f"{answered} of {total} {STATUS_WORDS['answered']} {when}"
@@ -344,6 +366,21 @@ def service_name(service: dict, room: int, *, outside: bool = False) -> str:
     return text
 
 
+def _service_groups(records: Records, entries: list[dict]) -> tuple[dict, dict]:
+    live = live_inventory(records.inventory, entries, now=records.now)
+    catalog = [{"spec_id": row["spec_id"], "model_id": row["model_id"], "nodes": row["geometry"]["nodes"]}
+               for row in entries]
+    # An earlier inventory can lack a machine that has since joined. Its
+    # absence from the document says nothing about what runs there.
+    observed = {node["node_id"] for node in records.inventory["nodes"].values()
+                if isinstance(node.get("node_id"), str)}
+    missing = [host for node_id, host in records.hostnames.items() if node_id not in observed]
+    if missing:
+        live["incomplete"] = True
+        live["unobserved"].extend(missing)
+    return live, project_others(records.inventory, catalog)
+
+
 def service_texts(records: Records, entries: list[dict], room: int,
                   states: tuple[str, ...] | None = None) -> tuple[list[str], str | None]:
     """One text per Pulsar service (only those in STATES, when given), and what is unknown about the others.
@@ -352,12 +389,9 @@ def service_texts(records: Records, entries: list[dict], room: int,
     NODES"; a service with only exited or stopped containers left reads
     "exited containers of MODEL remain on NODES". Every caller ends its line
     with the inventory's age (`seen …`), so no text says "last seen" again."""
-    inventory = records.inventory
-    live = live_inventory(inventory, entries, now=records.now)
-    catalog = [{"spec_id": row["spec_id"], "model_id": row["model_id"], "nodes": row["geometry"]["nodes"]}
-               for row in entries]
+    live, others = _service_groups(records, entries)
     active, remains = [], []
-    for outside, services in ((False, live["services"]), (True, project_others(inventory, catalog))):
+    for outside, services in ((False, live["services"]), (True, others)):
         for service in services.values():
             if states is not None and service["state"] not in states:
                 continue
@@ -387,7 +421,7 @@ def serving_rows(records: Records, entries: list[dict], room: int) -> list[str]:
     seen = f"seen {_ago(records.inventory['generated_at'], records.now)}"
     if not texts:
         if unknown:
-            return [f"{STATUS_WORDS['unknown']}; {unknown} · {seen}"]
+            return [f"{STATUS_WORDS['unknown']}; {unknown} · {seen} → {RUNNING}"]
         return [f"{STATUS_WORDS['none-running']} · {seen}"]
     rows = texts[:SERVING_ROWS]
     if len(texts) > SERVING_ROWS:
@@ -400,19 +434,35 @@ def serving_rows(records: Records, entries: list[dict], room: int) -> list[str]:
     return rows
 
 
-def disk_text(records: Records) -> str:
+def disk_text(records: Records, *, compact: bool = False) -> str:
     if records.budget_unreadable:
         return f"saved budget {STATUS_WORDS['unreadable']}; {MODELS} replaces it"
     if records.budget is None:
         return f"{STATUS_WORDS['not-observed-yet']}; {MODELS} reads it"
-    names = records.hostnames
-    order = {node["node_id"]: node["rank"] for node in records.nodes if node.get("node_id")}
-    nodes = sorted(records.budget["nodes"], key=lambda node: (order.get(node["node_id"], 1_000_000), node["node_id"]))
+    # Only use the saved budget of each current machine. Missing amounts
+    # must not disappear into a total or an apparently healthy minimum.
+    saved_room = {node["node_id"]: can_still_copy(node) for node in records.budget["nodes"]}
+    room = [(host, saved_room.get(node_id)) for node_id, host in records.hostnames.items()]
+    known = [size for _, size in room if size is not None]
+    deficits = sum(size < 0 for size in known)
+    incomplete = not known or len(known) < len(room)
+    route = f" → {MODELS}" if deficits or incomplete else ""
+    if deficits and not incomplete:
+        route += f" → {FREE}"
+    if compact:
+        if deficits:
+            text = f"{deficits} over limit"
+            if incomplete:
+                text += ", partial"
+        elif incomplete:
+            text = "room partly unknown" if known else "room unknown"
+        else:
+            text = f"least room for copies {short_size(min(known))}"
+        when = _short_age(records.budget["saved_at"], records.now)
+        return f"{text} · {when}{route}"
     groups: dict[str, list[str]] = {}
     problems = []
-    for node in nodes:
-        host = names.get(node["node_id"]) or node["node_id"][:12]
-        left = can_still_copy(node)
+    for host, left in room:
         if left is None:
             problems.append(f"{host} {STATUS_WORDS['headroom']}")
         elif left < 0:
@@ -424,7 +474,7 @@ def disk_text(records: Records) -> str:
         parts.append(f"{size} on {', '.join(hosts)}")
     text = f"{STATUS_WORDS['room-for']} {' · '.join(parts)}" if parts else ""
     text = " · ".join(part for part in (text, *problems) if part)
-    return f"{text} · checked {_ago(records.budget['saved_at'], records.now)}"
+    return f"{text} · checked {_ago(records.budget['saved_at'], records.now)}{route}"
 
 
 # ---------------------------------------------------------------------------
@@ -471,23 +521,83 @@ def attention_items(records: Records, entries: list[dict] = ()) -> list[str]:
     return items + ([suggestion] if suggestion else [])
 
 
-def home_block(records: Records, entries: list[dict], *, width: int | None = None) -> str:
-    """The home status: Cluster, Serving, Disk and Attention, from saved records."""
-    output = io.StringIO()
-    out = TerminalWriter(width=width, stream=output)
+def _compact_services(records: Records, entries: list[dict]) -> str:
+    if records.inventory_unreadable:
+        return f"inventory unreadable → {RUNNING}"
+    if records.inventory is None:
+        return f"not observed yet → {RUNNING}"
+    try:
+        live, others = _service_groups(records, entries)
+    except ValueError:
+        return f"inventory unreadable → {RUNNING}"
+    states = [service["state"] for service in (*live["services"].values(), *others.values())]
+    running = states.count("running")
+    parts = [f"{running} running"] if running else []
+    if any(state in ("partial", "degraded") for state in states):
+        parts.append("issues")
+    if live["incomplete"]:
+        parts.append("others unknown" if parts else "unknown")
+    elif not parts:
+        parts.append("none running")
+    if states and all(state in ("stale", "stopped") for state in states):
+        parts.append("containers remain")
+    when = _short_age(records.inventory["generated_at"], records.now)
+    return f"{', '.join(parts)} · {when} → {RUNNING}"
 
-    def field(label: str, value: str, role: str | None = None) -> None:
-        out.field(label, value, label_width=LABEL_WIDTH, label_role=role, markup=True)
+
+def home_block(records: Records, entries: list[dict], *, width: int | None = None,
+               max_lines: int | None = None) -> str:
+    """Fit the saved summary above Home. Drop details as whole rows, never part of a warning."""
+    def render(cluster: str, services: list[str], storage: str, attention: list[str]) -> str:
+        output = io.StringIO()
+        out = TerminalWriter(width=width, stream=output)
+        out.field("Cluster", cluster, label_width=LABEL_WIDTH, markup=True)
+        for index, row in enumerate(services):
+            out.field("Services" if index == 0 else "", row, label_width=LABEL_WIDTH, markup=True)
+        out.field("Storage", storage, label_width=LABEL_WIDTH, markup=True)
+        for index, item in enumerate(attention):
+            out.field("Attention" if index == 0 else "", item, label_width=LABEL_WIDTH, markup=True,
+                      label_role="warn" if index == 0 else None)
+        return _plain(output.getvalue())
 
     count = len(records.nodes)
-    noun = "node" if count == 1 else "nodes"
-    field("Cluster", f"{count} {noun} · {answered_text(records).replace(CHECK, CLUSTER)}")
-    for index, row in enumerate(serving_rows(records, entries, max(16, out.width - LABEL_WIDTH - 24))):
-        field("Serving" if index == 0 else "", row)
-    field("Disk", disk_text(records))
-    for index, item in enumerate(attention_items(records, entries)):
-        field("Attention" if index == 0 else "", item, "warn" if index == 0 else None)
-    return _plain(output.getvalue())
+    machines = f"{count} machine{'s' if count != 1 else ''}"
+    room = max(16, TerminalWriter(width=width).width - LABEL_WIDTH - 24)
+    attention = attention_items(records, entries)
+    full = render(f"{machines} · {answered_text(records).replace(CHECK, CLUSTER)}",
+                  serving_rows(records, entries, room), disk_text(records), attention)
+    if max_lines is None or full.count("\n") <= max_lines:
+        return full
+
+    cluster = answered_text(records, compact=True)
+    if not records.changes:
+        cluster = f"{machines} · {cluster} → {CLUSTER}"
+    elif any(node["answered"] is None for node in (_check(records) or {}).get("nodes", [])):
+        cluster += f" → {CLUSTER}"
+    services = [_compact_services(records, entries)]
+    storage = disk_text(records, compact=True)
+    compact = render(cluster, services, storage, attention)
+    if compact.count("\n") <= max_lines:
+        return compact
+
+    # Fold important warnings into the primary rows when details will not fit.
+    if has_review(records) or check_items(records):
+        cluster = answered_text(records, compact=True)
+        if has_review(records) and max_lines > 3:
+            cluster += f" → {CLUSTER} → {REVIEW}"
+        else:
+            cluster += f" · issues → {CLUSTER}"
+    extras = []
+    if records.archives["status"] == "unreadable":
+        extras.append(f"archive setting unreadable → {CLUSTER} → {SETTINGS}")
+    if files_suggestion(entries):
+        extras.append(f"no model files recorded → {MODELS} → {FIND}")
+    while extras:
+        brief = render(cluster, services, storage, extras)
+        if brief.count("\n") <= max_lines:
+            return brief
+        extras.pop()
+    return render(cluster, services, storage, [])
 
 
 # ---------------------------------------------------------------------------
@@ -841,6 +951,8 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--repo-root", type=Path, default=ROOT)
         command.add_argument("--width", type=int)
         command.add_argument("--now", type=_instant)
+        if name == "home":
+            command.add_argument("--max-lines", type=int)
         if name == "review":
             command.add_argument("--choices", action="store_true")
             command.add_argument("--serve", action="store_true", help="the screen Serve a model… shows")
@@ -866,9 +978,7 @@ def main(argv: list[str] | None = None) -> int:
             entries = json.load(sys.stdin).get("entries") or []
         except (ValueError, AttributeError):
             entries = []
-        # The suggestion to look for model files comes from the catalog, not a saved record: it is part of the key.
-        key = records.key() + ("-find" if files_suggestion(entries) else "")
-        sys.stdout.write(f"key\t{key}\n{home_block(records, entries, width=args.width)}")
+        sys.stdout.write(home_block(records, entries, width=args.width, max_lines=args.max_lines))
     elif args.command == "frame":
         # The first line tells the menu when to draw the frame again and
         # whether Review what changed… has something to show.

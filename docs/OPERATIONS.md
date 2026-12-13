@@ -174,12 +174,13 @@ below are for reading.
 | Lifecycle: files not checked | The files have a home, but no check says whether every serving node is prepared. Choose **Check now**. |
 | Lifecycle: not offered here | The files are ready, but this Stack cannot start the spec. See **List: start unsupported**. |
 | Lifecycle: running | The service was seen running in this menu session. |
-| Cluster: … nodes, all answered … ago | The saved membership's node count, and how many nodes answered the last **Check the cluster now**, or the last discovery when it is newer, with its age. Opening the menu checks nothing; **Cluster…** → **Check the cluster now** checks again. |
-| Cluster: … of … answered | Some nodes did not answer the last check or discovery. Each one is named under **Attention**; **Cluster…** → **Review what changed…** keeps it or saves the cluster without it. |
+| Cluster: … machines, all answered … ago | Home shows the number of machines and how many answered the last check or discovery. Use **Cluster… → Check the cluster now** to check again. |
+| Cluster: … of … answered | Some machines did not answer the last check or discovery. When space permits, **Attention** names them. Use **Cluster… → Review what changed…** to review a membership change. |
 | Cluster: not observed | The last check could not tell whether a node answered, for example because the membership check itself did not run. It does not mean the node is down; **Check the cluster now** looks again. |
 | Cluster: not checked yet | No check or discovery has been saved for this membership. It does not mean the nodes are down. **Cluster…** → **Check the cluster now** looks. |
 | Cluster: not checked since membership was saved | The saved check describes the membership before its last save, so it is not shown as current. **Check the cluster now** checks the membership as it is. |
 | Cluster: the last discovery did not finish | Discovery stopped before it could compare the machines with saved membership, for the reason given. Nothing was saved from it; **Check the cluster now** tries again. |
+| Cluster: issues | The last discovery found changes or could not finish, or a cluster check found a problem. Open **Cluster…** for details. |
 | Cluster: saved check unreadable | The saved changes record could not be read. The next **Check the cluster now** replaces it. |
 | Checked: links verified, links failed | Whether the last check found working RoCE links between every pair of cabled nodes. Failed links name their fix in the check's report. |
 | Checked: SSH identities verified, SSH identities did not match | Whether each node presented the SSH identity Pulsar recorded for it at the last check. A mismatch means a reinstalled machine or a changed host key; the report says how to verify and record it again. |
@@ -194,14 +195,6 @@ below are for reading.
 | Changes: share no link now, are cabled now | Two machines the saved cluster has cabled share no RoCE link now, or two machines that were not cabled are now. On a ring this is a *cable* that is dead or was moved; **Review what changed…** shows each one, and a machine that answered but no longer fits the cluster blocks the save until its cables are back. |
 | Changes: SSH on this machine does not trust it yet | A machine answered, but OpenSSH on this machine does not trust its host key, so Pulsar could not check it. Verify the key with `ssh -o StrictHostKeyChecking=ask HOST`; Pulsar never accepts a host key for you. |
 | Issues: … | A blocking issue the last check found on a node, with its fix. Warnings, such as a missing `hf` CLI, are in the check's report, not here. |
-| Serving: not observed yet | No *service inventory* is saved on this controller yet, so home cannot say what runs. It does not mean nothing runs. **Running services…** looks and saves what it sees. |
-| Serving: running on … · port … | Each Pulsar *service* in the last saved service inventory, in the words of the **Running?** rows, with the nodes it runs on and its port. The saved inventory holds no API URL; **Running services…** has the details. |
-| Serving: outside the catalog | A Pulsar-managed service whose spec this checkout does not publish, for example one an experiment started or one started with `--spec-file`. **Running services…** shows it and offers Stop. |
-| Serving: seen … ago | When the saved service inventory was taken. Past ten minutes the service may have started, stopped or changed since; **Running services…** looks again. |
-| Serving: exited containers of … remain | No container of that service is running, but its exited or stopped containers are still on the node. **Stop** removes them; model files are kept. |
-| Serving: none running | Every node answered the last saved service inventory, and none ran a Pulsar service. Exited or stopped containers that remain are named after it. |
-| Serving: unknown; … not observed | A node did not answer the last saved service inventory, so its services are unknown, not absent. |
-| Serving: saved inventory unreadable | The saved inventory could not be read, so it is left out. **Running services…** replaces it. |
 | Serve: running on … | The service inventory **Serve a model…** took on entry saw this recipe running on those nodes. Choosing it says there is nothing to do when the machines chosen are the ones it runs on, in that role order. For other machines it says that a recipe runs as one service: **Running services…** → **Stop…** first, then serve it there; **Restart…** starts it again where it runs. |
 | Serve: ready to start (checked … ago) | The last saved check found its files prepared on every serving node; the age is that check's. The list repeats no check, so an old age is a reason to choose **Check now** in the catalog menu or `./pulsar models check SPEC` first. Its plan is Start alone, after whatever is in the way is stopped. `check time unknown` stands for the age when the saved check's time cannot be read. |
 | Serve: needs copying to … · … | Its files are on the cluster, but not on every serving node yet: the plan copies them to that many nodes, about that much in all. A copy already there that still verifies is taken over, not copied again. On a *ring* it names the machines a copy goes to instead of counting them. |
@@ -216,6 +209,16 @@ below are for reading.
 | Serve: needs every one of its nodes cabled to the others; the cluster is a ring | The saved cluster is a *ring*: each machine is cabled only to its two *neighbours*. This recipe needs every one of its nodes cabled to the others, so Start refuses it here. |
 | Serve: needs … cabled in a closed loop; the ring has … | The recipe passes data around a closed loop of its nodes, each cabled to the next and the last to the first: its spec sets `NCCL_ALGO=Ring`. On a *ring* three or more machines form such a loop only when they are all of its machines, so a recipe on more than two and fewer than all of them does not start here. |
 | Serve: size unknown | The recipe's spec file could not be read, so how much would be copied or downloaded is not known. |
+| Services: issues, others unknown | A service ran only in part or had a problem. An incomplete inventory leaves other services unknown. Open **Running services…** for details. |
+| Services: containers remain | The last inventory found exited or stopped containers. Open **Running services…** to inspect them. |
+| Services: not observed yet | No *service inventory* is saved on this controller yet, so home cannot say what runs. It does not mean nothing runs. **Running services…** looks and saves what it sees. |
+| Services: running on … · port … | Each Pulsar *service* in the last saved service inventory, in the words of the **Running?** rows, with the nodes it runs on and its port. The saved inventory holds no API URL; **Running services…** has the details. |
+| Services: outside the catalog | A Pulsar-managed service whose spec this checkout does not publish, for example one an experiment started or one started with `--spec-file`. **Running services…** shows it and offers Stop. |
+| Services: seen … ago | When the saved service inventory was taken. Past ten minutes the service may have started, stopped or changed since; **Running services…** looks again. |
+| Services: exited containers of … remain | No container of that service is running, but its exited or stopped containers are still on the node. **Stop** removes them; model files are kept. |
+| Services: none running | Every node answered the last saved service inventory, and none ran a Pulsar service. Exited or stopped containers that remain are named after it. |
+| Services: unknown; … not observed | The inventory could not observe a machine or predates its membership. Services there are unknown. |
+| Services: saved inventory unreadable | The saved inventory could not be read, so it is left out. **Running services…** replaces it. |
 | Services: by the service inventory … ago | Where **Running services…** got the service's model, state, nodes, port and served model name, and how old that is. An API address marked `· seen` comes from it too. The page takes one inventory on entry and reuses it while it is under a minute old; a Stop or a Start makes it look again. |
 | Services: not checked here; choose Check it now | The service inventory holds no health, and for this service no API port either. **Check it now** asks the service (`./pulsar status`) and fills them in with its age; nothing is guessed before it. |
 | Services: from its launch record | Whether the service needs a key, read from the launch plan its containers name, as the Connect card reads it. **Check it now** confirms it with the service. |
@@ -250,9 +253,11 @@ below are for reading.
 | Models: in use by a container | A container mounts the model's files, even a stopped one. **Free up space…** does not offer them; **Running services…** stops a Pulsar service, and Pulsar never removes a container it did not start. |
 | Models: no recipe in this catalog uses these files | Files on the nodes that no catalog recipe needs, such as a model downloaded before it has a recipe. The page names them read-only; with their manifest file, `./pulsar model remove --manifest FILE --plan` and `./pulsar model archive create --manifest FILE --plan` select them. |
 | Models: size unknown | The size could not be read, for example of a copy that never finished. It is not zero. |
-| Disk: room for … on … | What each node can still copy in the last saved storage budget, the smaller of disk free after the reserve and the copy budget left, with the budget's age. Nodes with the same room share a part. **Models and disk space…** shows the whole table. |
-| Disk: past its reserve or copy budget by, headroom not observed | The node is past its reserve or its copy budget by that amount, or the budget could not tell what it can still copy. |
-| Disk: not observed yet, saved budget unreadable | No storage budget is saved yet, or it could not be read. **Models and disk space…** reads one. |
+| Storage: least room for copies | The smallest amount that any one machine could still copy at the last check. |
+| Storage: over limit, partial, room partly unknown, room unknown | Some machines exceeded their reserve or copy budget, or the budget did not cover every machine. Open **Models and disk space…** to check the limits. |
+| Storage: room for … on … | What each node can still copy in the last saved storage budget, the smaller of disk free after the reserve and the copy budget left, with the budget's age. Nodes with the same room share a part. **Models and disk space…** shows the whole table. |
+| Storage: past its reserve or copy budget by, headroom not observed | The node is past its reserve or its copy budget by that amount, or the budget could not tell what it can still copy. |
+| Storage: not observed yet, saved budget unreadable | No storage budget is saved yet, or it could not be read. **Models and disk space…** reads one. |
 | Attention: the archive location setting could not be read | The archive location setting in `.env` or the environment is not a readable literal path. **Cluster…** → **Settings…** says where it is set. |
 | Attention: and … more | More items need attention than home shows; **Cluster…** shows them all. |
 | Attention: no model has files recorded yet | No recipe in the catalog has a *home* recorded, from Pulsar's saved records alone; the nodes may still hold model files, for example after the controller's records were lost. **Models and disk space…** → **Record model files found on the nodes…** scans the nodes and records what verifies. |
@@ -1779,8 +1784,8 @@ are gone. `start --json` reports the same record in its `cancelled` error.
 
 ### Home
 
-The home menu reads saved records without probing nodes. After setup it shows a
-status block, then six choices:
+Each visit to Home reads saved records without contacting any machines.
+After setup, Home shows a summary and six choices.
 
 | Choice | Opens | Same as |
 | --- | --- | --- |
@@ -1791,28 +1796,28 @@ status block, then six choices:
 | **Help and troubleshooting…** | Diagnostics, the guides and Advanced; see [Help and troubleshooting…](#help-and-troubleshooting). | `./pulsar help` |
 | **Exit** | Leaves the menu; Esc does too. | |
 
-The status block has at most four labelled lines, with their wrapped
-continuations, so it fits on an 80×24 terminal with the menu (see the
-[Cluster, Serving, Disk and Attention labels](#catalog-labels)):
+The [summary](#catalog-labels) shows the age of each saved observation.
+Returning to Home updates the ages even when the records have not changed.
+Ages stay fixed until you leave the screen.
 
-- **Cluster**: the saved membership's node count and how many nodes answered
-  the last **Check the cluster now**, or the last discovery when that is newer,
-  with its age. Before any check it reads `not checked yet`; a check saved for
-  the membership before its last save reads `not checked since membership was
-  saved` and is not shown as current.
-- **Serving**: each Pulsar service in the last saved [service
-  inventory](#terms), with its nodes, port and age. The saved inventory holds
-  no API URL, so the line names **Running services…**, which has the details.
-- **Disk**: what each node can still copy in the last saved [storage
-  budget](#terms), with its age.
-- **Attention**, only when there is something: changes noticed, a node kept as
-  only down, a blocking issue the last check found, or an archive location
-  setting that cannot be read. It shows two items and counts the rest; the
-  last one names where to look. When no catalog recipe has a home recorded, a
-  last row suggests **Models and disk space… → Record model files found on the
-  nodes…**; more than two other items then show one and count the
-  rest, so the block still fits 80×24. It comes from the catalog's saved records: an empty
-  or unreadable catalog suggests nothing.
+- **Cluster** gives the saved machine count and the result of the last check or discovery.
+  **Cluster… → Check the cluster now** checks again.
+  **Review what changed…** shows changes to the machines or network.
+- **Services** describes the last [service inventory](#terms).
+  **Running services…** checks again and shows how to connect.
+  Only a complete inventory can establish that no service was running.
+- **Storage** shows how much each machine could still copy at the last [storage budget](#terms) check.
+  **Models and disk space… → Free up space…** shows options when a machine exceeds its reserve or copy budget.
+- **Attention** identifies the destination for changes, failed checks or an unreadable archive setting.
+  When the catalog has recipes but no recorded original files, it suggests
+  **Models and disk space… → Record model files found on the nodes…**.
+  An empty or unreadable catalog gives no such suggestion.
+
+On smaller screens, Home shows counts and shorter ages such as `2 min ago`.
+A machine missing from the inventory or budget has unknown results.
+The summary gives the least room for copies only when each machine has a known amount.
+When space is limited, Home folds warnings into the summary and omits secondary details.
+Use the arrow keys to reach choices on another page.
 
 Every `./pulsar inventory` and `./pulsar model budget` run, including those
 from **Running services…**, **Models and disk space…** and **Check the cluster
@@ -1821,11 +1826,7 @@ now**, saves its observation on the controller in
 discovery and cluster check saves `.pulsar/cluster-changes.json`. None is ever
 tracked. A record that is missing reads `not observed yet` or `not checked
 yet`, never as fine, and a saved file that cannot be read says so and is
-replaced by the next check. The ages do not tick while the menu stays open;
-the block prints again only when a saved record changed or the inventory
-grew older than ten minutes. The Serving line says its age once, at its end:
-`seen 30 minutes ago`. With no service running it leads with `none running`,
-then names any exited containers that remain. Saves of one record take turns under a
+replaced by the next check. Saves of one record take turns under a
 lock file beside it, so an older inventory never replaces a newer one.
 
 Without Gum the menu does not open; `./pulsar` names the commands behind its
@@ -2152,8 +2153,8 @@ commit: the command refuses the download and names the restore command.
 
 **Record model files found on the nodes…** is for files the nodes hold
 that Pulsar's records do not name, for example after the controller's records,
-or a node's, were lost. Home's **Attention** line suggests it when membership
-is saved and no catalog recipe has a home recorded. It reads the same scan as
+or a node's, were lost. When space permits, Home suggests this action
+if membership is saved and no catalog recipe has a home recorded. It reads the same scan as
 the page, and the page itself says on which nodes it found such files. Its plan:
 
 - `Record the files of MODEL found on NODE (SIZE) as its home`, one step per
