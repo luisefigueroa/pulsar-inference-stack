@@ -644,6 +644,9 @@ class Intents(Menu):
         self.assertIn("2. Copy the files of org/draft (a model it also loads) from its home on spark-2 into the "
                       "archive (4.00 GiB).", text)
         self.assertIn("✓ Done: org/model is backed up.", text)
+        self.assertIn(f"Spec [{SPEC[:12]}]", text)
+        self.assertIn("target · org/model", text)
+        self.assertIn("draft · org/draft", text)
         self.assert_plain_choices()
 
     def test_check_the_archives_runs_verify_with_nothing_to_preview(self):

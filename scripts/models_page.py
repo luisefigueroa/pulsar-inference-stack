@@ -1458,7 +1458,176 @@ def compose(cluster: Cluster, target: str, *, previews: dict | None = None, arch
             plan["notes"].append(f"Not needed: {step['sentence'].split('. ')[0].rstrip('.')}; {step['skip']}.")
     plan["steps"] = kept
     plan["projected"] = [index for index, step in enumerate(kept) if step["projected"]]
+    if kind != "find":
+        describe_files(cluster, plan)
     return plan
+
+
+def _serving_changes(cluster: Cluster, spec: str, entry: dict, manifest: str, kind: str, label: str,
+                     released: set[str]) -> tuple[list[str], list[str], dict[str, list[str]]]:
+    """Describe this file set after the earlier steps have released their references."""
+    changes, shared, grouped = [], [], {}
+    for location in entry.get("locations") or []:
+        bindings = location.get("bindings") or []
+        own = [binding for binding in bindings if binding.get("spec_id") == spec]
+        if not own:
+            continue
+        host = cluster.host(location["node_id"])
+        others = sorted({binding["spec_id"] for binding in bindings if binding.get("spec_id")} -
+                        {spec, *released})
+        if others:
+            shared.append(f"{host} shares files with " + _list([f"[{other[:12]}]" for other in others]))
+        if kind == "purge":
+            if location["kind"] == "home":
+                changes.append(f"Release on {host}. Original files stay in this step")
+                grouped.setdefault("Release on", []).append(host)
+            elif others:
+                changes.append(f"Release on {host}. Shared files stay")
+                grouped.setdefault("Keep shared files on", []).append(host)
+            elif location.get("state") == "missing":
+                changes.append(f"Release missing copy on {host}. Purge deletes its files if they return")
+                grouped.setdefault("Release missing copies on", []).append(host)
+            else:
+                changes.append(f"Delete serving copy on {host}")
+                grouped.setdefault("Delete copies on", []).append(host)
+        elif any(binding.get("pinned") != (kind == "pin") for binding in own):
+            changes.append(f"{label} on {host}")
+            grouped.setdefault(label + " on", []).append(host)
+        else:
+            changes.append(f"Keep current protection on {host}")
+            grouped.setdefault("Unchanged on", []).append(host)
+    if kind == "purge":
+        pending = [item for item in cluster.unfinished(spec)
+                   if item.get("preparation_snapshot_manifest_id") == manifest]
+        if pending:
+            hosts = cluster.hosts(item["node_id"] for item in pending)
+            clear = f"Clear {_count(len(pending), 'unfinished copy', 'unfinished copies')} on"
+            changes.append(f"{clear} {hosts}")
+            grouped.setdefault(clear, []).append(hosts)
+    if not changes:
+        changes.append("No recorded copies to change")
+    return changes, shared, grouped
+
+
+def describe_files(cluster: Cluster, plan: dict) -> None:
+    """Identify the files and dependencies of each command, in execution order."""
+    labels = {"archive": "Back up", "verify": "Verify backup", "remove": "Remove originals",
+              "move": "Move originals", "pin": "Protect", "unpin": "Remove protection", "purge": "Release"}
+    details, brief, released = [], [], set()
+    specs = list(dict.fromkeys(step["facts"]["spec"] for step in plan["steps"] if "spec" in step["facts"]))
+    plan["specs"] = specs
+    compact = len(specs) == 1 and len(members(cluster.catalog[specs[0]])) > 1
+    if compact and any(step["kind"] == "purge" for step in plan["steps"]):
+        # Keep the conditional deletion warning and exclude missing copies
+        # from the estimate. Per-file sizes do not describe those steps.
+        if _missing_copies(cluster, specs[0])[0] or _missing_stages(cluster, cluster.unfinished(specs[0])):
+            compact = False
+    plan["compact_sets"] = compact
+    named = set()
+    for number, step in enumerate(plan["steps"], 1):
+        kind, facts = step["kind"], step["facts"]
+        spec = facts.get("spec")
+        whole = kind in ("purge", "pin", "unpin")
+        if spec:
+            row = cluster.catalog[spec]
+            files = members(row)
+            role = facts.get("snapshot")
+            if not whole and role not in files:
+                raise ValueError("the file set is no longer part of this spec")
+            selected = files if whole else {role: files[role]}
+            heading = f"Step {number} · Spec [{spec[:12]}]" + (" · all required file sets" if whole else "")
+        else:
+            manifest = facts["manifest"]
+            selected = {None: cluster.entry(manifest) or {"snapshot_manifest_id": manifest}}
+            heading = f"Step {number} · Files without a recipe"
+        details.append(heading)
+        if facts.get("archive_root"):
+            location = "Backup location " + clean(facts["archive_root"])
+            details.append(location)
+            if location not in brief:
+                brief.append(location)
+        for role, member in selected.items():
+            manifest = member.get("snapshot_manifest_id")
+            entry = cluster.entry(manifest) or {}
+            revision = member.get("model_commit") or entry.get("model_commit")
+            model = clean(member.get("model_id") or entry.get("model_id") or "Unknown model")
+            label = f"{clean(role)} · {model}" if role else model
+            original = next((item["node_id"] for item in entry.get("locations") or []
+                             if item.get("registered_home")), None)
+            where = cluster.host(original) if original else "not confirmed"
+            if not whole and role:
+                step["summary"] = f"{label} · {step['summary']}"
+            if (spec, role) in named:
+                details.append(label)
+            else:
+                named.add((spec, role))
+                details.extend([f"{label} · Original files on {where}" if original else f"{label} · Original files unknown",
+                                f"Revision {clean(revision) if revision else 'unknown'}",
+                                f"Manifest {clean(manifest) if manifest else 'unknown'}"])
+            size = _size(entry.get("payload_bytes"))
+            if whole:
+                changes, shared, grouped = _serving_changes(cluster, spec, entry, manifest, kind, labels[kind], released)
+            else:
+                changes, shared, grouped = [labels[kind]], [], {}
+            details.extend(changes + shared)
+            if compact:
+                if whole:
+                    actions = [f"{action} {_list(hosts)}" for action, hosts in grouped.items()]
+                    brief.append(f"{label} · {size} each. " + ". ".join((actions or changes) + shared))
+                elif kind == "move":
+                    brief.append(f"{label} · Move originals from {where} to {cluster.host(facts['to'])} ({size})")
+                elif kind == "verify":
+                    brief.append(f"{label} · Verify backup ({size})")
+                elif kind == "archive":
+                    brief.append(f"{label} · Back up from {where} ({size})")
+                else:
+                    brief.append(f"{label} · Remove originals on {where} ({size})")
+            elif role or len(specs) > 1 or shared:
+                prefix = f"[{spec[:12]}] " if len(specs) > 1 else ""
+                brief.append(prefix + label + " · " + ". ".join(changes + shared))
+        if kind == "purge":
+            released.add(spec)
+    plan["file_details"], plan["file_summary"] = details, brief
+    if compact and plan["intent"] == "cluster":
+        plan["compact_removal"] = _compact_removal(cluster, plan, specs[0])
+
+
+def _compact_removal(cluster: Cluster, plan: dict, spec: str) -> list[str] | None:
+    """Name each machine once for a single spec with private serving copies."""
+    if any(step["kind"] == "archive" for step in plan["steps"]) or cluster.unfinished(spec):
+        return None
+    purges = [step for step in plan["steps"] if step["kind"] == "purge"]
+    if len(purges) != 1 or not purges[0]["facts"]["copies"]:
+        return None
+    lines = []
+    for role, member in members(cluster.catalog[spec]).items():
+        manifest = member.get("snapshot_manifest_id")
+        originals = [step["facts"]["node"] for step in plan["steps"]
+                     if step["kind"] == "remove" and step["facts"]["manifest"] == manifest]
+        deleted, released = [], []
+        for node, files, _, _, home, _, action, remaining in purges[0]["facts"]["copies"]:
+            if files != manifest:
+                continue
+            if remaining:
+                return None
+            if home:
+                released.append(node)
+            elif action == "remove-copy":
+                deleted.append(node)
+        if len(originals) != 1 or released != originals:
+            return None
+        where = f"original {cluster.host(originals[0])}"
+        if deleted:
+            where += " · copies " + ", ".join(cluster.host(node) for node in cluster.ordered(deleted))
+        size = _size(cluster.snapshot_size(spec, role))
+        lines.append(f"{clean(role)} · {clean(member['model_id'])} · {size} each · {where}")
+    lines.append("Release references. Delete serving copies, then originals. Keep backups.")
+    if all(kind == "verified" for kind, _ in cluster.archives(spec).values()):
+        lines.append(plan["footer"][0])
+    else:
+        lines.append(f"No complete backup confirmed. Recovery needs a download ({_size(cluster.size(spec))}).")
+    lines.append("Later steps are estimates. Completed steps stay done.")
+    return lines
 
 
 def after_backup(cluster: Cluster, approved: dict) -> str:
@@ -2196,6 +2365,10 @@ def render(plan: dict, *, width: int | None = None) -> str:
         out.blank()
         for line in plan["footer"]:
             out.emit(line)
+        if plan.get("file_details"):
+            out.blank()
+            for line in plan["file_details"]:
+                out.emit(line, role="heading" if line.startswith("Step ") else None)
         projected = [index + 1 for index in plan.get("projected") or []]
         if projected:
             # Record model files' footer already says that each step checks first.
@@ -2224,10 +2397,20 @@ def decision(plan: dict, *, width: int | None = None) -> str:
         return render(plan, width=width)
     output = io.StringIO()
     out = TerminalWriter(width=width, stream=output)
-    out.emit(plan["title"], role="heading")
+    specs = plan.get("specs") or []
+    suffix = f" [{specs[0][:12]}]" if len(specs) == 1 else ""
+    out.emit(plan["title"] + suffix, role="heading")
+    if plan.get("compact_removal"):
+        for line in plan["compact_removal"]:
+            out.emit(line)
+        return output.getvalue().replace(KEEP, " ")
+    for line in plan.get("file_summary") or []:
+        out.emit(line)
     if plan.get("unknown"):
         out.emit(plan["unknown"])
-    for step in plan["steps"]:
+    if plan.get("compact_sets") and any(step["kind"] == "archive" for step in plan["steps"]):
+        out.emit("Existing backups are verified, never replaced.")
+    for step in ([] if plan.get("compact_sets") else plan["steps"]):
         # Remove records a shorter sentence with the same file set, machine
         # and size. Keep every effect of the other steps, including releases
         # of shared copies and any additional copies needed for registration.
