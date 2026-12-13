@@ -588,7 +588,8 @@ blocked_plan() {
 # opens the whole rendered plan. Returns 0 only after an explicit yes; No is
 # selected first, and Esc also changes nothing.
 plan_and_confirm() {
-  local action="$1" label="$2" spec="$3" plan question rc
+  local action="$1" label="$2" spec="$3" plan question rc scope=""
+  local -a FULL_PREVIEW=("${FULL_PREVIEW[@]}")
   shift 3
   local -a render_args=(--operation "$1") plan_args=()
   [ "$1" != archive ] || render_args+=(--archive-action create)
@@ -608,6 +609,16 @@ plan_and_confirm() {
     return 1
   fi
   plan_args=(--spec-id "$spec" --action "$action" --plan-file "$plan")
+  if [ "$BROWSE_PAGE" = 1 ]; then
+    if ! scope=$(printf '%s' "$ROW_JSON" | catalog_menu scope "${plan_args[@]}" \
+        ${MENU_SNAPSHOT:+--snapshot "$MENU_SNAPSHOT"}); then
+      rm -f "$plan"
+      HOLD_SCREEN=1
+      return 1
+    fi
+    FULL_PREVIEW=(bash -c 'python3 -m scripts.terminal_format --question "${COLUMNS:-80}" <<<"$1" &&
+      python3 -m model_library.render "${@:3}" <"$2"' _ "$scope")
+  fi
   echo
   set +e
   printf '%s' "$ROW_JSON" | catalog_menu preview "${plan_args[@]}"
@@ -630,6 +641,7 @@ plan_and_confirm() {
   # Gum Ctrl-C (130) at the question or in the pager leaves the menu, as at
   # any other prompt.
   rc=0
+  if [ -n "$scope" ]; then question="$scope"$'\n'"$question"; fi
   confirm_or_review "$question" "$label" "${FULL_PREVIEW[@]}" "$plan" "${render_args[@]}" || rc=$?
   case "$action:$rc" in
     pin:0|unpin:0|purge:0|remove:0|archive:0|move:0|acquire:0|restore:0|prepare:0)
@@ -666,8 +678,10 @@ perform_action() {
     MENU_SNAPSHOT="${snapshots[0]}"
   elif [ "${#snapshots[@]}" -gt 1 ]; then
     [ -z "$PICKER_PATH" ] || choices+=("Back")
-    choice=$(_UI_MENU_PATH="${PICKER_PATH:+$PICKER_PATH › Select a required snapshot}" _UI_KEEP_PARENT="$PICKER_KEEP" \
-      choose_index "Select a required snapshot" "${choices[@]}") || return $?
+    local selector="Select a required snapshot"
+    [ "$BROWSE_PAGE" = 0 ] || selector="Select a required file set"
+    choice=$(_UI_MENU_PATH="${PICKER_PATH:+$PICKER_PATH › $selector}" _UI_KEEP_PARENT="$PICKER_KEEP" \
+      choose_index "$selector" "${choices[@]}") || return $?
     [ "$choice" -lt "${#snapshots[@]}" ] || return 1
     MENU_SNAPSHOT="${snapshots[$choice]}"
   fi
@@ -694,6 +708,13 @@ perform_action() {
       fi ;;
   esac
   [ -z "$MENU_NODE" ] || args+=(--node "$MENU_NODE")
+  if [ "$BROWSE_PAGE" = 1 ]; then
+    case "$action" in
+      check|audit|verify)
+        printf '%s' "$ROW_JSON" | catalog_menu scope --spec-id "$spec" --action "$action" \
+          ${MENU_NODE:+--node "$MENU_NODE"} || { HOLD_SCREEN=1; return 1; } ;;
+    esac
+  fi
   case "$action" in
     check) run_operation check "$label" "$spec" "$RECIPE_MODEL" "$REPO_DIR/scripts/model-library.sh" check "$spec" "${args[@]}" ;;
     status) run_operation status "$label" "$spec" "$RECIPE_MODEL" "$REPO_DIR/scripts/status.sh" "$spec" "${args[@]}" ;;

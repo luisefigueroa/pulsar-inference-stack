@@ -448,9 +448,9 @@ MENUS = {
     # The published menu and the configured recipe share action IDs.
     # The dynamic checks cover Home choices and omit recipe and machine data.
     **{("model-storage.sh", title): ["tests.test_catalog.Catalog"] for title in (
-        '"$title"', '"$caption_title"', '"Compare the selected spec with another catalog spec"')},
+        '"$title"', '"$caption_title"', '"$selector"', '"Compare the selected spec with another catalog spec"')},
     **{("model-storage.sh", title): ADVANCED for title in (
-        '"Stage the serving image (exact digest)"', '"Blocked plan"', '"Select a required snapshot"',
+        '"Stage the serving image (exact digest)"', '"Blocked plan"',
         '"Free disk space from this spec"', '"Clean up through which spec?"',
         '"Model files and disk space"')},
 }

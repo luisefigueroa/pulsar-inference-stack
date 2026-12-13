@@ -1069,6 +1069,99 @@ def option_label(action: str, suggested: tuple[str, str] | None, width: int) -> 
     return with_effect if len(with_effect) <= width else label
 
 
+def file_set_label(name: str | None, member: dict, names: NodeNames, home: dict | None = None) -> str:
+    """Do not abbreviate a revision or a set name. The menu wraps long choices."""
+    source = home or member.get("home") or {}
+    where = f"originals on {names(source['node_id'])}" if source.get("node_id") else "no original location recorded"
+    role = f"{name} · " if name else ""
+    return f"{role}{member['model_id']} @ {member['model_commit']} · {where}"
+
+
+def file_scope(action: str, row: dict, names: NodeNames, *, snapshot: str | None = None,
+               node: str | None = None, plan: dict | None = None) -> list[str]:
+    """Names and locations from the selected recipe. Changes come from this preview alone."""
+    spec = row["spec_id"]
+    files = members(row)
+    plan = plan or {}
+    document = _plan_document(plan)
+    if document.get("spec_id", spec) != spec:
+        raise ValueError("the preview belongs to a different recipe")
+    heading = f"Spec [{spec[:12]}]"
+    if action in ("acquire", "restore", "move", "archive", "remove"):
+        if snapshot not in files:
+            raise ValueError("select a required file set")
+        member = files[snapshot]
+        home = document.get("home") or {}
+        manifest = document.get("snapshot_manifest_id") or home.get("snapshot_manifest_id")
+        if ((manifest and manifest != member.get("snapshot_manifest_id"))
+                or document.get("model_id", member["model_id"]) != member["model_id"]
+                or document.get("snapshot_revision", member["model_commit"]) != member["model_commit"]):
+            raise ValueError("the preview belongs to a different file set")
+        if document.get("source_node"):
+            home = {"node_id": document["source_node"]}
+        return [heading + " · " + file_set_label(snapshot, member, names, home)]
+    if snapshot is not None:
+        raise ValueError("this operation covers the complete recipe")
+    scope = "all declared archives" if action == "verify" else "all required file sets"
+    lines = [heading + " · " + scope]
+    if action in ("check", "audit"):
+        lines[0] += " · " + _start_place(row["geometry"]["nodes"], names(node) if node else None, names)
+    if action in VERIFY_FILES:
+        return lines + [file_set_label(name, files[name], names) for name in recovery_snapshots(row)]
+
+    # A manifest can fill two roles. Do not imply that its copies change twice.
+    sets: dict[str, list[str]] = {}
+    for name, member in files.items():
+        sets.setdefault(member["snapshot_manifest_id"], []).append(name or member["model_id"])
+    effects: dict[str, dict[str, list[str]]] = {key: {} for key in sets}
+
+    def include(record: dict, effect: str, manifest: str | None = None) -> None:
+        key = manifest or record.get("snapshot_manifest_id")
+        if key not in sets or record.get("spec_id", spec) != spec:
+            raise ValueError("the preview includes files outside the selected recipe")
+        effects[key].setdefault(effect, []).append(record["node_id"])
+
+    if action == "prepare":
+        seen = set()
+        verbs = {"copy": "Copy to", "reuse": "Reuse on", "bind": "Share a copy on",
+                 "rebind": "Update registration on", "adopt": "Register on", "home-view": "Use originals on"}
+        for part in document.get("snapshots", [document]):
+            manifest = part["snapshot_manifest_id"]
+            if manifest not in sets or part.get("spec_id", spec) != spec:
+                raise ValueError("the preparation plan has a different recipe or file set")
+            if manifest not in seen:
+                for step in part["actions"]:
+                    include(step, verbs[step["action"]], manifest)
+                seen.add(manifest)
+        if seen != set(sets):
+            raise ValueError("the preparation plan does not cover the complete recipe")
+    elif action == "purge":
+        views, actions = document["views"], document["actions"]
+        if len(views) != len(actions):
+            raise ValueError("the removal plan does not identify every copy")
+        for view, step in zip(views, actions):
+            if view["node_id"] != step["node_id"]:
+                raise ValueError("the removal plan names different machines")
+            if step["action"] == "remove-copy":
+                effect = "Delete copy on"
+            elif step["action"] == "release-binding":
+                effect = "Keep originals on" if view["is_home_view"] else "Keep shared copy on"
+                effect = "Release reference. " + effect
+            else:
+                raise ValueError("unknown serving copy action")
+            include(view, effect)
+        for record in plan.get("incomplete_preparations") or []:
+            include(record, "Clear unfinished copy on")
+    else:
+        for view in document["views"]:
+            effect = "Protect on" if action == "pin" else "Remove protection on"
+            include(view, "Unchanged on" if view["pinned"] is (action == "pin") else effect)
+    for manifest, labels in sets.items():
+        parts = [f"{verb} {_node_list(hosts, names)}" for verb, hosts in effects[manifest].items()]
+        lines.append(" + ".join(labels) + " · " + (". ".join(parts) or "No recorded copies to change"))
+    return lines
+
+
 def snapshot_label(row: dict, name: str, width: int, names: NodeNames) -> str:
     """NAME — ROLE (MODEL @ COMMIT) · HOME: one required-snapshot choice.
 
@@ -1237,7 +1330,8 @@ def view_lines(row: dict, archive_location: str, *, after: str | None = None,
         lines.append(f"suggest\t{suggested[0]}")
     for action, snapshots in eligible.items():
         for name in snapshots:
-            label = snapshot_label(row, name, list_width, names or NodeNames())
+            label = (file_set_label(name, members(row)[name], names or NodeNames()) if browse
+                     else snapshot_label(row, name, list_width, names or NodeNames()))
             lines.append(f"snapshot\t{action}\t{clean(name)}\t{clean(label)}")
     return lines
 
@@ -2185,6 +2279,12 @@ def main(argv: list[str] | None = None) -> int:
     view.add_argument("--after", choices=sorted(MUTATIONS | INTERRUPTIONS
                                                 | {"start", "stop", "check", "check-failed", "storage-failed", "service-failed"}))
     view.add_argument("--after-at", type=int, help="when --after happened, as a Unix time")
+    scope = sub.add_parser("scope", help="file sets and effects for the selected operation")
+    scope.add_argument("--spec-id", required=True)
+    scope.add_argument("--action", required=True, choices=sorted(MUTATIONS.union(VERIFY_FILES)))
+    scope.add_argument("--snapshot")
+    scope.add_argument("--node")
+    scope.add_argument("--plan-file")
     preview = sub.add_parser("preview", help="a storage preview's summary lines; catalog JSON on stdin")
     preview.add_argument("--spec-id", required=True)
     preview.add_argument("--action", required=True, choices=sorted(MUTATIONS))
@@ -2329,6 +2429,24 @@ def main(argv: list[str] | None = None) -> int:
             print("\n".join(view_lines(row, args.archive_location, after=args.after, names=names,
                                       published=published, read_only=args.read_only, browse=args.browse, live=fact,
                                       after_age=after_age, files=found_files(args.files))))
+            return 0
+        if args.command == "scope":
+            plan = None
+            if args.action in MUTATIONS:
+                if not args.plan_file:
+                    raise ValueError("the operation needs a preview")
+                with open(args.plan_file, encoding="utf-8") as handle:
+                    plan = json.load(handle)
+                if not isinstance(plan, dict):
+                    raise ValueError("plan must be a JSON object")
+            lines = file_scope(args.action, row, names, snapshot=args.snapshot, node=args.node, plan=plan)
+            if plan is not None:
+                # Keep these lines plain. The question and the viewer wrap at their current widths.
+                print("\n".join(map(clean, lines)))
+            else:
+                out = TerminalWriter()
+                for line in lines:
+                    out.emit(clean(line))
             return 0
         if args.command == "preview":
             with open(args.plan_file, encoding="utf-8") as handle:

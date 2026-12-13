@@ -922,6 +922,29 @@ raise SystemExit(rc)
             ["model-library.sh", "archive", "verify", spec],
         ])
 
+    def test_browse_restores_only_the_selected_file_set_and_keeps_its_revision_visible(self):
+        spec, result, actions, choices, questions = self.browse([
+            "<enter>", "Advanced operations…", "Restore files…",
+            "draft · example/model @ " + "e" * 40 + " · no original location recorded", "fixture-host",
+            "Back", "Back", "Back"], confirms=["no"], with_home=True, speculative=True,
+            env_extra=lambda _: {"FIXTURE_COLUMNS": "44"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Select a required file set\ndraft · example/model @ " + "e" * 40, choices)
+        self.assertIn(f"Spec [{spec[:12]}] · draft · example/model @ " + "e" * 40, questions)
+        self.assertNotIn("target", questions)
+        self.assertEqual(actions, [["model-library.sh", "restore", spec, "--snapshot", "draft", "--node",
+                                    "fixture-node", "--plan", "--json"]])
+
+    def test_browse_will_not_approve_another_file_set(self):
+        _, result, actions, _, questions = self.browse([
+            "<enter>", "Advanced operations…", "Restore files…", "<enter>", "fixture-host",
+            "Back", "Back", "Back"], confirms=["yes"], with_home=True, speculative=True,
+            plan={"snapshot_manifest_id": "0" * 64})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("different file set", result.stderr)
+        self.assertEqual(questions, "")
+        self.assertEqual([action[-2:] for action in actions], [["--plan", "--json"]])
+
     def test_read_only_always_withholds_live_operations(self):
         _, result, actions, choices, _ = self.browse(["<enter>", "Back", "Back"], menu_args=("--read-only",))
         self.assertEqual(result.returncode, 0, result.stderr)

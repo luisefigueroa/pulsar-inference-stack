@@ -168,6 +168,86 @@ class BrowseOperations(unittest.TestCase):
                     self.assertEqual(self.groups(selected, location, read_only=True), {})
 
 
+class FileScope(unittest.TestCase):
+    def setUp(self):
+        self.files = two_snapshots(HOME, None)
+        self.files["target"]["snapshot_manifest_id"] = "a" * 64
+        self.files["draft"].update(snapshot_manifest_id="b" * 64, model_commit="e" * 40)
+        self.row = row(snapshots=self.files)
+        self.views = [{"snapshot_manifest_id": char * 64, "spec_id": self.row["spec_id"],
+                       "node_id": f"n{i}", "is_home_view": i == 0, "pinned": False}
+                      for i, char in enumerate("aab")]
+
+    def test_narrow_choices_keep_the_full_identity_and_put_missing_files_first(self):
+        view = menu.view_lines(self.row, "configured", browse=True, width=32, names=NAMES)
+        for action in ("restore", "acquire"):
+            lines = [line.split("\t") for line in view if line.startswith("snapshot\t" + action + "\t")]
+            self.assertEqual([line[2] for line in lines], ["draft", "target"])
+            self.assertEqual(lines[0][3], "draft · org/draft @ " + "e" * 40 + " · no original location recorded")
+            self.assertIn("originals on spark-1", lines[1][3])
+        self.assertFalse(any(line.startswith(("snapshot\tpurge", "snapshot\tverify")) for line in view))
+
+    def test_one_command_names_one_set_and_checks_its_manifest(self):
+        for action in ("acquire", "restore", "move", "archive", "remove"):
+            plan = {"snapshot_manifest_id": "a" * 64}
+            text = flat(menu.file_scope(action, self.row, NAMES, snapshot="target", plan=plan))
+            self.assertIn("target · org/model @ " + "c" * 40, text)
+            self.assertIn("originals on spark-1", text)
+            self.assertNotIn("draft", text)
+            for invalid in ("draft", None):
+                with self.assertRaises(ValueError):
+                    menu.file_scope(action, self.row, NAMES, snapshot=invalid, plan=plan)
+        with self.assertRaises(ValueError):
+            menu.file_scope("acquire", self.row, NAMES, snapshot="target", plan={"snapshot_revision": "1" * 40})
+
+    def test_service_copies_list_every_effect_and_distinguish_a_release(self):
+        steps = [{"node_id": view["node_id"], "action": "remove-copy" if i == 2 else "release-binding"}
+                 for i, view in enumerate(self.views)]
+        plan = {"plan": {"views": self.views, "actions": steps},
+                "incomplete_preparations": [{"node_id": "n1", "snapshot_manifest_id": "b" * 64}]}
+        lines = menu.file_scope("purge", self.row, NAMES, plan=plan)
+        self.assertIn("Spec [abababababab] · all required file sets", lines)
+        self.assertIn("target · Release reference. Keep originals on spark-1. "
+                      "Release reference. Keep shared copy on spark-2", lines)
+        self.assertIn("draft · Delete copy on spark-3. Clear unfinished copy on spark-2", lines)
+        for action in ("purge", "pin", "unpin", "prepare", "audit", "check", "verify"):
+            with self.assertRaises(ValueError):
+                menu.file_scope(action, self.row, NAMES, snapshot="draft", plan=plan)
+        steps[0]["node_id"] = "n2"
+        with self.assertRaises(ValueError):
+            menu.file_scope("purge", self.row, NAMES, plan=plan)
+
+    def test_protection_labels_changed_and_unchanged_machines(self):
+        self.views[0]["pinned"] = True
+        plan = {"views": self.views}
+        self.assertIn("target · Unchanged on spark-1. Protect on spark-2",
+                      menu.file_scope("pin", self.row, NAMES, plan=plan))
+        self.assertIn("draft · Unchanged on spark-3", menu.file_scope("unpin", self.row, NAMES, plan=plan))
+        self.views[2]["spec_id"] = "f" * 64
+        with self.assertRaises(ValueError):
+            menu.file_scope("pin", self.row, NAMES, plan=plan)
+
+    def test_preparation_lists_each_set_and_sharing_only_once(self):
+        target = {"snapshot_manifest_id": "a" * 64, "actions": [{"node_id": "n0", "action": "home-view"}]}
+        draft = {"snapshot_manifest_id": "b" * 64, "actions": [{"node_id": "n0", "action": "bind"}]}
+        plan = {"snapshots": [target, draft]}
+        lines = menu.file_scope("prepare", self.row, NAMES, plan=plan)
+        self.assertIn("target · Use originals on spark-1", lines)
+        self.assertIn("draft · Share a copy on spark-1", lines)
+        with self.assertRaises(ValueError):
+            menu.file_scope("prepare", self.row, NAMES, plan=target)
+        self.files["draft"] = self.files["target"]
+        lines = menu.file_scope("prepare", self.row, NAMES, plan={"snapshots": [target, target]})
+        self.assertEqual(lines[1:], ["target + draft · Use originals on spark-1"])
+
+    def test_file_checks_name_the_placement_and_every_revision(self):
+        for action in ("audit", "check", "verify"):
+            text = flat(menu.file_scope(action, self.row, NAMES, node="n1"))
+            self.assertIn("c" * 40, text)
+            self.assertIn("e" * 40, text)
+            self.assertIn("all declared archives" if action == "verify" else "spark-2", text)
+
+
 class Operations(unittest.TestCase):
     def test_recovery_available_with_a_recorded_home(self):
         for state in ("unknown", "missing", "changed", "ready"):
