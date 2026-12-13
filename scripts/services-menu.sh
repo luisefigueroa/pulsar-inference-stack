@@ -59,6 +59,7 @@ SERVICES_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Running services}"
 LIST_FOCUS=""
 HOME_ARGS=()
 STARTED_LAUNCH=()
+STARTED_CONTAINERS=""
 [ -z "$SERVICES_PATH" ] || HOME_ARGS=(--from-home)
 
 COMMAND=()
@@ -160,9 +161,16 @@ service_access() {
 
 logs() {
   local conf="$1" rc=0
-  mapfile -t COMMAND < <(view command --conf "$conf" --action logs)
-  resolve "${COMMAND[@]}"
-  page_output "Reading its logs…" "${COMMAND[@]}" || rc=$?
+  if [ -n "$STARTED_CONTAINERS" ]; then
+    # The service can change while the operator chooses an action.
+    _UI_PAGER_LINES=0 _PULSAR_LOG_CONTAINERS="$STARTED_CONTAINERS" \
+      page_output "Reading service logs…" "$REPO_DIR/pulsar" logs "$conf" || rc=$?
+    [ "$rc" = 0 ] || forget
+  else
+    mapfile -t COMMAND < <(view command --conf "$conf" --action logs)
+    resolve "${COMMAND[@]}"
+    page_output "Reading its logs…" "${COMMAND[@]}" || rc=$?
+  fi
   [ "$rc" -ne 130 ] || return 130
   same_as "$(view command --conf "$conf" --action logs --shown)"
   # A failed read is held on screen until Continue.
@@ -414,7 +422,8 @@ check_started_launch() {
 if [ "${1:-}" = --started ]; then
   [[ $# = 5 && -n $SERVICES_PATH && $2 =~ ^[0-9a-f]{64}$ && $3 =~ ^[0-9a-f]{64}$ ]] || exit 2
   SERVICES_PATH=$PULSAR_MENU_PARENT
-  STARTED_LAUNCH=(--conf "$2" --plan "$3" --containers "$5")
+  STARTED_CONTAINERS=$5
+  STARTED_LAUNCH=(--conf "$2" --plan "$3" --containers "$STARTED_CONTAINERS")
   case "$4" in
     open) service_page "$2"; exit $? ;;
     request|logs) capture_inventory || exit $?; check_started_launch || exit $? ;;

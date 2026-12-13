@@ -252,9 +252,21 @@ date() {
         self.assertIn(f"http://{plan['ranks'][0]['control_ip']}:{plan['port']}/v1/completions", text)
         self.assertEqual(self.commands(), ["inventory --json"] * 2)
 
-    def test_start_reads_logs_for_the_selected_recipe(self):
-        plan, _ = self.from_start("logs", [])
+    def assert_start_log_targets(self, action, answers):
+        launcher = self.root / "pulsar"
+        launcher.write_text(launcher.read_text().replace(
+            '"logs "*) key=logs', '"logs "*) printf %s "$_PULSAR_LOG_CONTAINERS" > log-ids; key=logs'))
+        plan, _ = self.from_start(action, answers)
         self.assertEqual(self.commands(), ["inventory --json", f"logs {plan['selected_spec_id']}"])
+        doc = json.loads((self.fixtures / "inventory.json").read_text())
+        ordered = sorted(doc["services"][0]["ranks"], key=lambda rank: rank["rank"])
+        self.assertEqual((self.root / "log-ids").read_text(), ",".join(r["container_id"] for r in ordered))
+
+    def test_start_reads_logs_for_the_selected_recipe(self):
+        self.assert_start_log_targets("logs", [])
+
+    def test_log_choice_on_the_opened_service_keeps_the_container_ids_from_start(self):
+        self.assert_start_log_targets("open", ["View logs", "Back"])
 
     def test_start_does_not_read_a_replacement_container_even_with_the_same_plan(self):
         _, text = self.from_start("logs", ["Continue"], replaced=True)
