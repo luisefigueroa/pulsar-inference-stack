@@ -108,6 +108,26 @@ class Restore(Menu):
         self.assert_no_unapproved_authority()
         return self.text(result)
 
+    def test_a_missing_archive_returns_to_back_instead_of_selecting_the_other_set(self):
+        draft = write_backup(self.archive, "org/draft", 4)
+        member = dict(model_id="org/model", model_commit="c" * 40, snapshot_manifest_id=self.key, home=None)
+        self.entries(recipe(snapshots={"target": member, "draft": dict(member, model_id="org/draft",
+                                                                       snapshot_manifest_id=draft)}))
+        # Simulate an archive leaving the search directory during destination selection.
+        ui = self.root / "scripts/ui.sh"
+        before, after = ui.read_text().rsplit("choose_index() {", 1)
+        ui.write_text(before + 'choose_index() {\n'
+                      '  if [ "$1" = "Select a destination machine" ]; then\n'
+                      f'    mv "$PULSAR_COLD_ROOT/pulsar-snapshots/{self.key}" "$PULSAR_COLD_ROOT/moved"\n'
+                      '  fi\n' + after)
+        text = self.restore(["Restore a model…", "0", "1", "Back", "enter", "Back", "Back"])
+        self.assertIn("previous selection is no longer available", text)
+        self.assertIn("target", self.menus()[2][2])
+        self.assertIn("draft", self.menus()[4][1])
+        self.assertEqual(self.default_log.read_text().splitlines()[4], "Select archived files\t1")
+        self.assertEqual(self.menus()[5][0], "Select a catalog recipe")
+        self.assertEqual(self.commands(), SCAN)
+
     def test_review_defaults_to_cancel_and_back_retraces_the_selection(self):
         self.restore([*self.path, "enter", "Back", "Back", "Back", "Back"])
         self.assertEqual(self.menus()[4], ["Review restore", "Cancel", "Go ahead"])

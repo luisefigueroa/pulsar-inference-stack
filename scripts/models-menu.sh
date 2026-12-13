@@ -934,7 +934,13 @@ restore_page() {
       esac
     done <<<"$menu"
     start=0
-    [ -z "${selections[$step]}" ] || start=$(menu_position "${selections[$step]}" "${keys[@]}")
+    if [ -n "${selections[$step]}" ]; then
+      start=$(menu_position "${selections[$step]}" "${keys[@]}")
+      if [ "${keys[$start]:-}" != "${selections[$step]}" ]; then
+        printf '\nThe previous selection is no longer available. Choose again or go back.\n' | text
+        start=${#keys[@]}
+      fi
+    fi
     rc=0
     choice=$(_UI_MENU_PATH="$path › $title" PULSAR_CHOOSE_DEFAULT="$start" \
       choose_index "$title" "${labels[@]}" "Back") || rc=$?
