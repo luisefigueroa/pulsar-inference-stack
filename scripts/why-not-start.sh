@@ -33,6 +33,7 @@ reasons() { python3 -m scripts.start_reasons "$@" ${COLUMNS_SEEN:+--width "$COLU
 text() { python3 -m scripts.terminal_format --text; }
 same_as() { python3 -m scripts.terminal_format --same-as "$1"; }
 TITLE="Why will a model not start?"
+WHY_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › $TITLE}"
 
 if ! CATALOG=$("$REPO_DIR/pulsar" models list --json); then
   printf '\n✗ The catalog could not be read; the reason is above.\n'
@@ -69,31 +70,39 @@ choose_node() {
   done < <(printf '%s' "$CATALOG" | serve_plan nodes --spec-id "$spec")
   [ "${#ids[@]}" -gt 0 ] || return 0
   for index in "${!ids[@]}"; do [ "${ids[$index]}" != "$default" ] || start=$index; done
-  index=$(PULSAR_CHOOSE_DEFAULT="$start" choose_index "$title" "${labels[@]}" "Back") || return $?
+  index=$(_UI_MENU_PATH="${WHY_PATH:+$WHY_PATH › $title}" PULSAR_CHOOSE_DEFAULT="$start" \
+    choose_index "$title" "${labels[@]}" "Back") || return $?
   [ "$index" -lt "${#ids[@]}" ] || return 1
   printf '%s\n' "${hosts[$index]}"
 }
 
-# check SPEC HOST: the dry run, its answer above its fixes, until Back or a fix ran.
+# check SPEC HOST: keep the dry run until Back or an explicit Check again.
 check() {
   local spec="$1" host="$2" rc choice action label screen rows back
-  local -a placement=() actions=() labels=()
+  local path="" model="" check_rc=0 home_rows=0
+  local -a placement=() actions=() labels=() previous=()
   [ -z "$host" ] || placement=(--node "$host")
   while true; do
-    rc=0
-    spin "Running Start's checks without starting…" bash -c '"$@" 2>"$0"' "$WORK/start.err" \
-      "$REPO_DIR/pulsar" start "$spec" "${placement[@]}" --dry-run --json >"$WORK/start.json" || rc=$?
-    [ "$rc" -ne 130 ] || return 130
+    if [ "${#previous[@]}" -eq 0 ]; then
+      check_rc=0
+      spin "Running Start's checks without starting…" bash -c '"$@" 2>"$0"' "$WORK/start.err" \
+        "$REPO_DIR/pulsar" start "$spec" "${placement[@]}" --dry-run --json >"$WORK/start.json" || check_rc=$?
+      [ "$check_rc" -ne 130 ] || return 130
+    fi
     actions=() labels=() back=""
     while IFS=$'\t' read -r action label; do
       if [ "$action" = back ]; then back=${#actions[@]}; fi
       actions+=("$action")
       labels+=("$label")
-    done < <(reasons choices --document "$WORK/start.json" --rc "$rc")
-    screen=$(printf '%s' "$CATALOG" | reasons screen --document "$WORK/start.json" --rc "$rc" --spec-id "$spec")
+    done < <(reasons choices --document "$WORK/start.json" --rc "$check_rc")
+    screen=$(printf '%s' "$CATALOG" | reasons screen --document "$WORK/start.json" --rc "$check_rc" \
+      --spec-id "$spec" --with-model "${previous[@]}") || return $?
+    model=${screen%%$'\n'*}
+    screen=${screen#*$'\n'}
+    if [ -n "$WHY_PATH" ]; then path="$WHY_PATH › $model"; home_rows=1; fi
     screen+=$'\n\n'$(same_as "./pulsar start ${spec:0:12}${host:+ --node $host} --dry-run")
     # Above its choices when both fit the terminal's rows, as a plan is; else in the pager.
-    if rows=$(_ui_terminal_rows) && [ $(($(printf '%s\n' "$screen" | wc -l) + 1 + ${#labels[@]} + 5)) -gt "$rows" ]; then
+    if rows=$(_ui_terminal_rows) && [ $(($(printf '%s\n' "$screen" | wc -l) + 1 + ${#labels[@]} + home_rows + 5)) -gt "$rows" ]; then
       page_output "" bash -c 'printf "%s\n" "$1"' _ "$screen" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
     else
       printf '\n%s\n' "$screen"
@@ -102,23 +111,24 @@ check() {
       printf 'Recovery choices unavailable. No further action taken.\n' >&2
       return 0
     fi
-    choice=$(PULSAR_CHOOSE_DEFAULT="$back" choose_index "$TITLE" "${labels[@]}") \
-      || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+    choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$back" choose_index "$TITLE" "${labels[@]}") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
     rc=0
     case "${actions[$choice]}" in
-      serve) "$REPO_DIR/scripts/serve-menu.sh" || rc=$? ;;
-      services) "$REPO_DIR/scripts/services-menu.sh" || rc=$? ;;
-      cluster) "$REPO_DIR/scripts/cluster-overview.sh" || rc=$? ;;
+      serve) PULSAR_MENU_PARENT="$path" PULSAR_MENU_FOCUS_SPEC="$spec" "$REPO_DIR/scripts/serve-menu.sh" || rc=$? ;;
+      services) PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/services-menu.sh" || rc=$? ;;
+      cluster) PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/cluster-overview.sh" || rc=$? ;;
       diagnostics) page_output "Running diagnostics…" "$REPO_DIR/pulsar" doctor || rc=$? ;;
-      again) continue ;;
+      again) previous=(); continue ;;
       *) return 0 ;;
     esac
-    [ "$rc" -ne 130 ] || return 130
-    # After a fix, its own screen has said what it did; the same question can be asked again.
-    return 0
+    [[ $rc != 90 && $rc != 130 ]] || return "$rc"
+    [ -n "$path" ] || return 0
+    previous=(--previous)
   done
 }
 
+focus="" start=0
 while true; do
   read_cards < <(printf '%s' "$CATALOG" | serve_plan list)
   if [ "${#CARD_IDS[@]}" -eq 0 ]; then
@@ -126,12 +136,16 @@ while true; do
     wait_continue "$TITLE" || exit $?
     exit 0
   fi
-  index=$(choose_index "$TITLE" "${CARD_OPTIONS[@]}" "Back") || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
+  [ -z "$focus" ] || start=$(menu_position "$focus" "${CARD_IDS[@]}")
+  index=$(_UI_MENU_PATH="$WHY_PATH" PULSAR_CHOOSE_DEFAULT="$start" \
+    choose_index "$TITLE" "${CARD_OPTIONS[@]}" "Back") \
+    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; exit 0; }
   [ "$index" -lt "${#CARD_IDS[@]}" ] || exit 0
+  [ -z "$WHY_PATH" ] || focus=${CARD_IDS[$index]}
   rc=0
   host=$(choose_node "${CARD_IDS[$index]}") || rc=$?
-  [ "$rc" -ne 130 ] || exit 130
+  [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
   [ "$rc" -eq 0 ] || continue
   check "${CARD_IDS[$index]}" "$host" || rc=$?
-  [ "$rc" -ne 130 ] || exit 130
+  [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
 done

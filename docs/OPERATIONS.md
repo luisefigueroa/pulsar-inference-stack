@@ -2054,8 +2054,8 @@ operations… → Catalog and storage**.
 It checks files and disk space when fresh observations are unavailable.
 Back or Esc from either choice returns to Models. Back or Esc there returns to Home.
 
-When you enter the catalog, file management, running services or serving
-from Home, the title shows your route. A narrow terminal shortens the
+When you enter the catalog, file management, running services, serving,
+Cluster or Help from Home, the title shows your route. A narrow terminal shortens the
 beginning of the route. From the third submenu, **Home** follows **Back**.
 It returns directly to Home and selects the destination you opened.
 Confirmation screens do not offer this shortcut.
@@ -2382,9 +2382,11 @@ blocker is said in plain words with its fix, and each fix is a choice that
 names an intent, not a single operation: **Serve a model…** (its plan gets the
 files, the copies and the serving image, and stops a Pulsar service in the
 way), **Running services…**, **Check the cluster now** or **Run diagnostics**.
+Returning from one of these screens shows the previous result. **Serve a model…**
+highlights the same recipe when it is available. It waits for your choice.
 **Check again** runs the checks once more. It starts nothing and passes no
-flag a plan would need authority for. **Advanced: single operations…** keeps the menus from before
-this layout, unchanged: **Catalog and storage** (`./pulsar models menu`),
+flag a plan would need authority for. **Advanced: single operations…** keeps
+the older menus, including **Catalog and storage** (`./pulsar models menu`),
 **Model files and disk space (checks nodes now)** (`./pulsar models files`),
 **Live service inventory** (`./pulsar inventory menu`), **Cluster topology**
 (`./pulsar topology menu`) and **Archive storage configuration**

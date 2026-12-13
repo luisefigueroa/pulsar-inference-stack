@@ -76,6 +76,14 @@ SAVED
   wait_continue "Cluster saved" || return
 }
 
+# Back and Esc from a review inside a check return to the existing report.
+review_path="" back_status=0 home_rows=0
+if [[ -n ${PULSAR_MENU_PARENT:-} && ${#SERVE[@]} = 0 ]]; then
+  review_path="$PULSAR_MENU_PARENT › Review what changed"
+  [[ $PULSAR_MENU_PARENT != "Home › "*" › "* ]] || home_rows=1
+  [ "${_PULSAR_REVIEW_FROM_CHECK:-0}" != 1 ] || back_status=11
+fi
+
 labels=() actions=() back=""
 while IFS=$'\t' read -r action label; do
   [ -n "$action" ] || continue
@@ -91,7 +99,7 @@ rc=0
 screen=$(status review ${columns:+--width "$columns"}) || rc=$?
 [ "$rc" -eq 0 ] || { printf '✗ The review could not be shown; review the error above.\n'; exit 1; }
 lines=$(printf '%s\n' "$screen" | wc -l)
-if rows=$(_ui_terminal_rows) && [ $((lines + 1 + ${#labels[@]} + 5)) -gt "$rows" ]; then
+if rows=$(_ui_terminal_rows) && [ $((lines + 1 + ${#labels[@]} + home_rows + 5)) -gt "$rows" ]; then
   page_output "" python3 -m scripts.cluster_status review --repo-root "$REPO_DIR" || rc=$?
   [ "$rc" -ne 130 ] || exit 130
   [ "$rc" -eq 0 ] || { printf '✗ The review could not be shown; review the error above.\n'; exit 1; }
@@ -102,8 +110,9 @@ if [ -z "$back" ]; then
   printf 'Recovery choices unavailable. No further action taken.\n' >&2
   exit 1
 fi
-choice=$(PULSAR_CHOOSE_DEFAULT="$back" choose_index "Review what changed" "${labels[@]}") \
-  || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
+choice=$(_UI_MENU_PATH="$review_path" PULSAR_CHOOSE_DEFAULT="$back" \
+  choose_index "Review what changed" "${labels[@]}") \
+  || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; exit "$back_status"; }
 case "${actions[$choice]}" in
   save) save ;;
   drop) save --remove-missing ;;
@@ -117,6 +126,11 @@ case "${actions[$choice]}" in
   check)
     # Inside the check, the check runs again there; elsewhere it runs here.
     [ "${_PULSAR_REVIEW_FROM_CHECK:-0}" != 1 ] || exit 10
-    exec "$REPO_DIR/scripts/cluster-overview.sh" ;;
-  *) exit 0 ;;
+    [ -n "$review_path" ] || exec "$REPO_DIR/scripts/cluster-overview.sh"
+    before=$(saved_id)
+    PULSAR_MENU_PARENT="$review_path" "$REPO_DIR/scripts/cluster-overview.sh" || exit $?
+    # Show the latest review only while it belongs to this membership.
+    [[ -n $before && $before = "$(saved_id)" ]] || exit 0
+    exec "$REPO_DIR/scripts/cluster-review.sh" ;;
+  *) exit "$back_status" ;;
 esac

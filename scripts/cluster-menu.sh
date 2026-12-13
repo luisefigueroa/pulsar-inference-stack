@@ -52,22 +52,26 @@ status() {
   fi
 }
 
+CLUSTER_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Cluster}"
+
 settings_menu() {
-  local choice rc
+  local choice rc selected=0 path="${CLUSTER_PATH:+$CLUSTER_PATH › Settings}"
   while true; do
-    choice=$(choose_index "Settings" "Archive location…" "API key" "Back") \
-      || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+    choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$selected" \
+      choose_index "Settings" "Archive location…" "API key" "Back") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    [ -z "$path" ] || selected=$choice
     rc=0
     case "$choice" in
-      0) "$REPO_DIR/pulsar" configure archive-root menu || rc=$? ;;
+      0) PULSAR_MENU_PARENT="$path" "$REPO_DIR/pulsar" configure archive-root menu || rc=$? ;;
       1) echo; status api-key || rc=$? ;;
       *) return 0 ;;
     esac
-    [ "$rc" -ne 130 ] || return 130
+    [[ $rc != 90 && $rc != 130 ]] || return "$rc"
   done
 }
 
-shown=""
+shown="" focus="" start=0
 while true; do
   # Membership forgotten or no longer readable: home offers setup instead.
   output=$(FRAME_MARGIN=4 status frame 2>/dev/null) || exit 0
@@ -83,14 +87,17 @@ while true; do
   if [ "$review" = review ]; then labels+=("Review what changed…"); actions+=(review); fi
   labels+=("$(with_effect "Settings…" "archive location, API key")" "Start over: forget this cluster…" "Back")
   actions+=(settings forget back)
-  choice=$(choose_index "Cluster" "${labels[@]}") || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
+  [ -z "$focus" ] || start=$(menu_position "$focus" "${actions[@]}")
+  choice=$(_UI_MENU_PATH="$CLUSTER_PATH" PULSAR_CHOOSE_DEFAULT="$start" choose_index "Cluster" "${labels[@]}") \
+    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; exit 0; }
+  [ -z "$CLUSTER_PATH" ] || focus=${actions[$choice]}
   rc=0
   case "${actions[$choice]}" in
-    check) "$REPO_DIR/scripts/cluster-overview.sh" || rc=$? ;;
-    review) "$REPO_DIR/scripts/cluster-review.sh" || rc=$? ;;
+    check) PULSAR_MENU_PARENT="$CLUSTER_PATH" "$REPO_DIR/scripts/cluster-overview.sh" || rc=$? ;;
+    review) PULSAR_MENU_PARENT="$CLUSTER_PATH" "$REPO_DIR/scripts/cluster-review.sh" || rc=$? ;;
     settings) settings_menu || rc=$? ;;
     forget) "$REPO_DIR/pulsar" topology forget || rc=$? ;;
     *) exit 0 ;;
   esac
-  [ "$rc" -ne 130 ] || exit 130
+  [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
 done

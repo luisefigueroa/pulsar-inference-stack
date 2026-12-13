@@ -50,7 +50,7 @@ advanced_menu() {
       1) "$REPO_DIR/pulsar" models files || rc=$? ;;
       2) "$REPO_DIR/pulsar" inventory menu || rc=$? ;;
       3) "$REPO_DIR/scripts/topology.sh" menu || rc=$? ;;
-      4) "$REPO_DIR/pulsar" configure archive-root menu || rc=$? ;;
+      4) PULSAR_MENU_PARENT="$path" "$REPO_DIR/pulsar" configure archive-root menu || rc=$? ;;
       *) return 0 ;;
     esac
     [[ $rc != 90 && $rc != 130 ]] || return "$rc"
@@ -77,7 +77,7 @@ help_menu() {
     selected=$choice
     rc=0
     case "${actions[$choice]}" in
-      why) "$REPO_DIR/scripts/why-not-start.sh" || rc=$? ;;
+      why) PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/why-not-start.sh" || rc=$? ;;
       # Long output opens in the pager, so this menu cannot bury it.
       doctor) page_output "Running diagnostics…" "$REPO_DIR/pulsar" doctor || rc=$? ;;
       terms) page_output "" "$REPO_DIR/pulsar" help terms || rc=$? ;;
@@ -281,7 +281,7 @@ case "$action" in
   services) PULSAR_MENU_PARENT=Home "$REPO_DIR/scripts/services-menu.sh" || rc=$? ;;
   models) models_menu || rc=$? ;;
   storage) PULSAR_MENU_PARENT="Home › Storage" storage_menu || rc=$? ;;
-  cluster) "$REPO_DIR/scripts/cluster-menu.sh" || rc=$? ;;
+  cluster) PULSAR_MENU_PARENT=Home "$REPO_DIR/scripts/cluster-menu.sh" || rc=$? ;;
   forget) "$REPO_DIR/pulsar" topology forget || rc=$? ;;
   setup) "$REPO_DIR/pulsar" topology setup || rc=$? ;;
   browse) PULSAR_MENU_PARENT=Home catalog_menu --read-only || rc=$? ;;

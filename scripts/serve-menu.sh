@@ -691,6 +691,8 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
 # ---------------------------------------------------------------------------
 
 SPEC=""
+# A diagnosis can highlight its recipe. It cannot select or run a plan.
+if [[ -n $SERVE_PATH && $MODE = serve ]]; then SPEC=${PULSAR_MENU_FOCUS_SPEC:-}; fi
 rc=0
 if [ "$MODE" = restart ]; then
   if ! CATALOG=$("$REPO_DIR/pulsar" models list --json); then

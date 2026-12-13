@@ -351,7 +351,7 @@ class TopologyCommands(unittest.TestCase):
         help_menu = 'Home › Help and troubleshooting'
         advanced = f'{help_menu} › Advanced'
         self.assertEqual(self.gum_prompts('choose'),
-                         ['Pulsar Inference Stack', 'Cluster', 'Pulsar Inference Stack', help_menu,
+                         ['Pulsar Inference Stack', 'Home › Cluster', 'Pulsar Inference Stack', help_menu,
                           advanced, 'Cluster topology', advanced, help_menu, 'Pulsar Inference Stack'])
         # The Cluster menu's frame comes from saved membership; opening it probes nothing.
         self.assertIn('fixture-rank-0, fixture-rank-1', output)

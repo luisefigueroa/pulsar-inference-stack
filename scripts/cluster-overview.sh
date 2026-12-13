@@ -110,19 +110,24 @@ raise SystemExit(0 if (d.get("changes_noticed") or {}).get("result") in ("change
 }
 
 observe || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit "$rc"; }
+CHECK_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Cluster check}"
+focus="" start=0
 while true; do
   labels=() actions=()
   if changed; then labels+=("Review what changed…"); actions+=(review); fi
   labels+=("Show the report again" "Check again" "Back"); actions+=(show check back)
-  choice=$(choose_index "Cluster check" "${labels[@]}") \
-    || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
+  [ -z "$focus" ] || start=$(menu_position "$focus" "${actions[@]}")
+  choice=$(_UI_MENU_PATH="$CHECK_PATH" PULSAR_CHOOSE_DEFAULT="$start" choose_index "Cluster check" "${labels[@]}") \
+    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; exit 0; }
+  [ -z "$CHECK_PATH" ] || focus=${actions[$choice]}
   case "${actions[$choice]}" in
     review)
-      # The review's Check the cluster now (exit 10) checks again here;
-      # anything else returns to the Cluster menu, which shows what changed.
+      # A review can request a new check (10) or return to this report
+      # unchanged (11). After a decision, leave the old report behind.
       rc=0
-      _PULSAR_REVIEW_FROM_CHECK=1 "$REPO_DIR/scripts/cluster-review.sh" || rc=$?
-      [ "$rc" -ne 130 ] || exit 130
+      PULSAR_MENU_PARENT="$CHECK_PATH" _PULSAR_REVIEW_FROM_CHECK=1 "$REPO_DIR/scripts/cluster-review.sh" || rc=$?
+      [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
+      [ "$rc" -ne 11 ] || continue
       [ "$rc" -eq 10 ] || exit 0
       observe || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit "$rc"; } ;;
     show) show || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit "$rc"; } ;;
