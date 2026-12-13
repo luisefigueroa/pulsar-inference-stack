@@ -23,6 +23,8 @@ def checked_ranks(plan: dict, count: int, nodes) -> list[dict]:
         raise ValueError("image preview does not establish every selected rank")
     if len({rank["topology_index"] for rank in ranks}) != count:
         raise ValueError("image preview repeats a selected node")
+    if "state" in plan and (plan["state"] == "ok") != all(rank["state"] == "ok" for rank in ranks):
+        raise ValueError("image status conflicts with the selected machines")
     return ranks
 
 
@@ -84,6 +86,7 @@ def main() -> int:
     parser.add_argument("--serving", action="append", required=True)
     parser.add_argument("--apply", metavar="IMAGE")
     parser.add_argument("--label", action="append")
+    parser.add_argument("--complete", action="store_true", help="require the image on every reviewed machine")
     args = parser.parse_args()
     try:
         document = json.load(sys.stdin)
@@ -96,6 +99,8 @@ def main() -> int:
             if plan["mode"] != args.mode:
                 raise ValueError("image source changed")
         stamp = fingerprint(plan, args.spec, image, args.mode, args.topology, args.node, args.serving)
+        if args.complete and plan.get("state") != "ok":
+            raise ValueError("the selected machines do not all have the pinned image")
         if args.apply:
             print(stamp)
         else:
