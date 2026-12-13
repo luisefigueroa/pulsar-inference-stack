@@ -661,7 +661,10 @@ model_operation() {
       archive_ready "$path" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
       # Configuration may have changed the available plans or the model itself.
       capture || return $?
-      if [ -z "$FILES_ERROR" ]; then
+      if [ -n "$FILES_ERROR" ]; then
+        printf '\nModel files are unknown because %s.\n' "$FILES_ERROR" | text
+        printf 'Refresh model information before continuing. No backup or verification ran.\n' | text
+      else
         while IFS=$'\t' read -r kind key candidate label; do
           if [[ $kind = target && $key = "$action" && $candidate = "$target" ]]; then
             plan_page "$title" "$target" || rc=$?
@@ -669,8 +672,8 @@ model_operation() {
             return 0
           fi
         done < <(view local --selected "$selected")
+        printf '\nThe model or backup choices changed. Refresh model information before continuing.\n' | text
       fi
-      printf '\nThe model or backup choices changed. Refresh model information before continuing.\n' | text
       wait_continue "$title" || return $? ;;
     keep|unkeep|free) plan_page "$title" "$target" || rc=$? ;;
   esac

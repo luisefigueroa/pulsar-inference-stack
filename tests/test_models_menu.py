@@ -121,6 +121,28 @@ class LocalModels(Menu):
         self.assertEqual(self.menus()[-2][0], "Manage model")
         self.assertEqual(self.ran(), [])
 
+    def check_failed_archive_scan(self, action):
+        editor = self.use_archive_editor()
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text("unset PULSAR_COLD_ROOT\n" + ui.read_text())
+        self.fixture("files", {}, nth=2, rc=3)
+        result = self.walk(["0", action, "Set archive location…", "Set archive location", str(self.archive),
+                            "yes", "Back", "enter", "Back", "Back"], **editor)
+        text = self.text(result)
+        self.assertIn("Model files are unknown because the model files scan exited 3 without a readable result", text)
+        self.assertIn("Refresh model information", text)
+        self.assertNotIn("backup choices changed", text)
+        self.assertEqual(self.commands(), SCAN + ["model files --json"] + SCAN)
+        self.assertEqual(self.ran(), [])
+
+    def test_backup_reports_a_failed_scan_after_setting_the_location(self):
+        self.check_failed_archive_scan("Create backup…")
+
+    def test_verification_reports_a_failed_scan_after_setting_the_location(self):
+        receipt = dict(archived(), root=str(self.archive))
+        self.fixture("files", envelope(files([ready_model(archive=receipt)])))
+        self.check_failed_archive_scan("Verify backup")
+
     def verify_after_setup(self, receipt_root):
         editor = self.use_archive_editor()
         ui = self.root / "scripts/ui.sh"
