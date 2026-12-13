@@ -50,6 +50,7 @@ from model_library.integrity import verify_manifest  # noqa: E402
 from model_library.render import short_size  # noqa: E402
 from model_library.source import validate_source  # noqa: E402
 from model_library.state import validate_home  # noqa: E402
+from model_library.menu_review import fingerprint  # noqa: E402
 from scripts.serve_plan import envelope_result, load_json  # noqa: E402
 from scripts.terminal_format import MAX_WIDTH, MIN_WIDTH, TerminalWriter, terminal_width  # noqa: E402
 
@@ -136,7 +137,7 @@ def plan(preview, rc: int, *, model: str, ref: str, host: str, node: str, repo_r
     if not brief:
         out.emit(TITLE, role="heading")
         out.blank()
-    facts = {"action": "blocked", "commit": "", "manifest": "", "save": 0, "label": "", "scope": ""}
+    facts = {"action": "blocked", "commit": "", "manifest": "", "save": 0, "label": "", "scope": "", "review": ""}
     document, error = envelope_result(preview)
     if not isinstance(document, dict):
         document = {}
@@ -205,7 +206,8 @@ def plan(preview, rc: int, *, model: str, ref: str, host: str, node: str, repo_r
     archive = [search["state"], search.get("root")] if search is not None else None
     scope = [node, document["source"], manifest_id, home, archive]
     digest = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
-    facts.update(action=action, commit=commit, manifest=str(saved), save=0 if kept else 1, scope=digest)
+    facts.update(action=action, commit=commit, manifest=str(saved), save=0 if kept else 1, scope=digest,
+                 review=fingerprint("acquire", "", document))
     return output.getvalue().replace(KEEP, " "), facts
 
 
@@ -284,7 +286,7 @@ def main(argv: list[str] | None = None) -> int:
         screen, facts = plan(load_json(args.preview), args.preview_rc, model=args.model, ref=args.ref,
                              host=args.host, node=selected[0] if len(selected) == 1 else "", repo_root=args.repo_root,
                              width=width, brief=args.brief)
-        line = "\x1f".join(str(facts[key]) for key in ("action", "commit", "manifest", "save", "label", "scope")) + "\n"
+        line = "\x1f".join(str(facts[key]) for key in ("action", "commit", "manifest", "save", "label", "review", "scope")) + "\n"
         if args.out:
             Path(args.out).write_text(line, encoding="utf-8")
         elif facts["action"] == "blocked" or Path(args.review).read_text(encoding="utf-8") != line:

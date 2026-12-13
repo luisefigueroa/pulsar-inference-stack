@@ -1520,12 +1520,23 @@ the manifest and where the original files are. Protection and removal
 of serving copies cover the complete recipe. Releasing a reference can
 leave files for another spec. The preview names those shared copies.
 
+The menu checks a download again under the storage lock. The selected machine,
+revision and source files must match the review. Registration reuses the exact
+files on the selected machine. If they disappear, registration stops before
+it contacts the download source.
+
+Preparation checks all required file sets and the work on each machine
+before it makes changes. A reviewed registration cannot switch from
+checking an existing folder to copying files into a missing folder.
+
 For menu actions that pin, unpin, purge, move, back up files or remove originals,
 Pulsar checks the reviewed step again while it holds the storage lock.
 When several recipes can move the same files, select a recipe for the move.
 A move must still use the selected file set, machines and transfer route.
 If the destination files appear or disappear, review the move again.
-A backup must still select the same files and archive location. If the records
+Backup and restore must still select the same files and archive location.
+Restore also checks the destination and whether the estimated space is
+sufficient, insufficient or unknown. If the records
 changed, the step stops. Check the files again before you proceed.
 Earlier steps that completed stay in effect.
 

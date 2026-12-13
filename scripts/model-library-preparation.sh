@@ -106,6 +106,10 @@ prepare_snapshot() {
   . "$REPO_DIR/scripts/model-transfer.sh"
   plan=$(prepare_copy_routes "$plan" "$home_rank") || die "could not check the copy routes"
   if [ "$PLAN" -eq 1 ]; then rm -f "$views_tmp"; emit_result "$plan"; return; fi
+  if [ -n "${_PULSAR_STORAGE_REVIEW:-}" ] && ! (check_storage_review "$plan"); then
+    rm -f "$views_tmp"
+    return 1
+  fi
   [ "$YES" -eq 1 ] || die "preparation requires --yes after reviewing placement and storage"
   [ "$(json_fields "$plan" eligible)" = true ] || { emit_result "$plan"; rm -f "$views_tmp"; return 1; }
   local steps=$(( ${#SELECTED_RANKS[@]} + 1 )) scope=""
@@ -232,9 +236,18 @@ PYCODE
   if [ "$PLAN" = 1 ]; then emit_result "$plan"; return; fi
   [ "$(json_fields "$plan" eligible)" = true ] || { emit_result "$plan"; return 1; }
   [ "$YES" = 1 ] || die "preparation requires --yes after reviewing the complete snapshot set"
+  check_storage_review "$plan"
+  # Each set is planned again at its turn. A new action on just one
+  # machine also needs a fresh review.
+  local _PULSAR_STORAGE_REVIEW="${_PULSAR_STORAGE_REVIEW:-}"
   while IFS= read -r name <&3; do
     select_snapshot "$name"
     PREPARE_SNAPSHOT="$name"
+    if [ -n "$_PULSAR_STORAGE_REVIEW" ]; then
+      _PULSAR_STORAGE_REVIEW=$(printf '%s' "$plan" | python3 -m model_library.menu_review prepare "$SPEC_ID" "$name") \
+        || die "cannot identify the reviewed preparation step"
+      [ -n "$_PULSAR_STORAGE_REVIEW" ] || die "the preparation review is missing"
+    fi
     prepare_snapshot >/dev/null || return $?
   done 3< <(snapshot_names)
   FULL=0

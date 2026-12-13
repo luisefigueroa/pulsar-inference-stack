@@ -74,7 +74,7 @@ restore_model() {
     . "$REPO_DIR/scripts/model-transfer.sh"
     model_transfer_plan_route 0 "$rank" || true
   fi
-  if [ "$PLAN" -eq 1 ]; then
+  if [ "$PLAN" -eq 1 ] || [ -n "${_PULSAR_STORAGE_REVIEW:-}" ]; then
     # Capacity is advisory: an unavailable observation stays unknown and does
     # not replace the restore operation's existing checks or stage any files.
     if roots=$(model_node "$rank" "$(model_node_request roots)"); then
@@ -91,7 +91,8 @@ restore_model() {
       selected_node "${CLUSTER_NODE_IDS[$rank]}" archive_root "$PULSAR_COLD_ROOT" \
       destination_root "$destination_root" destination_space: "$space")
     [ "$rank" -eq 0 ] || result=$(model_transfer_route_plan "$result" "${CLUSTER_NODE_IDS[$rank]}") || die "could not check the copy route"
-    emit_result "$result"; return
+    if [ "$PLAN" -eq 1 ]; then emit_result "$result"; return; fi
+    check_storage_review "$result"
   fi
   [ "$YES" -eq 1 ] || die "restoration requires --yes"
   [ -z "$ROUTE_REFUSAL" ] || die "$ROUTE_REFUSAL; nothing was restored"

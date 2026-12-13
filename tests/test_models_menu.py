@@ -705,7 +705,8 @@ class LookForFiles(Menu):
         self.fixture("files", envelope(files([entry(MODEL, "org/model", [found_home("n0"), lost_copy("n1"),
                                                                          lost_copy("n2")], specs=[SPEC])])))
         self.fixture("acquire-plan", envelope({"kind": "pulsar-acquisition-plan", "action": "reuse",
-                                               "home": {"node_id": "n0"}}))
+                                               "manifest": {"manifest_id": MODEL},
+                                               "home": {"node_id": "n0", "snapshot_manifest_id": MODEL}}))
         self.fixture("prepare-plan", prepare_preview(("n0", "home-view"), ("n1", "adopt"), ("n2", "adopt")))
         result = self.run_menu([FIND, "Go ahead", "Continue", "Back"])
         self.assertEqual(result.returncode, 0, result.stderr)
