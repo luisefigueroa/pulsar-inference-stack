@@ -87,6 +87,15 @@ service_actions() {
         [ "$rc" -eq 0 ] || wait_continue || return $?
         ;;
       stop)
+        if [ -n "$INVENTORY_PATH" ]; then
+          rc=0
+          reviewed_stop stop "$spec" || rc=$?
+          [ "$rc" -ne 130 ] || return 130
+          [ "$rc" -ne 1 ] || continue
+          wait_continue || return $?
+          refresh_inventory || return 0
+          continue
+        fi
         # Show fresh scope and ownership before asking for stop approval.
         refresh_inventory || return 0
         load_service "$spec" || return 0
@@ -154,7 +163,7 @@ while true; do
     done <<<"$result"
   fi
   labels+=("Refresh inventory" "Show full inventory"); keys+=(refresh full)
-  if [ "$stop_all" = 1 ]; then labels+=("Stop every Pulsar service…"); keys+=(stop_all); fi
+  if [[ $stop_all = 1 && -z $INVENTORY_PATH ]]; then labels+=("Stop every Pulsar service…"); keys+=(stop_all); fi
   labels+=("Back"); keys+=(back)
   [ -z "$INVENTORY_PATH" ] || start=$(menu_position "$focus" "${keys[@]}")
   index=$(_UI_MENU_PATH="$INVENTORY_PATH" PULSAR_CHOOSE_DEFAULT="$start" \

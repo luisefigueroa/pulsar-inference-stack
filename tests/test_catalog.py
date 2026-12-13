@@ -26,6 +26,30 @@ from scripts.terminal_format import TerminalWriter
 from tests.support.contract_output import assert_document_kind
 
 
+def stop_runner(root, *, apply=(0,), preview=0):
+    """Install a double for the lifecycle action, keeping the real menu review."""
+    script = root / "scripts/stop-reviewed.sh"
+    script.parent.mkdir(exist_ok=True)
+    log = root / "reviews"
+    script.write_text('''#!/usr/bin/env python3
+from pathlib import Path
+import json, sys
+log = Path(__file__).resolve().parents[1] / "reviews"
+index = log.read_text().count('"apply"') if log.exists() else 0
+with log.open("a") as stream:
+    print(json.dumps(sys.argv[1:]), file=stream)
+if sys.argv[1] == "preview":
+    if PREVIEW:
+        sys.exit(PREVIEW)
+    print(format(index, "064x"))
+    print(f"Stop the service on machine-{index}? Model files, pins and archives are kept.")
+    sys.exit(0)
+sys.exit(APPLY[index])
+'''.replace("PREVIEW", str(preview)).replace("APPLY", repr(apply)))
+    script.chmod(0o700)
+    return log
+
+
 class Catalog(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
@@ -1258,6 +1282,36 @@ emit_frame() {
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(actions, [["status.sh", spec]])
         self.assertNotIn("Which machine", choices)
+
+    def reviewed(self, spec):
+        self.reviews = stop_runner(self.root / "shell")
+        return {"PULSAR_MENU_PARENT": "Home › Help and troubleshooting › Advanced"}
+
+    def test_a_catalog_stop_from_home_uses_only_the_reviewed_service(self):
+        self.UI = (ROOT / "scripts/ui.sh").read_text() + self.UI
+        spec, result, actions, choices, questions = self.run_menu(
+            ["#0", "Stop", "Back", "Back"], confirms=["yes"], env_extra=self.reviewed)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(actions, [])
+        self.assertNotIn("Which machine", choices)
+        self.assertIn("machine-0", questions)
+        self.assertEqual([json.loads(line) for line in self.reviews.read_text().splitlines()],
+                         [["preview", "stop", spec], ["apply", "0" * 64, "stop", spec]])
+
+    def test_clearing_a_blocker_needs_its_own_review_and_does_not_resume_removal(self):
+        from release_spec.tests.test_serving_guard import FIXTURES
+        fixture = json.loads((FIXTURES / "spec.json").read_text())
+        spec = fixture["spec_id"]
+        plan = self.container_plan({"id": "c" * 64, "name": "managed", "state": "running", "spec_id": spec})
+        self.UI = (ROOT / "scripts/ui.sh").read_text() + self.UI
+        _, result, actions, _, questions = self.run_menu(
+            ["#0", "Storage and archive…", "Purge prepared copies", f"Stop example/model ({spec[:12]})",
+             "Back", "Back", "Back"], plan=plan, confirms=["yes"], env_extra=self.reviewed)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(actions, [["model-library.sh", "purge", spec, "--plan", "--json"]])
+        self.assertIn("machine-0", questions)
+        self.assertEqual([json.loads(line) for line in self.reviews.read_text().splitlines()],
+                         [["preview", "blocker", spec], ["apply", "0" * 64, "blocker", spec]])
 
     # R6: a Stop whose fresh inventory saw the one-node service on one confirmed
     # node stops it there without the machine question; the Stop question stays.

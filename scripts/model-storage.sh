@@ -429,12 +429,27 @@ start_choices() {
   done
 }
 
+# A stop opened through Home has its own live target check. Never use a
+# recipe's saved machine or a failed check as authority to stop it.
+stop_from_catalog() {
+  local action="$1" spec="$2" rc=0
+  reviewed_stop "$action" "$spec" || rc=$?
+  [[ $rc != 130 && $rc != 1 ]] || return "$rc"
+  OPERATION_RC=$rc OPERATION_INTERRUPTED=0 HOLD_SCREEN=1
+  if [ "$rc" -ne 3 ]; then
+    SERVICE_OUTCOME[$spec]="stop:$rc:$(date +%s)"
+    if [ "$rc" = 0 ]; then LAST_RESULT[$spec]=stop LAST_AT[$spec]=$(date +%s); fi
+  fi
+  return 0
+}
+
 # stop_other_service SPEC_ID MODEL — Stop for another service a refused Start
 # named, as a blocked plan's Stop does: refresh what runs, ask Stop's own
 # question (a service outside the catalog says so), then run down.sh SPEC_ID,
 # which removes its containers on every node. Returns 0 when Stop ran, 1 when
 # it was declined or could not be asked, 130 on Ctrl-C.
 stop_other_service() {
+  if [ -n "${PULSAR_MENU_PARENT:-}" ]; then stop_from_catalog blocker "$1"; return $?; fi
   local conf="$1" name="$2" row question rc node="$MENU_NODE"
   local -a scope=()
   if row=$(catalog show "$conf" --json 2>/dev/null); then
@@ -534,7 +549,14 @@ blocked_plan() {
     [ "$choice" -lt "${#kinds[@]}" ] || return 1
     case "${kinds[$choice]}" in
       stop)
-        # As every catalog Stop does, refresh what runs before asking.
+        if [ -n "${PULSAR_MENU_PARENT:-}" ]; then
+          rc=0
+          stop_from_catalog blocker "${specs[$choice]}" || rc=$?
+          [ "$rc" -ne 130 ] || return 130
+          [ "$rc" -ne 1 ] || continue
+          return 1
+        fi
+        # Standalone catalog operations use the command's normal scope.
         local stop_row
         stop_row=$(catalog show "${specs[$choice]}" --json) || continue
         check_running_services "$stop_row" || return $?
@@ -638,6 +660,7 @@ perform_action() {
   [ -z "$MENU_SNAPSHOT" ] || args+=(--snapshot "$MENU_SNAPSHOT")
   local -a seen_in=()
   if [ "$action" = stop ]; then
+    if [ -n "${PULSAR_MENU_PARENT:-}" ]; then stop_from_catalog stop "$spec"; return $?; fi
     # As the inventory menu does, refresh what runs before asking, so the
     # question names the nodes the service runs on now. A one-node service
     # this capture saw on one confirmed node needs no machine question; after

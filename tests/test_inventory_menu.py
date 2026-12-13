@@ -404,6 +404,21 @@ else: sys.exit(99)
                     self.assertIn(expected.format(id=self.spec["spec_id"][:12]), outcome)
                     self.assertIn(f"exit {rc} after", outcome)
 
+    def test_from_home_only_the_selected_service_has_a_stop_here(self):
+        log = catalog_tests.stop_runner(self.root)
+        spec = self.spec["spec_id"]
+        empty = snapshot(spec)
+        empty["services"] = []
+        result, calls, choices, questions = self.run_menu(
+            ["#0", "Stop service", "Back"], snapshots=[snapshot(spec), empty], confirms=["yes"],
+            parent="Home › Running services")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Stop every Pulsar service", choices)
+        self.assertIn("machine-0", questions)
+        self.assertEqual([json.loads(line) for line in log.read_text().splitlines()],
+                         [["preview", "stop", spec], ["apply", "0" * 64, "stop", spec]])
+        self.assertEqual(calls, [["inventory", "--json"]] * 3)
+
     def test_stop_refreshes_scope_then_confirms_the_existing_command(self):
         first = snapshot(self.spec["spec_id"])
         moved = snapshot(self.spec["spec_id"], node="head")
