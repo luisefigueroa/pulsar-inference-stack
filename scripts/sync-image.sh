@@ -144,6 +144,21 @@ if [ "$PLAN" = 1 ]; then
   printf '%s' "$report" | python3 -c 'import json,sys; d=json.load(sys.stdin);d["operation"]="stage-image";d.update(mode=sys.argv[1],export_reference=sys.argv[2],source_image_id=sys.argv[3] or None);print(json.dumps(d,indent=2))' "$mode" "$export_image" "$source_image_id"
   exit 0
 fi
+# A successful stage lets a guided plan continue, even when no transfer is
+# needed. Check the reviewed inspection before either path can succeed.
+if [ -n "${_PULSAR_IMAGE_REVIEW:-}" ]; then
+  [[ $PULL_FALLBACK = 0 && -z $EXPORT_TAG ]] || die "the reviewed image source changed"
+  reviewed=("$NAME" "$mode" "${CLUSTER_TOPOLOGY_ID:-}" --apply "$IMAGE")
+  for id in "${CLUSTER_NODE_IDS[@]}"; do reviewed+=(--node "$id"); done
+  if [ "$NODES" = 1 ]; then
+    reviewed+=(--serving "${SINGLE_NODE_ID:-}")
+  else
+    for id in "${SERVING_NODE_IDS[@]}"; do reviewed+=(--serving "$id"); done
+  fi
+  current=$(printf '%s' "$report" | python3 "$REPO_DIR/scripts/image_review.py" "${reviewed[@]}") \
+    || die "the reviewed image staging plan could not be checked"
+  [ "$current" = "$_PULSAR_IMAGE_REVIEW" ] || die "the image staging plan changed. Review it again."
+fi
 if [ "$state" = ok ]; then
   if [ "$JSON" = 1 ]; then printf '%s\n' "$report"; else log "Exact spec image already present on all $NODES serving ranks."; fi
   exit 0
@@ -190,21 +205,6 @@ if [ "$PULL" = 0 ]; then
   # Docker save/load can omit registry references. A stream never falls back to
   # a registry pull unless the caller passed --pull-if-stream-incomplete.
   controller_holds_pinned_image || die "controller cannot verify the exact pinned ARM64 image; acquire the pinned image on the controller or explicitly pull it on the destination"
-fi
-# A menu approval covers the inspection the operator saw. Compare it to the
-# same report used below to choose destinations, before the first transfer.
-if [ -n "${_PULSAR_IMAGE_REVIEW:-}" ]; then
-  [[ $PULL_FALLBACK = 0 && -z $EXPORT_TAG ]] || die "the reviewed image source changed"
-  reviewed=("$NAME" "$mode" "${CLUSTER_TOPOLOGY_ID:-}" --apply "$IMAGE")
-  for id in "${CLUSTER_NODE_IDS[@]}"; do reviewed+=(--node "$id"); done
-  if [ "$NODES" = 1 ]; then
-    reviewed+=(--serving "${SINGLE_NODE_ID:-}")
-  else
-    for id in "${SERVING_NODE_IDS[@]}"; do reviewed+=(--serving "$id"); done
-  fi
-  current=$(printf '%s' "$report" | python3 "$REPO_DIR/scripts/image_review.py" "${reviewed[@]}") \
-    || die "the reviewed image staging plan could not be checked"
-  [ "$current" = "$_PULSAR_IMAGE_REVIEW" ] || die "the image staging plan changed. Review it again."
 fi
 # A node that holds the pinned content under another name gets no second copy
 # when a pull may follow (--pull-if-stream-incomplete): the pull adds the name

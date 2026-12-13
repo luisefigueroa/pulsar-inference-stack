@@ -75,6 +75,25 @@ docker_double() { echo "$*" >> transfers; }
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(self.log.exists())
 
+    def test_already_present_images_must_still_match_the_review(self):
+        ready = report("ok", "ok")
+        arrived = self.stage(ready, "--pull")
+        self.assertNotEqual(arrived.returncode, 0)
+        self.assertIn("changed", arrived.stderr)
+
+        self.initial = ready
+        other = "example.invalid/another@" + IMAGE.split("@")[1]
+        for document, options in ((dict(ready, image=other), {"image": other}),
+                                  (ready, {"mode": "stream-from-controller"}),
+                                  (ready, {"topology": "previous"})):
+            with self.subTest(options=options):
+                result = self.stage(document, "--pull", **options)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("review", result.stderr.lower())
+        unchanged = self.stage(ready, "--pull")
+        self.assertEqual(unchanged.returncode, 0, unchanged.stderr)
+        self.assertFalse(self.log.exists())
+
     def test_only_the_reviewed_pull_runs(self):
         result = self.stage(self.initial, "--pull")
         self.assertEqual(result.returncode, 0, result.stderr)
