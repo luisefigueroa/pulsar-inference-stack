@@ -3,6 +3,8 @@
 nodes it can go to, its plan from the command's own preview, and its outcome.
 
     python3 -m scripts.download_page nodes --files FILE
+    python3 -m scripts.download_page locate --model ORG/NAME --commit COMMIT --host HOST --manifest FILE --files SCAN
+        --node-id ID --expected-manifest ID
     python3 -m scripts.download_page plan --model ORG/NAME --ref REF --host HOST
             --files SCAN --preview FILE [--preview-rc N] (--out FACTS | --review FACTS) [--brief]
     python3 -m scripts.download_page outcome --model ORG/NAME --commit COMMIT --host HOST
@@ -17,7 +19,8 @@ with the exact commit, and runs only when it still says what was approved: a
 plan that kept files already there never becomes a download. `plan` prints the
 screen and writes FACTS, one line of
 ACTION, COMMIT, MANIFEST, SAVE (1 when the run saves the manifest) and the
-choice's label, then a digest of the reviewed node, files and archive state.
+choice's label, then the operation review, the scope digest, the machine ID
+and the expected manifest ID (empty until a new download identifies it).
 These fields are split by unit separators (0x1F) in the menu's temporary
 directory. ACTION is `blocked` when nothing can run. --review checks
 the facts before drawing the decision or passing the final check.
@@ -130,14 +133,15 @@ def _preview_problem(document: dict, model: str, ref: str, commit: str, node: st
 
 
 def plan(preview, rc: int, *, model: str, ref: str, host: str, node: str, repo_root: Path,
-         width: int | None = None, brief: bool = False) -> tuple[str, dict]:
+         width: int | None = None, brief: bool = False, form: bool = False) -> tuple[str, dict]:
     """Screen and the facts that must still match at execution, from a read-only preview."""
     output = io.StringIO()
     out = TerminalWriter(width=width, stream=output)
-    if not brief:
+    if not brief and not form:
         out.emit(TITLE, role="heading")
         out.blank()
-    facts = {"action": "blocked", "commit": "", "manifest": "", "save": 0, "label": "", "scope": "", "review": ""}
+    facts = {"action": "blocked", "commit": "", "manifest": "", "save": 0, "label": "", "scope": "", "review": "",
+             "node": "", "expected": ""}
     document, error = envelope_result(preview)
     if not isinstance(document, dict):
         document = {}
@@ -154,7 +158,7 @@ def plan(preview, rc: int, *, model: str, ref: str, host: str, node: str, repo_r
     files = document["source"]["files"]
     size = short_size(sum(item["size"] for item in files)).replace(" ", KEEP)
     amount = f"{len(files):,} files, {size}"
-    what = f"{model} at commit {commit[:12]}"
+    what = f"{model} at commit {commit if form else commit[:12]}"
     saved = manifest_path(repo_root, model, commit)
     state, manifest_id = saved_manifest(saved, model, commit)
     if state == "other":
@@ -168,6 +172,8 @@ def plan(preview, rc: int, *, model: str, ref: str, host: str, node: str, repo_r
     kept = state == "same"
     facts["label"] = (f"Download {size.replace(KEEP, ' ')} to {host}" if action == "download" else
                       f"Keep the files found on {host}")
+    if form and not brief:
+        out.emit(f"Requested revision {ref}")
     if brief:
         if action == "download":
             out.emit(f"Download {what} to {host} ({amount}). Check every file.")
@@ -207,21 +213,23 @@ def plan(preview, rc: int, *, model: str, ref: str, host: str, node: str, repo_r
     scope = [node, document["source"], manifest_id, home, archive]
     digest = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
     facts.update(action=action, commit=commit, manifest=str(saved), save=0 if kept else 1, scope=digest,
-                 review=fingerprint("acquire", "", document))
+                 review=fingerprint("acquire", "", document), node=node,
+                 expected=home[0] if home else manifest_id)
     return output.getvalue().replace(KEEP, " "), facts
 
 
 def outcome(*, model: str, commit: str, host: str, action: str, rc: int, manifest: str | None, kept: bool,
-            command: list[str], width: int | None = None) -> str:
+            command: list[str], width: int | None = None, form: bool = False) -> str:
     output = io.StringIO()
     out = TerminalWriter(width=width, stream=output)
-    what = f"{model} at commit {commit[:12]}"
+    what = f"{model} at commit {commit if form else commit[:12]}"
     if rc == 0:
         out.emit(f"Done: {what} is on {host}" + (", downloaded and checked." if action == "download" else
                                                  "; nothing was downloaded."), "✓ ", "  ")
         if manifest:
             out.emit(f"Its manifest {'was already' if kept else 'is'} in this file:", "  ", "  ")
             out.emit_command(shlex.quote(manifest), "    ", "      ")
+        if manifest and not form:
             out.blank()
             out.emit("No recipe uses these files yet, so this page cannot back them up or remove them. These "
                      "commands preview that:")
@@ -243,11 +251,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("nodes").add_argument("--files", required=True)
-    for name in ("plan", "outcome"):
+    for name in ("plan", "outcome", "locate"):
         command = sub.add_parser(name)
         command.add_argument("--model", required=True)
         command.add_argument("--host", required=True)
     planner, result = sub.choices["plan"], sub.choices["outcome"]
+    locate = sub.choices["locate"]
+    locate.add_argument("--files", required=True)
+    locate.add_argument("--commit", required=True)
+    locate.add_argument("--manifest", required=True)
+    locate.add_argument("--node-id", required=True)
+    locate.add_argument("--expected-manifest", required=True)
+    planner.add_argument("--form", action="store_true")
+    result.add_argument("--form", action="store_true")
     planner.add_argument("--ref", required=True)
     planner.add_argument("--preview", required=True)
     planner.add_argument("--preview-rc", type=int, default=0)
@@ -275,18 +291,35 @@ def main(argv: list[str] | None = None) -> int:
     if not MODEL.fullmatch(args.model):
         print("error: the model must be ORG/NAME", file=sys.stderr)
         return 2
-    if args.command == "plan":
-        if not REF.fullmatch(args.ref):
-            print("error: the commit, branch or tag has a character that is not allowed", file=sys.stderr)
-            return 2
+    if args.command in ("plan", "locate"):
         from scripts.models_page import files_document
         scan = files_document(args.files) or {}
         selected = [item["node_id"] for item in scan.get("nodes") or [] if isinstance(item, dict)
                     and item.get("node_id") and clean(item.get("hostname")) == args.host and not _unread(item)]
+    if args.command == "locate":
+        from scripts.models_page import model_key
+        state, manifest = saved_manifest(Path(args.manifest), args.model, args.commit)
+        if (state != "same" or selected != [args.node_id]
+                or (args.expected_manifest and manifest != args.expected_manifest)):
+            return 1
+        found = [entry for entry in scan.get("snapshots") or [] if isinstance(entry, dict)
+                 and entry.get("snapshot_manifest_id") == manifest and entry.get("model_id") == args.model
+                 and entry.get("model_commit") == args.commit]
+        if len(found) != 1 or not any(loc.get("node_id") == selected[0] and loc.get("registered_home")
+                                      and loc.get("state") == "present"
+                                      for loc in found[0].get("locations") or [] if isinstance(loc, dict)):
+            return 1
+        print(model_key(found[0]))
+        return 0
+    if args.command == "plan":
+        if not REF.fullmatch(args.ref):
+            print("error: the commit, branch or tag has a character that is not allowed", file=sys.stderr)
+            return 2
         screen, facts = plan(load_json(args.preview), args.preview_rc, model=args.model, ref=args.ref,
                              host=args.host, node=selected[0] if len(selected) == 1 else "", repo_root=args.repo_root,
-                             width=width, brief=args.brief)
-        line = "\x1f".join(str(facts[key]) for key in ("action", "commit", "manifest", "save", "label", "review", "scope")) + "\n"
+                             width=width, brief=args.brief, form=args.form)
+        fields = ("action", "commit", "manifest", "save", "label", "review", "scope", "node", "expected")
+        line = "\x1f".join(str(facts[key]) for key in fields) + "\n"
         if args.out:
             Path(args.out).write_text(line, encoding="utf-8")
         elif facts["action"] == "blocked" or Path(args.review).read_text(encoding="utf-8") != line:
@@ -295,7 +328,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(screen)
         return 0
     sys.stdout.write(outcome(model=args.model, commit=args.commit, host=args.host, action=args.action, rc=args.rc,
-                             manifest=args.manifest, kept=args.kept, command=args.ran, width=width))
+                             manifest=args.manifest, kept=args.kept, command=args.ran, width=width, form=args.form))
     return 0
 
 

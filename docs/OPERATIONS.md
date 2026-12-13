@@ -864,11 +864,20 @@ and `./pulsar model remove --manifest <file> --plan` removes it. In the menu,
 saved under `.pulsar/manifests/` of the checkout; see
 [files that no recipe uses](#files-that-no-recipe-uses).
 
-Choose **Models… → Download a model without a recipe…**. It asks for the model, the commit, branch or tag, and the node,
-shows the command's own preview with the cursor on **Cancel**, then runs the
-command with the exact commit the preview printed. Directly before the run it
-takes that preview again and runs only when it still says what was approved,
-so a plan that kept files already on the node never becomes a download. It saves the manifest under
+Choose **Models… → Download a model without a recipe…**.
+Enter the Hugging Face model identifier and a commit, branch or tag.
+Select a destination machine. Review the exact commit, files and destination.
+The cursor starts on **Cancel**. Press Esc to go back one step.
+Esc at the model identifier leaves the form. Previous entries remain editable.
+Each visit to the review step requests a fresh preview.
+
+After approval, Pulsar checks the plan again with the exact commit.
+It stops if the plan changes. A plan to keep existing files never becomes a download.
+After success, choose **Manage downloaded model…** to open the matching files.
+If Pulsar cannot confirm the manifest, refresh model information.
+To recover a missing manifest, select the same revision and machine to reuse verified files.
+
+The form saves the manifest under
 `.pulsar/manifests/<org>/` in the checkout, which Git ignores. It never
 replaces a file there, and it uses a file already there only when that file is
 a valid manifest of the same model and commit; any other file stops the plan.

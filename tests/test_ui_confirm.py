@@ -306,6 +306,21 @@ reviewed_stop stop "$2"
                     self.assertEqual(code, expected, output)
                     self.assertNotIn("ACTION_CONFIRMED", output)
 
+    def test_editable_field_preserves_prior_text_and_distinguishes_empty_from_escape(self):
+        script = ('{setting}\n. "$REPO_DIR/scripts/ui.sh"\nrc=0\n'
+                  'out=$(PULSAR_INPUT_ESC=back prompt_input "Revision" "main" "$START") || rc=$?\n'
+                  'printf "\\nRC=%s OUT=[%s]\\n" "$rc" "$out"\n')
+        for setting in ("", "unset NO_COLOR; export PULSAR_COLOR=always"):
+            for start, keys, expected in (("stable", b"\r", "RC=0 OUT=[stable]"),
+                                          ("", b"\r", "RC=0 OUT=[]"),
+                                          ("stable", b"\x1b", "RC=1 OUT=[]"),
+                                          ("stable", b"\x03", "RC=130 OUT=[]")):
+                with self.subTest(setting=setting, start=start, keys=keys):
+                    code, output = self.drive(script.format(setting=f"{setting}\nSTART={start}"), keys,
+                                              ready=b"esc back", columns=32)
+                    self.assertEqual(code, 0, output)
+                    self.assertIn(expected, output)
+
     def test_input_keeps_the_submitted_value(self):
         code, output = self.confirm(b"fixture-value\r", primitive="input")
         self.assertEqual(code, 0, output)

@@ -437,6 +437,8 @@ MENUS = {
     ("models-menu.sh", '"Models and disk space"'): ["tests.test_models_page", "tests.test_models_menu"],
     ("models-menu.sh", '"$title"'): ["tests.test_models_page", "tests.test_models_menu"],
     ("models-menu.sh", '"Which node should keep the files?"'): ["tests.test_models_menu"],
+    ("models-menu.sh", '"Destination machine"'): ["tests.test_models_menu.DownloadWithoutARecipe"],
+    ("models-menu.sh", '"Download complete"'): ["tests.test_models_menu.DownloadWithoutARecipe"],
     ("models-menu.sh", '"Which recipe should move the files?"'): ["tests.test_models_menu.FreeUpSpace"],
     ("why-not-start.sh", '"$title"'): ["tests.test_why_not_start"],
     ("why-not-start.sh", '"$TITLE"'): ["tests.test_why_not_start"],

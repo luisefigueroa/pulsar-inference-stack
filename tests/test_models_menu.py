@@ -906,6 +906,119 @@ class DownloadWithoutARecipe(Menu):
     def go(self, *last, **extra):
         return self.run_menu([DOWNLOAD, NEW, "main", "spark-2", *last], **extra)
 
+    def form(self, *answers, **extra):
+        from tests.test_serve_menu import UI_DOUBLE
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text((ROOT / "scripts/ui.sh").read_text() + UI_DOUBLE)
+        return self.run_menu(answers, "--download", PULSAR_MENU_PARENT="Home › Models", **extra)
+
+    def test_form_repeats_only_invalid_fields_and_refreshes_review_after_back(self):
+        self.fixture("acquire-plan", acquire_plan(host="n0"), nth=1)
+        self.fixture("acquire-plan", acquire_plan())
+        log = self.root / "input.log"
+        result = self.form("invalid", NEW, "bad ref", "main", "spark-1", "Back", "Back", "release/v2",
+                           "spark-2", "enter", INPUT_LOG=str(log))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([line.split()[1] for line in log.read_text().splitlines()], ["1", "1", "2", "2", "2"])
+        self.assertEqual(self.commands(), SCAN + [self.PLAN.replace("spark-2", "spark-1"),
+                                                  self.PLAN.replace("main", "release/v2")])
+        self.assertEqual(self.menus()[-1], ["Step 4 of 4 · Review download", "Cancel", "Back",
+                                            "Download 212 GiB to spark-2"])
+        self.assertIn(f"{NEW} at commit {COMMIT}", self.text(result))
+        self.assertIn("Requested revision release/v2", self.text(result))
+        self.assertFalse(self.manifest().parent.exists())
+        self.assert_plain_choices()
+
+    def test_form_escape_steps_back_and_interrupt_never_confirms(self):
+        self.fixture("acquire-plan", acquire_plan())
+        for tail, status in ((["esc", "esc", "esc", "esc"], 0), (["ctrl-c"], 130),
+                             (["Back", "Cancel"], 0), (["Back", "Back", "ctrl-c"], 130)):
+            with self.subTest(tail=tail):
+                result = self.form(NEW, "main", "spark-2", *tail)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(self.commands(), SCAN + [self.PLAN])
+                self.assertEqual(self.menus()[-1][0], "Destination machine" if len(tail) > 1 else
+                                 "Step 4 of 4 · Review download")
+        self.assertIn("Destination machine\t1", self.default_log.read_text())
+
+    def test_form_drops_the_previous_machine_on_a_different_revision(self):
+        self.fixture("acquire-plan", acquire_plan())
+        result = self.form(NEW, "main", "spark-2", "Back", "Back", "v2", "Cancel")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.commands(), SCAN + [self.PLAN])
+        defaults = [line for line in self.default_log.read_text().splitlines() if line.startswith("Destination machine")]
+        self.assertEqual(defaults, ["Destination machine\t0", "Destination machine\t1", "Destination machine\t0"])
+
+    def test_form_can_correct_the_destination_after_a_blocked_preview(self):
+        self.fixture("acquire-plan", acquire_plan())
+        result = self.form(NEW, "main", "spark-1", "Continue", "spark-2", "Cancel")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("did not confirm the selected machine", self.text(result))
+        self.assertEqual(self.commands(), SCAN + [self.PLAN.replace("spark-2", "spark-1"), self.PLAN])
+        self.assertEqual(sum(menu[1] == "Cancel" for menu in self.menus()), 1)
+
+    def test_form_opens_only_the_exact_manifest_at_the_verified_destination(self):
+        from release_spec import build_snapshot_manifest
+        self.fixture("acquire-plan", acquire_plan())
+        saved = build_snapshot_manifest(model_id=NEW, snapshot_revision=COMMIT, files=[
+            {"path": "weights.bin", "size": 3, "sha256": "b" * 64}])
+        self.manifest().parent.mkdir(parents=True)
+        self.manifest().write_text(json.dumps(saved))
+        for machine in ("n1", "n0"):
+            with self.subTest(machine=machine):
+                snapshots = [entry("d" * 64, NEW, [home("n1")]), entry(saved["manifest_id"], NEW, [home(machine)])]
+                self.fixture("files", envelope(files(snapshots)), nth=2)
+                last = ["Back"] if machine == "n1" else ["Continue"]
+                result = self.form(NEW, "main", "spark-2", "Download 212 GiB to spark-2",
+                                   "Manage downloaded model…", *last, **self.with_archive())
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.commands(), SCAN + [self.PLAN, self.CHECK,
+                                                          self.CHECK.replace("--plan --json", "--yes")] + SCAN)
+                self.assertEqual(json.loads(self.manifest().read_text()), saved)
+                self.assertNotIn("this page cannot back them up", self.text(result))
+                if machine == "n1":
+                    self.assertEqual(self.menus()[-1], ["Manage model", "Files and locations", "Move files…",
+                                                        "Create backup…", "Free up space…", "Back"])
+                else:
+                    self.assertIn("could not be confirmed on spark-2", self.text(result))
+                    self.assertNotIn("Manage model", [menu[0] for menu in self.menus()])
+
+    def test_form_does_not_follow_a_reassigned_hostname_or_replaced_manifest(self):
+        from release_spec import build_snapshot_manifest
+        self.fixture("acquire-plan", acquire_plan())
+        saved, replacement = [build_snapshot_manifest(model_id=NEW, snapshot_revision=COMMIT, files=[
+            {"path": "weights.bin", "size": 3, "sha256": digit * 64}]) for digit in ("b", "d")]
+        self.manifest().parent.mkdir(parents=True)
+        pulsar = self.root / "pulsar"
+        pulsar.write_text(pulsar.read_text().replace("key=acquire ;;",
+                          'key=acquire; cp "$AFTER" "$MANIFEST" ;;'))
+        after = self.root / "after.json"
+        for document, destination in ((saved, "n0"), (replacement, "n1")):
+            with self.subTest(destination=destination):
+                self.manifest().write_text(json.dumps(saved))
+                after.write_text(json.dumps(document))
+                other = "n0" if destination == "n1" else "n1"
+                scan = files([entry(document["manifest_id"], NEW, [home(destination)])],
+                             nodes=[node(other, "spark-1"), node(destination, "spark-2"), node("n2", "spark-3")])
+                self.fixture("files", envelope(scan), nth=2)
+                result = self.form(NEW, "main", "spark-2", "Download 212 GiB to spark-2",
+                                   "Manage downloaded model…", "Continue", AFTER=str(after), MANIFEST=str(self.manifest()))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(self.manifest().read_text()), document)
+                self.assertIn("could not be confirmed on spark-2", self.text(result))
+                self.assertNotIn("Manage model", [menu[0] for menu in self.menus()])
+                self.assertEqual(self.commands(), SCAN + [self.PLAN, self.CHECK,
+                                                          self.CHECK.replace("--plan --json", "--yes")] + SCAN)
+
+    def test_form_reports_missing_manifest_and_never_guesses_a_selection(self):
+        self.fixture("acquire-plan", acquire_plan())
+        result = self.form(NEW, "main", "spark-2", "Download 212 GiB to spark-2",
+                           "Manage downloaded model…", "Continue")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ran(), [self.CHECK.replace("--plan --json", f"--manifest-out {self.manifest()} --yes")])
+        self.assertIn("same revision to the same machine", self.text(result))
+        self.assertNotIn("Manage model", [menu[0] for menu in self.menus()])
+
     def test_it_asks_model_commit_and_node_then_runs_the_exact_commit_and_saves_the_manifest(self):
         self.fixture("acquire-plan", acquire_plan())
         result = self.go("Download 212 GiB to spark-2", "Continue", "Back",
