@@ -1108,7 +1108,7 @@ class BundledGumIntentHome(BundledGum):
                   'exec "$REPO_DIR/scripts/home.sh"\n')
         code, output = self.drive(script, b"\x1b[B\x1b[B\r", ready=b"esc exit",
                                   then=[(b"Checks files and disk space", b"\r"),
-                                        ("Home › Models › Browse catalog (read-only)".encode(), b"\x1b"),
+                                        ("Home › Models › Browse catalog".encode(), b"\x1b"),
                                         (b"Checks files and disk space", b"\x1b"),
                                         (b"esc exit", b"\x1b")])
         self.assertEqual(code, 0, output)
@@ -1128,32 +1128,47 @@ class BundledGumIntentHome(BundledGum):
                 script = self.fixture() + 'exec "$REPO_DIR/scripts/home.sh"\n'
                 code, output = self.drive(script, b"\x1b[B" * 2 + b"\r", ready=b"esc exit",
                                           columns=columns, rows=32, then=[
-                    (b"Checks files", b"\r"), (b"Browse catalog (read-only)", b"\x1b[B\r"),
-                    (b"Compare catalog specs", b"\x1b[A\r"), (b"esc exit", b"\x1b")])
+                    (b"Checks files", b"\r"), (b"Browse catalog", b"\x1b[B\r"),
+                    (b"Compare recipes", b"\x1b[A\r"), (b"esc exit", b"\x1b")])
                 self.assertEqual(code, 0, output)
                 screens = ["\n".join(screen) for screen in views(output, 32, columns)]
-                recipe = next(view for view in screens if "> Show details" in view)
+                recipe = next(view for view in screens if "> View recipe" in view)
                 self.assertIn("  Back\n  Home", recipe)
                 self.assertIn("Home › Models › Browse catalog › " if columns == 80 else "… › ", recipe)
-                self.assertIn("(read-only)", recipe)
+                self.assertIn("Verify files…", recipe)
+                self.assertIn("Advanced operations…", recipe)
+                self.assertNotIn("(read-only)", recipe)
                 self.assertEqual(output.count("Checks files"), 1)
-                self.assertEqual(output.count("Browse catalog (read-only)"), 1)
+                self.assertEqual(sum("> View recipe" in view for view in screens), 1)
                 self.assertIn("> Models…", screens[-2])
+
+    def test_a_short_or_narrow_recipe_keeps_the_spec_id_on_screen(self):
+        for columns, rows in ((80, 12), (32, 24)):
+            with self.subTest(columns=columns):
+                script = (self.fixture() + 'export PULSAR_MENU_PARENT="Home › Models" PULSAR_CATALOG_BROWSE=1\n'
+                          'exec "$REPO_DIR/pulsar" models menu\n')
+                code, output = self.drive(script, b"\r", ready=b"esc back", columns=columns,
+                                          rows=rows, then=[(b"View recipe", b"\x03")])
+                self.assertEqual(code, 130, output)
+                screen = "\n".join(views(output, rows, columns)[-1])
+                self.assertRegex(screen, r"Selected spec \[[0-9a-f]{12}\]")
+                self.assertIn("> View recipe", screen)
+                self.assertNotIn("╭", screen)
 
     def test_a_narrow_comparison_keeps_the_model_and_returns_to_its_recipe(self):
         script = self.fixture() + 'exec "$REPO_DIR/scripts/home.sh"\n'
         code, output = self.drive(script, b"\x1b[B" * 2 + b"\r", ready=b"esc exit", columns=32, rows=32, then=[
             (b"Checks files", b"\r"), (b"Browse catalog", b"\r"),
-            (b"Compare catalog specs", b"\x1b[B" * 2 + b"\r"),
-            (b"Compare catalog", b"\x1b"), (b"> Compare catalog specs", b"\x1b"),
+            (b"Compare recipes", b"\x1b[B" * 2 + b"\r"),
+            (b"Compare recipes", b"\x1b"), (b"> Compare recipes", b"\x1b"),
             (b"Browse catalog", b"\x1b"), (b"Checks files", b"\x1b"), (b"esc exit", b"\x1b")])
         self.assertEqual(code, 0, output)
         screens = [" ".join("\n".join(screen).split()) for screen in views(output, 32, 32)]
-        recipe = next(view for view in screens if "> Show details" in view)
-        model = recipe.split("… › ")[-1].split(" (read-only)")[0]
+        recipe = next(view for view in screens if "> View recipe" in view)
+        model = recipe.split("… › ")[-1].split(" ↑")[0]
         self.assertIn("/", model)
-        self.assertTrue(any(f"{model} (read-only) › Compare catalog specs" in view for view in screens), screens)
-        self.assertTrue(any("> Compare catalog specs" in view for view in screens))
+        self.assertTrue(any(f"{model} › Compare recipes" in view for view in screens), screens)
+        self.assertTrue(any("> Compare recipes" in view for view in screens))
 
     def test_home_from_the_full_catalog_returns_directly_to_help_on_home(self):
         script = self.fixture() + 'exec "$REPO_DIR/scripts/home.sh"\n'
@@ -1169,8 +1184,8 @@ class BundledGumIntentHome(BundledGum):
     def test_ctrl_c_in_a_nested_catalog_exits_the_session(self):
         script = self.fixture() + 'exec "$REPO_DIR/scripts/home.sh"\n'
         code, output = self.drive(script, b"\x1b[B" * 2 + b"\r", ready=b"esc exit", then=[
-            (b"Checks files", b"\r"), (b"Browse catalog (read-only)", b"\r"),
-            (b"Compare catalog specs", b"\x03")])
+            (b"Checks files", b"\r"), (b"Browse catalog", b"\r"),
+            (b"Compare recipes", b"\x03")])
         self.assertEqual(code, 130, output)
         self.assertEqual(output.count("esc exit"), 1)
 

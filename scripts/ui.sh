@@ -501,8 +501,8 @@ choose_recipe_index() {
 # Ordinary submenus can pass their path in _UI_MENU_PATH. From the third
 # submenu on, Home follows Back and returns 90 through each caller. A
 # standalone command, confirmation, input or report has no menu path.
-# Set _UI_KEEP_PARENT to 1 or 2 to keep the parent or grandparent that
-# names the selected object.
+# _UI_KEEP_PARENT is the number of ancestors to retain for the selected
+# object, including any intervening group menus.
 # Returns 1 on Esc or cancel and 130 on Ctrl-C, so a nested menu can
 # step back on Esc and leave entirely on Ctrl-C.
 choose_index() {
@@ -532,6 +532,7 @@ choose_index() {
       case "${_UI_KEEP_PARENT:-}" in
         1) [[ $path == *" › "*" › "* ]] || break ;;
         2) [[ $path == *" › "*" › "*" › "* ]] || break ;;
+        3) [[ $path == *" › "*" › "*" › "*" › "* ]] || break ;;
       esac
       path=${path#*" › "}
       header="… › $path"
