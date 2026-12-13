@@ -283,19 +283,28 @@ emit_error() {
   _ui_gum style "${style[@]}" >&2
 }
 
-# prompt_input HEADER [PLACEHOLDER]
-# Prints the entered line on stdout. Returns 1 on Esc/empty input, 130 on Ctrl-C.
+# prompt_input HEADER [PLACEHOLDER [CURRENT]]
+# With CURRENT, edit that value and let the form validate an empty submission.
+# Without it, empty input cancels. Esc returns 1 and Ctrl-C returns 130.
 prompt_input() {
   local header="$1" placeholder="${2:-}" out rc columns
-  local -a gum=(_ui_gum)
+  local -a gum=(_ui_gum) value=()
+  local hint=$_UI_INPUT_HINT
+  if [ "$#" -ge 3 ]; then
+    value=(--value="$3")
+    hint="enter submit · esc ${PULSAR_INPUT_ESC:-cancel}"
+  fi
   _ui_require_gum || return
   if ! pulsar_color_enabled; then
     # Plain mode (see _ui_gum_input_style_args): the example is said above the
     # field, never drawn in it, so it cannot be read as typed text.
     [ -z "$placeholder" ] || header+=$'\n'"Example: $placeholder"
-    header+=$'\n'"$_UI_INPUT_HINT"
+    header+=$'\n'"$hint"
     placeholder=""
     gum=(env -u NO_COLOR "$GUM_CMD")
+  elif [ "$#" -ge 3 ]; then
+    header+=$'\n'"$hint"
+    value+=(--no-show-help)
   fi
   # Gum cuts a header line wider than the terminal: it wraps between words.
   if columns=$(_ui_terminal_columns); then
@@ -304,7 +313,7 @@ prompt_input() {
   _ui_gum_input_style_args
   set +e
   out=$("${gum[@]}" input \
-    "${GUM_INPUT_STYLE_ARGS[@]}" \
+    "${GUM_INPUT_STYLE_ARGS[@]}" "${value[@]}" \
     --header "$header" \
     --placeholder "$placeholder")
   rc=$?
@@ -314,7 +323,7 @@ prompt_input() {
   fi
   # Esc: Gum's "not submitted" line goes, so the screen keeps what was there.
   [ "$rc" -ne 1 ] || [ -n "${out:-}" ] || _ui_gum_esc_line "not submitted"
-  if [ "$rc" -ne 0 ] || [ -z "${out:-}" ]; then
+  if [[ $rc != 0 || ( -z $out && $# -lt 3 ) ]]; then
     return 1
   fi
   printf '%s\n' "$out"

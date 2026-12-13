@@ -95,6 +95,7 @@ models() { python3 -m scripts.models_page "$@" --repo-root "$REPO_DIR" ${COLUMNS
 text() { python3 -m scripts.terminal_format --text; }
 CHANGED=4
 REVIEW_REMOVAL=5
+BACK_TO_DESTINATION=6
 MODELS_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Models and disk space}"
 
 COMMAND=()
@@ -419,9 +420,8 @@ download() {
 # preview with the cursor on Cancel, then the command. Returns CHANGED after a
 # run, 130 on Ctrl-C, else 0.
 download_page() {
-  local title="Download a model" model ref host choice rc=0 interrupted
-  local action commit manifest save label screen PLAN_CHOICE review
-  local -a hosts=() selector=() ran=() manifest_args=() plan_args=()
+  local title="Download a model" model ref host choice rc=0
+  local -a hosts=()
   model=$(prompt_input "Which model on Hugging Face?" "ORG/NAME") || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
   if ! [[ "$model" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
     printf '\n✗ That is not a model name. Write it as on Hugging Face: the organization, a slash, the model.\n' | text
@@ -445,6 +445,63 @@ download_page() {
     || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
   [ "$choice" -lt "${#hosts[@]}" ] || return 0
   host=${hosts[$choice]}
+  review_download "$model" "$ref" "$host"
+}
+
+# Keep fields in this call only. Each visit to step four takes a fresh preview.
+download_form() {
+  local MODELS_PATH="$MODELS_PATH › Download a model without a recipe"
+  local model="" ref="" host="" model_text="" ref_text="" value step=1 choice rc start=0
+  local -a hosts=()
+  mapfile -t hosts < <(download nodes --files "$FILES")
+  if (( ${#hosts[@]} == 0 )); then
+    printf '\nNo machine answered. Refresh model information before downloading.\n' | text
+    wait_continue "Download a model" || return $?
+    return 0
+  fi
+  while true; do
+    rc=0
+    case "$step" in
+      1)
+        value=$(prompt_input "Step 1 of 4 · Model identifier on Hugging Face" "organization/model" "$model_text") \
+          || { rc=$?; [ "$rc" != 130 ] || return 130; return 0; }
+        model_text=$value
+        if ! [[ $model_text =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+          printf '\nEnter the organization and model name, separated by a slash.\n' | text
+          continue
+        fi
+        if [ "$model_text" != "$model" ]; then ref="" ref_text="" host="" start=0; fi
+        model=$model_text step=2 ;;
+      2)
+        value=$(PULSAR_INPUT_ESC=back prompt_input "Step 2 of 4 · Revision of $model (commit, branch or tag)" "main" "$ref_text") \
+          || { rc=$?; [ "$rc" != 130 ] || return 130; step=1; continue; }
+        ref_text=$value
+        if ! [[ $ref_text =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+          printf '\nEnter a commit, branch or tag. Start with a letter or number.\n' | text
+          continue
+        fi
+        if [ "$ref_text" != "$ref" ]; then host="" start=0; fi
+        ref=$ref_text step=3 ;;
+      3)
+        [ -z "$host" ] || start=$(menu_position "$host" "${hosts[@]}")
+        choice=$(_UI_MENU_PATH="$MODELS_PATH › Step 3 of 4 · Destination machine for $model at $ref" \
+          PULSAR_CHOOSE_DEFAULT="$start" choose_index "Destination machine" "${hosts[@]}" "Cancel" "Back") \
+          || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; step=2; continue; }
+        if (( choice == ${#hosts[@]} )); then return 0; fi
+        if (( choice > ${#hosts[@]} )); then step=2; continue; fi
+        host=${hosts[$choice]} step=4 ;;
+      4)
+        review_download "$model" "$ref" "$host" form || rc=$?
+        [ "$rc" = "$BACK_TO_DESTINATION" ] || return "$rc"
+        step=3 ;;
+    esac
+  done
+}
+
+review_download() {
+  local model="$1" ref="$2" host="$3" mode="${4:-}" title="Download a model" rc=0 interrupted
+  local action commit manifest save label screen PLAN_CHOICE review node expected back=0
+  local -a selector=() ran=() manifest_args=() plan_args=() choices=()
   selector=(model acquire --model-id "$model" --model-commit "$ref" --node "$host")
   rc=0
   spin "Checking what the download would do…" bash -c '"$@" 2>"$0" </dev/null' "$WORK/download.err" \
@@ -452,18 +509,30 @@ download_page() {
   [ "$rc" -ne 130 ] || return 130
   plan_args=(--model "$model" --ref "$ref" --host "$host" --files "$FILES"
              --preview "$WORK/download-preview.json" --preview-rc "$rc")
+  if [ "$mode" = form ]; then
+    title="Step 4 of 4 · Review download"
+    plan_args+=(--form)
+    back=$BACK_TO_DESTINATION
+  fi
   screen=$(download plan "${plan_args[@]}" --out "$WORK/download.facts") \
-    || { rc=$?; [ "$rc" -ne 130 ] || return 130; wait_continue "$title" || return $?; return 0; }
-  IFS=$'\x1f' read -r action commit manifest save label review _ <"$WORK/download.facts"
+    || { rc=$?; [ "$rc" -ne 130 ] || return 130; wait_continue "$title" || return $?; return "$back"; }
+  IFS=$'\x1f' read -r action commit manifest save label review _ node expected <"$WORK/download.facts"
   if [ "$action" = blocked ]; then
     printf '\n%s\n' "$screen"
     wait_continue "$title" || return $?
-    return 0
+    return "$back"
   fi
-  review_plan "$title" 2 "Cancel" "$label" python3 -m scripts.download_page plan --repo-root "$REPO_DIR" \
+  if [ "$mode" = form ]; then
+    choices=(3 "Cancel" "Back" "$label" --browse 1)
+  else
+    choices=(2 "Cancel" "$label")
+  fi
+  review_plan "$title" "${choices[@]}" python3 -m scripts.download_page plan --repo-root "$REPO_DIR" \
     "${plan_args[@]}" --review "$WORK/download.facts" \
-    || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
-  [ "$PLAN_CHOICE" = 1 ] || return 0
+    || { rc=$?; [ "$rc" -ne 130 ] || return 130; return "$back"; }
+  [ "$PLAN_CHOICE" != 0 ] || return 0
+  if [ "$mode" = form ] && [ "$PLAN_CHOICE" = 1 ]; then return "$back"; fi
+  (( PLAN_CHOICE == choices[0] - 1 )) || return 0
   # The command's own preview again, now with the exact commit: the run goes
   # ahead only when it still does what was approved. Files that were to be
   # kept and are gone since would otherwise become a download nobody approved.
@@ -512,10 +581,32 @@ download_page() {
   [ "$interrupted" = 0 ] || [ "$rc" -gt 128 ] || rc=130
   forget
   echo
+  [ "$mode" != form ] || manifest_args+=(--form)
   download outcome --model "$model" --commit "$commit" --host "$host" --action "$action" --rc "$rc" \
     "${manifest_args[@]}" -- "${ran[@]}"
-  wait_continue "$title" || return $?
+  if [[ $mode = form && $rc = 0 ]]; then
+    download_result "$model" "$commit" "$host" "$manifest" "$node" "$expected" || return $?
+  else
+    wait_continue "$title" || return $?
+  fi
   return "$CHANGED"
+}
+
+download_result() {
+  local model="$1" commit="$2" host="$3" manifest="$4" node="$5" expected="$6" choice selected rc
+  choice=$(_UI_MENU_PATH="$MODELS_PATH › $model on $host" \
+    choose_index "Download complete" "Manage downloaded model…" "Back") \
+    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+  [ "$choice" = 0 ] || return 0
+  capture || return $?
+  if [ -z "$FILES_ERROR" ] && selected=$(download locate --files "$FILES" --model "$model" \
+      --commit "$commit" --host "$host" --manifest "$manifest" --node-id "$node" \
+      --expected-manifest "$expected"); then
+    selected_model "$selected" || return $?
+  else
+    printf '\nThe files and their manifest could not be confirmed on %s. Refresh model information. If the manifest is missing, download the same revision to the same machine to reuse verified files.\n' "$host" | text
+    wait_continue "Manage downloaded model" || return $?
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -639,7 +730,7 @@ model_task() {
     return 0
   fi
   case "$1" in
-    --download) download_page || rc=$? ;;
+    --download) download_form || rc=$? ;;
     --register) plan_page "Register existing model files" find || rc=$? ;;
   esac
   [[ $rc != 90 && $rc != 130 ]] || return "$rc"
