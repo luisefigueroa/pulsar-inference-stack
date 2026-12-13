@@ -112,7 +112,7 @@ wait_continue() {
                           # The catalog is read as the real ./pulsar reads it, after .env is loaded.
                           'case "${1:-} ${2:-}" in "models list"|"models show"|"models results")\n'
                           '  shift; PULSAR_CATALOG_READ=pulsar exec python3 -m model_library.catalog "$@" ;; esac\n'
-                          'printf "%s\\n" "$*" >> "$PULSAR_LOG"\n'
+                          'printf "%s\\n" "$*${PULSAR_CATALOG_BROWSE:+ (browse)}" >> "$PULSAR_LOG"\n'
                           'n=$(wc -l < "$PULSAR_LOG")\n'
                           'rc=$(printf "%s" "${PULSAR_RC:-0}" | cut -d, -f"$n")\n'
                           'case "$*" in "topology setup")\n'
@@ -489,7 +489,7 @@ class Home(MenuHarness):
         result = self.run_home(["Models…", "Browse catalog…", "esc", "Exit"], PULSAR_MENU_SESSION=str(session))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.menus(), [HOME, MODELS, MODELS, HOME])
-        self.assertEqual(self.commands(), ["models menu --read-only"])
+        self.assertEqual(self.commands(), ["models menu (browse)"])
         self.assertFalse((session / "storage-request").exists())
         self.assertEqual(self.catalog_log.read_text(), "list --json\n" * 2)
         self.assertEqual(list((self.root / "saved").iterdir()), [])
@@ -506,7 +506,7 @@ class Home(MenuHarness):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.menus(), [HOME, HOME, MODELS, MODELS, HOME])
         self.assertEqual((session / "storage-request").read_text(), "view\n")
-        self.assertEqual(self.commands(), ["models menu --read-only"])
+        self.assertEqual(self.commands(), ["models menu (browse)"])
 
     def test_models_cancel_and_interrupt_never_start_management(self):
         for answers, code in ((["esc", "Exit"], 0), (["Back", "Exit"], 0), (["ctrl-c"], 130)):
@@ -525,7 +525,7 @@ class Home(MenuHarness):
         result = self.run_home(["Models…", "Browse catalog…"], PULSAR_RC="130")
         self.assertEqual(result.returncode, 130, result.stderr)
         self.assertEqual(self.menus(), [HOME, MODELS])
-        self.assertEqual(self.commands(), ["models menu --read-only"] * 2)
+        self.assertEqual(self.commands(), ["models menu (browse)"] * 2)
 
     def test_model_management_returns_to_models_and_preserves_both_cursors(self):
         result = self.run_home(["Models…", "Models on this cluster…", "enter", "Back", "enter", "esc", "Exit"])

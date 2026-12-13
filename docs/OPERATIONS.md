@@ -1815,7 +1815,7 @@ Returning from a destination selects that choice again if it is still available.
 | --- | --- | --- |
 | **Serve a model…** | A model's plan: the steps it still needs, approved once; see [Serve a model…](#serve-a-model). The full catalog controls remain under **Help and troubleshooting… → Advanced: single operations…**. | The commands each plan lists; its outcome names those that ran |
 | **Running services…** | What runs, how to connect, and Restart, Switch and Stop; see [Running services…](#running-services). Today's inventory menu is under **Help and troubleshooting… → Advanced: single operations…**. | `./pulsar inventory`, then the commands each choice names |
-| **Models…** | [Browse catalog](#models) from saved records, or choose **Models on this cluster…** to check files and disk space. | `./pulsar models menu --read-only`, or `./pulsar model files` and `./pulsar model budget` |
+| **Models…** | [Browse catalog](#models) from saved records, or choose **Models on this cluster…** to check files and disk space. | `./pulsar models list`, or `./pulsar model files` and `./pulsar model budget` |
 | **Storage…** | [Storage overview and management](#models-and-disk-space). Press `m` for **Check and manage**. | `./pulsar model files` and `./pulsar model budget`, then the commands each plan lists |
 | **Cluster…** | The cluster's one place; see [Cluster…](#cluster). | `./pulsar topology show`, then the commands below |
 | **Help and troubleshooting…** | Diagnostics, the guides and Advanced; see [Help and troubleshooting…](#help-and-troubleshooting). | `./pulsar help` |
@@ -2060,10 +2060,21 @@ None of these choices passes `--replace`, `--pull-image` or
 ### Models…
 
 **Models…** opens a menu without contacting machines or starting a storage check.
-**Browse catalog…** opens the same [read-only catalog](#before-cluster-setup)
-as before setup. View details, compare specs and read published results here.
-For individual operations, use **Help and troubleshooting… → Advanced: single
-operations… → Catalog and storage**.
+**Browse catalog…** uses saved observations. Search for a model, filter by
+machine count, compare recipes and read published results without checking
+machines. **Check running services** reads the service inventory.
+**Check model files on machines** opens the file inventory and disk budget.
+
+Select a recipe. **View recipe** shows its configuration. **Verify files…**
+offers a file check, a full audit and backup verification where available.
+An audit hashes every required file and can take many minutes. Backup
+verification covers all declared archives.
+
+**Advanced operations…** groups the eligible operations for this recipe.
+**Launch options…** checks prerequisites and serving images. It can also
+stage an exact image after approval. **Storage and archive…** includes
+the file audit and backup verification shortcuts. See the
+[standalone catalog](#before-cluster-setup) for read-only browsing before setup.
 
 **Models on this cluster…** opens [Models and disk space](#models-and-disk-space).
 It checks files and disk space when fresh observations are unavailable.

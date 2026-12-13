@@ -92,7 +92,7 @@ help_menu() {
 }
 
 # Only an explicit request for models on this cluster opens the file scan.
-# The full catalog controls remain available through Advanced.
+# Browsing uses saved observations until an explicit operation asks for more.
 models_menu() {
   local choice rc selected=0
   local -a actions=(browse local_models back)
@@ -103,7 +103,7 @@ models_menu() {
     selected=$choice
     rc=0
     case "${actions[$choice]}" in
-      browse) PULSAR_MENU_PARENT="Home › Models" catalog_menu --read-only || rc=$? ;;
+      browse) PULSAR_MENU_PARENT="Home › Models" PULSAR_CATALOG_BROWSE=1 catalog_menu || rc=$? ;;
       local_models) PULSAR_MENU_PARENT="Home › Models" "$REPO_DIR/scripts/models-menu.sh" || rc=$? ;;
       *) return 0 ;;
     esac

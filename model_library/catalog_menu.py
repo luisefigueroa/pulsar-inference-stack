@@ -48,6 +48,18 @@ LABELS = {
     "pin": "Pin prepared copies", "unpin": "Unpin prepared copies",
     "purge": "Purge prepared copies", "remove": "Remove home",
 }
+# Home offers verification directly and keeps audit and archive shortcuts
+# under Storage. The action IDs and eligibility are shared with the CLI menu.
+BROWSE_LABELS = {
+    **LABELS,
+    "check": "Check model files", "acquire": "Download files…", "restore": "Restore files…",
+    "prepare": "Prepare serving copies…", "start": "Start only…", "stop": "Stop service…",
+    "audit": "Full file audit (hashes every file and can take many minutes)",
+    "move": "Move original files…", "archive": "Create backup…",
+    "verify": "Verify backup (all declared archives)", "pin": "Protect serving copies…",
+    "unpin": "Remove protection…", "purge": "Remove serving copies…", "remove": "Remove original files…",
+}
+VERIFY_FILES = ("check", "audit", "verify")
 # What each operation does, shown after its label where the terminal is wide enough.
 EFFECTS = {
     "check": "refresh saved file records", "acquire": "fetch model files to one node",
@@ -943,7 +955,8 @@ FRAME_LABEL_WIDTH = 10
 def header(row: dict, hidden: dict[str, str], suggested: tuple[str, str] | None, width: int, *, now=None,
            published=None, live: dict | None = None, read_only: bool = False,
            after: str | None = None, after_age: int | None = None,
-           found_on: str | None = None, same_files: str | None = None) -> tuple[list[str], list[str]]:
+           found_on: str | None = None, same_files: str | None = None,
+           browse: bool = False) -> tuple[list[str], list[str]]:
     """The recipe frame as (body lines, Next lines).
 
     The body starts with the model and spec; saved facts follow as aligned
@@ -959,8 +972,15 @@ def header(row: dict, hidden: dict[str, str], suggested: tuple[str, str] | None,
     def field(label: str, value: object) -> None:
         out.field(label, value, label_width=FRAME_LABEL_WIDTH)
 
-    out.emit(f"{row['model_id']} [{row['spec_id'][:12]}]")
-    for line in withdrawal_notice(row):
+    warning = withdrawal_notice(row)
+    if browse:
+        # The title already includes the full model. Keep the identity and
+        # withdrawal visible even when the menu can show just one line.
+        label = "Withdrawn spec" if warning else "Selected spec"
+        out.emit(f"{label} [{row['spec_id'][:12]}]")
+    else:
+        out.emit(f"{row['model_id']} [{row['spec_id'][:12]}]")
+    for line in warning:
         out.emit(line)
     field("Recipe", recipe_text(row["geometry"]))
     field("Settings", explicit_settings(row.get("engine_args") or []))
@@ -977,7 +997,8 @@ def header(row: dict, hidden: dict[str, str], suggested: tuple[str, str] | None,
         files = f"{files}; {FILES_HINT.format(hosts=found_on)}"
     elif not row.get("checked_at") and not read_only:
         # Say what establishes the files, as Running? does; read-only views offer no check.
-        files = f"{files}; {CHECK_HINT}"
+        hint = "choose Verify files → Check model files" if browse else CHECK_HINT
+        files = f"{files}; {hint}"
     if same_files:
         files = f"{files}; {same_files}"
     if after == "prepare" and after_age is not None:
@@ -988,10 +1009,11 @@ def header(row: dict, hidden: dict[str, str], suggested: tuple[str, str] | None,
     field("Running?", live_value(live, read_only=read_only))
     field("Lifecycle", lifecycle(row, live, mark=not read_only))
     field("Results", published_line(published, now=now))
+    actions = BROWSE_LABELS if browse else LABELS
     by_reason: dict[str, list[str]] = {}
     for action in MAIN + LAUNCH + STORAGE:
         if action in hidden:
-            by_reason.setdefault(hidden[action], []).append(LABELS[action])
+            by_reason.setdefault(hidden[action], []).append(actions[action])
     for reason, labels in by_reason.items():
         fix = hidden_fix(reason, hidden)
         field("Not shown", f"{', '.join(labels)} ({reason})." + (f" {fix}" if fix else ""))
@@ -1000,7 +1022,11 @@ def header(row: dict, hidden: dict[str, str], suggested: tuple[str, str] | None,
         return body, []
     buffer.seek(0)
     buffer.truncate()
-    field("Next", f"{LABELS[suggested[0]]} — {suggested[1]}")
+    destination = actions[suggested[0]]
+    if browse:
+        group = "Verify files" if suggested[0] in VERIFY_FILES else "Advanced operations"
+        destination = f"{group} → {destination}"
+    field("Next", f"{destination} — {suggested[1]}")
     return body, buffer.getvalue().splitlines()
 
 
@@ -1147,7 +1173,7 @@ def frame_line(text: object) -> str:
 
 def view_lines(row: dict, archive_location: str, *, after: str | None = None,
                width: int | None = None, names: NodeNames | None = None, now=None,
-               published=None, read_only=False, live: dict | None = None,
+               published=None, read_only=False, browse=False, live: dict | None = None,
                after_age: int | None = None, files: dict[str, list[str]] | None = None) -> list[str]:
     offered, hidden, eligible = ([], {}, {}) if read_only else operations(row, archive_location)
     suggested = None if read_only else suggestion(row, offered, archive_location, after, names, now=now, live=live,
@@ -1168,17 +1194,27 @@ def view_lines(row: dict, archive_location: str, *, after: str | None = None,
                                                            names or NodeNames()))
         if "prepare" in offered:
             same_files += f"; {SAME_FILES_BIND}"
-    frame_width = max(32, (width or terminal_width()) - 4)
+    frame_width = max(MIN_WIDTH, (width or terminal_width()) - 4)
     lines = [f"recipe\t{row['geometry']['nodes']}\t{clean(row['model_id'])}"]
     body, next_lines = header(row, hidden, suggested, frame_width, now=now, published=published, live=live,
                               read_only=read_only, after=after, after_age=after_age, found_on=found_on,
-                              same_files=same_files)
+                              same_files=same_files, browse=browse)
     lines += ["header\t" + frame_line(line) for line in body]
     lines += ["next\t" + frame_line(line) for line in next_lines]
     list_width = (width or terminal_width()) - 2
     for action in offered:
         group = "main" if action in MAIN else ("launch" if action in LAUNCH else "storage")
-        lines.append(f"option\t{group}\t{action}\t{option_label(action, suggested, list_width)}")
+        if browse:
+            label = BROWSE_LABELS[action]
+            if action in VERIFY_FILES:
+                lines.append(f"option\tverify\t{action}\t{label}")
+                if action == "check":
+                    continue
+            if group == "main":
+                group = "advanced"
+        else:
+            label = option_label(action, suggested, list_width)
+        lines.append(f"option\t{group}\t{action}\t{label}")
     if suggested:
         lines.append(f"suggest\t{suggested[0]}")
     for action, snapshots in eligible.items():
@@ -2119,6 +2155,7 @@ def main(argv: list[str] | None = None) -> int:
     view.add_argument("--archive-location", required=True, choices=sorted(ARCHIVE_LOCATION))
     view.add_argument("--repo-root", default=ROOT)
     view.add_argument("--read-only", action="store_true")
+    view.add_argument("--browse", action="store_true")
     view.add_argument("--live", help=live_help)
     view.add_argument("--service-outcome", action="append", default=[], help=outcome_help)
     view.add_argument("--files", help=files_help)
@@ -2267,7 +2304,7 @@ def main(argv: list[str] | None = None) -> int:
             after_age = (max(0, int(datetime.now(timezone.utc).timestamp()) - args.after_at)
                          if args.after_at is not None else None)
             print("\n".join(view_lines(row, args.archive_location, after=args.after, names=names,
-                                      published=published, read_only=args.read_only, live=fact,
+                                      published=published, read_only=args.read_only, browse=args.browse, live=fact,
                                       after_age=after_age, files=found_files(args.files))))
             return 0
         if args.command == "preview":

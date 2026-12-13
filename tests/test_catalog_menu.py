@@ -100,6 +100,51 @@ class CardChecks:
             at = found + len(part)
 
 
+class BrowseOperations(unittest.TestCase):
+    def groups(self, selected, archive="configured", **options):
+        choices = {}
+        for line in menu.view_lines(selected, archive, browse=True, **options):
+            if line.startswith("option\t"):
+                _, group, action, label = line.split("\t")
+                self.assertEqual(label, menu.BROWSE_LABELS[action])
+                choices.setdefault(group, []).append(action)
+        return choices
+
+    def test_the_compact_identity_preserves_withdrawal_and_the_spec(self):
+        selected = row(model_id="org/" + "very-long-model" * 5,
+                       review={"status": "withdrawn", "reason": "fixture reason"})
+        lines = menu.view_lines(selected, "configured", browse=True, width=32)
+        self.assertEqual(lines[1], "header\tWithdrawn spec [abababababab]")
+        self.assertIn("Reason: fixture reason", frame_text(lines))
+
+    def test_browse_places_every_eligible_operation_without_changing_its_identity(self):
+        groups = self.groups(row(home=HOME))
+        self.assertEqual(groups, {
+            "verify": ["check", "audit", "verify"],
+            "advanced": ["acquire", "restore", "prepare", "start", "status", "observe", "logs", "stop"],
+            "launch": ["readiness", "image-check", "image-stage"],
+            "storage": ["audit", "move", "archive", "verify", "pin", "unpin", "purge", "remove"],
+        })
+        self.assertEqual(set().union(*groups.values()), set(menu.MAIN + menu.LAUNCH + menu.STORAGE))
+        self.assertEqual(len(set().union(*groups.values())), 20)
+        self.assertIn("many minutes", menu.BROWSE_LABELS["audit"])
+        self.assertIn("all declared archives", menu.BROWSE_LABELS["verify"])
+
+    def test_history_guards_missing_files_and_disabled_archives_keep_their_restrictions(self):
+        for reason in ("historical_spec", "guard_unsupported", None):
+            for location in ("configured", "disabled", "not-configured"):
+                with self.subTest(reason=reason, location=location):
+                    selected = row(start_supported=reason is None, start_unsupported_reason=reason)
+                    offered, _, _ = menu.operations(selected, location)
+                    groups = self.groups(selected, location)
+                    self.assertEqual(set().union(*groups.values()), set(offered))
+                    self.assertIn("acquire", groups["advanced"])
+                    self.assertEqual("restore" in groups["advanced"], location == "configured")
+                    self.assertEqual("verify" in groups["verify"], location == "configured")
+                    self.assertEqual("start" in groups["advanced"], not reason)
+                    self.assertEqual(self.groups(selected, location, read_only=True), {})
+
+
 class Operations(unittest.TestCase):
     def test_recovery_available_with_a_recorded_home(self):
         for state in ("unknown", "missing", "changed", "ready"):

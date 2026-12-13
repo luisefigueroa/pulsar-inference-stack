@@ -442,14 +442,13 @@ MENUS = {
     ("topology.sh", '"Change membership"'): ADVANCED,
     ("inventory-menu.sh", '"$title"'): ADVANCED,
     ("inventory-menu.sh", '"Select a service"'): ADVANCED,
-    # The catalog menu. Before setup, home's Browse catalog (read-only)… opens
-    # it read-only, so its cards, which begin with a spec's 12-character prefix,
-    # are reached outside Advanced too, where FORBIDDEN would refuse the prefix; it is today's
-    # menu, unchanged (D11), and not checked here.
+    # The published menu and the configured recipe share action IDs.
+    # The dynamic checks cover Home choices and omit recipe and machine data.
+    **{("model-storage.sh", title): ["tests.test_catalog.Catalog"] for title in (
+        '"$title"', '"$caption_title"', '"Compare the selected spec with another catalog spec"')},
     **{("model-storage.sh", title): ADVANCED for title in (
-        '"$title"', '"Stage the serving image (exact digest)"', '"Blocked plan"', '"Select a required snapshot"',
-        '"Compare the selected spec with another catalog spec"', '"Launch options for the selected catalog spec"',
-        '"Storage and archive"', '"Free disk space from this spec"', '"Clean up through which spec?"',
+        '"Stage the serving image (exact digest)"', '"Blocked plan"', '"Select a required snapshot"',
+        '"Free disk space from this spec"', '"Clean up through which spec?"',
         '"Model files and disk space"')},
 }
 CALL = re.compile(r'(?:choose_index|review_plan)\s+("(?:[^"\\]|\\.)*"|\S+)((?:\\\n|[^\n])*)')

@@ -844,6 +844,65 @@ raise SystemExit(rc)
         confirm_log = files["confirm.log"]
         return spec["spec_id"], result, actions, choices, confirm_log.read_text() if confirm_log.exists() else ""
 
+    def browse(self, answers, **kwargs):
+        self.UI = (ROOT / "scripts/ui.sh").read_text() + self.UI
+        extra = kwargs.pop("env_extra", None)
+        return self.run_menu(answers, env_extra=lambda spec: {
+            "PULSAR_MENU_PARENT": "Home › Models", "PULSAR_CATALOG_BROWSE": "1",
+            **(extra(spec) if extra else {})}, **kwargs)
+
+    def test_browse_submenus_are_local_and_offer_all_eligible_actions_in_plain_words(self):
+        from tests.test_cluster_menu import FORBIDDEN
+        from model_library.catalog_menu import BROWSE_LABELS
+        _, result, actions, choices, questions = self.browse([
+            "<enter>", "View recipe", "Published results", "Compare recipes…", "Verify files…", "Back",
+            "Advanced operations…", "Launch options…", "Back", "Storage and archive…", "Back", "Back",
+            "Back", "Back"], with_home=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(actions, [])
+        self.assertEqual(questions, "")
+        self.assertIn("Check running services\nCheck model files on machines\nStatus labels\nBack", choices)
+        self.assertIn("View recipe\nPublished results\nCompare recipes…\nVerify files…\nAdvanced operations…\nBack", choices)
+        for label in BROWSE_LABELS.values():
+            self.assertIn("\n" + label + "\n", choices)
+        for block in choices.split("\n\n"):
+            if block.split("\n")[0] in ("Selected recipe", "Verify files", "Advanced operations",
+                                        "Launch options", "Storage and archive"):
+                self.assertIsNone(FORBIDDEN.search(block), block)
+
+    def test_checking_services_and_files_is_explicit_and_browsing_does_not_repeat_it(self):
+        _, result, actions, _, questions = self.browse(
+            ["Check running services", "Check model files on machines", "Back", "#3", "Back", "Back"],
+            inventory=self.live_inventory(), env_extra=self.file_inventory(with_model=False))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(questions, "")
+        # Three filter controls precede the recipe. Back restored the file check.
+        self.assertEqual(self.cursor("Select a catalog spec"), ["3", "4", "5", "3"])
+        self.assertEqual(actions, [["pulsar", "inventory", "--json"], ["pulsar", "model", "files", "--json"],
+                                   ["pulsar", "model", "budget", "--json"]])
+
+    def test_file_checks_use_the_selected_recipe_and_backup_verification_names_all_archives(self):
+        spec, result, actions, choices, questions = self.browse([
+            "<enter>", "Verify files…", "Check model files", "fixture-host",
+            "Verify files…", "Full file audit (hashes every file and can take many minutes)", "fixture-host",
+            "Verify files…", "Verify backup (all declared archives)", "Back", "Back"], with_home=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(questions, "")
+        self.assertIn("Hashing every prepared file", choices)
+        self.assertEqual(actions, [
+            ["model-library.sh", "check", spec, "--node", "fixture-node", "--json"],
+            ["pulsar", "model", "info", spec, "--full", "--node", "fixture-node"],
+            ["model-library.sh", "archive", "verify", spec],
+        ])
+
+    def test_read_only_always_withholds_live_operations(self):
+        _, result, actions, choices, _ = self.browse(["<enter>", "Back", "Back"], menu_args=("--read-only",))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(actions, [])
+        self.assertNotIn("Check running services", choices)
+        self.assertNotIn("Verify files", choices)
+        self.assertNotIn("Advanced operations", choices)
+
     def test_search_filter_and_clear_in_the_saved_catalog_make_no_machine_requests(self):
         self.UI = ((ROOT / "scripts/ui.sh").read_text() + self.UI
                    + '\nprompt_input() { _pop "$MENU_ANSWERS"; }\n')
