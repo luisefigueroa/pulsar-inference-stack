@@ -150,12 +150,12 @@ inventory_args() {
 # entry_check: 0 to go on to the list, 1 to go back, 90 for Home, 130 on Ctrl-C.
 entry_check() {
   local state rc=0 choice
-  state=$(serve_plan entry) || state=not-checked
+  state=$(serve_plan entry) || { [ "$?" != 130 ] || return 130; state=not-checked; }
   if [ "$state" = discover ]; then
     spin "Checking the cluster for changes…" bash -c '"$@" >/dev/null 2>"$0"' "$WORK/detect.err" \
       "$REPO_DIR/pulsar" topology detect --json || rc=$?
     [ "$rc" -ne 130 ] || return 130
-    state=$(serve_plan entry --discovered) || state=not-checked
+    state=$(serve_plan entry --discovered) || { [ "$?" != 130 ] || return 130; state=not-checked; }
   fi
   capture_inventory || return $?
   while true; do
@@ -163,7 +163,7 @@ entry_check() {
       unchanged|kept) return 0 ;;
       not-checked)
         echo
-        serve_plan entry --explain
+        serve_plan entry --explain || { [ "$?" != 130 ] || return 130; }
         choice=$(PULSAR_CHOOSE_DEFAULT=1 choose_index "$TITLE" "$AS_SAVED" "Back") \
           || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 1; }
         [ "$choice" = 0 ] || return 1
@@ -180,7 +180,7 @@ entry_check() {
           21) [ "$MODE" != ready ] || return 1; stop_save_continue; return $? ;;
           0)
             # A save or a kept answer leaves nothing to review; Back leaves the change.
-            state=$(serve_plan entry --discovered) || state=not-checked
+            state=$(serve_plan entry --discovered) || { [ "$?" != 130 ] || return 130; state=not-checked; }
             case "$state" in unchanged|kept) forget_inventory; capture_inventory || return $?; return 0 ;; esac
             return 1 ;;
           *) return 1 ;;
@@ -553,12 +553,13 @@ RAN=4
 # and a plan from the earlier records would list that step a second time.
 reload_catalog() {
   local fresh rc=0
-  if ! fresh=$("$REPO_DIR/pulsar" models list --json); then
+  fresh=$("$REPO_DIR/pulsar" models list --json) || {
+    [ "$?" != 130 ] || return 130
     printf '\n✗ The catalog could not be read; the reason is above.\n'
     wait_continue "Catalog error" || rc=$?
     [ "$rc" -ne 130 ] || return 130
     return 1
-  fi
+  }
   CATALOG=$fresh
 }
 
@@ -969,8 +970,10 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
     printf 'Recovery choices unavailable. No further action taken.\n' >&2
     return "$RAN"
   fi
-  choice=$(PULSAR_CHOOSE_DEFAULT="$back" choose_index "$TITLE" "${labels[@]}") \
-    || { rc=$?; [ "$rc" -ne 130 ] || return 130; return "$RAN"; }
+  local path=""
+  [ "${actions[0]}" != serve ] || path="$SERVE_PATH › Prepared"
+  choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$back" choose_index "$TITLE" "${labels[@]}") \
+    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return "$RAN"; }
   rc=0
   action=${actions[$choice]}
   if [[ -n $SERVE_PATH && ( $action = memory || $action = restart:* ) ]]; then
@@ -983,6 +986,31 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
   fi
   case "$action" in
     again) return 5 ;;
+    serve|files)
+      reviewed_membership >/dev/null || rc=$?
+      if [ "$rc" != 0 ]; then
+        [ "$rc" != 130 ] || return 130
+        wait_continue "Cluster changed" || return $?
+        return "$RAN"
+      fi
+      if [ "$action" = serve ]; then
+        # Open a fresh serving plan. No previous authorization carries over.
+        local -a args=(--selected-spec "$SPEC")
+        [ -z "$NODE" ] || args+=(--node "$NODE")
+        PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/serve-menu.sh" "${args[@]}" || rc=$?
+        [[ $rc != 90 && $rc != 130 ]] || return "$rc"
+      else
+        spin "Checking prepared files…" "$REPO_DIR/pulsar" model files --json >"$WORK/prepared.json" || rc=$?
+        [ "$rc" != 130 ] || return 130
+        if [ "$rc" = 0 ]; then
+          page_output "" python3 -m scripts.serve_plan prepared-files --repo-root "$REPO_DIR" \
+            --plan "$PLAN" --files "$WORK/prepared.json" || rc=$?
+          [ "$rc" != 130 ] || return 130
+        else
+          printf '\nThe prepared files could not be checked. Check the file inventory.\n' | text
+        fi
+        if [[ $rc != 0 || ${PAGE_OUTPUT_IN_PLACE:-1} = 1 ]]; then wait_continue "Inspect files" || return $?; fi
+      fi ;;
     restart:*)
       recovery_command --restart "${actions[$choice]#restart:}" || return $?
       name=${labels[$choice]#Start }
@@ -1026,11 +1054,7 @@ SPEC=""
 if [[ -n $SERVE_PATH && $MODE = serve ]]; then SPEC=${PULSAR_MENU_FOCUS_SPEC:-}; fi
 rc=0
 if [ "$MODE" = restart ]; then
-  if ! CATALOG=$("$REPO_DIR/pulsar" models list --json); then
-    printf '\n✗ The catalog could not be read; the reason is above.\n'
-    wait_continue "Catalog error" || exit $?
-    exit 0
-  fi
+  reload_catalog || { [ "$?" != 130 ] || exit 130; exit 0; }
   serve_recipe "$RESTART_SPEC" || rc=$?
   [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
   exit 0
@@ -1039,10 +1063,11 @@ fi
 # Re-read after membership review because the catalog may have changed meanwhile.
 selected_recipe() {
   reload_catalog || return $?
-  if ! printf '%s' "$CATALOG" | serve_plan selected --spec-id "$SELECTED_SPEC"; then
+  printf '%s' "$CATALOG" | serve_plan selected --spec-id "$SELECTED_SPEC" || {
+    [ "$?" != 130 ] || return 130
     wait_continue "Recipe unavailable" || return $?
     return 1
-  fi
+  }
 }
 DISCARD_CAPTURE=0
 if [ -n "$SELECTED_SPEC" ]; then selected_recipe || exit $?; fi
@@ -1057,11 +1082,7 @@ fi
 [ "$rc" -eq 0 ] || exit 0
 FILTER_MODEL="" FILTER_MACHINES=0
 while true; do
-  if ! CATALOG=$("$REPO_DIR/pulsar" models list --json); then
-    printf '\n✗ The catalog could not be read; the reason is above.\n'
-    wait_continue "Catalog error" || exit $?
-    exit 0
-  fi
+  reload_catalog || { [ "$?" != 130 ] || exit 130; exit 0; }
   capture_inventory || exit $?
   inventory=()
   [ -n "$INVENTORY_ERROR" ] || inventory=(--inventory "$INVENTORY")

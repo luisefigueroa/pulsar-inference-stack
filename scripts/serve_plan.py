@@ -1427,7 +1427,11 @@ def review_files(plan: dict, row: dict, previews: dict) -> None:
     """Retain exact identities for projected steps and the full scope of concrete proposals."""
     from model_library.state import checked_id
     steps = [step for step in plan["steps"] if step["kind"] in FILE_STEPS + ("prepare",)]
-    if not steps or plan["blocked"]:
+    if plan["blocked"]:
+        return
+    # A preparation with only an image step may still have files to inspect.
+    if not steps and not (any(step["kind"] == "image" for step in plan["steps"])
+                          and all(item.get("snapshot_manifest_id") for item in members(row).values())):
         return
     try:
         plan["file_sets"] = {name or "target": {"manifest": checked_id(item["snapshot_manifest_id"]),
@@ -1509,6 +1513,37 @@ def prepare_only(plan: dict) -> dict:
         raise ValueError("no reviewed preparation steps")
     return {**plan, "ready_only": True, "stopped": [], "steps": steps,
             "projected": [index for index in plan["projected"] if index < len(steps)]}
+
+
+def prepared_files(plan: dict, document: dict) -> list[str]:
+    """Inspect just the reviewed files. Reject a partial or ambiguous match before rendering."""
+    if not plan.get("ready_only") or not plan.get("file_sets"):
+        raise ValueError("No file sets were recorded for this preparation.")
+    manifests = []
+    for item in plan["file_sets"].values():
+        manifest = item["manifest"]
+        found = [row for row in document["snapshots"] if row["snapshot_manifest_id"] == manifest]
+        if (len(found) != 1 or found[0].get("model_id") != item["model"]
+                or found[0].get("model_commit") != item["revision"]):
+            raise ValueError("The scan could not confirm the prepared files. Check the file inventory.")
+        if manifest not in manifests:
+            manifests.append(manifest)
+    return manifests
+
+
+def prepared_report(plan: dict, path: Path, width: int) -> str:
+    """Keep the report off the terminal until every selected file set can be shown."""
+    from model_library.file_inventory import read_inventory, render as render_files
+
+    output = io.StringIO()
+    writer = TerminalWriter(width=width, stream=output)
+    try:
+        document = read_inventory(path)
+        for manifest in prepared_files(plan, document):
+            render_files(document, snapshot=manifest, writer=writer, management=True)
+    except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError) as exc:
+        raise ValueError("The scan could not confirm the prepared files. Check the file inventory.") from exc
+    return output.getvalue()
 
 
 def review_identity(row: dict, entries: list[dict], names: NodeNames) -> list[str]:
@@ -1843,6 +1878,10 @@ def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ra
         if plan.get("ready_only") or not any(step["kind"] == "start" for step in steps):
             out.emit(f"Ready: {plan['model_id']} has its files and image on {_list(plan['hosts'])}. "
                      "Nothing was started.", "✓ ", "  ")
+            if guided and plan.get("ready_only") and done == len(steps) and steps:
+                choices_.append(("serve", "Serve model…"))
+                if plan.get("file_sets"):
+                    choices_.append(("files", "Inspect files"))
         elif guided:
             out.emit(f"{plan['model_id']} started on {_list(plan['hosts'])}.", "✓ ", "  ")
         else:
@@ -2159,8 +2198,10 @@ def main(argv: list[str] | None = None) -> int:
     compose_.add_argument("--out", required=True)
     for command in (listing, previews, compose_):
         command.add_argument("--archive-location", choices=sorted(ARCHIVE_LOCATION))
-    for name in ("render", "steps", "choices", "facts", "model", "stop-request", "prepare-only", "stage-review", "checked-membership", "before-stop"):
+    for name in ("render", "steps", "choices", "facts", "model", "stop-request", "prepare-only", "stage-review",
+                 "checked-membership", "before-stop", "prepared-files"):
         sub.add_parser(name).add_argument("--plan", required=True)
+    sub.choices["prepared-files"].add_argument("--files", type=Path, required=True)
     sub.choices["before-stop"].add_argument("--preview-rc", type=int)
     sub.choices["render"].add_argument("--brief", action="store_true")
     compose_.add_argument("--from-home", action="store_true")
@@ -2347,6 +2388,8 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write((decision if args.brief else render)(plan, width=width))
         elif args.command == "prepare-only":
             print(json.dumps(prepare_only(plan), sort_keys=True))
+        elif args.command == "prepared-files":
+            sys.stdout.write(prepared_report(plan, args.files, width))
         elif args.command == "checked-membership":
             print(checked_membership(plan, names, args.repo_root))
         elif args.command == "stage-review":
