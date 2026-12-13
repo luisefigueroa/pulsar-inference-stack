@@ -247,7 +247,7 @@ below are for reading.
 | Why: not run: an earlier blocker ended the checks | **Why will a model not start?** shows each of Start's checks; Start stops at the first blocking group, so later checks did not run. It does not mean they passed. After the fix, **Check again** runs them. |
 | Why: Nothing blocks it | Start's checks all passed without starting. **Serve a model…** starts it, after its plan. |
 | Why: Start's checks could not run | The dry run gave no answer Pulsar could read, for the reason given. **Run diagnostics** checks Docker, the GPUs and every node's prerequisites. |
-| Models: free, room for … of copies | On **Models… → Models on this cluster…**, a node's free disk space from the model files scan, then what it can still copy from the storage budget: the smaller of disk free after the reserve and the copy budget left. |
+| Models: free, room for … of copies | Under **Storage…**, a node's free disk space from the model files scan, then what it can still copy from the storage budget: the smaller of disk free after the reserve and the copy budget left. |
 | Models: past its reserve | The node's disk is below its storage budget's reserve by that amount. **Free up space…** offers to move a home off it when another node has room. |
 | Models: not checked, so its files and room are unknown | The node did not answer the scan, so what is on it is unknown, not absent. Removing, moving or keeping files needs every node, so **Free up space…** offers nothing until it answers; choose **Look again**. |
 | Models: home on, (also its copy there) | Where the model's *home* is: the copy Pulsar downloaded or restored and keeps, from which serving nodes are given copies. *also its copy there* means that node serves straight from the home. |
@@ -267,7 +267,7 @@ below are for reading.
 | Storage: not observed yet, saved budget unreadable | No storage budget is saved yet, or it could not be read. **Storage…** reads one. |
 | Attention: the archive location setting could not be read | The archive location setting in `.env` or the environment is not a readable literal path. **Cluster…** → **Settings…** says where it is set. |
 | Attention: and … more | More items need attention than home shows; **Cluster…** shows them all. |
-| Attention: no model has files recorded yet | No recipe in the catalog has a *home* recorded, from Pulsar's saved records alone; the nodes may still hold model files, for example after the controller's records were lost. **Models… → Models on this cluster… → Record model files found on the nodes…** scans the nodes and records what verifies. |
+| Attention: no model has files recorded yet | No recipe in the catalog has a *home* recorded, from Pulsar's saved records alone; the nodes may still hold model files, for example after the controller's records were lost. **Models… → Register existing model files…** scans the nodes and records what verifies. |
 | State: candidate | A label the maintainer sets: the spec is published with no claim yet about its quality or readiness. It is not a test result and does not affect serving. |
 | State: measured or released | A label the maintainer set by hand after review. It is not a test result itself; **Published results** shows the measurements. |
 | Review: experimental, stable, validated or failed | An advisory review the maintainer recorded, with its date. Launch checks still apply. |
@@ -864,8 +864,7 @@ and `./pulsar model remove --manifest <file> --plan` removes it. In the menu,
 saved under `.pulsar/manifests/` of the checkout; see
 [files that no recipe uses](#files-that-no-recipe-uses).
 
-Choose **Models… → Models on this cluster… → Download a model that has no
-recipe yet…**. It asks for the model, the commit, branch or tag, and the node,
+Choose **Models… → Download a model without a recipe…**. It asks for the model, the commit, branch or tag, and the node,
 shows the command's own preview with the cursor on **Cancel**, then runs the
 command with the exact commit the preview printed. Directly before the run it
 takes that preview again and runs only when it still says what was approved,
@@ -919,8 +918,7 @@ for a large model, and records the folder as that rank's prepared copy only
 when every file matches. A folder that does not match is left as it is: nothing
 in it is deleted, moved or written, and Prepare exits 1. If the run is
 interrupted after a node recorded the folder, the next Prepare reuses that
-record, as after an interrupted copy. In the menu, **Models… → Models on this cluster… → Record model files found
-on the nodes…** lists each such folder as its
+record, as after an interrupted copy. In the menu, **Models… → Register existing model files…** lists each such folder as its
 own step; Serve and Get ready never take a folder over on their own. When the
 folder is not needed, remove it outside Pulsar, then prepare again, which copies
 and verifies the files.
@@ -1347,7 +1345,7 @@ verifies existing bytes or a transfer before changing the home record.
 Archives and restoration run in the foreground; failures remain explicit.
 No background archive-job or receipt-recovery service is required.
 
-In the menu, **Models… → Models on this cluster… → Back up a model to the archive…** covers every
+In the menu, **Storage… → Archives… → Back up a model…** covers every
 required snapshot of a model in one plan: one `archive create` step per
 snapshot that has no verified archive, each with its own preview at its turn.
 Snapshots already archived are named and left alone, since an existing archive
@@ -1402,8 +1400,7 @@ node's records were lost with the controller's, Prepare stops at that folder;
 hashing every file, and never changes a folder that does not match (see
 [Prepare all serving nodes](#prepare-all-serving-nodes)).
 
-From the menu, **Models… → Models on this cluster… → Record model files found on the
-nodes…** does both from one scan: a step per home folder found, through
+From the menu, **Models… → Register existing model files…** does both from one scan: a step per home folder found, through
 Download's reuse, then a step per recipe whose copies no record names, with
 what it cannot record and why. Home's **Attention** line suggests it while no
 model has its files recorded; see [Models and disk
@@ -1665,7 +1662,7 @@ unregistered files with no catalog spec are *view only*: the page is all the
 menu shows for them, and discovery does not authorize deletion. A prepared copy
 whose records were lost appears as a copy marked *not in Pulsar's records*.
 Pulsar never deletes it; if Prepare for its spec is blocked by that folder,
-**Record model files found on the nodes…** takes it over after checking
+**Models… → Register existing model files…** takes it over after checking
 every file, or remove it outside Pulsar when it is not needed (see
 [Prepare all serving nodes](#prepare-all-serving-nodes)).
 
@@ -1725,7 +1722,7 @@ remain explicit decisions.
 | Pinned image missing | `./pulsar image check <spec-id> --node <node>` | Review [image staging](#check-and-stage-the-image) for the same spec and nodes. |
 | Model files missing or not prepared | `./pulsar model info <spec-id> --node <node>` | Acquire or restore missing homes, then prepare every required snapshot and rank. |
 | Too little storage | `./pulsar model budget` and the operation's `--plan` | Review [storage cleanup](#stop-and-reclaim-storage); a preview does not reserve capacity. |
-| Prepare blocked by a folder that no Pulsar record names | `./pulsar model prepare <spec-id> --plan`, which names the node and the folder | Inspect the folder on that node. To keep its files, prepare with `--adopt-unrecorded` (in the menu, **Record model files found on the nodes…**), which records it only if every file matches; if it is not needed, remove it outside Pulsar, then prepare again. Purge cannot remove it; see [Prepare all serving nodes](#prepare-all-serving-nodes). |
+| Prepare blocked by a folder that no Pulsar record names | `./pulsar model prepare <spec-id> --plan`, which names the node and the folder | Inspect the folder on that node. To keep its files, prepare with `--adopt-unrecorded` (in the menu, **Models… → Register existing model files…**), which records it only if every file matches; if it is not needed, remove it outside Pulsar, then prepare again. Purge cannot remove it; see [Prepare all serving nodes](#prepare-all-serving-nodes). |
 | Insufficient memory or a memory warning | `./pulsar inventory` and the failed start's memory report | Insufficient memory blocks start. `--accept-memory-warn` acknowledges only a warning; see [memory estimates](MEMORY_ESTIMATES.md) for the optional exact-spec estimate. |
 | Existing service or port in use | `./pulsar inventory` and `./pulsar status <spec-id>` | Identify the owner; stopping, replacement, and a deployment-port change are separate choices. |
 | `guard_unsupported` | `./pulsar models show <spec-id>` | Use the separately scoped [guarded serving](GUARDED_SERVING.md) procedure. |
@@ -1874,7 +1871,7 @@ Ages stay fixed until you leave the screen.
   **Storage… → Free up space…** shows options when a machine exceeds its reserve or copy budget.
 - **Attention** identifies the destination for changes, failed checks or an unreadable archive setting.
   When the catalog has recipes but no recorded original files, it suggests
-  **Models… → Models on this cluster… → Record model files found on the nodes…**.
+  **Models… → Register existing model files…**.
   An empty or unreadable catalog gives no such suggestion.
 
 On smaller screens, Home shows counts and shorter ages such as `2 min ago`.
@@ -2145,9 +2142,23 @@ can leave the original files or a shared copy on the machine.
 See the
 [standalone catalog](#before-cluster-setup) for read-only browsing before setup.
 
-**Models on this cluster…** opens [Models and disk space](#models-and-disk-space).
+**Models on this cluster…** lists the files and machines from the last scan.
 It checks files and disk space when fresh observations are unavailable.
-Back or Esc from either choice returns to Models. Back or Esc there returns to Home.
+**Refresh model information** requests another scan.
+
+Choose a model revision. **Files and locations** shows the full revision,
+manifest and locations. When several recipes use the same files, select the
+recipe for the operation. Review all affected file sets before confirmation.
+After a change, the menu looks for that model, revision and manifest again.
+
+Files without a recipe can still move, receive a backup, have that backup
+verified or be removed when the saved manifest matches. If that manifest is
+missing, **Download a model without a recipe…** can recover it. Choose the
+same revision and machine. Review what will be reused before you approve.
+
+**Register existing model files…** checks original files and serving copies
+that lack records. The plan shows what can be registered and what needs
+further recovery. Registration never requests a download.
 
 **Browse catalog…** and **Serve a model…** share three controls above the recipes.
 **Search by model name…** matches part of the model or organization name, ignoring case.
@@ -2243,7 +2254,7 @@ it is too short for the labels too, the page opens in the pager first.
 | **Back up a model to the archive…** | One plan with a step for each required set of the model's files that has no verified archive; an archive already there is verified, never replaced. | `./pulsar model archive create SPEC --snapshot NAME`, or `--manifest FILE` |
 | **Check the archive copies…** | One plan with a step for each archived set of the model's files, read and compared with their expected hashes; nothing is changed. | `./pulsar model archive verify SPEC --snapshot NAME`, or `--manifest FILE` |
 | **Free up space…** | What can go, largest gain first, each with what it frees and what it costs to get back; then what cannot go and why. Each line opens its plan. | `./pulsar model purge SPEC`, `model remove SPEC`, `model move SPEC --node NODE`; with `--manifest FILE` in place of `SPEC` for files no recipe uses |
-| **Record model files found on the nodes…** | One plan from the same scan: record each home folder found through Download's own reuse, then take over each recipe's copies no record names after checking every file; what neither can record is listed with why. | `./pulsar model acquire SPEC --node NODE`, `./pulsar model prepare SPEC --adopt-unrecorded` |
+| **Register existing model files…** | One plan from the same scan: record each home folder found through Download's own reuse, then take over each recipe's copies no record names after checking every file; what neither can record is listed with why. | `./pulsar model acquire SPEC --node NODE`, `./pulsar model prepare SPEC --adopt-unrecorded` |
 | **Look again (checks nodes now)** | A new scan and budget. | `./pulsar model files`, `./pulsar model budget` |
 
 For **Download a model that has no recipe yet…**, the menu shows the
@@ -2327,7 +2338,7 @@ manifest file is never deleted. To get removed files back from their archive,
 choose **Download a model that has no recipe yet…** for the same model and
 commit: the command refuses the download and names the restore command.
 
-**Record model files found on the nodes…** is for files the nodes hold
+**Models… → Register existing model files…** is for files the nodes hold
 that Pulsar's records do not name, for example after the controller's records,
 or a node's, were lost. When space permits, Home suggests this action
 if membership is saved and no catalog recipe has a home recorded. It reads the same scan as

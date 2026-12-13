@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 HOME = ["Pulsar Inference Stack", "Serve a model…", "Running services…", "Models…", "Storage…", "Cluster…",
         "Help and troubleshooting…", "Exit"]
-MODELS = ["Home › Models", "Browse catalog…", "Models on this cluster…", "Back"]
+MODELS = ["Home › Models", "Browse catalog…", "Models on this cluster…", "Download a model without a recipe…",
+          "Register existing model files…", "Refresh model information", "Back"]
 FIRST_RUN = ["Pulsar Inference Stack", "Set up this cluster…", "Browse catalog (read-only)…",
              "Help and troubleshooting…", "Exit"]
 SSH_PENDING = [FIRST_RUN[0], "Complete SSH setup…", FIRST_RUN[2], "View saved cluster information", *FIRST_RUN[3:]]
@@ -468,7 +469,7 @@ class Home(MenuHarness):
         self.assertEqual(result.returncode, 0, result.stderr)
         # Each intent is its own page; today's catalog menu, inventory menu and Model files page
         # stay under Advanced.
-        self.assertEqual(self.commands(), ["serve menu ", "services menu ", "models menu ", "models menu --storage",
+        self.assertEqual(self.commands(), ["serve menu ", "services menu ", "models menu --local", "models menu --storage",
                                            "cluster menu "])
         self.assertEqual(self.menus(), [HOME, HOME, HOME, MODELS, MODELS, HOME, HOME, HOME])
 
@@ -527,11 +528,18 @@ class Home(MenuHarness):
         self.assertEqual(self.menus(), [HOME, MODELS])
         self.assertEqual(self.commands(), ["models menu (browse)"] * 2)
 
+    def test_model_tasks_dispatch_without_visiting_the_other_choices(self):
+        result = self.run_home(["Models…", "Download a model without a recipe…", "Register existing model files…",
+                                "Refresh model information", "Back", "Exit"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus(), [HOME, MODELS, MODELS, MODELS, MODELS, HOME])
+        self.assertEqual(self.commands(), ["models menu --download", "models menu --register", "models menu --refresh"])
+
     def test_model_management_returns_to_models_and_preserves_both_cursors(self):
         result = self.run_home(["Models…", "Models on this cluster…", "enter", "Back", "enter", "esc", "Exit"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.menus(), [HOME, MODELS, MODELS, MODELS, HOME, MODELS, HOME])
-        self.assertEqual(self.commands(), ["models menu "] * 2)
+        self.assertEqual(self.commands(), ["models menu --local"] * 2)
 
     def test_interrupt_from_model_management_exits_both_routes(self):
         for answers in (["Models…", "Models on this cluster…"], ["Storage…"]):
@@ -540,7 +548,7 @@ class Home(MenuHarness):
                 self.pulsar_log.write_text("")
                 result = self.run_home(answers, MENU_RC="130")
                 self.assertEqual(result.returncode, 130, result.stderr)
-                expected = "models menu --storage" if answers[0] == "Storage…" else "models menu "
+                expected = "models menu --storage" if answers[0] == "Storage…" else "models menu --local"
                 self.assertEqual(self.commands(), [expected])
 
     def test_storage_returns_directly_to_home_unless_interrupted(self):
@@ -655,8 +663,7 @@ class StatusBlock(MenuHarness):
         self.without_recorded_files()
         result = self.run_home(["Exit"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Attention no model has files recorded yet; Models… → Models on this cluster… → "
-                      "Record model files found on the nodes…",
+        self.assertIn("Attention no model has files recorded yet; Models… → Register existing model files…",
                       self.block(result))
         # From the catalog's saved records alone: opening home probes nothing.
         self.assertEqual(self.commands(), [])
@@ -673,7 +680,7 @@ class StatusBlock(MenuHarness):
         attention = lines[[line.split()[0] for line in lines].index("Attention"):]
         self.assertIn("did not answer", attention[0])
         self.assertIn("and 2 more; Cluster… shows them", attention[1])
-        self.assertIn("Record model files found on the nodes…",
+        self.assertIn("Register existing model files…",
                       " ".join(" ".join(attention[2:]).split()))
 
     def test_the_suggestion_fits_80_by_24_and_wraps_at_44(self):
@@ -869,7 +876,7 @@ class StatusBlock(MenuHarness):
                 self.assertLessEqual(len(lines) + 5 + len(HOME) - 1, 24, result.stdout)
                 self.assertEqual([line.split()[0] for line in lines if line and not line.startswith(" ")],
                                  ["Cluster", "Services", "Storage", "Attention"])
-                self.assertEqual("Record model files" in " ".join(result.stdout.split()), not recorded)
+                self.assertEqual("Register existing model files…" in " ".join(result.stdout.split()), not recorded)
 
     def test_narrow_terminals_wrap_every_line_inside_the_width(self):
         self.saved_inventory.write_text(saved_inventory())

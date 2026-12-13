@@ -55,8 +55,8 @@ cluster now**. **Help and troubleshooting…** includes **Advanced: single opera
 **Models… → Browse catalog…** lets you read the catalog without checking
 machines. **Models… → Models on this cluster…** checks files and disk space.
 It lists managed downloads and prepared copies, including downloads without
-a recipe. If Pulsar lost its records, choose **Record model files found on
-the nodes…** there. Pulsar verifies the files before recording them.
+a recipe. If Pulsar lost its records, choose **Models… → Register existing
+model files…**. Pulsar verifies the files before recording them.
 
 **Storage…** shows disk usage and file management together. Use the arrow
 keys and Enter to open **File inventory…**, **Free up space…**, **Move model

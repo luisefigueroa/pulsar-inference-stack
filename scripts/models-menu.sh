@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Models on this cluster… and Storage → Check and manage: room on each node, each model on the
+# Models on this cluster… groups files by exact manifest. Storage and the
+# standalone page below share the same plans and observations.
+# The standalone page shows room on each node, each model on the
 # cluster with its size, where it is, and whether it is ready, kept and
 # archived; then what to do about them, each answered with a plan.
 #
@@ -59,8 +61,7 @@
 # and stops when it is blocked or would do what the plan did not say. The
 # outcome names the commands that ran. Nothing here unpins on its own, deletes
 # an archive, deletes files no record names, or moves a home the operator did
-# not choose to move. The Model files page stays under Help and
-# troubleshooting… → Advanced: single operations….
+# not choose to move. Storage also offers the detailed file inventory.
 set -euo pipefail
 REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
@@ -521,6 +522,130 @@ download_page() {
 
 # Storage shares the models page's plans and the session's collection lock.
 # A returned action names its intent, independently of its row or label.
+# Choose among recipes or ways to free space without changing the selected files.
+# TARGET is a complete plan key, a manifest, or a catalog spec ID. Labels never select it.
+model_operation() {
+  local action="$1" title="$2" path="$3" selected="$4" menu="$5" kind key target label choice=0 rc=0
+  local -a targets=() options=() planner_args=()
+  while IFS=$'\t' read -r kind key target label; do
+    [[ $kind = target && $key = "$action" ]] || continue
+    targets+=("$target"); options+=("$label")
+  done <<<"$menu"
+  (( ${#targets[@]} )) || return 1
+  if (( ${#targets[@]} > 1 )) || [ "$action" = free ]; then
+    if [ "$action" = free ]; then title="Free up space"; else title="Select a recipe"; fi
+    path="$path › $title"
+    choice=$(_UI_MENU_PATH="$path" choose_index "$title" "${options[@]}" "Back") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    (( choice < ${#targets[@]} )) || return 0
+  fi
+  target=${targets[$choice]}
+  case "$action" in
+    info)
+      page_output "" python3 -m scripts.models_page local --selected "$selected" --info \
+        "${READ[@]}" --repo-root "$REPO_DIR" || rc=$?
+      [ "$rc" -ne 130 ] || return 130
+      if [[ $rc != 0 || -n ${PAGE_OUTPUT_IN_PLACE:-} ]]; then wait_continue "$title" || return $?; fi ;;
+    catalog)
+      PULSAR_MENU_PARENT="$path" PULSAR_CATALOG_BROWSE=1 PULSAR_CATALOG_OPEN_SPEC="$target" \
+        "$REPO_DIR/pulsar" models menu || rc=$?
+      # The catalog can run storage commands. Rejoin a shared capture on return.
+      FILES_AT=0 ;;
+    serve|ready)
+      [ "$action" = serve ] || planner_args=(--ready)
+      PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/serve-menu.sh" "${planner_args[@]}" --selected-spec "$target" || rc=$?
+      [ "$rc" -ne "$CHANGED" ] || forget ;;
+    move) move_page "$title" "$target" "$path" || rc=$? ;;
+    keep|unkeep|backup|check|free) plan_page "$title" "$target" || rc=$? ;;
+  esac
+  [[ $rc != 90 && $rc != 130 ]] || return "$rc"
+  return 0
+}
+
+selected_model() {
+  local selected="$1" menu path kind key label title="" start=0 focus="" rc choice
+  local -a actions=() labels=()
+  while true; do
+    capture || return $?
+    [ -z "$FILES_ERROR" ] || return 0
+    menu=$(view local --selected "$selected") || return 0
+    labels=() actions=()
+    while IFS=$'\t' read -r kind key label; do
+      case "$kind" in
+        title) title=$key ;;
+        note) printf '%s\n' "$key" | text ;;
+        option) actions+=("$key"); labels+=("$label") ;;
+      esac
+    done <<<"$menu"
+    (( ${#actions[@]} )) || return 0
+    path="$MODELS_PATH › $title"
+    [ -z "$focus" ] || start=$(menu_position "$focus" "${actions[@]}")
+    choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$start" \
+      choose_index "Manage model" "${labels[@]}" "Back") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    (( choice < ${#actions[@]} )) || return 0
+    focus=${actions[$choice]}
+    model_operation "$focus" "${labels[$choice]%…}" "$path" "$selected" "$menu" || return $?
+  done
+}
+
+local_models() {
+  local MODELS_PATH="${PULSAR_MENU_PARENT:-Home › Models} › Models on this cluster"
+  local menu kind key label start=0 focus="" rc choice
+  local -a models_found=() labels=()
+  while true; do
+    capture || return $?
+    models_found=() labels=()
+    if [ -n "$FILES_ERROR" ]; then
+      printf '\nModel files are unknown. %s\n' "$FILES_ERROR" | text
+    elif menu=$(view local); then
+      while IFS=$'\t' read -r kind key label; do
+        case "$kind" in
+          note) printf '%s\n' "$key" | text ;;
+          model) models_found+=("$key"); labels+=("${label//$'\x1f'/$'\n'}") ;;
+        esac
+      done <<<"$menu"
+    fi
+    models_found+=(again back)
+    labels+=("Refresh model information" "Back")
+    if (( ${#models_found[@]} == 2 )); then start=1
+    elif [ -n "$focus" ]; then start=$(menu_position "$focus" "${models_found[@]}")
+    else start=0; fi
+    choice=$(_UI_MENU_PATH="$MODELS_PATH" PULSAR_CHOOSE_DEFAULT="$start" \
+      choose_index "Models on this cluster" "${labels[@]}") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    focus=${models_found[$choice]}
+    case "$focus" in
+      again) forget ;;
+      back) return 0 ;;
+      *) selected_model "$focus" || return $? ;;
+    esac
+  done
+}
+
+# Enter the selected task directly. The standalone page below keeps its existing choices.
+model_task() {
+  local MODELS_PATH="${PULSAR_MENU_PARENT:-Home › Models}" rc=0
+  case "$1" in
+    --local|--refresh)
+      [ "$1" = --local ] || forget
+      local_models
+      return $? ;;
+  esac
+  capture || return $?
+  if [ -n "$FILES_ERROR" ]; then
+    printf '\nModel files are unknown. %s\n' "$FILES_ERROR" | text
+    wait_continue "Model information" || return $?
+    return 0
+  fi
+  case "$1" in
+    --download) download_page || rc=$? ;;
+    --register) plan_page "Register existing model files" find || rc=$? ;;
+  esac
+  [[ $rc != 90 && $rc != 130 ]] || return "$rc"
+  return 0
+}
+
 storage_archives() {
   local MODELS_PATH="$MODELS_PATH › Archives" choice rc start=0
   while true; do
@@ -588,10 +713,10 @@ storage_page() {
   done
 }
 
-if [ "${1:-}" = --storage ]; then
-  storage_page
-  exit $?
-fi
+case "${1:-}" in
+  --storage) storage_page; exit $? ;;
+  --local|--refresh|--download|--register) model_task "$1"; exit $? ;;
+esac
 
 focus="" start=0
 while true; do
