@@ -623,11 +623,16 @@ NEW = "org/new-model"
 def acquire_plan(action="download", search="searched", host="n1"):
     document = {"kind": "pulsar-acquisition-plan", "action": action, "model_id": NEW, "snapshot_revision": COMMIT,
                 "selected_node": host, "existing_homes": [],
-                "source": {"model_id": NEW, "snapshot_revision": COMMIT,
-                           "files": [{"path": "config.json", "size": G}, {"path": "weights.bin", "size": 211 * G}]},
-                "archive_search": {"state": search, "archives": []} if search else None}
+                "source": {"kind": "pulsar-download-source", "schema_version": 1,
+                           "model_id": NEW, "snapshot_revision": COMMIT,
+                           "files": [{"path": "config.json", "size": G, "git_oid": "a" * 40},
+                                     {"path": "weights.bin", "size": 211 * G, "sha256": "b" * 64}]},
+                "archive_search": {"state": search, "archives": [], "root": "/backup",
+                                   "model_id": NEW, "snapshot_revision": COMMIT} if search else None}
     if action == "reuse":
-        document["home"] = {"node_id": host}
+        document["home"] = {"node_id": host, "schema_version": 1, "kind": "pulsar-home",
+                            "snapshot_manifest_id": "a" * 64, "hub_path": "/models", "path": "/models/files",
+                            "verification": {"snapshot_manifest_id": "a" * 64}, "verified_at": now()}
     return envelope(document)
 
 
@@ -751,6 +756,81 @@ class DownloadWithoutARecipe(Menu):
                           f"Move this file away, then choose this again: {self.manifest()} Nothing was changed.", text)
             self.assertEqual(self.ran(), [])
             self.assertEqual(self.manifest().read_text(), other)
+
+    def test_the_review_tracks_the_manifest_even_if_the_name_and_commit_do_not_change(self):
+        from release_spec import build_snapshot_manifest
+        from scripts.download_page import plan
+
+        def review():
+            return plan(acquire_plan(), 0, model=NEW, ref="main", host="spark-2", node="n1",
+                        repo_root=self.root, brief=True)[1]
+
+        self.assertEqual(review()["save"], 1)
+        self.manifest().parent.mkdir(parents=True)
+        scopes = []
+        for digest in ("b", "d"):
+            kept = build_snapshot_manifest(model_id=NEW, snapshot_revision=COMMIT, files=[
+                {"path": "weights.bin", "size": 3, "sha256": digest * 64}])
+            self.manifest().write_text(json.dumps(kept))
+            facts = review()
+            self.assertEqual(facts["action"], "download")
+            self.assertEqual(facts["save"], 0)
+            scopes.append(facts["scope"])
+        self.assertNotEqual(*scopes)
+
+    def test_a_change_to_the_reviewed_node_files_or_archive_requires_a_new_decision(self):
+        for change in ("node", "size", "path", "digest", "archive", "folder", "revision", "missing file identity"):
+            with self.subTest(change=change):
+                self.fixture("acquire-plan", acquire_plan(), nth=1)
+                updated = acquire_plan()
+                plan = updated["result"]
+                weights = plan["source"]["files"][1]
+                if change == "node":
+                    plan["selected_node"] = "n2"
+                elif change == "size":
+                    weights["size"] += 1  # Same displayed size.
+                elif change == "path":
+                    weights["path"] = "other.bin"
+                elif change == "digest":
+                    weights["sha256"] = "d" * 64
+                elif change == "archive":
+                    plan["archive_search"]["state"] = "unreadable"
+                elif change == "folder":
+                    plan["archive_search"]["root"] = "/other-backup"
+                elif change == "revision":
+                    plan["source"]["snapshot_revision"] = "d" * 40
+                else:
+                    del weights["sha256"]
+                self.fixture("acquire-plan", updated, nth=2)
+                result = self.go("Download 212 GiB to spark-2", "Continue", "Back")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.ran(), [])
+                self.assertEqual(self.commands(), SCAN + [self.PLAN, self.CHECK] + SCAN)
+                self.assertIn("changed after the plan was shown", self.text(result))
+                self.assertFalse(self.manifest().exists())
+
+    def test_a_new_verification_of_the_same_home_is_allowed_but_a_different_home_is_not(self):
+        for moved in (False, True):
+            with self.subTest(moved=moved):
+                self.fixture("acquire-plan", acquire_plan("reuse", search=None), nth=1)
+                updated = acquire_plan("reuse", search=None)
+                checked = updated["result"]["home"]
+                checked["verified_at"] = "2026-06-01T01:02:03Z"
+                if moved:
+                    checked["path"] = "/models/other"
+                self.fixture("acquire-plan", updated, nth=2)
+                result = self.go("Keep the files found on spark-2", "Continue", "Back")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(self.ran()), 0 if moved else 1)
+                self.assertEqual("changed after the plan was shown" in self.text(result), moved)
+
+    def test_an_initial_preview_for_a_different_machine_never_offers_a_download(self):
+        self.fixture("acquire-plan", acquire_plan(host="n2"))
+        result = self.go("Continue", "Back")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.commands(), SCAN + [self.PLAN])
+        self.assertNotIn("Cancel", [label for menu in self.menus() for label in menu])
+        self.assertFalse(self.manifest().exists())
 
     def test_files_that_were_to_be_kept_and_are_gone_at_the_run_never_become_a_download(self):
         # Approved: keep the files found. Before the run the command's own preview says download.

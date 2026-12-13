@@ -34,6 +34,24 @@ def error_line(message: object, *, tag: str, stream: TextIO | None = None) -> No
     print(f"{prefix}{label} {message}", file=stream)
 
 
+def screen_rows(text: str, columns: int) -> int:
+    """Count displayed rows, including terminal wrapping of long literal paths."""
+    if columns < 2:
+        raise ValueError("invalid terminal width")
+    rows, used = 1, 0
+    for char in re.sub(r"\x1b\[[0-9;]*m", "", text):
+        if char == "\n":
+            rows, used = rows + 1, 0
+            continue
+        if unicodedata.category(char) in ("Cc", "Cf", "Cs"):
+            raise ValueError("control character in decision")
+        cells = 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        if used + cells > columns:
+            rows, used = rows + 1, 0
+        used += cells
+    return rows
+
+
 def terminal_width(
     fallback: int = DEFAULT_WIDTH,
     minimum: int = MIN_WIDTH,
@@ -507,6 +525,7 @@ def main(argv: list[str]) -> int:
                                        output that is (1) or is not (0) a terminal
       --text                           paragraphs from stdin, with their marks
       --question WIDTH                 plain confirmation at the available width
+      --screen-rows WIDTH              visible rows needed for a plan from stdin
       --same-as COMMAND                "Same as: COMMAND", wrapped as command_lines does"""
     if argv[:1] == ["--sgr"] and len(argv) == 2:
         class Destination:
@@ -515,6 +534,12 @@ def main(argv: list[str]) -> int:
         sgr = _sgr(colors_enabled(Destination())) if styles_enabled(Destination()) else {}
         for role in ("pass", "warn", "fail"):
             print(f"_SGR_{role.upper()}='{sgr.get(role, '')}'")
+    elif argv[:1] == ["--screen-rows"] and len(argv) == 2:
+        try:
+            print(screen_rows(sys.stdin.read().removesuffix("\n"), int(argv[1])))
+        except ValueError:
+            print("Approval unavailable. The plan cannot be displayed safely.", file=sys.stderr)
+            return 1
     elif argv[:1] == ["--question"] and len(argv) == 2:
         # Gum cuts overlong rows. Keep literal paths and repeated spaces,
         # including when a single name must wrap. Never pass terminal control
@@ -547,7 +572,7 @@ def main(argv: list[str]) -> int:
     elif not argv:
         emit_help(sys.stdin.read())
     else:
-        print("usage: terminal_format.py [--checks TITLE [LEVEL TEXT]... | --status LEVEL WORD TEXT | --sgr TTY | --text | --question WIDTH | --same-as COMMAND]",
+        print("usage: terminal_format.py [--checks TITLE [LEVEL TEXT]... | --status LEVEL WORD TEXT | --sgr TTY | --text | --question WIDTH | --screen-rows WIDTH | --same-as COMMAND]",
               file=sys.stderr)
         return 2
     return 0

@@ -2115,6 +2115,12 @@ it is too short for the labels too, the page opens in the pager first.
 | **Record model files found on the nodes…** | One plan from the same scan: record each home folder found through Download's own reuse, then take over each recipe's copies no record names after checking every file; what neither can record is listed with why. | `./pulsar model acquire SPEC --node NODE`, `./pulsar model prepare SPEC --adopt-unrecorded` |
 | **Look again (checks nodes now)** | A new scan and budget. | `./pulsar model files`, `./pulsar model budget` |
 
+For **Download a model that has no recipe yet…**, the menu shows the
+resolved commit and destination. Before it runs, it checks a second
+preview against the reviewed files, machine, manifest and archive state.
+If any of these change, review a new plan. **Show full plan** includes
+the manifest path when the short view omits it.
+
 **Free up space…** lists outcomes, not operations:
 
 - `Remove MODEL from NODES: frees SIZE` deletes the copies only that recipe
@@ -2221,11 +2227,18 @@ is downloaded, deleted or moved. When **Serve a model…** or **Get a model with
 a recipe ready to serve…** meets such a copy, its plan stops and names this
 choice.
 
-Every plan has the form **Serve a model…**'s has: the steps and what each
-changes, a sentence on what stays and what a failure leaves, **Cancel** where
-the cursor starts, then **Go ahead**. The previews that can run now run
-before the screen; Remove home's waits for the Purge before it and is named
-as an estimate. At its turn each step runs its own `--plan --json` again and
+Each storage plan shows its steps, what changes, what stays, and what
+happens if a step fails. The cursor starts on **Cancel**.
+
+If the full plan and its choices cannot fit together, Pulsar opens the
+plan in the pager. Close the pager to see the changes and **Cancel**
+together. **Show full plan** opens the same plan again. Resizing the
+terminal restores **Cancel**. If the changes still cannot fit with the
+choices, enlarge the terminal before selecting **Go ahead**.
+
+Pulsar runs the available previews before showing the plan. The preview
+for removing the home must wait for Purge, so the plan marks it as an
+estimate. At its turn each step runs its own `--plan --json` again and
 stops the run before it changes anything when it is blocked or would do more
 than the plan said, for example delete copies on another node. The outcome
 names the commands that ran under `Same as:`, and the page then reads the

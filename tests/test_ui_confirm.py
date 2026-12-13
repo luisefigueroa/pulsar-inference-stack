@@ -1420,6 +1420,50 @@ class BundledGumModels(BundledGum):
                                         (b"> Cancel", b"\x1b"), (b"Look again", b"\x1b")])
         return root, code, output
 
+    def test_a_path_wrapping_over_many_rows_goes_to_the_viewer_before_approval(self):
+        # The path is a single, copyable command argument. Physical lines
+        # alone would put Yes on a page that has lost the reviewed model.
+        script = r'''
+. "$REPO_DIR/scripts/ui.sh"
+review_plan "Download a model" 2 "Cancel" "Download 212 GiB to spark-2" python3 -c '
+import sys
+print("Download org/model at commit abcdef012345 to spark-2")
+if "--brief" in sys.argv:
+    print("Save its manifest.")
+else:
+    print("/fixture/" + "a" * 488 + "/files.json")
+print("Nothing starts.")'
+echo "CHOICE=$PLAN_CHOICE"
+'''
+        for keys, index in ((b"\r", 0), (b"\x1b[B\r", 1)):
+            with self.subTest(index=index):
+                code, output = self.drive(script, b"q", ready=b"navigate", columns=80, rows=12,
+                                          then=[(b"> Cancel", keys)])
+                self.assertEqual(code, 0, output)
+                self.assertIn(f"CHOICE={index}", output)
+                screen = views(output.rsplit("\x1b[?1049l", 1)[1], 12, 80)[0]
+                self.assertIn("Download org/model at commit abcdef012345 to spark-2", screen)
+                self.assertIn("Save its manifest.", screen)
+                self.assertIn("> Cancel", screen)
+
+    def test_a_short_download_decision_keeps_the_revision_and_node_after_the_preview(self):
+        from tests.test_models_menu import NEW, DownloadWithoutARecipe, acquire_plan
+        root, script = self.fixture()
+        (root / "fixtures" / "acquire-plan.json").write_text(json.dumps(acquire_plan()))
+        code, output = self.drive(script, b"q", ready=b"navigate", columns=80, rows=12, then=[
+            (b"Download a model", b"\r"), (b"Which model on Hugging Face?", NEW.encode() + b"\r"),
+            (b"Which commit, branch or tag", b"main\r"), (b"Which node should keep the files?", b"\x1b[B\r"),
+            (b"Pulsar will:", b"q"), (b"> Cancel", b"\r"), (b"navigate", b"\x03")])
+        self.assertEqual(code, 130, output)
+        screen = next(view for view in views(output, 12, 80) if "> Cancel" in view)
+        text = " ".join("\n".join(screen).split())
+        for label in (f"Download {NEW} at commit cccccccccccc to spark-2", "212 GiB", "Save a new manifest.",
+                      "Nothing is prepared for serving and nothing starts.", "> Cancel", "Show full plan"):
+            self.assertIn(label, text)
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(),
+                         ["model files --json", "model budget --json", DownloadWithoutARecipe.PLAN])
+        self.assertFalse((root / ".pulsar" / "manifests").exists())
+
     def test_a_download_without_a_recipe_asks_in_plain_words_and_starts_on_cancel(self):
         from tests.test_models_menu import COMMIT, NEW  # noqa: PLC0415
         for columns in (80, 60):
@@ -1445,6 +1489,45 @@ class BundledGumModels(BundledGum):
                                   f"model acquire --model-id {NEW} --model-commit main --node spark-2 --plan --json"])
                 self.assertFalse((root / ".pulsar").exists())
                 self.assertNotIn(COMMIT + " --yes", output)
+
+    def test_removal_keeps_its_scope_and_cancel_after_each_full_preview(self):
+        from tests.test_serve_plan import SPEC
+        for columns, rows in ((80, 12), (32, 24)):
+            with self.subTest(columns=columns, rows=rows):
+                root, script = self.fixture()
+                code, output = self.drive(script, b"q", ready=b"navigate", rows=rows, columns=columns, then=[
+                    (b"Download a model", b"\x1b[B" * 4 + b"\r"), (b"What can go", b"q"),
+                    (b"> Remove org/model", b"\r"), (b"Pulsar will:", b"q"),
+                    (b"> Cancel", b"\x1b[B\x1b[B\r"), (b"Pulsar will:", b"q"),
+                    (b"> Cancel", b"\r"), (b"What can go", b"\x03")])
+                self.assertEqual(code, 130, output)
+                decisions = [part.split("\x1b[?1049h", 1)[0] for part in output.split("\x1b[?1049l")
+                             if "> Cancel" in part]
+                self.assertEqual(len(decisions), 2)
+                for decision in decisions:
+                    # Check the first visible view, before moving the cursor.
+                    screen = " ".join("\n".join(views(decision, rows, columns)[0]).split())
+                    for label in ("Remove org/model from the cluster", "spark-2 and spark-3 (424 GiB)",
+                                  "home of the model files on spark-1 (212 GiB)", "no verified archive",
+                                  "downloading it again", "No archive is deleted", "> Cancel", "Show full plan"):
+                        self.assertIn(label, screen)
+                self.assertEqual((root / "pulsar.log").read_text().splitlines(),
+                                 ["model files --json", "model budget --json", f"model purge {SPEC} --plan --json"])
+
+    def test_shrinking_a_removal_on_go_ahead_allows_only_cancel_and_full_review(self):
+        root, script = self.fixture()
+        code, output = self.drive(script, b"q", ready=b"navigate", rows=12, then=[
+            (b"Download a model", b"\x1b[B" * 4 + b"\r"), (b"What can go", b"q"),
+            (b"> Remove org/model", b"\r"), (b"Pulsar will:", b"q"),
+            (b"> Cancel", b"\x1b[B"), (b"> Go ahead", (12, 44)), (b"> Cancel", b"\x03")])
+        self.assertEqual(code, 130, output)
+        self.assertIn("Approval unavailable", output)
+        drawn = output[output.rindex("Approval unavailable"):]
+        screen = views(drawn, 12, 44)[0]
+        self.assertIn("> Cancel", screen)
+        self.assertIn("  Show full plan", screen)
+        self.assertNotIn("Go ahead", drawn)
+        self.assertTrue(all("--json" in command for command in (root / "pulsar.log").read_text().splitlines()))
 
     def test_a_free_up_space_plan_prints_above_its_choices_with_the_cursor_on_cancel(self):
         root, script = self.fixture()
