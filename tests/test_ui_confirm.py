@@ -1500,7 +1500,7 @@ class BundledGumServe(BundledGum):
         (root / "fixtures/inventory.json").write_text(json.dumps(inventory(service(SPEC), service(OTHER, port=8010))))
         script = "export PULSAR_MENU_PARENT=Home\n" + script.replace("/serve-menu.sh", "/services-menu.sh")
         code, output = self.drive(script, b"\x1b[B\r", ready=b"Stop all services", columns=100, rows=36, then=[
-            (b"> Check it now", b"\x1b[B" * 5 + b"\r"), (b"3 nodes", b"\x1b"),
+            (b"> Check it now", b"\x1b[B" * 6 + b"\r"), (b"3 nodes", b"\x1b"),
             (b"> Switch to another model", b"\x1b"), (b"Stop all services", b"\x03")])
         self.assertEqual(code, 130, output)
         self.assertIn("Home › Running services › org/other › Switch to another model", output)

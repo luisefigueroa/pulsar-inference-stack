@@ -75,8 +75,8 @@ view() { page "$@" --inventory "$INVENTORY" <<<"$CATALOG"; }
 # ---------------------------------------------------------------------------
 
 INVENTORY="$WORK/inventory.json" INVENTORY_AT=0 INVENTORY_ERROR=""
-# Check it now's last result, for one service.
-STATUS_CONF="" STATUS_RC="" STATUS_AT="" STATUS_FILE="$WORK/status.json"
+# Keep the last check for this observed launch, even if the inventory ages out.
+STATUS_KEY="" STATUS_RC="" STATUS_AT="" STATUS_FILE="$WORK/status.json"
 capture_inventory() {
   local now rc=0
   now=$(date +%s)
@@ -95,9 +95,9 @@ capture_inventory() {
   fi
 }
 # A Stop or a Start makes the capture and the last check stale.
-forget() { INVENTORY_AT=0 STATUS_CONF=""; }
+forget() { INVENTORY_AT=0 STATUS_KEY=""; }
 status_args() {
-  [ "$STATUS_CONF" = "$1" ] || return 0
+  [ "$STATUS_KEY" = "$1" ] || return 0
   printf '%s\n' --status "$STATUS_FILE" --status-rc "$STATUS_RC" --status-at "$STATUS_AT"
 }
 
@@ -105,7 +105,7 @@ status_args() {
 # The choices
 # ---------------------------------------------------------------------------
 
-# check_now CONF: ./pulsar status, its output shown, its result kept for the card.
+# check_now CONF KEY: ./pulsar status, its output shown, its result kept for the card.
 check_now() {
   local conf="$1" rc=0
   mapfile -t COMMAND < <(view command --conf "$conf" --action check)
@@ -113,14 +113,14 @@ check_now() {
   rm -f -- "$STATUS_FILE"
   page_output "Checking the service now…" env PULSAR_SERVICE_RESULT_FILE="$STATUS_FILE" "${COMMAND[@]}" || rc=$?
   [ "$rc" -ne 130 ] || return 130
-  STATUS_CONF=$conf STATUS_RC=$rc STATUS_AT=$(date +%s)
+  STATUS_KEY=$2 STATUS_RC=$rc STATUS_AT=$(date +%s)
   same_as "$(view command --conf "$conf" --action check --shown)"
 }
 
-# connect CONF: the Connect card from this page's last check of it, checking first when there is none.
+# connect CONF KEY: the Connect card from this page's last check of it, checking first when there is none.
 connect() {
   local conf="$1" card=""
-  if [ "$STATUS_CONF" != "$conf" ] || [ "$STATUS_RC" != 0 ]; then check_now "$conf" || return $?; fi
+  if [ "$STATUS_KEY" != "$2" ] || [ "$STATUS_RC" != 0 ]; then check_now "$conf" "$2" || return $?; fi
   [ "$STATUS_RC" != 0 ] || card=$(python3 "$REPO_DIR/scripts/connect_card.py" --result "$STATUS_FILE" 2>/dev/null) || card=""
   if [ -n "$card" ]; then
     printf '%s\n' "$card"
@@ -244,20 +244,24 @@ stop_every() {
 # service_page CONF: one service's card and choices until Back (0), a change
 # that makes the page look again (CHANGED), Home (90) or Ctrl-C (130).
 service_page() {
-  local conf="$1" choice rc action label model path="" focus="" start=0
+  local conf="$1" observed key choice rc action label model path="" focus="" start=0
   local -a actions=() labels=() status=()
   while true; do
-    capture_inventory || return $?
+    # Reading the catalog can outlast the cache. Only an operation invalidates the return to this card.
+    if [[ $focus != catalog || $INVENTORY_AT = 0 ]]; then capture_inventory || return $?; fi
     [ -z "$INVENTORY_ERROR" ] || return "$CHANGED"
-    if ! view services | cut -f1 | grep -x -- "$conf" >/dev/null; then
+    observed=$(view services "${HOME_ARGS[@]}" | awk -F'\t' -v conf="$conf" 'index($0, conf "\t") == 1 {print $2}') || return 1
+    if [ -z "$observed" ]; then
       printf '\nThat service was not seen just now.\n' | text
       return "$CHANGED"
     fi
+    key=$conf
     if [ -n "$SERVICES_PATH" ]; then
+      key=$observed
       model=$(view command --conf "$conf" --action model) || return $?
       path="$SERVICES_PATH › $model"
     fi
-    mapfile -t status < <(status_args "$conf")
+    mapfile -t status < <(status_args "$key")
     echo
     view screen "${HOME_ARGS[@]}" --conf "$conf" "${status[@]}"
     actions=() labels=()
@@ -270,10 +274,14 @@ service_page() {
     [ -z "$path" ] || focus=${actions[$choice]}
     rc=0
     case "${actions[$choice]}" in
-      check) check_now "$conf" || rc=$? ;;
-      connect) connect "$conf" || rc=$? ;;
+      check) check_now "$conf" "$key" || rc=$? ;;
+      connect) connect "$conf" "$key" || rc=$? ;;
       logs) logs "$conf" || rc=$? ;;
-      again) forget ;;
+      catalog)
+        PULSAR_MENU_PARENT="$path" PULSAR_CATALOG_BROWSE=1 PULSAR_CATALOG_OPEN_SPEC="$conf" \
+          PULSAR_CATALOG_INVENTORY="$INVENTORY" "$REPO_DIR/pulsar" models menu || rc=$?
+        if [ "$rc" = "$CHANGED" ]; then forget; rc=0; fi ;;
+      again) INVENTORY_AT=0 ;;
       restart) plan_from_here restart "$conf" "$path" || rc=$? ;;
       switch) plan_from_here switch "$conf" "$path" || rc=$? ;;
       stop) stop_one "$conf" || rc=$? ;;
@@ -314,7 +322,7 @@ list_page() {
       [ -z "$SERVICES_PATH" ] || LIST_FOCUS=$action
       case "$action" in
         serve) plan_from_here "" "" "$SERVICES_PATH" || rc=$? ;;
-        again) forget; return "$CHANGED" ;;
+        again) INVENTORY_AT=0; return "$CHANGED" ;;
         inventory) details || rc=$? ;;
         stop-all) stop_every || rc=$? ;;
         *) return 0 ;;

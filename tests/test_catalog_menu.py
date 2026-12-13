@@ -2102,6 +2102,13 @@ class SessionServices(unittest.TestCase):
         self.assertEqual(menu.live_label(fact), "partly running on 2 nodes (modified recipe)")
         self.assertIn("partly running on spark-1, spark-2 (modified recipe)", menu.live_line(fact))
 
+    def test_modified_recipe_marks_the_published_results_as_a_reference(self):
+        fact = self.fact(inventory((self.SPEC, "running", ["head", "w1", "w2"], False)))
+        lines = menu.view_lines(checked(), "configured", live=fact, browse=True, width=120)
+        self.assertIn("reference\tyes", lines)
+        self.assertIn("Selected spec only · reference for this modified recipe", "\n".join(lines))
+        self.assertNotIn("reference\tyes", menu.view_lines(checked(), "configured", browse=True))
+
     def test_other_specs_and_no_observation(self):
         other = self.fact(inventory(("cd" * 32, "running", ["head"])))
         self.assertEqual(other["kind"], "absent")

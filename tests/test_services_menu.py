@@ -103,6 +103,71 @@ class FromHome(Page):
         self.assert_plain_choices()
         return self.text(result)
 
+    def catalog_entry(self):
+        launcher = self.root / "pulsar"
+        launcher.write_text(launcher.read_text().replace("case ", """
+if [ "$*" = "models menu" ]; then
+  printf '%s\\n' "$PULSAR_MENU_PARENT" "$PULSAR_CATALOG_OPEN_SPEC" "$PULSAR_CATALOG_BROWSE" > catalog-call
+  cat "$PULSAR_CATALOG_INVENTORY" > catalog-inventory
+  exit "$(cat catalog-rc)"
+fi
+case """, 1))
+        (self.root / "catalog-rc").write_text("0")
+
+    def test_return_from_local_catalog_inspection_reuses_the_capture_even_after_a_minute(self):
+        self.catalog_entry()
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text(ui.read_text() + """
+date() {
+  if [[ $* = +%s && -s catalog-call ]]; then echo $(( $(command date +%s) + 90 )); else command date "$@"; fi
+}
+""")
+        self.walk("enter", "Open in catalog…", "ctrl-c", rc=130)
+        self.assertEqual(self.menus()[1], self.menus()[2])
+        self.assertEqual(self.commands(), ["inventory --json"])
+
+    def test_modified_recipe_opens_the_selected_spec_with_the_capture_and_no_new_probe(self):
+        effective = SPEC[:12] + "e" * 52
+        document = inventory(dict(service(SPEC, matches=False), selected_spec_id=SPEC, spec_id=effective))
+        self.inventory(document)
+        self.catalog_entry()
+        text = self.walk("enter", "Open in catalog…", "Back", "Back")
+        self.assertIn(f"Modified recipe · selected [{SPEC[:13]}] · effective [{effective[:13]}]", text)
+        self.assertIn("for reference only", text)
+        self.assertNotIn("Restart…", self.menus()[1])
+        self.assertEqual((self.root / "catalog-call").read_text().splitlines(),
+                         ["Home › Running services › org/model", SPEC, "1"])
+        self.assertEqual(json.loads((self.root / "catalog-inventory").read_text()), document)
+        self.assertEqual(self.menus()[1], self.menus()[2])
+        self.assertEqual(self.inventories(), 1)
+
+    def test_view_logs_targets_only_the_selected_service_and_returns_to_its_details(self):
+        self.inventory(inventory(service(SPEC), service(OTHER)))
+        result = self.run_menu(["1", "View logs", "Back", "Back"], PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        listing, detail, again, returned = self.menus()
+        self.assertEqual(self.commands(), ["inventory --json", f"logs {OTHER}"])
+        self.assertEqual(self.questions(), [])
+        self.assertEqual(detail, again)
+        self.assertEqual(listing, returned)
+        self.assert_plain_choices()
+
+    def test_return_from_catalog_operation_checks_again_and_handles_disappearance(self):
+        self.catalog_entry()
+        (self.root / "catalog-rc").write_text("4")
+        self.fixture("inventory", inventory(), nth=2)
+        text = self.walk("enter", "Open in catalog…", "Back")
+        self.assertIn("That service was not seen", text)
+        self.assertIn("Serve a model…", self.menus()[-1])
+        self.assertEqual(self.inventories(), 2)
+
+    def test_conflicting_selected_id_never_redirects_or_offers_restart(self):
+        self.inventory(inventory(dict(service(SPEC), selected_spec_id=OTHER, spec_id=SPEC)))
+        text = self.walk("enter", "Back", "Back")
+        self.assertIn("conflicts with the inventory", text)
+        self.assertNotIn("Open in catalog…", self.menus()[1])
+        self.assertNotIn("Restart…", self.menus()[1])
+
     def test_the_only_service_is_selected_on_the_list_and_back_returns_there(self):
         text = self.walk("enter", "esc", "Back")
         self.assertIn("1 Pulsar service", text)
@@ -211,11 +276,43 @@ class FromHome(Page):
         self.assertEqual([json.loads(row) for row in log.read_text().splitlines()],
                          [["preview", "stop", SPEC], ["apply", "0" * 64, "stop", SPEC], ["preview", "stop", SPEC]])
 
+    def test_outside_services_get_no_catalog_recipe_or_result_claim(self):
+        for fields in ({}, {"selected_spec_id": THIRD, "spec_id": OTHER, "matches_selected_spec": False}):
+            with self.subTest(fields=fields):
+                page = services_page.Page(inventory(dict(service(THIRD), **fields)), [], from_home=True)
+                text = " ".join(page.screen(THIRD, width=80).split())
+                self.assertIn("Started outside this catalog", text)
+                self.assertNotIn("Recipe", text)
+                self.assertNotIn("Published results", text)
+
+    def test_health_survives_an_aged_inventory_only_for_the_same_launch(self):
+        launch = service(SPEC, plan=PLAN_ID)
+        launch["ranks"][0]["container_id"] = "1" * 64
+        self.inventory(inventory(launch))
+        (self.fixtures / "status.result").write_text(json.dumps(STATUS_OK))
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text(ui.read_text() + """
+date() {
+  if [[ $* = +%s && -s "$WORK/status.json" ]]; then echo $(( $(command date +%s) + 90 )); else command date "$@"; fi
+}
+""")
+        self.fixture("inventory", inventory(launch), nth=2)
+        launch["ranks"][0]["container_id"] = "2" * 64
+        self.fixture("inventory", inventory(launch), nth=3)
+        result = self.run_menu(["enter", "Check it now", "How to connect (a first request to copy)", "Continue",
+                                "Refresh service information", "Back", "Back"], PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.commands(), ["inventory --json", f"status {SPEC}", "inventory --json", "inventory --json"])
+        text = self.text(result)
+        self.assertEqual(text.count("Health answered /health"), 2)
+        self.assertIn("From Check it now", text)
+        self.assertIn("Health not checked", text.rsplit("Health answered", 1)[-1])
+
     def test_an_outside_service_has_its_own_review_and_no_global_control(self):
         self.inventory(inventory(service(THIRD)))
         log = stop_runner(self.root)
         self.walk("0", "Stop service…", "esc", "Back", "Back")
-        self.assertEqual(self.menus()[1], ["Running services", "Logs", "Refresh service information",
+        self.assertEqual(self.menus()[1], ["Running services", "View logs", "Refresh service information",
                                            "Stop service…", "Back"])
         self.assertEqual(json.loads(log.read_text()), ["preview", "stop", THIRD])
         self.assertEqual(self.inventories(), 1)

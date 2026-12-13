@@ -977,7 +977,7 @@ def header(row: dict, hidden: dict[str, str], suggested: tuple[str, str] | None,
            published=None, live: dict | None = None, read_only: bool = False,
            after: str | None = None, after_age: int | None = None,
            found_on: str | None = None, same_files: str | None = None,
-           browse: bool = False) -> tuple[list[str], list[str]]:
+           browse: bool = False, reference_results: bool = False) -> tuple[list[str], list[str]]:
     """The recipe frame as (body lines, Next lines).
 
     The body starts with the model and spec; saved facts follow as aligned
@@ -1029,7 +1029,10 @@ def header(row: dict, hidden: dict[str, str], suggested: tuple[str, str] | None,
     field("Archive", archive_text(row, now))
     field("Running?", live_value(live, read_only=read_only))
     field("Lifecycle", lifecycle(row, live, mark=not read_only))
-    field("Results", published_line(published, now=now))
+    results = published_line(published, now=now)
+    if reference_results:
+        results = "Selected spec only · reference for this modified recipe. " + results
+    field("Results", results)
     actions = BROWSE_LABELS if browse else LABELS
     by_reason: dict[str, list[str]] = {}
     for action in MAIN + LAUNCH + STORAGE:
@@ -1307,7 +1310,7 @@ def view_lines(row: dict, archive_location: str, *, after: str | None = None,
                width: int | None = None, names: NodeNames | None = None, now=None,
                published=None, read_only=False, browse=False, live: dict | None = None,
                after_age: int | None = None, files: dict[str, list[str]] | None = None,
-               inventory_manifest: str | None = None) -> list[str]:
+               inventory_manifest: str | None = None, reference_results: bool = False) -> list[str]:
     offered, hidden, eligible = ([], {}, {}) if read_only else operations(row, archive_location)
     if inventory_manifest is not None:
         # File inventory selected the originals. A different set in this
@@ -1341,11 +1344,14 @@ def view_lines(row: dict, archive_location: str, *, after: str | None = None,
             same_files += f"; {SAME_FILES_BIND}"
     frame_width = max(MIN_WIDTH, (width or terminal_width()) - 4)
     lines = [f"recipe\t{row['geometry']['nodes']}\t{clean(row['model_id'])}"]
+    reference_results = reference_results or bool(live and live.get("modified"))
     body, next_lines = header(row, hidden, suggested, frame_width, now=now, published=published, live=live,
                               read_only=read_only, after=after, after_age=after_age, found_on=found_on,
-                              same_files=same_files, browse=browse)
+                              same_files=same_files, browse=browse, reference_results=reference_results)
     lines += ["header\t" + frame_line(line) for line in body]
     lines += ["next\t" + frame_line(line) for line in next_lines]
+    if reference_results:
+        lines.append("reference\tyes")
     if browse and not read_only and guided_recipe(row):
         lines.append("guided\tyes")
     list_width = (width or terminal_width()) - 2
@@ -2300,6 +2306,7 @@ def main(argv: list[str] | None = None) -> int:
     view.add_argument("--repo-root", default=ROOT)
     view.add_argument("--read-only", action="store_true")
     view.add_argument("--browse", action="store_true")
+    view.add_argument("--reference-results", action="store_true")
     view.add_argument("--inventory-manifest")
     view.add_argument("--live", help=live_help)
     view.add_argument("--service-outcome", action="append", default=[], help=outcome_help)
@@ -2457,7 +2464,8 @@ def main(argv: list[str] | None = None) -> int:
             print("\n".join(view_lines(row, args.archive_location, after=args.after, names=names,
                                       published=published, read_only=args.read_only, browse=args.browse, live=fact,
                                       after_age=after_age, files=found_files(args.files),
-                                      inventory_manifest=args.inventory_manifest)))
+                                      inventory_manifest=args.inventory_manifest,
+                                      reference_results=args.reference_results)))
             return 0
         if args.command == "scope":
             plan = None
