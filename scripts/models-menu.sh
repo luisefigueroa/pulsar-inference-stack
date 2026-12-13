@@ -100,6 +100,11 @@ COMMAND=()
 resolve() {
   COMMAND=("$@")
   [ "${COMMAND[0]:-}" != ./pulsar ] || COMMAND[0]="$REPO_DIR/pulsar"
+  # Ask the same planner for the destination state during both previews
+  # and the final comparison under the archive lock.
+  if [[ ${COMMAND[1]:-} = model && ${COMMAND[2]:-} = archive && ${COMMAND[3]:-} = create ]]; then
+    COMMAND=(env _PULSAR_MENU_ARCHIVE=1 "${COMMAND[@]}")
+  fi
 }
 
 # ---------------------------------------------------------------------------
