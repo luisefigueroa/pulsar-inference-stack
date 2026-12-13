@@ -47,9 +47,9 @@ advanced_menu() {
     selected=$choice
     case "$choice" in
       0) PULSAR_MENU_PARENT="$path" catalog_menu || rc=$? ;;
-      1) "$REPO_DIR/pulsar" models files || rc=$? ;;
-      2) "$REPO_DIR/pulsar" inventory menu || rc=$? ;;
-      3) "$REPO_DIR/scripts/topology.sh" menu || rc=$? ;;
+      1) PULSAR_MENU_PARENT="$path" "$REPO_DIR/pulsar" models files || rc=$? ;;
+      2) PULSAR_MENU_PARENT="$path" "$REPO_DIR/pulsar" inventory menu || rc=$? ;;
+      3) PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/topology.sh" menu || rc=$? ;;
       4) PULSAR_MENU_PARENT="$path" "$REPO_DIR/pulsar" configure archive-root menu || rc=$? ;;
       *) return 0 ;;
     esac
@@ -283,7 +283,7 @@ case "$action" in
   storage) PULSAR_MENU_PARENT="Home › Storage" storage_menu || rc=$? ;;
   cluster) PULSAR_MENU_PARENT=Home "$REPO_DIR/scripts/cluster-menu.sh" || rc=$? ;;
   forget) "$REPO_DIR/pulsar" topology forget || rc=$? ;;
-  setup) "$REPO_DIR/pulsar" topology setup || rc=$? ;;
+  setup) PULSAR_MENU_PARENT="Home › $setup_step" "$REPO_DIR/pulsar" topology setup || rc=$? ;;
   browse) PULSAR_MENU_PARENT=Home catalog_menu --read-only || rc=$? ;;
   saved_cluster)
     # Even one machine can scroll out of view above Home on a short terminal.
@@ -292,7 +292,7 @@ case "$action" in
   exit) exit 0 ;;
 esac
 [ "$rc" -ne 130 ] || exit 130
-if [[ $rc -ne 0 && ( $action = setup || $action = forget ) ]]; then
+if [[ $rc -ne 0 && $rc -ne 90 && ( $action = setup || $action = forget ) ]]; then
   export PULSAR_HOME_SETUP_FAILED=1
 fi
 # A submenu may have changed the saved setup state. Let a setup step

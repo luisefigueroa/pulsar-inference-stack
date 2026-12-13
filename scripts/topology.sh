@@ -30,6 +30,7 @@ PYHELP
 review_candidates() {
   REVIEW_CANDIDATES=("$@")
   local detected choice rc candidate i joined
+  local path="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Review discovered machines}" focus="" start=""
   local -a labels actions added kept
   while true; do
     # Detect names this review's choices instead of the CLI's next steps.
@@ -64,8 +65,11 @@ review_candidates() {
         labels=("Continue to membership review" "${labels[@]}")
         actions=(continue "${actions[@]}")
       fi
-      choice=$(choose_index "Review discovered machines" "${labels[@]}") \
-        || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 1; }
+      [ -z "$focus" ] || start=$(menu_position "$focus" "${actions[@]}")
+      choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$start" \
+        choose_index "Review discovered machines" "${labels[@]}") \
+        || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 1; }
+      [ -z "$path" ] || focus=${actions[$choice]}
       case "${actions[$choice]}" in
         continue) return 0 ;;
         add)
@@ -85,8 +89,9 @@ review_candidates() {
           fi ;;
         remove)
           # Discovery reruns without the chosen address; the others stay.
-          choice=$(choose_index "Remove which added address?" "${added[@]}" "Back") \
-            || { rc=$?; [ "$rc" -ne 130 ] || return 130; continue; }
+          choice=$(_UI_MENU_PATH="${path:+$path › Remove which added address?}" \
+            choose_index "Remove which added address?" "${added[@]}" "Back") \
+            || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; continue; }
           [ "$choice" -lt "${#added[@]}" ] || continue
           kept=()
           for i in "${!added[@]}"; do
@@ -123,25 +128,31 @@ with_effect() {
 
 # Change membership…: every action here asks before it saves anything.
 change_membership() {
-  local choice rc
-  choice=$(choose_index "Change membership" "$(with_effect "First-use setup" "asks before saving")" \
-    "$(with_effect "Configure membership or add a machine" "asks before saving")" \
-    "$(with_effect "Enroll SSH trust" "asks before saving")" "Back") \
-    || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
-  case "$choice" in
-    0) "$0" setup ;;
-    1)
-      if review_candidates; then
-        # Always use configure here: setup reuses valid saved membership.
-        # Return to the menu even on exit 0; configure may have been
-        # cancelled, and enrollment remains a separate explicit action.
-        "$0" configure "${REVIEW_CANDIDATES[@]}"
-      else
-        rc=$?; [ "$rc" -ne 130 ] || return 130
-      fi ;;
-    2) "$REPO_DIR/scripts/topology-ssh-trust.sh" enroll ;;
-    *) return 0 ;;
-  esac
+  local choice rc selected="" path="${TOPOLOGY_PATH:+$TOPOLOGY_PATH › Change membership}"
+  while true; do
+    choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$selected" \
+      choose_index "Change membership" "$(with_effect "First-use setup" "asks before saving")" \
+      "$(with_effect "Configure membership or add a machine" "asks before saving")" \
+      "$(with_effect "Enroll SSH trust" "asks before saving")" "Back") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    rc=0
+    case "$choice" in
+      0) PULSAR_MENU_PARENT="${path:+$path › First-use setup}" "$0" setup || rc=$? ;;
+      1)
+        if PULSAR_MENU_PARENT="$path" review_candidates; then
+          # Configure can be cancelled. Enrollment stays a separate choice.
+          "$0" configure "${REVIEW_CANDIDATES[@]}" || rc=$?
+        else
+          rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"
+          rc=0
+        fi ;;
+      2) "$REPO_DIR/scripts/topology-ssh-trust.sh" enroll || rc=$? ;;
+      *) return 0 ;;
+    esac
+    [[ $rc != 90 && $rc != 130 ]] || return "$rc"
+    [ -n "$path" ] || return "$rc"
+    selected=$choice
+  done
 }
 
 action="${1:---help}"; [ $# = 0 ] || shift
@@ -247,7 +258,7 @@ INTRO
         # Leaving the review ends setup without membership, which is not success.
         rm -f "$SETUP_WORK/discovery.json"
         SETUP_DISCOVERY="$SETUP_WORK/discovery.json" review_candidates "${setup_detect_flags[@]}" || {
-          rc=$?; [ "$rc" -ne 130 ] || exit 130
+          rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
           echo 'Setup stopped before saving cluster membership.'
           exit 1
         }
@@ -321,7 +332,8 @@ SAVED
     # entry and again only when an action changed it, so it never buries an
     # action's output. The saved document decides that, not the frame's text,
     # whose ages change on their own.
-    shown_saved=""
+    TOPOLOGY_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Cluster topology}"
+    shown_saved="" selected=""
     while true; do
       saved=$("$0" show --json 2>/dev/null) || true
       if [ -n "$saved" ] && [ "$saved" != "$shown_saved" ]; then
@@ -333,11 +345,13 @@ SAVED
           shown_saved=$saved
         fi
       fi
-      choice=$(choose_index "Cluster topology" "$(with_effect "Show saved membership" "saved, no probes")" \
+      choice=$(_UI_MENU_PATH="$TOPOLOGY_PATH" PULSAR_CHOOSE_DEFAULT="$selected" \
+        choose_index "Cluster topology" "$(with_effect "Show saved membership" "saved, no probes")" \
         "$(with_effect "Check saved nodes and fabric" "checks nodes now")" \
         "$(with_effect "Check SSH trust" "checks nodes now")" \
         "$(with_effect "Detect cluster candidates" "checks nodes now")" "Change membership…" "Back") \
-        || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
+        || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; exit 0; }
+      [ -z "$TOPOLOGY_PATH" ] || selected=$choice
       set +e
       case "$choice" in
         0) page_output "" "$0" show ;;
@@ -349,7 +363,7 @@ SAVED
       esac
       rc=$?
       set -e
-      [ "$rc" -ne 130 ] || exit 130
+      [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
       echo
     done ;;
   detect|configure)
