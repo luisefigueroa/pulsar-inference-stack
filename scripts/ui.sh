@@ -389,11 +389,12 @@ _ui_card_page() {
   printf '%s\n' "$((best > 0 ? best : largest))"
 }
 
-# _ui_wrap WIDTH TEXT
+# _ui_wrap WIDTH TEXT [choice]
 # TEXT with each of its lines wrapped between words to WIDTH columns. A word
 # wider than WIDTH, such as a long unbroken name, gets a row of its own and is
-# not split there, so the words around it stay whole. Characters are counted,
-# not their display width.
+# not split there, so the words around it stay whole. For a plain menu
+# choice, also split an overlong word so Gum cannot hide its distinguishing
+# end. Characters are counted, not their display width.
 _ui_wrap() {
   local width="$1" text="$2" part word row out=""
   local -a words
@@ -408,6 +409,12 @@ _ui_wrap() {
       else
         out+="${out:+$'\n'}$row"
         row=$word
+      fi
+      if [[ ${3:-} = choice ]]; then
+        while ((width > 0 && ${#row} > width)); do
+          out+="${out:+$'\n'}${row:0:width}"
+          row=${row:width}
+        done
       fi
     done
     out+="${out:+$'\n'}$row"
@@ -425,7 +432,7 @@ _ui_wrap() {
 # in the catalog list, is one cursor stop. Card lines come at their screen
 # columns and may carry styles; a menu with cards pages so its title stays on
 # screen and each page starts with a model's name or a single-line choice
-# where it can (see _ui_card_page). Single-line menus are drawn as before.
+# where it can (see _ui_card_page). Long plain labels become cards too.
 # PULSAR_CHOOSE_DEFAULT=N starts the cursor on option N.
 # _UI_CHOOSE_ABOVE reserves rows for a summary above this menu.
 # Returns 1 on Esc or cancel and 130 on Ctrl-C, so a nested menu can
@@ -441,12 +448,32 @@ choose_index() {
   local index=1 height=$# default="${PULSAR_CHOOSE_DEFAULT:-}" cards=0
   local -a initial=() card_args=()
   local -A seen=()
+  local columns formatted=0 limit=0
+  local -a parts=()
+  columns=$(_ui_terminal_columns) || columns=""
+  # Gum's own key hint names neither Esc nor what it does, so it is replaced by
+  # Pulsar's under the title. PULSAR_CHOOSE_ESC says what Esc does (default back).
+  local hint="↑/↓ move · enter choose · esc ${PULSAR_CHOOSE_ESC:-back}" title=$header extra=0
+  # Gum cuts a header line wider than the terminal at its edge, so the title
+  # wraps between words to the terminal's width; each row it adds takes one
+  # row from the list. The hint stays one line.
+  if [ -n "$columns" ]; then
+    if ((${#hint} > columns)); then hint="↑↓ move · enter · esc ${PULSAR_CHOOSE_ESC:-back}"; fi
+    title=$(_ui_wrap "$columns" "$header")
+    extra=$(($(printf '%s\n' "$title" | wc -l) - 1))
+  fi
+  if rows=$(_ui_terminal_rows); then
+    rows=$((rows - extra))
+    if [[ ${_UI_CHOOSE_ABOVE:-} =~ ^[1-9][0-9]*$ ]]; then rows=$((rows - _UI_CHOOSE_ABOVE)); fi
+    limit=$((rows - 6))
+  fi
   for option in "$@"; do
-    [[ "$option" != *$'\n'* ]] || cards=1
+    [[ "$option" != *$'\n'* ]] || formatted=1
   done
+  cards=$formatted
   for option in "$@"; do
     label=${option//$'\t'/ } gap=""
-    if [ "$cards" = 1 ]; then
+    if [ "$formatted" = 1 ]; then
       # Gum draws its two-column cursor gutter before an option's first line
       # only and prints later lines as given, so a first line given at screen
       # columns gives its two leading spaces to the gutter.
@@ -456,7 +483,25 @@ choose_index() {
       [[ "$label" != *$'\n' ]] || { gap=$'\n'; label=${label%$'\n'}; }
     fi
     candidate=$label suffix=2
-    while [ -n "${seen["x$candidate"]+x}" ]; do
+    while true; do
+      # Compare displayed labels, including suffixes. Leave wrapping and
+      # styles to the caller for cards that already have their own layout.
+      if ((columns > 2 && ${#candidate} > columns - 2)) && [[ "$candidate" != *$'\n'* && "$candidate" != *$'\e'* ]]; then
+        candidate=$(_ui_wrap "$((columns - 2))" "$candidate" choice)
+        # An individual choice can exceed even a page of its own. Keep its
+        # beginning and end, including any distinguishing suffix.
+        local room=$((limit - ${#gap}))
+        if ((room >= 3)); then
+          mapfile -t parts <<<"$candidate"
+          if ((${#parts[@]} > room)); then
+            printf -v candidate '%s\n' "${parts[@]:0:room/2}" "…" "${parts[@]: -((room-1)/2)}"
+            candidate=${candidate%$'\n'}
+          fi
+        fi
+        candidate=${candidate//$'\n'/$'\n  '}
+        cards=1
+      fi
+      [ -n "${seen["x$candidate"]+x}" ] || break
       candidate="$label ($suffix)"
       suffix=$((suffix + 1))
     done
@@ -465,17 +510,6 @@ choose_index() {
     entries+=("$candidate$gap"$'\t'"$index")
     index=$((index + 1))
   done
-  # Gum's own key hint names neither Esc nor what it does, so it is replaced by
-  # Pulsar's under the title. PULSAR_CHOOSE_ESC says what Esc does (default back).
-  local hint="↑/↓ move · enter choose · esc ${PULSAR_CHOOSE_ESC:-back}" title=$header columns extra=0
-  # Gum cuts a header line wider than the terminal at its edge, so the title
-  # wraps between words to the terminal's width; each row it adds takes one
-  # row from the list. The hint stays one line.
-  if columns=$(_ui_terminal_columns); then
-    if ((${#hint} > columns)); then hint="↑↓ move · enter · esc ${PULSAR_CHOOSE_ESC:-back}"; fi
-    title=$(_ui_wrap "$columns" "$header")
-    extra=$(($(printf '%s\n' "$title" | wc -l) - 1))
-  fi
   if [[ "$default" =~ ^[0-9]+$ ]] && [ "$default" -lt "$#" ]; then
     # Gum splits --selected at commas; a backslash keeps one in the label.
     initial=(--selected="${labels[$default]//,/\\,}")
@@ -484,12 +518,12 @@ choose_index() {
     # Options are separated by the record separator, so they may hold
     # newlines; a trailing separator would be an empty option, which Gum
     # rejects. Gum strips styles from options unless told not to.
-    card_args=(--input-delimiter=$'\x1e' --no-strip-ansi)
+    card_args=(--input-delimiter=$'\x1e')
+    # Wrapping a plain label must not turn on styles for the rest of the menu.
+    if [ "$formatted" = 1 ]; then card_args+=(--no-strip-ansi); fi
     for option in "${entries[@]}"; do input+="${input:+$'\x1e'}$option"; done
   fi
-  if rows=$(_ui_terminal_rows); then
-    rows=$((rows - extra))
-    if [[ ${_UI_CHOOSE_ABOVE:-} =~ ^[1-9][0-9]*$ ]]; then rows=$((rows - _UI_CHOOSE_ABOVE)); fi
+  if [ -n "$rows" ]; then
     if [[ $cards = 1 || -n ${_UI_CHOOSE_ABOVE:-} ]]; then
       # Include page dots in the layout when a summary must stay visible.
       height=$(_ui_card_page "$rows" "${labels[@]}")
