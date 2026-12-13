@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from model_library.state import now  # noqa: E402
 from tests.test_models_page import (DRAFT, G, MODEL, OTHER, OTHER_FILES, SPEC, archived, binding, budget,  # noqa: E402
-                                    entry, files, found_home, home, location, lost_copy, node, prepare_preview,
+                                    copy_record, entry, files, found_home, home, location, lost_copy, node, prepare_preview,
                                     purge_preview, ready_model, recipe)
 from tests.test_serve_menu import Harness, build_root, root_environment  # noqa: E402
 from tests.test_serve_plan import envelope  # noqa: E402
@@ -47,14 +47,12 @@ SCAN = ["model files --json", "model budget --json"]
 
 def retention_plan(action, pinned):
     return envelope({"kind": "pulsar-retention-plan", "action": action,
-                     "views": [{"node_id": item, "pinned": pinned} for item in ("n0", "n1", "n2")]})
+                     "views": [copy_record(item, pinned=pinned) for item in ("n0", "n1", "n2")]})
 
 
-def purge_plan(*nodes, eligible=True):
-    return envelope({"plan": {"kind": "pulsar-purge-plan", "eligible": eligible, "blockers": [], "views": [],
-                              "actions": [{"node_id": item, "action": "remove-copy", "rank": index}
-                                          for index, item in enumerate(nodes)]},
-                     "incomplete_preparations": []})
+def purge_plan(*nodes):
+    return purge_preview(*[(item, "remove-copy" if item in nodes else "release-binding")
+                           for item in ("n0", "n1", "n2")])
 
 
 class Menu(Harness):
@@ -299,6 +297,32 @@ class FreeUpSpace(Menu):
         self.assertIn("✗ Step 1 did not run: it would also delete copies on spark-1. Pulsar stopped before it, so it "
                       "can ask again.", self.text(result))
 
+    def test_an_added_copy_on_an_approved_machine_blocks_the_run(self):
+        extra = purge_preview(("n0", "release-binding"), ("n1", "remove-copy"), ("n2", "remove-copy"),
+                              ("n2", "remove-copy"))
+        extra["result"]["plan"]["views"][-1].update(snapshot_manifest_id=DRAFT, hub_path="/fixture/draft/n2")
+        self.fixture("purge-plan", extra, nth=2)
+        result = self.run_menu(["Free up space…", "Remove org/model from spark-2 and spark-3: frees 424 GiB",
+                                "Go ahead", "Continue", "Back", "Back"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ran(), [])
+        self.assertIn("Step 1 did not run: the serving copies or their use by other recipes changed", self.text(result))
+
+    def test_clear_does_not_run_when_a_different_unfinished_copy_has_replaced_the_first(self):
+        stage = {"path": "/fixture/views/.pending-a", "kind": "incomplete", "preparation_spec_id": SPEC,
+                 "preparation_snapshot_manifest_id": MODEL, "container_references": []}
+        self.fixture("files", envelope(files([], nodes=[node("n0", "spark-1", unfinished=[stage])])))
+        for index, path in enumerate((stage["path"], "/fixture/views/.pending-b"), 1):
+            preview = purge_preview()
+            preview["result"]["incomplete_preparations"] = [
+                {"node_id": "n0", "stage": path, "spec_id": SPEC, "snapshot_manifest_id": MODEL}]
+            self.fixture("purge-plan", preview, nth=index)
+        result = self.run_menu(["Free up space…", "Clear 1 unfinished copy of org/model on spark-1: "
+                                "space to recover is unknown", "Go ahead", "Continue", "Back", "Back"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ran(), [])
+        self.assertIn("Step 1 did not run: the unfinished copies changed", self.text(result))
+
     def test_removing_a_model_whose_copy_two_recipes_share_runs_through_to_its_home(self):
         self.entries(recipe(), recipe(OTHER, "org/model", MODEL, nodes=2, engine_args=["--max-model-len", "8192"]))
         self.fixture("files", envelope(files([entry(MODEL, "org/model", [
@@ -306,8 +330,10 @@ class FreeUpSpace(Menu):
             specs=[SPEC, OTHER])])))
         # While both recipes use the copy, each one's Purge only releases it. The fourth preview is the
         # second recipe's own at its turn, after the first Purge ran: the copy is then its alone to delete.
-        self.fixture("purge-plan", purge_preview(("n0", "release-binding"), ("n1", "release-binding")))
-        self.fixture("purge-plan", purge_preview(("n0", "release-binding"), ("n1", "remove-copy")), nth=4)
+        both = (("n0", "release-binding"), ("n1", "release-binding"))
+        self.fixture("purge-plan", purge_preview(*both, shared=True))
+        self.fixture("purge-plan", purge_preview(*both, spec=OTHER, shared=True), nth=2)
+        self.fixture("purge-plan", purge_preview(("n0", "release-binding"), ("n1", "remove-copy"), spec=OTHER), nth=4)
         self.fixture("remove-plan", envelope({"kind": "pulsar-home-removal-plan", "eligible": True,
                                               "home": {"node_id": "n0"}, "blockers": []}))
         result = self.run_menu(["Free up space…", "Remove org/model from the cluster: frees at least 212 GiB",

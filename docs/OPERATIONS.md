@@ -2229,9 +2229,13 @@ the manifest path when the short view omits it.
   home: Move home refuses a home with copies. The move is a named step the
   operator approves; no plan moves a home on its own. **Move a model to
   another node…** moves a home at any time, to the node the operator names.
-- `Clear N unfinished copies of MODEL on NODES: frees an unknown amount`, for a
-  recipe whose only records are copies that never finished. The scan gives no
-  size for them.
+- **Clear unfinished copies** names the model, machines and number of recorded
+  copies that never finished. The scan does not measure their sizes.
+
+**Space to recover is unknown** sorts after measured estimates, including
+**0 bytes**. An estimate marked **at least** counts only the known part.
+A plan can also clear unfinished copies or release the last reference to a
+shared file. Overlapping options are alternatives. Do not add their estimates.
 
 Under them, what cannot go, with its reason and the choice that lifts it: a
 serving model (stop it through **Running services…**), a kept model (**Stop
