@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Internal TUI stop. Preview has no lock. Apply receives a fingerprint, never
+# a list to sweep. Only a fresh match under the lifecycle lock emits steps.
+set -euo pipefail
+# shellcheck source=lib.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+
+# This process owns the lock. Never trust a caller's descriptor number or
+# try to reacquire a lock a parent menu claims it holds.
+[ -z "${PULSAR_MODEL_LIBRARY_LOCK_FD:-}" ] || die "Stop refused. The caller already holds the lifecycle lock."
+lock_path="${PULSAR_MODEL_LIBRARY_LOCK_FILE:-$PULSAR_MODEL_LIBRARY_DIR/lifecycle.lock}"
+if [ -e "$lock_path" ] && guarded_controller_holds_lock "$lock_path"; then
+  die "Stop refused. A guarded trial is active. Use its own stop procedure."
+fi
+
+mode=$1
+shift
+approved=()
+case "$mode" in
+  preview) ;;
+  apply)
+    [[ $1 =~ ^[a-f0-9]{64}$ ]] || die "Stop requires a reviewed service selection."
+    approved=(--approved "$1")
+    shift
+    acquire_model_library_lifecycle_lock exclusive ;;
+  *) exit 2 ;;
+esac
+load_cluster_topology || die "Stop requires a saved cluster."
+topology=$CLUSTER_TOPOLOGY_ID
+members=("${CLUSTER_NODE_IDS[@]}")
+args=(--state-root "$PULSAR_MODEL_LIBRARY_DIR" --topology "$topology")
+for node in "${members[@]}"; do args+=(--node "$node"); done
+
+# No saved menu inventory here. A failed command with some output must
+# still prevent any use of that output.
+rc=0
+result=$("$REPO_DIR/pulsar" inventory --json \
+  | python3 -m scripts.stop_review "${args[@]}" "${approved[@]}" -- "$@") || rc=$?
+[ "$rc" -ne 130 ] || exit 130
+if [[ $rc != 0 || -z $result ]]; then
+  die "Nothing was stopped. Refresh the service list and review the selection again." 3
+fi
+if [ "$mode" = preview ]; then
+  printf '%s\n' "$result"
+  exit 0
+fi
+
+# Check every target with the same ownership test as a direct stop before
+# the first removal. A replacement must never inherit a previous approval.
+while IFS=$'\t' read -r step index id spec; do
+  [ "$step" = remove ] || continue
+  recorded_node_still "$index" "${members[$index]}" "$topology" \
+    && node_role=$(single_node_key_for_index "$index") \
+    && meta=$(container_ownership_inspect_on_node "$index" "$id" </dev/null) \
+    && container_all_candidate_is_safe "$meta" "$node_role" \
+    || die "Ownership changed for service [${spec:0:12}]. Nothing was stopped. Review again." 3
+  IFS=$'\t' read -r actual _ _ selected _ < <(container_ownership_fields "$meta")
+  [[ $actual = "$id" && $selected = "$spec" ]] \
+    || die "The service changed. Nothing was stopped. Review again." 3
+done <<<"$result"
+
+storage_overview_changed service
+trap 'storage_overview_changed service' EXIT
+removed=0
+while IFS=$'\t' read -r step index id spec; do
+  case "$step" in
+    remove)
+      rc=0
+      if recorded_node_still "$index" "${members[$index]}" "$topology"; then
+        remove_safe_managed_id_on_node "$index" "$id" required </dev/null || rc=$?
+      else
+        rc=1
+      fi
+      if [ "$rc" != 0 ]; then
+        error_line "Removed $removed container(s). The result for [${spec:0:12}] on $(human_node_name "$index") is uncertain. Inspect the services before retrying."
+        [ "$rc" -ne 130 ] || exit 130
+        exit 1
+      fi
+      removed=$((removed + 1))
+      log "Removed container ${id:0:12} of service [${spec:0:12}] on $(human_node_name "$index")." ;;
+    retire)
+      retired=$(retire_recorded_plan "$id") && [ "$retired" != other ] \
+        || die "Removed $removed container(s). Check the launch record of service [${spec:0:12}] before retrying." ;;
+    *) die "Unexpected stop step. Inspect the services before retrying." ;;
+  esac
+done <<<"$result"
+log "Stopped the reviewed services. Model files, pins, archives and evidence are kept."

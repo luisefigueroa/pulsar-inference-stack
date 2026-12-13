@@ -1,0 +1,191 @@
+"""Private TUI stop scope. Both the question and the locked stop use this projection."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+
+from model_library.catalog_menu import STOP_KEEPS
+from model_library.state import Store, checked_id
+from scripts.container_runtime import PLAN_LABEL, PREFIX, SELECTED_SPEC_LABEL, SPEC_LABEL
+from scripts.inventory_menu import rank_order
+from scripts.service_state import recorded_bindings
+from scripts.service_status import StatusError, check_inventory
+
+
+class Refusal(ValueError):
+    """The observation cannot authorize a stop."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise Refusal(reason)
+
+
+def display(value):
+    return " ".join("".join(c for c in str(value) if c.isprintable()).split())
+
+
+def members(inventory, topology_id, node_ids):
+    """Require a response from every saved machine, including idle machines."""
+    require(topology_id and inventory.get("topology_id") == topology_id, "the saved cluster changed")
+    found = {}
+    for name, node in inventory["nodes"].items():
+        if not node.get("confirmed") and not node.get("node_id"):
+            continue  # The unused worker slot on a single machine.
+        index = node.get("topology_index")
+        require(type(index) is int and 0 <= index < len(node_ids)
+                and node_ids[index] == node.get("node_id") and index not in found,
+                "the inventory and saved machine order differ")
+        host = display(node.get("hostname") or name)
+        require(node.get("probe_status") == "ok" and isinstance(node.get("containers"), list),
+                f"could not check containers on {host}")
+        found[index] = dict(index=index, node_id=node_ids[index], key=name, host=host)
+    require(node_ids and len(set(node_ids)) == len(node_ids) == len(found),
+            "the inventory does not cover the saved cluster")
+    return [found[i] for i in range(len(node_ids))]
+
+
+def service_scope(service, inventory, machines, records, action):
+    conf = checked_id(service["conf"])
+    require(service.get("ownership") == "managed" and service.get("safe_to_stop") is True,
+            f"could not prove ownership of service [{conf[:12]}]")
+    ranks = sorted(service["ranks"], key=rank_order)
+    roles = ["single"] if len(ranks) == 1 else [str(i) for i in range(len(ranks))]
+    require(ranks and service.get("complete") is True and service.get("observability") == "complete"
+            and [row.get("rank") for row in ranks] == roles == service.get("expected_ranks"),
+            f"service [{conf[:12]}] has missing or ambiguous roles")
+    containers = []
+    for rank in ranks:
+        machine = machines.get(rank.get("node"))
+        labels = rank.get("labels") or {}
+        require(machine and rank.get("safe_to_stop") is True and rank.get("ownership") == "managed"
+                and labels.get(PREFIX + "managed") == "true" and labels.get(PREFIX + "conf") == conf
+                and labels.get(PREFIX + "rank") == rank["rank"]
+                and labels.get(PREFIX + "node-id") == machine["node_id"]
+                and labels.get(PREFIX + "topology") == inventory["topology_id"],
+                f"cannot verify the placement of service [{conf[:12]}]")
+        cid = checked_id(rank.get("container_id"))
+        rows = inventory["nodes"][machine["key"]]["containers"]
+        require(sum(row.get("id") == cid and row.get("managed") is True for row in rows) == 1,
+                f"container identity is ambiguous on {machine['host']}")
+        containers.append(dict(role=rank["rank"], position=machine["index"], id=cid,
+                               name=rank["container_name"], status=rank["status"], labels=labels))
+    placement = [machines[r["node"]]["node_id"] for r in ranks]
+    require(len(set(placement)) == len(placement), "more than one role uses the same machine")
+    # Older containers can lack launch labels. A complete container ID on
+    # each proven machine still distinguishes a replacement under the spec.
+    def uniform(key):
+        values = {row["labels"].get(key) for row in containers}
+        require(len(values) == 1, f"service [{conf[:12]}] has conflicting launch labels")
+        value = values.pop()
+        return checked_id(value) if value is not None else None
+
+    selected, effective, plan = uniform(SELECTED_SPEC_LABEL), uniform(SPEC_LABEL), uniform(PLAN_LABEL)
+    require(selected == service.get("selected_spec_id") and effective == service.get("spec_id")
+            and ((selected is None and effective is None and plan is None)
+                 or (selected == conf and effective)), "the selected and effective recipes cannot be verified")
+    if action == "restart":
+        require(effective == conf, "ordinary Start cannot reproduce this service")
+    # A recipe can have other records on some of these machines. Only the
+    # observed launch label identifies a record that this stop may retire.
+    active = [row for row in records if plan and row["plan_id"] == plan]
+    if active:
+        record = active[0]
+        require(len(active) == 1 and record["selected_spec_id"] == selected
+                and record["spec_id"] == effective and record["node_ids"] == placement
+                and record["topology_id"] == inventory["topology_id"]
+                and all(c["name"] == record["container_name"] for c in containers),
+                "the saved launch record and observed service differ")
+    return dict(conf=conf, effective=effective, served=display(service.get("served_name") or "service"),
+                record=active[0] if active else None, containers=containers)
+
+
+def scope(inventory, topology_id, node_ids, records, action, specs):
+    """Keep role order, ignore inventory order and exclude volatile measurements."""
+    require(isinstance(inventory, dict) and inventory.get("schema_version") == 1,
+            "cannot read the inventory")
+    check_inventory(inventory)
+    machines = members(inventory, topology_id, node_ids)
+    by_name = {m["key"]: m for m in machines}
+    global_stop = action == "stop-all"
+    wanted = {checked_id(spec) for spec in specs}
+    require(len(wanted) == len(specs) and (global_stop == (not wanted)), "no unambiguous service selection")
+    targets = {}
+    for service in inventory["services"]:
+        conf = service.get("conf")
+        if global_stop:
+            if service.get("ownership") not in ("managed", "mismatch") and not any(
+                    (r.get("labels") or {}).get(PREFIX + "managed") == "true" for r in service["ranks"]):
+                continue
+        elif conf not in wanted:
+            continue
+        require(conf not in targets, "more than one service has the selected identity")
+        targets[conf] = service_scope(service, inventory, by_name, records, action)
+    require(targets and (global_stop or targets.keys() == wanted), "a requested service was not observed")
+    seen = [(r["position"], r["id"]) for s in targets.values() for r in s["containers"]]
+    require(len(seen) == len(set(seen)), "ambiguous service container")
+    if global_stop:
+        observed = {(m["index"], row["id"]) for m in machines
+                    for row in inventory["nodes"][m["key"]]["containers"] if row.get("managed")}
+        require(observed == set(seen), "the service list does not cover all managed containers")
+    return dict(action=action, topology_id=topology_id, machines=machines,
+                services=[targets[key] for key in sorted(targets)])
+
+
+def fingerprint(review):
+    return hashlib.sha256(json.dumps(review, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def question(review):
+    names = []
+    for target in review["services"]:
+        where = ", ".join(review["machines"][r["position"]]["host"] for r in target["containers"])
+        name = f"{target['served']} [{target['conf'][:12]}]"
+        if target["effective"] and target["effective"] != target["conf"]:
+            name += f" (modified recipe [{target['effective'][:12]}])"
+        names.append(f"{name} on {where}")
+    scope_text = "all Pulsar services" if review["action"] == "stop-all" else (
+        "the selected service" if len(names) == 1 else "the selected services")
+    return (f"Stop {scope_text} and remove the containers of " + "; ".join(names)
+            + f"? {STOP_KEEPS} Other containers and evidence stay.")
+
+
+def steps(review, approved):
+    """Return only exact IDs from a fresh, matching inventory. Workers go first."""
+    require(fingerprint(review) == approved, "the reviewed services or machines changed")
+    for target in review["services"]:
+        for rank in reversed(target["containers"]):
+            print("remove", rank["position"], rank["id"], target["conf"], sep="\t")
+        if target["record"]:
+            print("retire", "-", target["record"]["plan_id"], target["conf"], sep="\t")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state-root", required=True)
+    parser.add_argument("--topology")
+    parser.add_argument("--node", action="append", default=[])
+    parser.add_argument("--approved")
+    parser.add_argument("action", choices=("stop", "stop-all", "restart", "switch", "blocker", "membership"))
+    parser.add_argument("spec", nargs="*")
+    args = parser.parse_args()
+    store = Store(args.state_root)
+    try:
+        review = scope(json.load(sys.stdin), args.topology, args.node, recorded_bindings(store), args.action, args.spec)
+        if args.approved is None:
+            print(fingerprint(review))
+            print(question(review))
+        else:
+            steps(review, args.approved)
+        return 0
+    except Refusal as exc:
+        print(f"Stop refused. {exc}.", file=sys.stderr)
+    except (OSError, ValueError, AttributeError, TypeError, KeyError, StatusError):
+        print("Stop refused. Check the inventory and saved launch records.", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

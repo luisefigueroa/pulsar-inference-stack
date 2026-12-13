@@ -2782,7 +2782,8 @@ list_managed_container_ids_on_node() {
 }
 
 # Revalidate then remove one managed id on the node where it was observed.
-# Uses the same stoppability predicate as --all.
+# Uses the same stoppability predicate as --all. With "required", a
+# reviewed stop refuses a missing or replaced container.
 # Exit: 0 removed or already gone; 2 refused; 1 operational error.
 remove_safe_managed_id_on_node() {
   local index="${1:?node index required}" id="${2:?container id required}"
@@ -2790,6 +2791,7 @@ remove_safe_managed_id_on_node() {
   placement=$(single_node_key_for_index "$index") || return 1
   meta=$(container_ownership_inspect_on_node "$index" "$id") || probe=$?
   if [ "$probe" -eq 3 ]; then
+    [ "${3:-}" != required ] || return 2
     log "container id=${id:0:12} already gone on $(human_node_name "$index")"
     return 0
   fi
@@ -2797,7 +2799,9 @@ remove_safe_managed_id_on_node() {
     warn "$(human_node_name "$index") is unobservable during revalidation"
     return 1
   fi
-  IFS=$'\t' read -r _ _ _ conf rank < <(container_ownership_fields "$meta")
+  local observed
+  IFS=$'\t' read -r observed _ _ conf rank < <(container_ownership_fields "$meta")
+  [[ ${3:-} != required || $observed = "$id" ]] || return 2
   if ! container_all_candidate_is_safe "$meta" "$placement"; then
     reason=$(container_all_refuse_reason "$meta" "$placement")
     warn "refusing id=${id:0:12} on $(human_node_name "$index"): $reason"
