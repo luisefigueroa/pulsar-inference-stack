@@ -119,7 +119,8 @@ class Page:
     """One service inventory joined to the catalog, with the last Check it now of one service."""
 
     def __init__(self, inventory: dict, entries: list[dict], *, names: NodeNames | None = None,
-                 now: float | None = None, status: dict | None = None, topology: dict | None = None):
+                 now: float | None = None, status: dict | None = None, topology: dict | None = None,
+                 from_home: bool = False):
         self.inventory = inventory
         # The saved cluster, for whether Start would run a service on the nodes it runs on.
         self.topology = topology
@@ -136,6 +137,18 @@ class Page:
         self.unobserved = unobserved_hosts(inventory)
         worker = inventory.get("worker") or {}
         self.blind = not self.unobserved and worker.get("status") not in ("ok", "unset")
+        self.from_home = from_home
+        self.incomplete = ""
+        if from_home and not self.unobserved:
+            # A structurally valid inventory can omit a machine entirely. Check the
+            # same membership as the stop review before showing an empty list.
+            from scripts.stop_review import Refusal, members
+            from scripts.topology_manifest import TopologyError, extract_topology
+            try:
+                members(inventory, extract_topology(topology or {}).get("topology_id"), self.names.order)
+            except (Refusal, TopologyError) as exc:
+                self.incomplete = str(exc)
+                self.blind = True
 
     @property
     def age(self) -> str:
@@ -231,10 +244,23 @@ class Page:
 
     def choices(self, conf: str | None) -> list[tuple[str, str]]:
         """The page's choices: for one service, or for the list or nothing."""
-        everything = ([("stop-all", "Stop every service…")]
-                      if stop_all_question(self.inventory, {row["spec_id"]: row for row in self.catalog}) else [])
+        from_home = self.from_home
+        partial = bool(self.unobserved or self.blind)
+        everything = []
+        if conf is None or not from_home:
+            if stop_all_question(self.inventory, {row["spec_id"]: row for row in self.catalog}):
+                everything = [("stop-all", "Stop all services…" if from_home else "Stop every service…")]
         if conf is None:
             # The list's services come first, by their names (label).
+            if from_home:
+                actions = [("again", "Refresh services"), ("inventory", "Detailed inventory…")]
+                listed = self.order()
+                if not partial:
+                    if not listed:
+                        actions.insert(0, ("serve", "Serve a model…"))
+                    elif all(not self.service(key)[0]["stop_reason"] for key, _ in listed):
+                        actions += everything
+                return actions + [("back", "Back")]
             if not self.order():
                 return [("serve", "Serve a model…"), ("again", "Look again"), ("back", "Back")]
             return everything + [("back", "Back")]
@@ -245,12 +271,15 @@ class Page:
             if service["state"] == "running":
                 found.append(("connect", "How to connect (a first request to copy)"))
         found.append(("logs", "Logs"))
-        if not outside and self.restart_blocker(conf) is None:
-            found.append(("restart", "Restart…"))
-        if not outside and not service["stop_reason"]:
-            found.append(("switch", "Switch to another model…"))
-        if not service["stop_reason"]:
-            found.append(("stop", "Stop…"))
+        if from_home:
+            found.append(("again", "Refresh service information"))
+        if not (from_home and partial):
+            if not outside and self.restart_blocker(conf) is None:
+                found.append(("restart", "Restart…"))
+            if not outside and not service["stop_reason"]:
+                found.append(("switch", "Switch to another model…"))
+            if not service["stop_reason"]:
+                found.append(("stop", "Stop service…" if from_home else "Stop…"))
         return found + everything + [("back", "Back")]
 
     def command(self, conf: str, action: str, *, shown: bool = False) -> list[str]:
@@ -305,6 +334,9 @@ class Page:
                 out.emit(f"{STATUS_WORDS['none-seen']} on the nodes that answered. "
                          f"{_list(self.unobserved)} {STATUS_WORDS['not-observed']}, so what runs there is unknown, "
                          "not absent.", role="heading")
+            elif self.incomplete:
+                out.emit(f"{STATUS_WORDS['none-seen']}. Inventory incomplete because {self.incomplete}. "
+                         "What runs on the cluster is unknown.", role="heading")
             elif self.blind:
                 out.emit(f"{STATUS_WORDS['none-seen']}, but a node could not be observed, so what runs there is "
                          "unknown, not absent.", role="heading")
@@ -313,7 +345,7 @@ class Page:
             field("Seen", f"{STATUS_WORDS['seen']} {self.age}")
         elif conf is None:
             count = len(listed)
-            out.emit(f"{count} Pulsar services", role="heading")
+            out.emit("1 Pulsar service" if count == 1 else f"{count} Pulsar services", role="heading")
             field("Seen", f"{STATUS_WORDS['seen']} {self.age}")
             self._unknown(field)
         else:
@@ -326,6 +358,8 @@ class Page:
         if self.unobserved:
             field("Not seen", f"{_list(self.unobserved)} {STATUS_WORDS['not-observed']}, so what runs there is "
                               "unknown, not absent", "warn")
+        elif self.incomplete:
+            field("Not seen", f"Inventory incomplete because {self.incomplete}. Refresh services.", "warn")
         elif self.blind:
             field("Not seen", "a node could not be observed, so what runs there is unknown, not absent", "warn")
 
@@ -507,6 +541,7 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--status-rc", type=int)
         command.add_argument("--status-at", type=float)
         command.add_argument("--now", type=float)
+        command.add_argument("--from-home", action="store_true")
     sub.choices["command"].add_argument("--action", required=True)
     sub.choices["command"].add_argument("--shown", action="store_true")
     sub.choices["question"].add_argument("--all", action="store_true")
@@ -533,7 +568,7 @@ def main(argv: list[str] | None = None) -> int:
         from model_library.node_names import topology_path
         topology = load_json(str(topology_path(args.repo_root)))
         page = Page(inventory, _entries(sys.stdin), names=NodeNames.saved(args.repo_root), now=args.now,
-                    status=status, topology=topology if isinstance(topology, dict) else None)
+                    status=status, topology=topology if isinstance(topology, dict) else None, from_home=args.from_home)
         if args.command == "services":
             for conf, kind in page.order():
                 print(f"{conf}\t{kind}")

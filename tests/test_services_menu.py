@@ -11,9 +11,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from model_library.node_names import NodeNames  # noqa: E402
 from scripts import services_page  # noqa: E402
+from tests.test_catalog import stop_runner  # noqa: E402
 from tests.test_catalog_menu import HOME, checked  # noqa: E402
 from tests.test_cluster_menu import FORBIDDEN  # noqa: E402
-from tests.test_serve_menu import Harness  # noqa: E402
+from tests.test_serve_menu import Harness, TOPOLOGY_ID  # noqa: E402
 from tests.test_serve_plan import OTHER, SPEC, envelope, image_plan, prepare_plan, start_blocked  # noqa: E402
 
 THIRD = "ef" * 32
@@ -42,9 +43,11 @@ def service(conf, state="running", keys=("head", "w1", "w2"), *, served="served-
 def inventory(*services, minutes=0, unobserved=(), gpu=()):
     moment = datetime.now(timezone.utc) - timedelta(minutes=minutes)
     nodes = {key: {"node_id": node, "hostname": host, "control_ip": address, "local": key == "head",
-                   "confirmed": True, "probe_status": "unreachable" if key in unobserved else "ok"}
-             for key, (node, host, address) in NODES.items()}
-    return {"schema_version": 1, "generated_at": utc(moment), "nodes": nodes, "worker": {"status": "ok"},
+                   "confirmed": True, "probe_status": "unreachable" if key in unobserved else "ok",
+                   "topology_index": index, "containers": None if key in unobserved else []}
+             for index, (key, (node, host, address)) in enumerate(NODES.items())}
+    return {"schema_version": 1, "generated_at": utc(moment), "topology_id": TOPOLOGY_ID,
+            "nodes": nodes, "worker": {"status": "ok"},
             "unmanaged_gpu_processes": [{"node": key, "pid": 4242, "process_name": "/usr/bin/python3",
                                          "used_memory_mib": mib} for key, mib in gpu],
             "services": list(services)}
@@ -83,6 +86,137 @@ class Page(Harness):
         for menu in self.menus():
             for label in menu[1:]:
                 self.assertNotIn("--replace", label)
+
+
+class FromHome(Page):
+    """The shared menu handles selection and review. Only the commands are doubles."""
+
+    def setUp(self):
+        super().setUp()
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text((ROOT / "scripts/ui.sh").read_text() + ui.read_text())
+
+    def walk(self, *answers, rc=0):
+        result = self.run_menu(answers, PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
+        self.assertEqual(self.ran(), [])
+        self.assert_plain_choices()
+        return self.text(result)
+
+    def test_the_only_service_is_selected_on_the_list_and_back_returns_there(self):
+        text = self.walk("enter", "esc", "Back")
+        self.assertIn("1 Pulsar service", text)
+        listing, detail, again = self.menus()
+        self.assertIn("org/model running", listing[1])
+        self.assertEqual(listing[-4:], ["Refresh services", "Detailed inventory…", "Stop all services…", "Back"])
+        self.assertEqual(detail[-2:], ["Stop service…", "Back"])
+        self.assertNotIn("Stop all services…", detail)
+        self.assertNotIn("Stop every service…", detail)
+        self.assertEqual(again, listing)
+        self.assertEqual(self.inventories(), 1)
+
+    def test_a_partial_inventory_cannot_offer_a_stop_even_if_the_row_claims_safe(self):
+        self.inventory(inventory(service(SPEC), unobserved=("w2",)))
+        text = self.walk("0", "Back", "Back")
+        self.assertIn("spark-3 did not answer", text)
+        for menu in self.menus():
+            self.assertFalse([s for s in menu if s.startswith(("Stop", "Restart", "Switch"))], menu)
+
+    def test_missing_machines_and_invalid_records_never_claim_absence(self):
+        self.fixture("inventory", inventory(unobserved=("w1",)), nth=1)
+        self.fixture("inventory", {"services": []}, nth=2)
+        text = self.walk("Refresh services", "Back")
+        self.assertIn("spark-2 did not answer", text)
+        self.assertIn("could not be checked", text)
+        self.assertNotIn("No Pulsar service is running", text)
+        recovery = ["Running services", "Refresh services", "Detailed inventory…", "Back"]
+        self.assertEqual(self.menus(), [recovery, recovery])
+        self.assertEqual(self.default_log.read_text().splitlines()[-1], "Running services\t2")
+        self.assertEqual(self.inventories(), 2)
+
+    def test_only_complete_absence_offers_serve(self):
+        self.inventory(inventory())
+        text = self.walk("Back")
+        self.assertIn("No Pulsar service is running", text)
+        self.assertEqual(self.menus(), [["Running services", "Serve a model…", "Refresh services",
+                                         "Detailed inventory…", "Back"]])
+
+    def test_an_omitted_machine_never_implies_an_empty_cluster(self):
+        document = inventory()
+        del document["nodes"]["w2"]
+        self.inventory(document)
+        text = self.walk("Back")
+        self.assertIn("does not cover the saved cluster", text)
+        self.assertNotIn("No Pulsar service is running", text)
+        self.assertNotIn("Serve a model…", self.menus()[0])
+
+    def test_membership_change_hides_stop_even_when_every_machine_answered(self):
+        self.inventory(dict(inventory(service(SPEC)), topology_id="b" * 64))
+        text = self.walk("enter", "Back", "Back")
+        self.assertIn("saved cluster changed", text)
+        for menu in self.menus():
+            self.assertFalse([s for s in menu if s.startswith(("Stop", "Restart", "Switch"))], menu)
+
+    def test_a_failed_command_cannot_confirm_absence_with_an_old_document(self):
+        self.fixture("inventory", inventory(), rc=3)
+        text = self.walk("Back")
+        self.assertIn("could not be checked", text)
+        self.assertNotIn("No Pulsar service is running", text)
+
+    def test_refresh_after_disappearance_returns_to_the_list(self):
+        self.fixture("inventory", inventory(service(OTHER)), nth=2)
+        text = self.walk("enter", "Refresh service information", "Back")
+        self.assertIn("That service was not seen", text)
+        self.assertIn("org/other running", self.menus()[-1][1])
+        self.assertEqual(self.inventories(), 2)
+
+    def test_detailed_inventory_returns_to_its_list_action_and_reflects_changes(self):
+        self.fixture("inventory", inventory(), nth=2)
+        result = self.run_menu(["Detailed inventory…", "Back"], PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.commands(), ["inventory --json", "inventory menu", "inventory --json"])
+        self.assertIn("No Pulsar service is running", self.text(result))
+        self.assertEqual(self.default_log.read_text().splitlines()[-1], "Running services\t2")
+
+    def test_stop_carries_the_selected_identity_and_discards_the_old_list(self):
+        self.inventory(inventory(service(SPEC), service(OTHER)))
+        self.fixture("inventory", inventory(service(SPEC)), nth=2)
+        log = stop_runner(self.root)
+        self.walk("1", "Stop service…", "yes", "Continue", "Back")
+        self.assertEqual([json.loads(row) for row in log.read_text().splitlines()],
+                         [["preview", "stop", OTHER], ["apply", "0" * 64, "stop", OTHER]])
+        self.assertEqual(self.inventories(), 2)
+        self.assertNotIn("org/other", " ".join(self.menus()[-1]))
+
+    def test_stop_all_refuses_changed_scope_and_requires_new_approval(self):
+        self.inventory(inventory(service(SPEC), service(OTHER)))
+        log = stop_runner(self.root, apply=(3,))
+        self.walk("Stop all services…", "yes", "no", "Back")
+        self.assertEqual([json.loads(row) for row in log.read_text().splitlines()],
+                         [["preview", "stop-all"], ["apply", "0" * 64, "stop-all"], ["preview", "stop-all"]])
+        self.assertIn("machine-0", self.questions()[0])
+        self.assertIn("machine-1", self.questions()[1])
+
+    def test_an_outside_service_has_its_own_review_and_no_global_control(self):
+        self.inventory(inventory(service(THIRD)))
+        log = stop_runner(self.root)
+        self.walk("0", "Stop service…", "esc", "Back", "Back")
+        self.assertEqual(self.menus()[1], ["Running services", "Logs", "Refresh service information",
+                                           "Stop service…", "Back"])
+        self.assertEqual(json.loads(log.read_text()), ["preview", "stop", THIRD])
+        self.assertEqual(self.inventories(), 1)
+
+    def test_a_partial_stop_requires_inspection_instead_of_a_retry(self):
+        log = stop_runner(self.root, apply=(1,))
+        self.walk("Stop all services…", "yes", "Continue", "Back")
+        self.assertEqual(len(log.read_text().splitlines()), 2)
+        self.assertEqual(self.inventories(), 2)
+        self.assertEqual(len(self.questions()), 1)
+
+    def test_interrupting_stop_all_prevents_execution(self):
+        log = stop_runner(self.root)
+        self.walk("Stop all services…", "ctrl-c", rc=130)
+        self.assertEqual(json.loads(log.read_text()), ["preview", "stop-all"])
 
 
 class OneService(Page):

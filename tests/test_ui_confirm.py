@@ -1435,15 +1435,38 @@ class BundledGumServe(BundledGum):
         self.assertIn("  Home", views(output, 24, 80)[0])
         self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
 
+    def test_enter_declines_individual_and_global_stops_from_the_list(self):
+        from tests.test_catalog import stop_runner
+        from tests.test_services_menu import inventory, service, SPEC
+        for all_services in (False, True):
+            with self.subTest(all_services=all_services):
+                root, script = self.fixture()
+                log = stop_runner(root)
+                (root / "fixtures/inventory.json").write_text(json.dumps(inventory(service(SPEC))))
+                script = "export PULSAR_MENU_PARENT=Home\n" + script.replace("/serve-menu.sh", "/services-menu.sh")
+                stop = b"\x1b[A" * 2 + b"\r"
+                then = [] if all_services else [(b"Stop service", stop)]
+                then.append((b"machine-0", b"\r"))
+                if not all_services:
+                    then.append((b"> Stop service", b"\x1b"))
+                then.append((b"Stop all services", b"\x03"))
+                code, output = self.drive(script, stop if all_services else b"\r", ready=b"Stop all services",
+                                          columns=80, rows=24, then=then)
+                self.assertEqual(code, 130, output)
+                self.assertIn("> org/model running on", output)
+                self.assertEqual(json.loads(log.read_text()),
+                                 ["preview", "stop-all"] if all_services else ["preview", "stop", SPEC])
+                self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
+
     def test_switch_returns_to_the_same_service_then_the_same_list_item(self):
         from tests.test_services_menu import inventory, service
         from tests.test_serve_plan import SPEC, OTHER
         root, script = self.fixture()
         (root / "fixtures/inventory.json").write_text(json.dumps(inventory(service(SPEC), service(OTHER, port=8010))))
         script = "export PULSAR_MENU_PARENT=Home\n" + script.replace("/serve-menu.sh", "/services-menu.sh")
-        code, output = self.drive(script, b"\x1b[B\r", ready=b"Stop every service", columns=100, rows=36, then=[
-            (b"> Check it now", b"\x1b[B" * 4 + b"\r"), (b"3 nodes", b"\x1b"),
-            (b"> Switch to another model", b"\x1b"), (b"Stop every service", b"\x03")])
+        code, output = self.drive(script, b"\x1b[B\r", ready=b"Stop all services", columns=100, rows=36, then=[
+            (b"> Check it now", b"\x1b[B" * 5 + b"\r"), (b"3 nodes", b"\x1b"),
+            (b"> Switch to another model", b"\x1b"), (b"Stop all services", b"\x03")])
         self.assertEqual(code, 130, output)
         self.assertIn("Home › Running services › org/other › Switch to another model", output)
         screens = views(output, 36, 100)

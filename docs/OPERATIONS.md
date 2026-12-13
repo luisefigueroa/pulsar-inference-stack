@@ -202,7 +202,7 @@ below are for reading.
 | Changes: share no link now, are cabled now | Two machines the saved cluster has cabled share no RoCE link now, or two machines that were not cabled are now. On a ring this is a *cable* that is dead or was moved; **Review what changed…** shows each one, and a machine that answered but no longer fits the cluster blocks the save until its cables are back. |
 | Changes: SSH on this machine does not trust it yet | A machine answered, but OpenSSH on this machine does not trust its host key, so Pulsar could not check it. Verify the key with `ssh -o StrictHostKeyChecking=ask HOST`; Pulsar never accepts a host key for you. |
 | Issues: … | A blocking issue the last check found on a node, with its fix. Warnings, such as a missing `hf` CLI, are in the check's report, not here. |
-| Serve: running on … | The service inventory **Serve a model…** took on entry saw this recipe running on those nodes. Choosing it says there is nothing to do when the machines chosen are the ones it runs on, in that role order. For other machines it says that a recipe runs as one service: **Running services…** → **Stop…** first, then serve it there; **Restart…** starts it again where it runs. |
+| Serve: running on … | The service inventory **Serve a model…** took on entry saw this recipe running on those nodes. Choosing it says there is nothing to do when the machines chosen are the ones it runs on, in that role order. For other machines it says that a recipe runs as one service: **Running services…** → select the service → **Stop service…** first, then serve it there; **Restart…** starts it again where it runs. |
 | Serve: ready to start (checked … ago) | The last saved check found its files prepared on every serving node; the age is that check's. The list repeats no check, so an old age is a reason to choose **Check now** in the catalog menu or `./pulsar models check SPEC` first. Its plan is Start alone, after whatever is in the way is stopped. `check time unknown` stands for the age when the saved check's time cannot be read. |
 | Serve: needs copying to … · … | Its files are on the cluster, but not on every serving node yet: the plan copies them to that many nodes, about that much in all. A copy already there that still verifies is taken over, not copied again. On a *ring* it names the machines a copy goes to instead of counting them. |
 | Serve: needs its files checked | Its files are where it serves, but no saved check has found them prepared. The plan checks and records them; nothing is copied. |
@@ -1160,8 +1160,8 @@ with its rank, and the first is marked `serves the API`, as in
 
 In the menu, **Running services…** on home shows what runs and offers these
 commands by what they do: **Check it now** (`status`), **How to connect**,
-**Logs** (`logs`), **Restart…**, **Switch to another model…**, **Stop…** and
-**Stop every service…**; see [Running services…](#running-services). Its card
+**Logs** (`logs`), **Restart…**, **Switch to another model…** and **Stop service…**.
+Only the [Running services…](#running-services) list offers **Stop all services…**. The service card
 states each fact with where it came from and its age: the service inventory
 holds the model, state, nodes, port and served model name, and **Check it
 now** adds the API address, whether a key is required and the health answer.
@@ -1492,10 +1492,12 @@ While a guarded trial is recorded off the default order or under an earlier
 saved cluster, `stop --all` refuses and names it with the `./pulsar stop` that
 clears it.
 
-In the menu, **Running services… → Stop…** and **Stop every service…** run
-these commands after the same questions as before: Stop's names the nodes the
-service was seen on and says model files, pins and archives are kept, and
-Stop every service's names each service it removes. Both start on No.
+From Home, select a service in **Running services…** for **Stop service…**.
+For **Stop all services…**, stay on the list. Both ask for a separate
+decision, starting on **No**. A new inventory identifies each service,
+its machines and the containers to remove. The operation checks the same
+targets under the lifecycle lock. If they changed, review the new list
+before deciding again. Model files, pins, archives and evidence stay.
 **Restart…** there is Stop then Start of the same recipe on the same nodes,
 shown as a two-step plan that starts on **Cancel**; neither it nor **Switch to
 another model…** passes `--replace`. Stopping removes containers only; no
@@ -1814,7 +1816,7 @@ Returning from a destination selects that choice again if it is still available.
 | Choice | Opens | Same as |
 | --- | --- | --- |
 | **Serve a model…** | A model's plan: the steps it still needs, approved once; see [Serve a model…](#serve-a-model). The full catalog controls remain under **Help and troubleshooting… → Advanced: single operations…**. | The commands each plan lists; its outcome names those that ran |
-| **Running services…** | What runs, how to connect, and Restart, Switch and Stop; see [Running services…](#running-services). Today's inventory menu is under **Help and troubleshooting… → Advanced: single operations…**. | `./pulsar inventory`, then the commands each choice names |
+| **Running services…** | What runs, how to connect, and Restart, Switch and Stop; see [Running services…](#running-services). **Detailed inventory…** opens the inventory menu. | `./pulsar inventory`, then the commands each choice names |
 | **Models…** | [Browse catalog](#models) from saved records, or choose **Models on this cluster…** to check files and disk space. | `./pulsar models list`, or `./pulsar model files` and `./pulsar model budget` |
 | **Storage…** | [Storage overview and management](#models-and-disk-space). Press `m` for **Check and manage**. | `./pulsar model files` and `./pulsar model budget`, then the commands each plan lists |
 | **Cluster…** | The cluster's one place; see [Cluster…](#cluster). | `./pulsar topology show`, then the commands below |
@@ -2000,17 +2002,19 @@ location error. Ctrl+C leaves a prompt with status 130.
 
 ### Running services…
 
-**Running services…** takes one service inventory on entry (`./pulsar
-inventory --json`) and reuses it while it is under a minute old, so no choice
-probes twice in a row; **Restart…**, **Switch to another model…** and **Serve
-a model…** opened from it use the same one. A Stop or a Start makes it look
-again. It does not reuse the inventory saved on disk, since a Stop or a Start
-run from another menu or the command line does not change that record. It opens on the
-service when there is one, on a list of their names when there are several,
-and says when there is none: `No Pulsar service is running` only when every
-node answered, otherwise what was seen on the nodes that answered and which
-node did not, so what runs there is unknown, not absent (see the [Services
-labels](#catalog-labels)).
+**Running services…** takes a new inventory on entry (`./pulsar inventory
+--json`). The list selects the first service even when only one exists.
+Press Enter to inspect it. Back returns to the same row while it still exists.
+
+The list reuses its observation for up to one minute. **Refresh services**
+and **Refresh service information** request a new one. **Detailed inventory…**
+opens the inventory menu. The list refreshes on return because that menu
+can stop a service. A Stop or Start also invalidates the previous observation.
+
+`No Pulsar service is running` requires a complete inventory. Otherwise
+the list names any machines that did not answer. An unreadable inventory
+leaves **Refresh services**, **Detailed inventory…** and **Back** available.
+See the [Services labels](#catalog-labels).
 
 Each service has one name on every screen, as home's Serving line has it:
 `MODEL running on NODES · port PORT`, or `exited containers of MODEL remain on
@@ -2044,11 +2048,11 @@ and offered nothing. The choices:
 | **Logs** | Its containers' output in the pager. | `./pulsar logs SPEC` |
 | **Restart…** | Stop then Start of the same recipe on the same nodes, as a two-step plan that starts on **Cancel** and runs as **Serve a model…**'s plans do. A pair Start ran on named nodes starts again on them, in the same order. Not offered for a modified recipe, or when Start would not run it on the nodes it runs on; the card says why. | `./pulsar stop SPEC`, then `./pulsar start SPEC` (with `--placement-nodes` for a pair on named nodes) |
 | **Switch to another model…** | The Serve list; the plan it builds stops this service directly before Start, even when the new recipe uses other nodes. | the plan's commands |
-| **Stop…** | Today's question, then Stop; model files, pins and archives are kept. | `./pulsar stop SPEC` |
-| **Stop every service…** | Today's question naming each service it removes, then Stop. | `./pulsar stop --all --yes` |
+| **Stop service…** | Review the selected service and its machines. Only the approved containers can be removed. | `./pulsar stop SPEC` with an additional identity check in the menu |
+| **Stop all services…** (list only) | Review every managed service and machine together. | `./pulsar stop --all --yes` with the same additional check |
 
-A service outside the catalog offers **Logs** and **Stop…** only, and its
-question adds `This service was started outside this catalog.` Stop and
+For a service outside the catalog, you can refresh its information,
+read **Logs** and use **Stop service…** when eligible. Stop and
 Restart are left out while the inventory has not established that Pulsar can
 stop the service; the card says why, naming a node that did not answer:
 `Stop not offered while <node-3> does not answer, because Pulsar cannot see
