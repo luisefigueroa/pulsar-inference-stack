@@ -72,8 +72,10 @@ package manager or point `GUM_BIN` at it. `NO_COLOR` or
 `PULSAR_COLOR=never` draws them without color; see
 [output and messages](#output-and-messages) for text styles. A menu lists every option on one
 page when the terminal has room for it, and its labels use the whole row after
-the cursor; a repeated label gets a numbered suffix such as `(2)`. The
-catalog's spec list gives each spec several lines and one cursor stop; when the
+the cursor. A repeated label gets a numbered suffix such as `(2)`.
+A long choice wraps and takes one cursor stop. If it exceeds a page,
+`…` marks the omitted middle so you can still see the action and the ending.
+The catalog's spec list gives each spec several lines and one cursor stop; when the
 specs do not fit, it pages so the menu title stays on screen, into pages of
 even length that each start with a model's name where the models allow it. A
 key line under the menu title reads `↑/↓ move · enter choose · esc back`; on

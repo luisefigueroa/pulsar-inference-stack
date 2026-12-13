@@ -250,6 +250,50 @@ if index=$(choose_index "Pick fixture option" "$@"); then printf '\\nPICKED=%s\\
                 code, output = self.choose([label, "Back"], b"\x1b", ready=label, columns=columns)
                 self.assertEqual(code, 1, output)
 
+    def test_narrow_actions_remain_distinct_and_selectable_in_one_move(self):
+        options = ["Download a model without a recipe…", "Register existing model files…", "Back"]
+        code, output = self.choose(options, b"\x1b[B\r", columns=32)
+        self.assertEqual(code, 0, output)
+        first = " ".join("\n".join(views(output, 24, 32)[0]).split())
+        self.assertIn("> Download a model without a recipe… Register existing model files… Back", first)
+        self.assertIn("PICKED=1", output)
+
+    def test_wrapping_a_plain_label_does_not_enable_colour_on_the_others(self):
+        options = ["Download a model without a recipe…", "\x1b[35mKeep me plain\x1b[0m", "Back"]
+        code, output = self.choose(options, b"\x1b[B\r", columns=32)
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("\x1b[35m", output)
+        self.assertIn("Keep me plain", output)
+        self.assertIn("PICKED=1", output)
+
+    def test_long_shared_prefixes_and_repeated_labels_keep_distinct_endings(self):
+        first = "org/" + "a" * 40 + "-one"
+        second = "org/" + "a" * 40 + "-two"
+        options = [first, second, second, "Back"]
+        for default, suffix in enumerate(("-one", "-two", "-two (2)")):
+            with self.subTest(default=default):
+                code, output = self.choose(options, b"\r", columns=32, default=default)
+                self.assertEqual(code, 0, output)
+                screen = views(output, 24, 32)[-2]
+                endings = [line.strip() for line in screen if line.strip().endswith(("-one", "-two", "-two (2)"))]
+                self.assertEqual(len(endings), 3, screen)
+                self.assertTrue(endings[default].endswith(suffix), screen)
+                self.assertIn(f"PICKED={default}", output)
+
+    def test_a_choice_taller_than_a_page_keeps_its_action_and_distinguishing_end(self):
+        prefix = "Remove " + "a" * 550
+        options = [prefix + "-one", prefix + "-two", "Back"]
+        for index, ending in enumerate(("-one", "-two")):
+            with self.subTest(index=index):
+                code, output = self.choose(options, b"\r", columns=80, rows=12, default=index)
+                self.assertEqual(code, 0, output)
+                screen = views(output, 12, 80)[-2]
+                self.assertIn("Pick fixture option", screen)
+                self.assertIn("> Remove", screen)
+                self.assertIn("  …", screen)
+                self.assertTrue(any(row.endswith(ending) for row in screen), screen)
+                self.assertIn(f"PICKED={index}", output)
+
     def test_the_key_hint_names_esc(self):
         code, output = self.choose(["one", "two"], b"\x1b", ready="esc back")
         self.assertEqual(code, 1, output)
