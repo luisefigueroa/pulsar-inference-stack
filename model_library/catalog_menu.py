@@ -134,7 +134,7 @@ def service_outcomes(values: list[str], *, now=None, names: NodeNames | None = N
     for value in values:
         # A node_id may itself contain colons, so it is the remainder.
         spec, action, status, at, node = (value.split(":", 4) + ["", "", "", ""])[:5]
-        if action not in ("start", "stop", "status") or not at.isdigit() or not status:
+        if action not in ("start", "stop", "status", "verify") or not at.isdigit() or not status:
             raise ValueError("service outcomes must use SPEC:ACTION:STATUS:EPOCH[:NODE]")
         host = ((names.hostnames or {}).get(node) or node) if node else None
         outcomes[spec] = (action, status, max(0, current - int(at)), host)
@@ -162,6 +162,10 @@ def _outcome_fact(action: str, status: str, age: int, node: str | None = None) -
 
 def live_fact(row: dict, live: dict | None, outcome: tuple | None) -> dict | None:
     """The newest session observation of this spec's service, or None."""
+    if outcome and outcome[0] == "verify":
+        # Verification checks identity, not health. The menu clears this
+        # marker when the next inventory or individual status arrives.
+        return None
     fact = None
     if live is not None:
         service = live["services"].get(row["spec_id"])
@@ -2261,7 +2265,7 @@ def main(argv: list[str] | None = None) -> int:
     add_filter_arguments(cards)
     cards.add_argument("--compare-with", help="only other catalog specs supported by spec compare")
     live_help = "service inventory JSON this menu session captured"
-    outcome_help = "SPEC:ACTION:STATUS:EPOCH for a Live status, Start or Stop in this session"
+    outcome_help = "SPEC:ACTION:STATUS:EPOCH for Live status, Start, Stop or verification in this session"
     files_help = "model files --json this menu session saved; an unreadable or failed scan is ignored"
     cards.add_argument("--live", help=live_help)
     cards.add_argument("--service-outcome", action="append", default=[], help=outcome_help)

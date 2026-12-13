@@ -281,8 +281,7 @@ service_page() {
       logs) logs "$conf" || rc=$? ;;
       verify)
         page_output "Verifying the recorded launch on every serving machine…" \
-          python3 -m scripts.service_verification --repo-root "$REPO_DIR" --conf "$conf" \
-          --inventory "$INVENTORY" || rc=$?
+          "$REPO_DIR/scripts/service-check.sh" verify "$conf" "$INVENTORY" || rc=$?
         [ "$rc" != 130 ] || return 130
         [ "$rc" = 0 ] || forget
         if [ "${PAGE_OUTPUT_IN_PLACE:-1}" = 1 ]; then wait_continue "Verify running service" || rc=$?; fi ;;

@@ -2,10 +2,12 @@
 import copy
 import json
 import os
+import subprocess
 from unittest import mock
 
 from release_spec import serving
 from scripts import container_runtime, service_state, service_verification as verify
+from tests.test_serve_menu import build_root, root_environment
 from tests.test_stop_default_order import Scenario
 
 
@@ -35,11 +37,41 @@ class RecordedLaunch(Scenario):
         topology.write_text(json.dumps(c.topology))
         self.enterContext(mock.patch.dict(os.environ, CLUSTER_TOPOLOGY_FILE=str(topology),
                                           PULSAR_MODEL_LIBRARY_DIR=str(c.store.root)))
-        self.read = self.enterContext(mock.patch.object(verify, "read_command"))
+        self.menu_root("menu")
+
+    def menu_root(self, name):
+        self.root = self.cluster.root / name
+        self.root.mkdir()
+        build_root(self.root, ())
+        (self.root / "topology.json").write_text(json.dumps(self.cluster.topology))
 
     def check(self, plan, before, after, *, observed=None):
-        self.read.side_effect = [before, {"schema_version": 1, "ok": True, "result": observed or observation(plan)}, after]
-        return verify.verify(self.cluster.root, plan["selected_spec_id"], before)
+        conf = plan["selected_spec_id"]
+        current = verify.identify(self.cluster.root, conf, before)
+        verify.confirm_observation(current[0], {"schema_version": 1, "ok": True, "result": observed or observation(plan)})
+        verify.same_launch(verify.identify(self.cluster.root, conf, after), current)
+        return current[0]
+
+    def run_check(self, plan, selected, live, *, fail="", rc=0):
+        files = self.root / "fixtures"
+        (self.root / "selected").write_text(json.dumps(selected))
+        (files / "inventory.json").write_text(json.dumps(live))
+        (files / "other.json").write_text(json.dumps({"schema_version": 1, "ok": True, "result": observation(plan)}))
+        if fail:
+            (files / f"{fail}.rc").write_text(str(rc))
+        env = {**os.environ, **root_environment(self.root), "PULSAR_MODEL_LIBRARY_DIR": str(self.cluster.store.root)}
+        return subprocess.run([self.root / "scripts/service-check.sh", "verify", plan["selected_spec_id"], "selected"],
+                              env=env, cwd=self.root, capture_output=True, text=True, timeout=30)
+
+    def commands(self):
+        log = self.root / "pulsar.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def assert_no_probe(self, plan, doc):
+        result = self.run_check(plan, doc, doc)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn("Verified the recipe", result.stdout)
+        self.assertEqual(self.commands(), [])
 
     def test_uses_the_ordered_record_not_the_inventory_group_id(self):
         _, plan, _ = self.service(2, [2, 1])
@@ -47,8 +79,11 @@ class RecordedLaunch(Scenario):
         doc["services"][0]["ranks"].reverse()
         self.assertNotEqual(doc["services"][0]["service_id"], plan["service_id"])
         self.assertEqual(self.check(plan, doc, doc), plan)
-        self.assertEqual([call.args[1:] for call in self.read.call_args_list],
-                         [("inventory",), ("observe", "--service-id", plan["service_id"]), ("inventory",)])
+        result = self.run_check(plan, doc, doc)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Verified the recipe", result.stdout)
+        self.assertEqual(self.commands(), ["inventory --json", f"observe --service-id {plan['service_id']} --json",
+                                           "inventory --json"])
 
     def test_checks_the_effective_spec_and_refuses_the_unmodified_recipe(self):
         def override(spec, selected_id, facts, prepared):
@@ -69,7 +104,7 @@ class RecordedLaunch(Scenario):
         doc = inventory(self.cluster)
         with self.assertRaisesRegex(verify.Unverified, "No valid launch record"):
             self.check(plan, doc, doc)
-        self.read.assert_not_called()
+        self.assert_no_probe(plan, doc)
 
     def test_a_conflicting_active_record_cannot_select_another_recipe(self):
         _, plan, _ = self.service(1, [1])
@@ -79,7 +114,7 @@ class RecordedLaunch(Scenario):
         store.put("services", plan["service_id"], dict(row, selected_spec_id="a" * 64))
         with self.assertRaisesRegex(verify.Unverified, "active service record conflicts"):
             self.check(plan, doc, doc)
-        self.read.assert_not_called()
+        self.assert_no_probe(plan, doc)
 
     def test_incomplete_and_conflicting_inventory_refuse_verification_before_observation(self):
         _, plan, _ = self.service(2, [1, 2])
@@ -100,7 +135,7 @@ class RecordedLaunch(Scenario):
                     first["node"], second["node"] = second["node"], first["node"]
                 with self.assertRaises(ValueError):
                     self.check(plan, doc, doc)
-        self.read.assert_not_called()
+                self.assert_no_probe(plan, doc)
 
     def test_inconsistent_inventory_cannot_select_the_recorded_service(self):
         _, plan, _ = self.service(2, [2, 1])
@@ -126,7 +161,7 @@ class RecordedLaunch(Scenario):
                     container["id"] = second["container_id"] = first["container_id"]
                 with self.assertRaises(verify.Unverified):
                     self.check(plan, doc, doc)
-        self.read.assert_not_called()
+                self.assert_no_probe(plan, doc)
 
     def test_unknown_active_record_version_cannot_select_the_launch(self):
         _, plan, _ = self.service(2, [2, 1])
@@ -136,7 +171,7 @@ class RecordedLaunch(Scenario):
         store.put("services", plan["service_id"], dict(row, schema_version=2))
         with self.assertRaisesRegex(verify.Unverified, "active service record conflicts"):
             self.check(plan, doc, doc)
-        self.read.assert_not_called()
+        self.assert_no_probe(plan, doc)
 
     def test_replacement_before_or_during_verification_invalidates_the_result(self):
         _, plan, _ = self.service(1, [1])
@@ -147,19 +182,32 @@ class RecordedLaunch(Scenario):
         after["nodes"][rank["node"]]["containers"][0]["id"] = rank["container_id"]
         with self.assertRaisesRegex(verify.Unverified, "service changed"):
             self.check(plan, before, after)
-        self.read.side_effect = [after]
-        with self.assertRaisesRegex(verify.Unverified, "service changed"):
-            verify.verify(self.cluster.root, plan["selected_spec_id"], before)
+        result = self.run_check(plan, before, after)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("service changed", result.stdout)
+        self.assertEqual(self.commands(), ["inventory --json"])
+
+    def test_failed_or_interrupted_commands_cannot_verify_even_with_valid_output(self):
+        _, plan, _ = self.service(1, [1])
+        doc = inventory(self.cluster)
+        commands = ["inventory --json", f"observe --service-id {plan['service_id']} --json", "inventory --json"]
+        for index, phase in enumerate(("inventory.1", "other", "inventory.2")):
+            for rc in (2, 130):
+                with self.subTest(phase=phase, rc=rc):
+                    self.menu_root(f"menu-{index}-{rc}")
+                    result = self.run_check(plan, doc, doc, fail=phase, rc=rc)
+                    self.assertEqual(result.returncode, 130 if rc == 130 else 1, result.stdout + result.stderr)
+                    self.assertNotIn("Verified the recipe", result.stdout)
+                    self.assertNotIn("boot_witness", result.stdout + result.stderr)
+                    self.assertEqual(self.commands(), commands[:index + 1])
 
     def test_the_observation_and_its_envelope_need_integer_versions(self):
         _, plan, _ = self.service(2, [0, 1])
-        doc = inventory(self.cluster)
         for outer, inner in ((True, 2), (1.0, 2), (1, 2.0)):
             with self.subTest(outer=outer, inner=inner):
                 result = dict(observation(plan), schema_version=inner)
-                self.read.side_effect = [doc, {"schema_version": outer, "ok": True, "result": result}, doc]
                 with self.assertRaises(verify.Unverified):
-                    verify.verify(self.cluster.root, plan["selected_spec_id"], doc)
+                    verify.confirm_observation(plan, {"schema_version": outer, "ok": True, "result": result})
 
     def test_no_success_if_the_observation_lacks_any_rank_or_its_files(self):
         _, plan, _ = self.service(2, [0, 1])

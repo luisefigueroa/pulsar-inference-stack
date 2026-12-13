@@ -2146,6 +2146,17 @@ class SessionServices(unittest.TestCase):
                 self.assertEqual(tokens(lines)[:2], ["abababababab", "running on 3 nodes"])
                 self.assertTrue(all(len(line) <= width for line in lines), lines)
 
+    def test_verification_invalidates_only_the_selected_recipes_earlier_inventory(self):
+        other = "8" * 64
+        document = inventory((self.SPEC, "running", ["head"]), (other, "running", ["w1"]))
+        first, second = checked(spec_id=self.SPEC), checked(spec_id=other)
+        live = menu.live_inventory(document, [first, second], now=LIVE_NOW)
+        for rc in (0, 1):
+            outcomes = menu.service_outcomes([f"{self.SPEC}:verify:{rc}:{epoch(0)}"], now=LIVE_NOW)
+            self.assertIsNone(menu.live_fact(first, live, outcomes[self.SPEC]))
+            self.assertEqual(menu.live_fact(second, live, outcomes.get(other))["state"], "running")
+            self.assertEqual(menu.live_fact(first, live, None)["state"], "running")
+
     def test_malformed_outcomes_are_rejected(self):
         for value in ("x", f"{self.SPEC}:restart:0:1", f"{self.SPEC}:status:0:soon", f"{self.SPEC}:status::1"):
             with self.subTest(value=value), self.assertRaises(ValueError):

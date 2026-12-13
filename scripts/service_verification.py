@@ -6,7 +6,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import subprocess
 
 from model_library.node_names import NodeNames, topology_path
 from model_library.state import Store, checked_id
@@ -108,54 +107,51 @@ def confirm(plan, result):
             raise Unverified("The observation does not verify every required set of model files.")
 
 
-def read_command(root, *args):
-    result = subprocess.run([str(root / "pulsar"), *args, "--json"], stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    if result.returncode in (130, -2):
-        raise KeyboardInterrupt
-    if result.returncode:
-        if args[0] == "observe":
-            raise Unverified("Pulsar could not verify the launch. Check the service logs and model files.")
-        raise Unverified("Pulsar could not refresh the service inventory.")
-    return json.loads(result.stdout)
-
-
-def verify(root, conf, previous=None):
+def identify(root, conf, document):
     store = Store(os.environ.get("PULSAR_MODEL_LIBRARY_DIR") or root / ".model-library")
+    topology = extract_topology(json.loads(topology_path(root).read_text()))
+    return target(document, conf, topology["topology_id"], NodeNames.saved(root).order, store)
 
-    def identify(document):
-        topology = extract_topology(json.loads(topology_path(root).read_text()))
-        return target(document, conf, topology["topology_id"], NodeNames.saved(root).order, store)
 
-    selected = identify(previous) if previous is not None else None
-    current = identify(read_command(root, "inventory"))
-    changed = "The service changed. Refresh service information before you verify it again."
-    if selected and current != selected:
-        raise Unverified(changed)
-    plan, _ = current
-    observation = read_command(root, "observe", "--service-id", plan["service_id"])
+def same_launch(current, expected):
+    # Service IDs survive a replacement. Compare both the plan and the containers.
+    if current != expected:
+        raise Unverified("The service changed. Refresh service information before you verify it again.")
+
+
+def confirm_observation(plan, observation):
     if (observation.get("ok") is not True or type(observation.get("schema_version")) is not int
             or observation["schema_version"] != 1):
         raise Unverified("Verification returned no usable observation.")
     confirm(plan, observation["result"])
-    # Service IDs survive a replacement. Compare both the plan and the containers.
-    if identify(read_command(root, "inventory")) != current:
-        raise Unverified(changed)
-    return plan
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("select", "confirm", "report"))
     parser.add_argument("--repo-root", required=True, type=Path)
-    parser.add_argument("--inventory", type=Path)
     parser.add_argument("--conf", required=True)
+    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--record", type=Path, required=True)
+    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--service-id-file", type=Path)
     args = parser.parse_args()
     out = TerminalWriter()
     try:
-        previous = json.loads(args.inventory.read_text()) if args.inventory else None
-        if args.inventory and not isinstance(previous, dict):
-            raise Unverified("The selected service inventory is unavailable.")
-        plan = verify(args.repo_root, args.conf, previous)
+        document = json.loads(args.input.read_text())
+        if args.action == "select":
+            launch = identify(args.repo_root, args.conf, document)
+            if args.reference:
+                same_launch(launch, tuple(json.loads(args.reference.read_text())))
+            args.record.write_text(json.dumps(launch))
+            if args.service_id_file:
+                args.service_id_file.write_text(launch[0]["service_id"])
+            return 0
+        plan, containers = json.loads(args.record.read_text())
+        if args.action == "confirm":
+            confirm_observation(plan, document)
+            return 0
+        same_launch(identify(args.repo_root, args.conf, document), (plan, containers))
     except KeyboardInterrupt:
         return 130
     except Unverified as exc:
