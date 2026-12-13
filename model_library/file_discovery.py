@@ -12,10 +12,11 @@ import stat
 
 from .integrity import StorageError, directory, file_at, read_json, verify_manifest
 from .local import payload
-from .state import Store, now, reconcile_views, validate_home, validate_view
+from .state import Store, now, reconcile_views, validate_home, validate_view, view_destination
 
 IDENTITY = re.compile(r"[0-9a-f]{64}")
 PENDING = re.compile(r"\.pending-[0-9a-f]{32}")
+MISSING_STAGE = "recorded preparation without a staging directory"
 
 
 def _missing(exc: Exception) -> bool:
@@ -40,6 +41,25 @@ def _disk(path: Path) -> dict:
             if not _missing(exc) or current == current.parent:
                 return {"path": str(path), "error": str(exc)}
             current = current.parent
+
+
+def _unlinked_preparations(records: dict, root: Path, observed: set[str]) -> list[dict]:
+    """A preparation can still have a transaction after its staging directory has moved or gone."""
+    items = []
+    for path, record in sorted(records.items()):
+        stage = Path(path)
+        if stage.parent != root or not PENDING.fullmatch(stage.name) or stage.name in observed:
+            continue
+        manifest = record.get("snapshot_manifest_id")
+        identity = record.get("hub_identity")
+        if (record.get("kind") != "pulsar-preparation-staging" or record.get("pinned") is not False
+                or not isinstance(manifest, str) or not IDENTITY.fullmatch(manifest)
+                or not isinstance(identity, list) or len(identity) != 2 or any(type(i) is not int for i in identity)
+                or record.get("destination") != str(view_destination(root, record))):
+            continue
+        items.append({"path": path, "kind": "incomplete", "reason": MISSING_STAGE,
+                      "preparation_spec_id": record["spec_id"], "preparation_snapshot_manifest_id": manifest})
+    return items
 
 
 def inspect_files(request: dict, home_root: Path, view_root: Path) -> dict:
@@ -75,8 +95,9 @@ def inspect_files(request: dict, home_root: Path, view_root: Path) -> dict:
     try:
         if not (view_root / ".pulsar-node").is_symlink():
             for record in Store(view_root / ".pulsar-node").records("transactions"):
-                if record.get("node_id") == node_id and record.get("stage"):
-                    preparations[record["stage"]] = (record["spec_id"], record.get("snapshot_manifest_id"))
+                if (record.get("node_id") == node_id and isinstance(record.get("stage"), str)
+                        and record.get("spec_id")):
+                    preparations[record["stage"]] = record
     except (OSError, ValueError, KeyError, TypeError) as exc:
         result["issues"].append("Unfinished preparations could not be read: " + str(exc))
 
@@ -100,7 +121,8 @@ def inspect_files(request: dict, home_root: Path, view_root: Path) -> dict:
         scope = {"path": str(namespace), "kind": kind, "status": "observed"}
         try:
             with directory(namespace) as fd:
-                for name in sorted(os.listdir(fd)):
+                observed = set(os.listdir(fd))
+                for name in sorted(observed):
                     if not (IDENTITY.fullmatch(name) or PENDING.fullmatch(name)):
                         continue
                     path = namespace / name
@@ -113,13 +135,17 @@ def inspect_files(request: dict, home_root: Path, view_root: Path) -> dict:
                         item = {"path": str(path), "kind": "incomplete",
                                 "reason": "incomplete staging; not a complete snapshot"}
                         if str(path) in preparations:
-                            item["preparation_spec_id"], files = preparations[str(path)]
+                            record = preparations[str(path)]
+                            item["preparation_spec_id"] = record["spec_id"]
+                            files = record.get("snapshot_manifest_id")
                             if files:
                                 # Which of the spec's snapshots it copies: Move home refuses for that one only.
                                 item["preparation_snapshot_manifest_id"] = files
                         result["unidentified"].append(item)
                     else:
                         candidates[str(path)] = kind
+                if kind == "prepared":
+                    result["unidentified"].extend(_unlinked_preparations(preparations, view_root, observed))
         except (OSError, StorageError) as exc:
             scope["status"] = "not-found" if _missing(exc) else "unknown"
             if scope["status"] == "unknown":

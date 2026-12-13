@@ -634,6 +634,28 @@ class Plans(unittest.TestCase):
                 "incomplete_preparations": []}
         self.assertEqual(mp.assess(step, more, 0, NAMES), ("differs", "it would also delete copies on spark-1"))
 
+    def test_unlinked_preparation_is_reviewed_with_its_recipe_without_permitting_a_different_copy(self):
+        from model_library.file_discovery import MISSING_STAGE
+        path = "/fixture/views/.pending-" + "a" * 32
+        stage = {"path": path, "kind": "incomplete", "reason": MISSING_STAGE, "preparation_spec_id": SPEC,
+                 "preparation_snapshot_manifest_id": MODEL, "container_references": []}
+        transaction = {"node_id": "n1", "stage": path, "spec_id": SPEC, "snapshot_manifest_id": MODEL}
+        for target in ("clear:", "purge:", "cluster:"):
+            clearing = target == "clear:"
+            document = files([] if clearing else [ready_model()])
+            document["nodes"][1]["unidentified"] = [stage]
+            found = cluster([recipe()], document)
+            preview = (purge_preview() if clearing else
+                       purge_preview(("n0", "release-binding"), ("n1", "remove-copy"), ("n2", "remove-copy")))
+            preview["result"]["incomplete_preparations"] = [dict(transaction)]
+            plan = mp.compose(found, target + SPEC, previews={"0": (preview, 0)})
+            self.assertEqual(plan["blocked"], [])
+            self.assertIn("No staging directory was found for 1 record on spark-2", flat(mp.decision(plan, width=80)))
+            step = plan["steps"][0]
+            self.assertEqual(mp.assess(step, preview), ("same", ""))
+            preview["result"]["incomplete_preparations"][0]["stage"] += "-other"
+            self.assertEqual(mp.assess(step, preview)[0], "differs")
+
     def test_clear_matches_the_exact_unfinished_copies_and_rejects_completed_ones(self):
         stage = {"path": "/fixture/views/.pending-a", "kind": "incomplete", "preparation_spec_id": SPEC,
                  "preparation_snapshot_manifest_id": MODEL, "container_references": []}

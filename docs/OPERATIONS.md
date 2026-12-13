@@ -1594,7 +1594,10 @@ or preparation that has not finished (still running, or interrupted) appears as
 an **Unfinished copy** under its node, and an unidentified managed path as
 **Not recognized**; this page changes neither. When the node recorded an
 unfinished preparation, its line names the spec, and Purge on that spec removes
-it. When two disks hold the same kind of folder, each **Free space** line gives
+it. A preparation record can outlast its staging directory. The scan lists
+that record separately when it can confirm the directory is absent. Purge
+clears the record and any matching files at its destination.
+When two disks hold the same kind of folder, each **Free space** line gives
 its paths. Declared file names and sizes are checked without hashing model
 contents; presence is not proof of complete verified model identity or
 readiness to serve. The **Checked** line gives the

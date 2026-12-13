@@ -1522,6 +1522,15 @@ def _missing_copies(cluster: Cluster, spec: str) -> tuple[list[str], str]:
                      f"{cluster.hosts(missing)}. If the recorded files are back, Purge deletes them.")
 
 
+def _missing_stages(cluster: Cluster, unfinished: list[dict]) -> str:
+    from model_library.file_discovery import MISSING_STAGE
+    missing = [item["node_id"] for item in unfinished if item.get("reason") == MISSING_STAGE]
+    if not missing:
+        return ""
+    return (f" No staging directory was found for {_count(len(missing), 'record', 'records')} on "
+            f"{cluster.hosts(missing)}. Purge clears those records and any matching files at their destinations.")
+
+
 def _purge_plan(cluster: Cluster, plan: dict, spec: str) -> None:
     _spec(cluster, spec)
     fact = purge_facts(cluster, spec) or {"freed": {}, "total": 0, "unfinished": [], "homes": [],
@@ -1530,6 +1539,7 @@ def _purge_plan(cluster: Cluster, plan: dict, spec: str) -> None:
     clear = plan["intent"] == "clear"
     missing, release = ([], "") if clear else _missing_copies(cluster, spec)
     unfinished = fact["unfinished"]
+    release += _missing_stages(cluster, unfinished)
     if clear:
         where = cluster.hosts(item["node_id"] for item in unfinished)
         plan["title"] = f"Clear unfinished copies of {name}"
@@ -1632,6 +1642,7 @@ def _cluster_plan(cluster: Cluster, plan: dict, spec: str) -> None:
         clear = (f" and clear {_count(len(fact['unfinished']), 'unfinished copy', 'unfinished copies')}"
                  if fact["unfinished"] else "")
         missing, release = _missing_copies(remaining, other)
+        release += _missing_stages(cluster, fact["unfinished"])
         if fact["freed"]:
             sentence = f"Delete the copies of {cluster.name(other)} on {where} ({_size(fact['total'])}){clear}."
         elif missing:
