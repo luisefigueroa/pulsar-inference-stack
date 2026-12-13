@@ -1551,6 +1551,93 @@ class TopologyCommands(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertFalse(f.path.exists())
 
+    def test_home_forget_reviews_valid_and_invalid_membership_and_defaults_to_cancel(self):
+        for invalid in (False, True):
+            with self.subTest(invalid=invalid):
+                f = self.fixture = Fixture(Path(self.enterContext(tempfile.TemporaryDirectory())))
+                before = self.cluster_state()
+                if invalid:
+                    f.path.write_text("{broken")
+                    before[f.path] = f.path.read_bytes()
+                self.use_gum(TOPOLOGY_GUM_HOME="0,esc" if invalid else "4,6", TOPOLOGY_GUM_CLUSTER="4,esc",
+                             TOPOLOGY_CONFIRM_RC="1", TOPOLOGY_UNREACHABLE="1", PULSAR_COLD_ROOT=str(f.root),
+                             COLUMNS="80")
+                rc, output = self.interactive(["gum"], "", "")
+                self.assertEqual(rc, 0, output)
+                full = (f.root / "pager.txt").read_text()
+                for path in before:
+                    self.assertIn(str(path), "".join(full.split()))
+                [prompt] = self.gum_prompts("confirm")
+                expected = "the invalid cluster configuration" if invalid else "fixture-rank-0 and fixture-rank-1"
+                self.assertIn(f"Forget {expected} in this checkout?", prompt)
+                self.assertIn("Only this machine was checked." if invalid else "Services unknown on fixture-rank-1", prompt)
+                for word in ("private backup", "membership", "generated SSH configuration", "service inventory",
+                             "storage budget", "observed changes", "Keep model files, archives", "No service stops"):
+                    self.assertIn(word, prompt)
+                [args] = [args for tool, args in f.calls() if tool == "gum" and args[:1] == ["confirm"]]
+                self.assertIn("--default=false", args)
+                self.assert_kept(before)
+
+    def test_interrupt_during_either_forget_check_preserves_all_records(self):
+        for at in (1, 2, 3, 4):
+            with self.subTest(at=at):
+                self.fixture = Fixture(Path(self.enterContext(tempfile.TemporaryDirectory())))
+                before = self.cluster_state()
+                self.use_gum(_PULSAR_MENU_FORGET="1", TOPOLOGY_CONFIRM_RC="0", TOPOLOGY_DOCKER_INTERRUPT_AT=str(at))
+                rc, output = self.interactive(["topology", "forget"], "", "")
+                self.assertEqual(rc, 130, output)
+                self.assertEqual(len(self.gum_prompts("confirm")), int(at > 2))
+                self.assert_kept(before)
+
+    def test_interrupt_reading_membership_cannot_offer_local_only_forget(self):
+        for read in ("rows", "validate-ssh-config"):
+            with self.subTest(read=read):
+                f = self.fixture = Fixture(Path(self.enterContext(tempfile.TemporaryDirectory())))
+                before = self.cluster_state()
+                self.use_gum(TOPOLOGY_GUM_HOME="4,esc", TOPOLOGY_GUM_CLUSTER="4,esc", TOPOLOGY_CONFIRM_RC="0",
+                             TOPOLOGY_INTERRUPT_FORGET_READ=read, PULSAR_COLD_ROOT=str(f.root))
+                rc, output = self.interactive(["gum"], "", "")
+                self.assertEqual(rc, 130, output)
+                self.assertFalse(self.gum_prompts("confirm"))
+                self.assert_kept(before)
+
+    def test_empty_forget_review_cannot_reach_confirmation(self):
+        before = self.cluster_state()
+        self.use_gum(_PULSAR_MENU_FORGET="1", TOPOLOGY_CONFIRM_RC="0", TOPOLOGY_EMPTY_FORGET_REVIEW="1")
+        rc, output = self.interactive(["topology", "forget"], "", "")
+        self.assertEqual(rc, 1, output)
+        self.assertIn("review is unavailable", output)
+        self.assertFalse(self.gum_prompts("confirm"))
+        self.assert_kept(before)
+
+    def test_home_forget_requires_another_review_if_the_service_check_changes(self):
+        f = self.fixture
+        files = self.cluster_state()
+        self.use_gum(TOPOLOGY_GUM_HOME="4,6", TOPOLOGY_GUM_CLUSTER="4,esc", TOPOLOGY_CONFIRM_RC="0",
+                     TOPOLOGY_DOCKER_UNAVAILABLE_AFTER="2", PULSAR_COLD_ROOT=str(f.root))
+        rc, output = self.interactive(["gum"], "", "")
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(len(self.gum_prompts("confirm")), 1)
+        self.assertIn("the service check changed", " ".join(output.split()))
+        self.assert_kept(files)
+
+    def test_home_after_confirmed_forget_returns_to_setup_with_a_private_backup(self):
+        f = self.fixture
+        before = self.cluster_state()
+        self.use_gum(TOPOLOGY_GUM_HOME="4,esc", TOPOLOGY_GUM_CLUSTER="4,esc", TOPOLOGY_CONFIRM_RC="0",
+                     PULSAR_COLD_ROOT=str(f.root))
+        rc, output = self.interactive(["gum"], "", "")
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(self.menu_choices()["Pulsar Inference Stack"][0], "Set up this cluster…\n")
+        [backup] = (f.root / "state/cluster-backups").iterdir()
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o700)
+        listed = json.loads((backup / "forgotten.json").read_text())
+        self.assertEqual({Path(item["path"]): (backup / item["file"]).read_bytes()
+                          for item in listed["files"]}, before)
+        self.assertFalse(any(path.exists() for path in before))
+        self.assertTrue((f.root / "model-library/record.json").exists())
+        self.assertTrue((f.root / "overlay.json").exists())
+
     def test_forget_asks_the_nodes_again_after_its_question(self):
         f = self.fixture
         files = self.cluster_state()
@@ -1611,6 +1698,100 @@ class TopologyCommands(unittest.TestCase):
                 topology_forget.apply(plan, f.root/'state/cluster-backups')
         self.assertTrue(f.config.exists())
         self.assertFalse((f.root/'state/cluster-backups').exists())
+
+    def test_home_forget_does_not_race_a_launch_after_approval(self):
+        f = self.fixture
+        files = self.cluster_state()
+        self.use_gum(TOPOLOGY_CONFIRM_RC="0", PULSAR_COLD_ROOT=str(f.root), _PULSAR_MENU_FORGET="1",
+                     PULSAR_MODEL_LIBRARY_LOCK_TIMEOUT_SECONDS="0")
+        with (f.root / "model-library/lifecycle.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            code, output = self.interactive(["topology", "forget"], "", "")
+        self.assertEqual(code, 1, output)
+        self.assertIn("busy", output)
+        self.assertEqual(len(self.gum_prompts("confirm")), 1)
+        self.assert_kept(files)
+
+    def test_forget_cannot_claim_unchanged_files_if_the_removal_reply_is_lost(self):
+        f = self.fixture
+        files = self.cluster_state()
+        self.use_gum(TOPOLOGY_CONFIRM_RC="0", PULSAR_COLD_ROOT=str(f.root), _PULSAR_MENU_FORGET="1")
+        python = f.root / "mockbin/python3"
+        python.parent.mkdir()
+        python.write_text('''#!/usr/bin/env bash
+if [[ $1 = */topology_forget.py && $2 = apply ]]; then
+    "$PY" "$@" || exit $?
+    exit 130
+fi
+exec "$PY" "$@"
+''')
+        python.chmod(0o755)
+        f.env.update(PY=str(f.root / "bin/python3"), PATH=str(python.parent) + os.pathsep + f.env["PATH"])
+        code, output = self.interactive(["topology", "forget"], "", "")
+        self.assertEqual(code, 130, output)
+        self.assertFalse(any(path.exists() for path in files))
+        self.assertNotIn("the files are unchanged", output)
+        self.assertNotIn("FORGOTTEN", output)
+        self.assertIn("Check the saved membership and private backup", " ".join(output.split()))
+
+    def test_forget_cannot_review_names_from_a_different_membership(self):
+        from scripts import topology_forget
+        f = self.fixture
+        files = self.cluster_state()
+        membership = topology_forget._membership
+
+        def replaced_after_reading(path):
+            status = membership(path)
+            files[path] = b'{"replacement": true}'
+            path.write_bytes(files[path])
+            return status
+
+        with unittest.mock.patch.dict(os.environ, f.env), \
+                unittest.mock.patch.object(topology_forget, "_membership", replaced_after_reading):
+            with self.assertRaisesRegex(ValueError, "changed since the plan"):
+                topology_forget.plan(ROOT, f.path, f.config, f.root / "overlay.json")
+        self.assert_kept(files)
+
+    def test_forget_validates_all_records_after_acquiring_their_locks(self):
+        from scripts import saved_observations, topology_forget
+        f = self.fixture
+        files = self.cluster_state()
+        target = f.root / "state/storage-budget.json"
+        with unittest.mock.patch.dict(os.environ, f.env):
+            plan = topology_forget.plan(ROOT, f.path, f.config, f.root / "overlay.json")
+        lock = saved_observations.record_lock
+
+        def concurrent_save(path):
+            # The previous writer finishes just before Forget acquires the lock.
+            if path == target:
+                target.write_bytes(b'{"fixture": "new budget"}')
+                files[target] = target.read_bytes()
+            return lock(path)
+
+        with unittest.mock.patch.object(saved_observations, "record_lock", concurrent_save):
+            with self.assertRaisesRegex(ValueError, "changed since the plan"):
+                topology_forget.apply(plan, Path(plan["backup_root"]))
+        self.assert_kept(files)
+
+    def test_forget_refuses_a_new_record_or_an_inconsistent_backup(self):
+        from scripts import topology_forget
+        f = self.fixture
+        files = self.cluster_state()
+        with unittest.mock.patch.dict(os.environ, f.env):
+            saved = topology_forget.plan(ROOT, f.path, f.config, f.root / "overlay.json")
+            os.environ["PULSAR_STORAGE_BUDGET_FILE"] = str(f.root / "new.json")
+            missing = topology_forget.plan(ROOT, f.path, f.config, f.root / "overlay.json")
+        new = f.root / "new.json"
+        new.write_bytes(b'{"fixture": "new budget"}')
+        files[new] = new.read_bytes()
+        with self.assertRaisesRegex(ValueError, "changed since the plan"):
+            topology_forget.apply(missing, Path(missing["backup_root"]))
+        self.assert_kept(files)
+        with unittest.mock.patch.object(topology_forget.shutil, "copyfile",
+                                        side_effect=lambda src, dst, **kw: dst.write_bytes(b"partial")):
+            with self.assertRaisesRegex(ValueError, "backup does not match"):
+                topology_forget.apply(saved, Path(saved["backup_root"]))
+        self.assertEqual({path: path.read_bytes() for path in files}, files)
 
     def test_forget_gives_each_file_its_own_backup_copy(self):
         # Configured state files can share a file name in different
