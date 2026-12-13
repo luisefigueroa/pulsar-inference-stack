@@ -1521,6 +1521,12 @@ A backup must still select the same files and archive location. If the records
 changed, the step stops. Check the files again before you proceed.
 Earlier steps that completed stay in effect.
 
+If you choose **Back it up first, then remove it**, Pulsar checks the files
+again after the backups finish. Every required file set needs a verified
+backup at the reviewed location. A failed backup, missing verification or
+incomplete scan of the saved machines prevents removal. If removal would
+change, review the new plan before continuing.
+
 ### Pin or reclaim prepared copies
 
 The commands below are alternatives, not a sequence to run together. Pinning
