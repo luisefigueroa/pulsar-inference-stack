@@ -1061,18 +1061,22 @@ browse() {
   done
 }
 
-# reclaim_menu SPEC PARENT — the recipe's own Stop, Unpin, Purge and Remove home, in
+# reclaim_menu SPEC PARENT MANIFEST — the recipe's own Stop, Unpin, Purge and Remove home, in
 # that order and only where the recipe offers them; each runs with its usual
 # preview and confirmation, so pins and container references still hold.
 reclaim_menu() {
   local spec="$1" kind a b c index rc action path="" focus="" start="" OPERATION_RC
-  local -a header=() actions=() action_labels=()
+  local -a header=() actions=() action_labels=() selected=()
+  if [ "$BROWSE_PAGE" = 1 ]; then selected=(--browse --inventory-manifest "$3"); fi
   while true; do
     ROW_JSON=$(catalog show "$spec" --json) || return 0
     live_args
-    VIEW=$(printf '%s' "$ROW_JSON" | catalog_menu view --spec-id "$spec" \
+    VIEW=$(printf '%s' "$ROW_JSON" | catalog_menu view --spec-id "$spec" "${selected[@]}" \
       --repo-root "$REPO_DIR" --archive-location "$(archive_location)" "${LIVE_ARGS[@]}" \
-      ${LAST_RESULT[$spec]:+--after "${LAST_RESULT[$spec]}"} ${LAST_AT[$spec]:+--after-at "${LAST_AT[$spec]}"}) || return 0
+      ${LAST_RESULT[$spec]:+--after "${LAST_RESULT[$spec]}"} ${LAST_AT[$spec]:+--after-at "${LAST_AT[$spec]}"}) || {
+        if [ "$BROWSE_PAGE" = 1 ]; then wait_continue "File inventory" || return $?; fi
+        return 0
+      }
     header=(); actions=(); action_labels=()
     for action in stop unpin purge remove; do
       while IFS=$'\t' read -r kind a b c; do
@@ -1128,7 +1132,7 @@ files_snapshot_menu() {
   [ "${#specs[@]}" -gt 0 ] || return 0
   # Standalone file management has always refreshed after the recipe.
   if [ "${#specs[@]}" -eq 1 ]; then
-    reclaim_menu "${specs[0]}" "$path" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
+    reclaim_menu "${specs[0]}" "$path" "$snapshot" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
     [ -n "$path" ] || FILES_REFRESH=1
     return 0
   fi
@@ -1138,7 +1142,7 @@ files_snapshot_menu() {
       choose_index "Clean up through which spec?" "${labels[@]}" "Back") \
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
     [ "$index" -lt "${#specs[@]}" ] || return 0
-    reclaim_menu "${specs[$index]}" "$path" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
+    reclaim_menu "${specs[$index]}" "$path" "$snapshot" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
     [ -n "$path" ] || FILES_REFRESH=1
     [ "$FILES_REFRESH" -eq 0 ] || return 0
     start=$index
@@ -1238,6 +1242,7 @@ case "$command" in
     . "$REPO_DIR/scripts/ui.sh"
     require_gum "model files and disk space" "./pulsar model files" "model placement across all confirmed nodes"
     ui_keep_styles
+    [ -z "${PULSAR_MENU_PARENT:-}" ] || BROWSE_PAGE=1
     free_disk_space ;;
   list|show|results) catalog "$command" "$@" ;;
   check) exec "$REPO_DIR/scripts/model-library.sh" check "$@" ;;

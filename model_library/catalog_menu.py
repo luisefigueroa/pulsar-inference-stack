@@ -1117,7 +1117,7 @@ def file_scope(action: str, row: dict, names: NodeNames, *, snapshot: str | None
 
     def include(record: dict, effect: str, manifest: str | None = None) -> None:
         key = manifest or record.get("snapshot_manifest_id")
-        if key not in sets or record.get("spec_id", spec) != spec:
+        if not key or key not in sets or record.get("spec_id", spec) != spec:
             raise ValueError("the preview includes files outside the selected recipe")
         effects[key].setdefault(effect, []).append(record["node_id"])
 
@@ -1136,7 +1136,8 @@ def file_scope(action: str, row: dict, names: NodeNames, *, snapshot: str | None
         if seen != set(sets):
             raise ValueError("the preparation plan does not cover the complete recipe")
     elif action == "purge":
-        views, actions = document["views"], document["actions"]
+        views = document["views"]
+        actions = document.get("actions", []) if plan_blocked(plan) else document["actions"]
         if len(views) != len(actions):
             raise ValueError("the removal plan does not identify every copy")
         for view, step in zip(views, actions):
@@ -1150,7 +1151,20 @@ def file_scope(action: str, row: dict, names: NodeNames, *, snapshot: str | None
             else:
                 raise ValueError("unknown serving copy action")
             include(view, effect)
-        for record in plan.get("incomplete_preparations") or []:
+        # A blocked preview can describe staging with just a machine and path.
+        # Do not guess its file set. Removal needs the transaction's manifest.
+        pending = plan.get("incomplete_preparations", [])
+        if not isinstance(pending, list):
+            raise ValueError("the removal plan cannot identify unfinished copies")
+        for record in pending:
+            if not isinstance(record, dict) or record.get("spec_id", spec) != spec:
+                raise ValueError("invalid unfinished copy for the selected recipe")
+            if not record.get("snapshot_manifest_id"):
+                problem = f"Unfinished copy on {names(record['node_id'])} has no file set ID."
+                if not plan_blocked(plan):
+                    raise ValueError(f"{problem} Refresh the file inventory before removal.")
+                lines.append(problem)
+                continue
             include(record, "Clear unfinished copy on")
     else:
         for view in document["views"]:
@@ -1292,8 +1306,21 @@ def frame_line(text: object) -> str:
 def view_lines(row: dict, archive_location: str, *, after: str | None = None,
                width: int | None = None, names: NodeNames | None = None, now=None,
                published=None, read_only=False, browse=False, live: dict | None = None,
-               after_age: int | None = None, files: dict[str, list[str]] | None = None) -> list[str]:
+               after_age: int | None = None, files: dict[str, list[str]] | None = None,
+               inventory_manifest: str | None = None) -> list[str]:
     offered, hidden, eligible = ([], {}, {}) if read_only else operations(row, archive_location)
+    if inventory_manifest is not None:
+        # File inventory selected the originals. A different set in this
+        # recipe cannot stand in for them. Serving copies still span all sets.
+        matches = [name for name, member in members(row).items()
+                   if inventory_manifest and member.get("snapshot_manifest_id") == inventory_manifest]
+        if not matches:
+            raise ValueError("this recipe no longer uses the selected file set. Refresh the file inventory.")
+        if "remove" in eligible:
+            eligible["remove"] = [name for name in eligible["remove"] if name in matches]
+            if "remove" in offered and not eligible["remove"]:
+                offered.remove("remove")
+                hidden["remove"] = "no originals recorded for the selected file set"
     suggested = None if read_only else suggestion(row, offered, archive_location, after, names, now=now, live=live,
                                                   files=files)
     holders = unrecorded_files(row, files) if "acquire" in offered else []
@@ -2273,6 +2300,7 @@ def main(argv: list[str] | None = None) -> int:
     view.add_argument("--repo-root", default=ROOT)
     view.add_argument("--read-only", action="store_true")
     view.add_argument("--browse", action="store_true")
+    view.add_argument("--inventory-manifest")
     view.add_argument("--live", help=live_help)
     view.add_argument("--service-outcome", action="append", default=[], help=outcome_help)
     view.add_argument("--files", help=files_help)
@@ -2428,7 +2456,8 @@ def main(argv: list[str] | None = None) -> int:
                          if args.after_at is not None else None)
             print("\n".join(view_lines(row, args.archive_location, after=args.after, names=names,
                                       published=published, read_only=args.read_only, browse=args.browse, live=fact,
-                                      after_age=after_age, files=found_files(args.files))))
+                                      after_age=after_age, files=found_files(args.files),
+                                      inventory_manifest=args.inventory_manifest)))
             return 0
         if args.command == "scope":
             plan = None

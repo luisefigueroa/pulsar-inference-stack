@@ -217,6 +217,35 @@ class FileScope(unittest.TestCase):
         with self.assertRaises(ValueError):
             menu.file_scope("purge", self.row, NAMES, plan=plan)
 
+    def test_blocked_purge_can_show_a_stage_without_assigning_it_to_a_file_set(self):
+        record = {"node_id": "n1", "stage": "/fixture/staging"}
+        plan = {"plan": {"kind": "pulsar-purge-plan", "eligible": False, "views": [], "blockers": ["pinned"]},
+                "incomplete_preparations": [record]}
+        lines = menu.file_scope("purge", self.row, NAMES, plan=plan)
+        self.assertIn("Unfinished copy on spark-2 has no file set ID.", lines)
+        self.assertNotIn("Clear unfinished copy", flat(lines))
+        plan["plan"].update(eligible=True, actions=[], blockers=[])
+        with self.assertRaisesRegex(ValueError, "no file set ID"):
+            menu.file_scope("purge", self.row, NAMES, plan=plan)
+        record.update(spec_id=self.row["spec_id"], snapshot_manifest_id="b" * 64)
+        self.assertIn("draft · Clear unfinished copy on spark-2", menu.file_scope("purge", self.row, NAMES, plan=plan))
+        for change in ({"snapshot_manifest_id": "c" * 64}, {"spec_id": "c" * 64}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                menu.file_scope("purge", self.row, NAMES, plan={**plan, "incomplete_preparations": [{**record, **change}]})
+
+    def test_file_inventory_matches_the_manifest_before_offering_removal(self):
+        def actions(manifest):
+            return menu.view_lines(self.row, "configured", browse=True, inventory_manifest=manifest)
+
+        self.assertFalse(any("\tremove\t" in line for line in actions("b" * 64)))
+        self.assertTrue(any("\tpurge\t" in line for line in actions("b" * 64)))
+        self.files["draft"]["home"] = HOME
+        for role, key in (("target", "a"), ("draft", "b")):
+            options = [line.split("\t")[2] for line in actions(key * 64) if line.startswith("snapshot\tremove\t")]
+            self.assertEqual(options, [role])
+        with self.assertRaisesRegex(ValueError, "no longer uses"):
+            actions("f" * 64)
+
     def test_protection_labels_changed_and_unchanged_machines(self):
         self.views[0]["pinned"] = True
         plan = {"views": self.views}

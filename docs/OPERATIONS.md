@@ -2135,6 +2135,8 @@ Download, restore, move, backup and removal of original files each use one
 file set. For recipes with several sets, select the name, such as target
 or draft. Check the full revision and the recorded original location.
 Recovery lists sets without a recorded location first.
+From file inventory, **Remove original files…** stays on the selected
+file set. If only another set has recorded originals, this action stays hidden.
 
 Preparation, protection and removal of serving copies apply to the entire
 recipe. Review the affected machines for each set. Releasing a reference

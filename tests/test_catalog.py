@@ -935,6 +935,53 @@ raise SystemExit(rc)
         self.assertEqual(actions, [["model-library.sh", "restore", spec, "--snapshot", "draft", "--node",
                                     "fixture-node", "--plan", "--json"]])
 
+    def test_file_scan_cannot_offer_other_originals_for_a_draft_without_a_home(self):
+        spec = self.add_spec(speculative=True)
+        self.put_home(spec)
+        draft = entries(self.repo, self.store, now=self.now)[0]["snapshots"]["draft"]
+        scan = self.file_inventory(manifest=draft["snapshot_manifest_id"])
+
+        def draft_files(value):
+            data = json.loads(scan(value)["FILES_FIXTURE"])
+            entry = data["result"]["snapshots"][0]
+            entry["model_commit"] = draft["model_commit"]
+            entry["catalog_specs"][0]["snapshot"] = "draft"
+            entry["locations"][0].update(kind="prepared", registered_home=False)
+            return {"FILES_FIXTURE": json.dumps(data)}
+
+        _, result, actions, choices, questions = self.browse(
+            ["Check model files on machines", "#0", "Back", "Back", "Back"],
+            with_home=True, speculative=True, env_extra=draft_files)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        labels = choices.split("Free disk space from this spec\n", 1)[1].split("\n\n", 1)[0].splitlines()
+        self.assertEqual(labels, ["Stop service…", "Remove protection…", "Remove serving copies…", "Back"])
+        self.assertEqual(actions, [["pulsar", "model", "files", "--json"], ["pulsar", "model", "budget", "--json"]])
+        self.assertEqual(questions, "")
+
+    def test_browse_opens_a_blocked_purge_preview_with_only_a_pending_path(self):
+        plan = {"plan": {"kind": "pulsar-purge-plan", "eligible": False, "views": [], "blockers": ["pinned"]},
+                "incomplete_preparations": [{"node_id": "fixture-node", "stage": "/fixture/staging"}]}
+        _, result, actions, choices, questions = self.browse([
+            "<enter>", "Advanced operations…", "Storage and archive…", "Remove serving copies…", "Show full preview",
+            "Back", "Back", "Back", "Back", "Back"], confirms=["yes"], with_home=True, plan=plan)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Blocked plan\nShow full preview", choices)
+        self.assertIn("The plan is blocked; nothing changed.", result.stdout)
+        self.assertIn("/fixture/staging", result.stdout)
+        self.assertEqual(questions, "")
+        self.assertEqual([action[-2:] for action in actions], [["--plan", "--json"]])
+
+    def test_browse_refuses_clearance_without_a_manifest_even_for_a_single_file_set(self):
+        plan = {"plan": {"kind": "pulsar-purge-plan", "eligible": True, "views": [], "actions": []},
+                "incomplete_preparations": [{"node_id": "fixture-node", "stage": "/fixture/staging"}]}
+        _, result, actions, _, questions = self.browse([
+            "<enter>", "Advanced operations…", "Storage and archive…", "Remove serving copies…",
+            "Back", "Back", "Back", "Back"], confirms=["yes"], with_home=True, plan=plan)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("no file set ID", result.stderr)
+        self.assertEqual(questions, "")
+        self.assertEqual([action[-2:] for action in actions], [["--plan", "--json"]])
+
     def test_browse_will_not_approve_another_file_set(self):
         _, result, actions, _, questions = self.browse([
             "<enter>", "Advanced operations…", "Restore files…", "<enter>", "fixture-host",
