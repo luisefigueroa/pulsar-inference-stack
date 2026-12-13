@@ -800,7 +800,7 @@ raise SystemExit(rc)
         shutil.copyfile(ROOT / "scripts/model-storage.sh", scripts / "model-storage.sh")
         for name in ("with-connect-card.sh", "connect_card.py", "service-check.sh"):
             shutil.copy(ROOT / "scripts" / name, scripts / name)
-        (scripts / "lib.sh").write_text('PULSAR_MODEL_LIBRARY_DIR="'+str(self.store.root)+'"\nrequire_cluster_nodes() { CLUSTER_NODE_IDS=(fixture-node); CLUSTER_NODE_HOSTNAMES=(fixture-host); }\nhuman_node_name() { printf "%s\\n" "${CLUSTER_NODE_HOSTNAMES[$1]}"; }\n')
+        (scripts / "lib.sh").write_text('PULSAR_MODEL_LIBRARY_DIR="'+str(self.store.root)+'"\nrequire_cluster_nodes() { CLUSTER_TOPOLOGY_ID=fixture-topology; CLUSTER_NODE_IDS=(fixture-node); CLUSTER_NODE_HOSTNAMES=(fixture-host); }\nhuman_node_name() { printf "%s\\n" "${CLUSTER_NODE_HOSTNAMES[$1]}"; }\n')
         (scripts / "ui.sh").write_text(self.UI)
         for name in ("model-library.sh", "status.sh", "up.sh", "down.sh", "serve-menu.sh", "why-not-start.sh"):
             (scripts / name).write_text(self.ACTION); (scripts / name).chmod(0o700)
@@ -819,7 +819,8 @@ raise SystemExit(rc)
                    ACTION_SIGNAL_PARENT="1" if interrupt_parent else "0",
                    CHECK_OBSERVATION=json.dumps(check_observation),
                    CHECK_RC=str(action_rc if check_rc is None else check_rc),
-                   LAUNCH_FIXTURE=json.dumps({"image": spec["recipe"]["image_digest"], **(launch or {})}),
+                   LAUNCH_FIXTURE=json.dumps({"image": spec["source"]["image_repository"] + "@"
+                                              + spec["recipe"]["image_digest"], **(launch or {})}),
                    INVENTORY_RC=str(inventory_rc),
                    INVENTORY_FIXTURE=inventory(spec["spec_id"]) if callable(inventory) else (inventory or ""))
         if callable(env_extra):

@@ -94,6 +94,7 @@ else
 fi
 rc=0
 report=$("$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json) || rc=$?
+if [[ -n ${_PULSAR_IMAGE_REVIEW:-} && $rc = 130 ]]; then exit 130; fi
 [ -n "$report" ] || die "image inspection failed"
 state=$(printf '%s' "$report" | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')
 case "$state" in
@@ -143,6 +144,25 @@ if [ "$PLAN" = 1 ]; then
   fi
   printf '%s' "$report" | python3 -c 'import json,sys; d=json.load(sys.stdin);d["operation"]="stage-image";d.update(mode=sys.argv[1],export_reference=sys.argv[2],source_image_id=sys.argv[3] or None);print(json.dumps(d,indent=2))' "$mode" "$export_image" "$source_image_id"
   exit 0
+fi
+# A successful stage lets a guided plan continue, even when no transfer is
+# needed. Check the reviewed inspection before either path can succeed.
+if [ -n "${_PULSAR_IMAGE_REVIEW:-}" ]; then
+  # check-image returns 1 for a confirmed missing image. A failed check can
+  # also leave a complete report on stdout, but cannot authorize a transfer.
+  [[ ( $state = ok && $rc = 0 ) || ( $state != ok && $rc = 1 ) ]] \
+    || die "the reviewed image inspection did not complete as expected"
+  [[ $PULL_FALLBACK = 0 && -z $EXPORT_TAG ]] || die "the reviewed image source changed"
+  reviewed=("$NAME" "$mode" "${CLUSTER_TOPOLOGY_ID:-}" --apply "$IMAGE")
+  for id in "${CLUSTER_NODE_IDS[@]}"; do reviewed+=(--node "$id"); done
+  if [ "$NODES" = 1 ]; then
+    reviewed+=(--serving "${SINGLE_NODE_ID:-}")
+  else
+    for id in "${SERVING_NODE_IDS[@]}"; do reviewed+=(--serving "$id"); done
+  fi
+  current=$(printf '%s' "$report" | python3 "$REPO_DIR/scripts/image_review.py" "${reviewed[@]}") \
+    || die "the reviewed image staging plan could not be checked"
+  [ "$current" = "$_PULSAR_IMAGE_REVIEW" ] || die "the image staging plan changed. Review it again."
 fi
 if [ "$state" = ok ]; then
   if [ "$JSON" = 1 ]; then printf '%s\n' "$report"; else log "Exact spec image already present on all $NODES serving ranks."; fi
@@ -215,7 +235,21 @@ for physical in "${missing[@]}"; do
     fi
   fi
 done
-if ! report=$("$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json); then
+# A reviewed transfer must establish the pinned reference on the same ranks.
+# The menu needs the interrupt status to offer inspection after a partial copy.
+inspect_staged_image() {
+  local status=0
+  report=$("$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json) || status=$?
+  if [ -n "${_PULSAR_IMAGE_REVIEW:-}" ]; then
+    [ "$status" != 130 ] || exit 130
+    if [ "$status" = 0 ]; then
+      printf '%s' "$report" | python3 "$REPO_DIR/scripts/image_review.py" "${reviewed[@]}" --complete >/dev/null \
+        || die "the image transfer ran but the reviewed image or machines could not be verified"
+    fi
+  fi
+  return "$status"
+}
+if ! inspect_staged_image; then
   # A plain copy to a remote one-node placement names the state it observed. A
   # named export reports each failed rank and the pull command below instead.
   if [ "$NODES" = 1 ] && [ "$SINGLE_NODE_REMOTE" = 1 ] && [ "$PULL" = 0 ] && [ "$PULL_FALLBACK" != 1 ] \
@@ -267,6 +301,5 @@ if ! report=$("$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --jso
   "$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json >/dev/null \
     || die "the pinned image is still missing after pulling it; run ./pulsar doctor"
 fi
-report=$("$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json) \
-  || die "the pinned repository/digest reference is not established on every serving rank"
+inspect_staged_image || die "the pinned repository/digest reference is not established on every serving rank"
 if [ "$JSON" = 1 ]; then printf '%s\n' "$report"; else log "Pinned spec image verified on all $NODES serving ranks."; fi

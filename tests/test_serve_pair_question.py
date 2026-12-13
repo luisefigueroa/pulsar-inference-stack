@@ -15,7 +15,7 @@ from scripts import topology_manifest as tm  # noqa: E402
 from support.topology_fixture import ring_probes, shuffled  # noqa: E402
 from tests.test_catalog_menu import checked  # noqa: E402
 from tests.test_serve_menu import Harness, changes  # noqa: E402
-from tests.test_serve_plan import SPEC, envelope, image_plan, prepare_plan  # noqa: E402
+from tests.test_serve_plan import IMAGE, SPEC, envelope, image_plan, prepare_plan  # noqa: E402
 
 # The fixture ring in saved order: this machine first, then cable order.
 HOSTS = ["fixture-ring-dorado", "fixture-ring-bravo", "fixture-ring-echo", "fixture-ring-alpha"]
@@ -47,7 +47,7 @@ def ring_inventory(*services):
 
 def recipe(nodes=2, **fields):
     """A ready recipe on NODES nodes whose files have their home on this machine."""
-    return checked(**{"geometry": {"nodes": nodes, "tp": nodes, "pp": 1},
+    return checked(**{"geometry": {"nodes": nodes, "tp": nodes, "pp": 1}, "image": {"digest": IMAGE},
                       "home": {"node_id": IDS[0], "path": "/fixture/home", "verified_at": "2026-09-05T00:00:00Z"},
                       "local_state": "ready", **fields})
 
@@ -225,6 +225,7 @@ class PairQuestion(RingHarness):
 
     def test_home_reopens_the_current_pair_and_reviews_the_new_roles(self):
         self.reviewed_stops()
+        self.fixture("image-plan", envelope(image_plan((0, "ok"), (3, "ok"))))
         self.fixture("prepare-plan", envelope(prepare_plan((IDS[2], "copy"), (IDS[3], "copy"))), nth=2)
         self.fixture("image-plan", envelope(image_plan((2, "ok"), (3, "ok"))), nth=2)
         result = self.run_menu(["enter", "1", "Change plan…", "Serving machines…", "3", "enter", "Back"],
@@ -243,6 +244,7 @@ class PairQuestion(RingHarness):
         self.assertEqual(self.ran(), [])
 
     def test_catalog_preparation_can_change_a_diagnosed_pair_without_start(self):
+        self.fixture("image-plan", envelope(image_plan((2, "ok"), (3, "ok"))))
         self.fixture("prepare-plan", envelope(prepare_plan((IDS[0], "reuse"), (IDS[3], "copy"))), nth=2)
         self.fixture("image-plan", envelope(image_plan((0, "ok"), (3, "ok"))), nth=2)
         result = self.run_menu(["Change plan…", "Serving machines…", "1", "Cancel"], "--ready",
@@ -256,6 +258,7 @@ class PairQuestion(RingHarness):
         self.assertEqual(self.ran(), [])
 
     def test_back_from_home_pair_change_preserves_review_and_previews(self):
+        self.fixture("image-plan", envelope(image_plan((0, "ok"), (3, "ok"))))
         result = self.run_menu(["1", "Change plan…", "Serving machines…", "esc", "Cancel"],
                                "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
         self.assertEqual(result.returncode, 0, result.stderr)

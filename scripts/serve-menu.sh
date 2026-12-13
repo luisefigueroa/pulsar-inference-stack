@@ -413,7 +413,8 @@ build_plan() {
           spin "$(preview_title "$name")" bash -c '"$@" 2>"$0" </dev/null' "$WORK/preview.err" "${COMMAND[@]}" \
             >"$file" || rc=$?
           [ "$rc" -ne 130 ] || return 130
-          previews+=(--preview "$name=$file") ;;
+          previews+=(--preview "$name=$file")
+          if [[ -n $SERVE_PATH && $rc != 0 ]]; then previews+=(--failed-preview "$name"); fi ;;
       esac
     done 3<"$WORK/preview-commands"
   done
@@ -461,7 +462,7 @@ change_menu() {
     labels+=("Keep the files on another node…"); actions+=(destination)
   fi
   # A pull from the registry needs authority of its own, so it is offered by name.
-  if [ "$copy" = 1 ] && [ "$image" = copy ]; then
+  if [ "$image" = copy ]; then
     labels+=("Pull the serving image from its registry instead"); actions+=(pull)
   elif [ "$copy" = 1 ] && [ "$image" = pull ]; then
     labels+=("Copy the serving image from this machine instead"); actions+=(copy)
@@ -491,7 +492,7 @@ change_menu() {
     download) SOURCE=download ;;
     archive) SOURCE=archive ;;
     pull) IMAGE_SOURCE=pull ;;
-    copy) IMAGE_SOURCE="" ;;
+    copy) IMAGE_SOURCE=${SERVE_PATH:+copy} ;;
     destination)
       choice=$(_UI_MENU_PATH="${path:+$path › Which node should keep the files?}" _UI_KEEP_PARENT=2 \
         choose_index "Which node should keep the files?" "${names[@]}" "Back") \
@@ -596,9 +597,19 @@ serve_recipe() {
       go) run_plan || rc=$?; [ "$rc" -eq 5 ] || return "$rc"
         reload_catalog || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }; continue ;;
       ready)
-        # The same previews without the Stop and the Start: its steps were shown above.
-        printf '%s' "$CATALOG" | serve_plan compose "${COMPOSE_ARGS[@]}" --ready-only --out "$PLAN" || return 0
-        run_plan || rc=$?; [ "$rc" -eq 5 ] || return "$rc"
+        if [ -n "$SERVE_PATH" ]; then
+          # Use exactly the reviewed preparation steps, without planning a stop or Start again.
+          serve_plan prepare-only --plan "$PLAN" >"$WORK/ready.json" || rc=$?
+        else
+          printf '%s' "$CATALOG" | serve_plan compose "${COMPOSE_ARGS[@]}" --ready-only --out "$WORK/ready.json" || rc=$?
+        fi
+        [ "$rc" != 130 ] || return 130
+        if [ "$rc" != 0 ]; then
+          printf 'The preparation plan could not be read. Nothing changed.\n' >&2
+          return 0
+        fi
+        PLAN="$WORK/ready.json" run_plan || rc=$?
+        [ "$rc" -eq 5 ] || return "$rc"
         reload_catalog || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }; continue ;;
       change|details)
         if [[ -n $SERVE_PATH && -z $model ]]; then
@@ -649,7 +660,7 @@ run_plan() {
   DISCARD_CAPTURE=1
   local index kind preview snapshot sentence verdict reason rc interrupted done=0 total
   local failed="" halted="" choice action label name back="" stopped=0 stop_result="" request
-  local STOP_APPLY_STARTED=0
+  local STOP_APPLY_STARTED=0 approval stamp question
   local -a targets=()
   local -a indexes=() kinds=() previews=() snapshots=() sentences=() ran=() actions=() labels=()
   local steps checked
@@ -752,7 +763,22 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
       break
     }
     resolve "${COMMAND[@]}"
-    if [ "$kind" = start ]; then
+    if [[ $kind = image && -n $SERVE_PATH ]]; then
+      approval=$(serve_plan stage-review --plan "$PLAN") || {
+        rc=$? failed=$index halted="the image staging approval could not be read"
+        break
+      }
+      stamp=${approval%%$'\n'*} question=${approval#*$'\n'}
+      if [[ ! $stamp =~ ^[0-9a-f]{64}$ || -z $question || $question = "$approval" || $question = *$'\n'* ]]; then
+        failed=$index halted="the image staging approval could not be verified"
+        break
+      fi
+      confirm "$question" no || {
+        rc=$? failed=$index halted="image staging cancelled. No image was transferred"
+        break
+      }
+      COMMAND=(env "_PULSAR_IMAGE_REVIEW=$stamp" "${COMMAND[@]}")
+    elif [ "$kind" = start ]; then
       # Start records why it refused; only a refusal for nothing but its
       # memory warning offers starting anyway, on the outcome screen.
       : >"$WORK/blockers.jsonl"

@@ -172,6 +172,8 @@ run_operation() {
   set +e
   if [ "$action" = check ]; then
     "$@" --json >"$result"
+  elif [ -n "${MENU_IMAGE_REVIEW:-}" ] && [ "$action" = image-stage ]; then
+    _PULSAR_IMAGE_REVIEW="$MENU_IMAGE_REVIEW" "$@"
   elif [ -n "${MENU_STORAGE_REVIEW:-}" ]; then
     _PULSAR_STORAGE_REVIEW="$MENU_STORAGE_REVIEW" "$@"
   else
@@ -489,7 +491,7 @@ stop_other_service() {
 }
 
 stage_catalog_image() {
-  local label="$1" spec="$2" choice plan rc index verb mode_name
+  local label="$1" spec="$2" choice plan rc index verb mode_name question approval MENU_IMAGE_REVIEW=""
   shift 2
   local -a mode=() names=()
   choice=$(_UI_MENU_PATH="${PICKER_PATH:+$PICKER_PATH › Stage the serving image}" _UI_KEEP_PARENT="$PICKER_KEEP" \
@@ -518,14 +520,43 @@ stage_catalog_image() {
     HOLD_SCREEN=1
     return 0
   fi
-  if ! printf '%s' "$ROW_JSON" | catalog_menu image-plan --spec-id "$spec" --plan-file "$plan" \
-      --mode "$mode_name" "${names[@]}"; then
+  printf '%s' "$ROW_JSON" | catalog_menu image-plan --repo-root "$REPO_DIR" --spec-id "$spec" --plan-file "$plan" \
+      --mode "$mode_name" "${names[@]}" || {
+    rc=$?
     rm -f "$plan"
+    [ "$rc" -ne 130 ] || return 130
     HOLD_SCREEN=1
     return 0
+  }
+  question="$verb the serving image for $RECIPE_MODEL on the nodes shown? No service starts or is replaced."
+  if [ "$BROWSE_PAGE" = 1 ]; then
+    local -a review=("$spec" "$mode_name" "${CLUSTER_TOPOLOGY_ID:-}")
+    for index in "${!CLUSTER_NODE_IDS[@]}"; do
+      review+=(--node "${CLUSTER_NODE_IDS[$index]}" --label "$(human_node_name "$index")")
+    done
+    if [ "$RECIPE_NODES" = 1 ]; then
+      review+=(--serving "$MENU_NODE")
+    else
+      for index in "${CLUSTER_NODE_IDS[@]:0:RECIPE_NODES}"; do review+=(--serving "$index"); done
+    fi
+    approval=$(python3 -m scripts.image_review "${review[@]}" <"$plan") || {
+      rc=$?
+      rm -f "$plan"
+      [ "$rc" -ne 130 ] || return 130
+      HOLD_SCREEN=1
+      return 0
+    }
+    MENU_IMAGE_REVIEW=${approval%%$'\n'*}
+    question=${approval#*$'\n'}
+    if [[ ! $MENU_IMAGE_REVIEW =~ ^[0-9a-f]{64}$ || -z $question || $question = "$approval" || $question = *$'\n'* ]]; then
+      rm -f "$plan"
+      printf 'The image plan could not be verified. Nothing was staged.\n'
+      HOLD_SCREEN=1
+      return 0
+    fi
   fi
   rm -f "$plan"
-  confirm "$verb the serving image for $RECIPE_MODEL on the nodes shown? No service starts or is replaced." no \
+  confirm "$question" no \
     || { rc=$?; echo 'Nothing was staged.'; return "$rc"; }
   run_operation image-stage "$label" "$spec" "$RECIPE_MODEL" "$REPO_DIR/pulsar" image stage "$spec" "$@" "${mode[@]}" --yes
 }
