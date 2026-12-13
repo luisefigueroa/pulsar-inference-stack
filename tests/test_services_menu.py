@@ -168,6 +168,33 @@ date() {
         self.assertNotIn("Open in catalog…", self.menus()[1])
         self.assertNotIn("Restart…", self.menus()[1])
 
+    def test_verification_uses_a_recorded_service_id_and_no_health_probe(self):
+        from tests.test_service_verification import Scenario, inventory as classified, observation
+        from tests.test_serve_plan import envelope
+        cluster_case = Scenario()
+        self.addCleanup(cluster_case.doCleanups)
+        cluster_case.setUp()
+        cluster = cluster_case.cluster
+        spec, plan, _ = cluster_case.service(2, [2, 1])
+        self.entries(checked(spec_id=spec["spec_id"], geometry={"nodes": 2, "tp": 2, "pp": 1}))
+        self.inventory(classified(cluster))
+        self.topology.write_text(json.dumps(cluster.topology))
+        self.fixture("other", envelope(observation(plan)))
+        result = self.run_menu(["enter", "Verify running service", "Continue", "Back", "Back"], PULSAR_MENU_PARENT="Home",
+                               PULSAR_MODEL_LIBRARY_DIR=str(cluster.store.root))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Verified the recipe", self.text(result))
+        self.assertEqual(self.commands(), ["inventory --json", "inventory --json",
+                                           f"observe --service-id {plan['service_id']} --json", "inventory --json"])
+        self.assertEqual(self.questions(), [])
+
+    def test_incomplete_launch_identity_does_not_block_logs_or_trigger_a_check_of_defaults(self):
+        text = self.walk("enter", "Verify running service", "Continue", "Back", "Back")
+        self.assertIn("cannot identify every running container", text)
+        self.assertIn("View logs", self.menus()[1])
+        self.assertIn("Stop service…", self.menus()[1])
+        self.assertEqual(self.commands(), ["inventory --json", "inventory --json"])
+
     def test_the_only_service_is_selected_on_the_list_and_back_returns_there(self):
         text = self.walk("enter", "esc", "Back")
         self.assertIn("1 Pulsar service", text)
@@ -179,6 +206,12 @@ date() {
         self.assertNotIn("Stop every service…", detail)
         self.assertEqual(again, listing)
         self.assertEqual(self.inventories(), 1)
+
+    def test_mixed_ownership_does_not_offer_recorded_service_verification(self):
+        self.inventory(inventory(service(SPEC, ownership="mixed", safe=False)))
+        self.walk("enter", "Back", "Back")
+        self.assertNotIn("Verify running service", self.menus()[1])
+        self.assertIn("Refresh service information", self.menus()[1])
 
     def test_a_partial_inventory_cannot_offer_a_stop_even_if_the_row_claims_safe(self):
         self.inventory(inventory(service(SPEC), unobserved=("w2",)))
@@ -629,6 +662,7 @@ class WithoutGum(unittest.TestCase):
         import tempfile
         from tests.test_serve_menu import build_root, root_environment
         expected = {"services-menu.sh": ["./pulsar inventory", "./pulsar status SPEC", "./pulsar logs SPEC",
+                                         "./pulsar observe --service-id ID --json",
                                          "./pulsar stop SPEC", "./pulsar start SPEC", "./pulsar stop --all --yes"],
                     "why-not-start.sh": ["./pulsar models list", "./pulsar start SPEC --dry-run",
                                          "./pulsar topology check", "./pulsar doctor", "./pulsar inventory"]}

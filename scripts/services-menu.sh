@@ -9,6 +9,7 @@
 # there unknown, not absent. Each fact on a service's card says where it came
 # from and how old it is (scripts/services_page.py). Its choices:
 #   Check it now      ./pulsar status SPEC: its API, key and health
+#   Verify running service  ./pulsar observe --service-id ID --json
 #   How to connect    the Connect card from that check (a first request)
 #   Logs              ./pulsar logs SPEC, in the pager
 #   Restart…          Stop then Start of the same recipe on the same nodes,
@@ -37,6 +38,7 @@ require_gum "Running services…" \
   "./pulsar inventory" "what runs on each node, with its age" \
   "./pulsar status SPEC" "check it now: its API, key and health" \
   "./pulsar logs SPEC" "read its containers' output" \
+  "./pulsar observe --service-id ID --json" "verify the recorded recipe, containers and files" \
   "./pulsar stop SPEC" "stop it; model files are kept" \
   "./pulsar start SPEC" "then start it again: Restart" \
   "./pulsar start OTHER --dry-run" "switch: its checks; then stop it and start OTHER" \
@@ -277,6 +279,13 @@ service_page() {
       check) check_now "$conf" "$key" || rc=$? ;;
       connect) connect "$conf" "$key" || rc=$? ;;
       logs) logs "$conf" || rc=$? ;;
+      verify)
+        page_output "Verifying the recorded launch on every serving machine…" \
+          python3 -m scripts.service_verification --repo-root "$REPO_DIR" --conf "$conf" \
+          --inventory "$INVENTORY" || rc=$?
+        [ "$rc" != 130 ] || return 130
+        [ "$rc" = 0 ] || forget
+        if [ "${PAGE_OUTPUT_IN_PLACE:-1}" = 1 ]; then wait_continue "Verify running service" || rc=$?; fi ;;
       catalog)
         PULSAR_MENU_PARENT="$path" PULSAR_CATALOG_BROWSE=1 PULSAR_CATALOG_OPEN_SPEC="$conf" \
           PULSAR_CATALOG_INVENTORY="$INVENTORY" "$REPO_DIR/pulsar" models menu || rc=$?

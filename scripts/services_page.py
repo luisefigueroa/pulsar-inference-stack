@@ -292,6 +292,8 @@ class Page:
                 found.append(("connect", "How to connect (a first request to copy)"))
         found.append(("logs", "View logs" if from_home else "Logs"))
         if from_home:
+            if not outside and service["ownership"] == "managed" and service["state"] == "running" and not partial:
+                found.append(("verify", "Verify running service"))
             if not outside and self.raw(conf).get("selected_spec_id") in (None, conf):
                 found.append(("catalog", "Open in catalog…"))
             found.append(("again", "Refresh service information"))

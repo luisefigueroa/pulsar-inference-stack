@@ -675,6 +675,16 @@ perform_action() {
   local action="$1" label="$2" spec="$3" rc question choice MENU_STORAGE_REVIEW=""
   local -a args=() snapshots=() choices=()
   MENU_SNAPSHOT="" MENU_NODE=""
+  if [[ $BROWSE_PAGE = 1 && $action = observe ]]; then
+    # Observe the recorded placement. A machine picker cannot identify a launch.
+    CATALOG_RAN=1
+    page_output "Verifying the recorded launch on every serving machine…" \
+      python3 -m scripts.service_verification --repo-root "$REPO_DIR" --conf "$spec" \
+      ${LIVE_FILE:+--inventory "$LIVE_FILE"} || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
+    HOLD_SCREEN=${PAGE_OUTPUT_IN_PLACE:-1}
+    LIVE_FILE="" LIVE_REFRESHED=0 SERVICE_OUTCOME=()
+    return 0
+  fi
   # Each snapshot line names the snapshot the operation takes, then its choice label.
   mapfile -t snapshots < <(printf '%s' "$VIEW" | awk -F'\t' -v a="$action" '$1 == "snapshot" && $2 == a {print $3}')
   mapfile -t choices < <(printf '%s' "$VIEW" | awk -F'\t' -v a="$action" '$1 == "snapshot" && $2 == a {print $4}')

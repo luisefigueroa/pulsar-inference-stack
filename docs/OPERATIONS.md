@@ -2137,6 +2137,8 @@ and offered nothing. The choices:
 | **Check it now** | Asks the service: its output, then the card with its API, key and health. | `./pulsar status SPEC` |
 | **How to connect (a first request to copy)** | The Connect card from the last check, checking first when there is none. | `./pulsar status SPEC` |
 | **View logs** | Show the output of its containers. | `./pulsar logs SPEC` |
+| **Verify running service** | Check the recorded effective recipe, containers and model files on every serving machine. | `./pulsar observe --service-id ID --json` with inventory checks before and after |
+| **Refresh service information** | Update the observed state and placement. | `./pulsar inventory --json` |
 | **Open in catalog…** | Open the selected spec with the captured service information. | `./pulsar models show SPEC` |
 | **Restart…** | Stop then Start of the same recipe on the same nodes, as a two-step plan that starts on **Cancel** and runs as **Serve a model…**'s plans do. A pair Start ran on named nodes starts again on them, in the same order. Not offered for a modified recipe, or when Start would not run it on the nodes it runs on; the card says why. | `./pulsar stop SPEC`, then `./pulsar start SPEC` (with `--placement-nodes` for a pair on named nodes) |
 | **Switch to another model…** | The Serve list; the plan it builds stops this service directly before Start, even when the new recipe uses other nodes. | the plan's commands |

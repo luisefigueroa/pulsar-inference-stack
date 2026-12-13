@@ -871,6 +871,15 @@ raise SystemExit(rc)
                                         "Launch options", "Storage and archive"):
                 self.assertIsNone(FORBIDDEN.search(block), block)
 
+    def test_verification_from_browse_uses_the_recorded_placement_and_refuses_incomplete_inventory(self):
+        _, result, actions, choices, questions = self.browse([
+            "<enter>", "Advanced operations…", "Verify running service", "<enter>", "Back", "Back", "Back"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(actions, [["pulsar", "inventory", "--json"]])
+        self.assertNotIn("Which machine runs the service?", choices)
+        self.assertIn("Verification incomplete", result.stdout)
+        self.assertEqual(questions, "")
+
     def test_catalog_shortcuts_pass_the_full_spec_and_restore_the_action(self):
         spec, result, actions, _, questions = self.browse([
             "<enter>", "Serve model…", "Prepare without starting…", "Diagnose startup problems…", "Back", "Back"])
