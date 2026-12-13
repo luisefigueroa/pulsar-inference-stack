@@ -60,6 +60,11 @@ BROWSE_LABELS = {
     "unpin": "Remove protection…", "purge": "Remove serving copies…", "remove": "Remove original files…",
 }
 VERIFY_FILES = ("check", "audit", "verify")
+BROWSE_PATHS = {
+    "verify": "Verify files", "advanced": "Advanced operations",
+    "launch": "Advanced operations → Launch options",
+    "storage": "Advanced operations → Storage and archive",
+}
 # What each operation does, shown after its label where the terminal is wide enough.
 EFFECTS = {
     "check": "refresh saved file records", "acquire": "fetch model files to one node",
@@ -322,6 +327,17 @@ def hidden_fix(reason: str, hidden: dict[str, str]) -> str | None:
     if reason == START_UNSUPPORTED["guard_unsupported"]:
         return "Use a guarded trial: ./pulsar guarded --help; see docs/GUARDED_SERVING.md."
     return None
+
+
+def operation_groups(action: str, *, browse: bool) -> tuple[str, ...]:
+    """Menu locations for an action, with its suggested route first."""
+    if action in MAIN:
+        if not browse:
+            return ("main",)
+        return ("verify",) if action == "check" else ("advanced",)
+    if action in LAUNCH:
+        return ("launch",)
+    return ("verify", "storage") if browse and action in VERIFY_FILES else ("storage",)
 
 
 def operations(row: dict, archive_location: str) -> tuple[list[str], dict[str, str], dict[str, list[str]]]:
@@ -1024,7 +1040,7 @@ def header(row: dict, hidden: dict[str, str], suggested: tuple[str, str] | None,
     buffer.truncate()
     destination = actions[suggested[0]]
     if browse:
-        group = "Verify files" if suggested[0] in VERIFY_FILES else "Advanced operations"
+        group = BROWSE_PATHS[operation_groups(suggested[0], browse=True)[0]]
         destination = f"{group} → {destination}"
     field("Next", f"{destination} — {suggested[1]}")
     return body, buffer.getvalue().splitlines()
@@ -1203,18 +1219,9 @@ def view_lines(row: dict, archive_location: str, *, after: str | None = None,
     lines += ["next\t" + frame_line(line) for line in next_lines]
     list_width = (width or terminal_width()) - 2
     for action in offered:
-        group = "main" if action in MAIN else ("launch" if action in LAUNCH else "storage")
-        if browse:
-            label = BROWSE_LABELS[action]
-            if action in VERIFY_FILES:
-                lines.append(f"option\tverify\t{action}\t{label}")
-                if action == "check":
-                    continue
-            if group == "main":
-                group = "advanced"
-        else:
-            label = option_label(action, suggested, list_width)
-        lines.append(f"option\t{group}\t{action}\t{label}")
+        label = BROWSE_LABELS[action] if browse else option_label(action, suggested, list_width)
+        for group in operation_groups(action, browse=browse):
+            lines.append(f"option\t{group}\t{action}\t{label}")
     if suggested:
         lines.append(f"suggest\t{suggested[0]}")
     for action, snapshots in eligible.items():

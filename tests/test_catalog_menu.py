@@ -130,6 +130,21 @@ class BrowseOperations(unittest.TestCase):
         self.assertIn("many minutes", menu.BROWSE_LABELS["audit"])
         self.assertIn("all declared archives", menu.BROWSE_LABELS["verify"])
 
+    def test_suggested_paths_name_every_menu_that_contains_the_action(self):
+        selected = row(home=HOME)
+        for width in (32, 44, 80, 120):
+            for after, action, expected in (
+                    ("image-interrupted", "image-check", "Advanced operations → Launch options → Check serving image"),
+                    ("service-interrupted", "status", "Advanced operations → Live status"),
+                    ("storage-interrupted", "check", "Verify files → Check model files")):
+                with self.subTest(width=width, after=after):
+                    lines = menu.view_lines(selected, "configured", browse=True, after=after, width=width)
+                    suggested = flat([line.split("\t")[1] for line in lines if line.startswith("next\t")])
+                    self.assertIn(expected, suggested)
+                    self.assertIn(f"suggest\t{action}", lines)
+        self.assertEqual(menu.BROWSE_PATHS[menu.operation_groups("pin", browse=True)[0]],
+                         "Advanced operations → Storage and archive")
+
     def test_history_guards_missing_files_and_disabled_archives_keep_their_restrictions(self):
         for reason in ("historical_spec", "guard_unsupported", None):
             for location in ("configured", "disabled", "not-configured"):
