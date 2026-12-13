@@ -1125,14 +1125,16 @@ class FilesWithNoRecipe(unittest.TestCase):
     def test_a_steps_own_preview_must_name_the_same_files_and_the_same_node(self):
         plan = mp.compose(self.found(), f"files:{NEW}", archive_first=True)
         archive, remove = plan["steps"]
-        removal = {"kind": "pulsar-home-removal-plan", "snapshot_manifest_id": NEW, "home": {"node_id": "n1"}}
+        removal = {"kind": "pulsar-home-removal-plan", "snapshot_manifest_id": NEW, "eligible": True,
+                   "home": {"node_id": "n1"}}
         self.assertEqual(mp.assess(remove, {"ok": True, "result": removal}), ("same", ""))
         # The file is read again when the step's turn comes: another manifest in it is not what was approved.
         self.assertEqual(mp.assess(remove, {"ok": True, "result": {**removal, "snapshot_manifest_id": "o" * 64}}),
                          ("differs", "its manifest file names other files now than when the plan was made"))
         self.assertEqual(mp.assess(remove, {"ok": True, "result": {**removal, "home": {"node_id": "n2"}}}, 0, NAMES)[0],
                          "differs")
-        copy = {"kind": "pulsar-archive-plan", "snapshot_manifest_id": NEW, "home": {"node_id": "n1"}}
+        copy = {"kind": "pulsar-archive-plan", "snapshot_manifest_id": NEW, "home": {"node_id": "n1"},
+                "archive_root": "/fixture/archive"}
         self.assertEqual(mp.assess(archive, {"ok": True, "result": copy}), ("same", ""))
         self.assertEqual(mp.assess(archive, {"ok": True, "result": {**copy, "snapshot_manifest_id": "o" * 64}})[0],
                          "differs")

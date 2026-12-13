@@ -24,6 +24,17 @@ print(json.dumps({"views":views,"transactions":node["transactions"]}))
 ' "$current"
 }
 
+# Check the same document as --plan, after the command's own final checks.
+# Direct commands have no menu decision to match.
+check_storage_review() {
+  local current
+  [ -n "${_PULSAR_STORAGE_REVIEW:-}" ] || return 0
+  current=$(printf '%s' "$1" | python3 -m model_library.menu_review "$OP" "$SPEC_ID") \
+    || die "cannot compare the reviewed storage plan"
+  [ -n "$current" ] && [ "$current" = "$_PULSAR_STORAGE_REVIEW" ] \
+    || die "the files or their use changed after review. Nothing changed in this step. Check the files again."
+}
+
 retention_model() {
   local gathered views transactions observations plan row rank result all_views removed retained
   local shared_retained=0 bindings_removed=0 copies_removed=0 preparations_removed=0
@@ -32,7 +43,11 @@ retention_model() {
   views=$(json_fields "$gathered" views); transactions=$(json_fields "$gathered" transactions)
   observations=$(all_observations) || die "every confirmed node must be observable before retention changes"
   if [ "$OP" = pin ] || [ "$OP" = unpin ]; then
-    if [ "$PLAN" -eq 1 ]; then emit_result "$(model_json kind pulsar-retention-plan action "$OP" views: "$views")"; return; fi
+    if [ "$PLAN" -eq 1 ] || [ -n "${_PULSAR_STORAGE_REVIEW:-}" ]; then
+      plan=$(model_json kind pulsar-retention-plan action "$OP" views: "$views") || die "cannot identify the copies"
+      if [ "$PLAN" -eq 1 ]; then emit_result "$plan"; return; fi
+      check_storage_review "$plan"
+    fi
     [ "$YES" -eq 1 ] || die "pin changes require --yes"
     [ "$views" != '[]' ] || die "no known prepared copies"
     local changed temporary flag
@@ -79,6 +94,9 @@ PY
   all_views=$(json_fields "$all_views" views)
   plan=$(model_ctl "$(model_json operation plan-purge spec_id "$SPEC_ID" topology_id "${CLUSTER_TOPOLOGY_ID:-}" views: "$views" all_views: "$all_views" node_ids: "$(all_node_ids)" observations: "$observations")") || return 2
   [ "$(json_fields "$plan" eligible)" = true ] || { emit_result "$plan"; return 1; }
+  if [ -n "${_PULSAR_STORAGE_REVIEW:-}" ]; then
+    check_storage_review "$(model_json plan: "$plan" incomplete_preparations: "$transactions")"
+  fi
   while IFS= read -r row; do
     select_record_manifest "$row" || die "record references an undeclared snapshot"
     rank=$(model_physical_rank "$(json_fields "$row" node_id)")
@@ -123,6 +141,10 @@ remove_home() {
   dependencies=$(snapshot_dependencies) || die "cannot recheck snapshot dependencies"
   plan=$(model_ctl "$(model_json operation plan-remove snapshot_manifest_id "$MANIFEST_ID" topology_id "${CLUSTER_TOPOLOGY_ID:-}" node_ids: "$(all_node_ids)" observations: "$observations" views: "$(json_fields "$dependencies" views)" transactions: "$(json_fields "$dependencies" transactions)")") || return 2
   [ "$(json_fields "$plan" eligible)" = true ] || { emit_result "$plan"; return 1; }
+  check_storage_review "$plan"
+  if [ -n "${_PULSAR_STORAGE_REVIEW:-}" ]; then
+    HOME_JSON=$(json_fields "$plan" home) || die "cannot identify the reviewed home"
+  fi
   rank=$(model_physical_rank "$(json_fields "$HOME_JSON" node_id)")
   "$REPO_DIR/scripts/guard-storage.sh" --node "$(json_fields "$HOME_JSON" node_id)" --path "$(json_fields "$HOME_JSON" hub_path)" --json >/dev/null || die "home acquired a container reference"
   model_node "$rank" "$(model_node_request remove-home hub_path "$(json_fields "$HOME_JSON" hub_path)" verification: "$(json_fields "$HOME_JSON" verification)")" >/dev/null || die "home removal did not complete"

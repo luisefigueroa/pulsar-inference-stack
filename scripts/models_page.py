@@ -69,6 +69,7 @@ if str(ROOT) not in sys.path:
 from model_library.catalog import age_seconds, age_text  # noqa: E402
 from model_library.catalog_menu import (ARCHIVE_LOCATION, _plan_actions, _plan_document, clean,  # noqa: E402
                                         members, plan_blocked, plan_effect, plan_summary)
+from model_library import menu_review  # noqa: E402
 from model_library.node_names import NodeNames  # noqa: E402
 from model_library.render import can_still_copy, short_size  # noqa: E402
 from scripts.serve_plan import _facts, _list, envelope_result, load_json, shown  # noqa: E402
@@ -1629,7 +1630,8 @@ def _cluster_plan(cluster: Cluster, plan: dict, spec: str) -> None:
                            f"archive ({size}). An archive already there is verified, never replaced.",
                 ["./pulsar", "model", "archive", "create", spec, *args, "--yes"],
                 ["./pulsar", "model", "archive", "create", spec, *args, "--plan", "--json"],
-                {"spec": spec, "snapshot": snapshot, "node": location["node_id"], "changes": "writes the archive"},
+                {"spec": spec, "snapshot": snapshot, "node": location["node_id"], "changes": "writes the archive",
+                 "manifest": cluster.manifests(spec)[snapshot]},
                 authority=False, entries=cluster.entries))
     for index, other in enumerate(purged):
         # Each Purge finds the bindings the steps before it left. A copy two of these recipes share
@@ -1671,7 +1673,8 @@ def _cluster_plan(cluster: Cluster, plan: dict, spec: str) -> None:
                       "downloaded or restored and keeps.",
             ["./pulsar", "model", "remove", spec, *args, "--yes"],
             ["./pulsar", "model", "remove", spec, *args, "--plan", "--json"],
-            {"spec": spec, "snapshot": snapshot, "node": location["node_id"], "changes": "deletes the home"},
+            {"spec": spec, "snapshot": snapshot, "node": location["node_id"], "changes": "deletes the home",
+             "manifest": cluster.manifests(spec)[snapshot]},
             authority=True, now=not later, entries=cluster.entries,
             summary=f"Delete the home of {what} on {cluster.host(location['node_id'])} ({size})"))
     plan["footer"].append(archive_after(cluster, spec, plan=True, archive_first=archive_first))
@@ -1863,7 +1866,8 @@ def _backup_plan(cluster: Cluster, plan: dict, spec: str) -> None:
                        f"({size}). An archive already there is verified, never replaced.",
             ["./pulsar", "model", "archive", "create", spec, *args, "--yes"],
             ["./pulsar", "model", "archive", "create", spec, *args, "--plan", "--json"],
-            {"spec": spec, "snapshot": snapshot, "node": location["node_id"], "changes": "writes the archive"},
+            {"spec": spec, "snapshot": snapshot, "node": location["node_id"], "changes": "writes the archive",
+             "manifest": cluster.manifests(spec)[snapshot]},
             authority=False, entries=cluster.entries))
     plan["footer"] = ["Nothing on the nodes changes. No archive is replaced or deleted. If a step fails, the steps "
                       "before it stay done and the plan stops there."]
@@ -1996,7 +2000,7 @@ def assess(step: dict, preview: Any, rc: int = 0, names: NodeNames | None = None
             return "differs", "the serving copies or their use by other recipes changed. Check the files again"
         return "same", ""
     if kind == "remove":
-        if document.get("kind") != "pulsar-home-removal-plan":
+        if document.get("kind") != "pulsar-home-removal-plan" or document.get("eligible") is not True:
             return "blocked", "Remove home's preview did not return its plan"
         if (document.get("home") or {}).get("node_id") != facts.get("node"):
             return "differs", f"the home is on {names((document.get('home') or {}).get('node_id'))} now"
@@ -2021,6 +2025,8 @@ def assess(step: dict, preview: Any, rc: int = 0, names: NodeNames | None = None
     if kind == "archive":
         if document.get("kind") != "pulsar-archive-plan":
             return "blocked", "the archive preview did not return its plan"
+        if not facts.get("manifest") or not isinstance(document.get("archive_root"), str) or not document["archive_root"]:
+            return "blocked", "the archive preview did not identify the files and backup location"
         if (document.get("home") or {}).get("node_id") != facts.get("node"):
             return "differs", f"it would copy from {names((document.get('home') or {}).get('node_id'))}"
         return "same", ""
@@ -2060,9 +2066,22 @@ def assess(step: dict, preview: Any, rc: int = 0, names: NodeNames | None = None
     return "same", ""
 
 
+def _reviewed_records(step: dict, document: dict) -> str:
+    """Retain the original records even when an earlier step changes the expected releases."""
+    facts = step["facts"]
+    if "before" in facts and facts["before"] != facts["copies"]:
+        # assess checks the exact actions at both stages, including the remaining reference counts.
+        document = {**document, "plan": {**document["plan"], "actions": []}}
+    return menu_review.fingerprint(step["kind"], facts.get("spec", ""), document)
+
+
 def refine(step: dict, preview: Any, cluster: Cluster) -> None:
     """Put the size a step's own preview gives in its sentence, where the estimate had none."""
     document, _ = envelope_result(preview)
+    if step["kind"] in menu_review.ACTIONS:
+        step["review"] = _reviewed_records(step, document)
+    if step["kind"] == "archive":
+        step["facts"]["archive_root"] = document["archive_root"]
     if step["kind"] == "purge" and isinstance(document, dict):
         size = plan_effect("purge", document).get("removed_bytes")
         if type(size) is int and STATUS_WORDS["size-unknown"] in step["sentence"]:
@@ -2350,9 +2369,15 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("that step has no preview command")
             print("\n".join(command))
         elif args.command == "check-step":
-            verdict, reason = assess(plan["steps"][args.step], load_json(args.preview_file), args.preview_rc,
-                                     NodeNames.saved(args.repo_root))
-            print(f"{verdict}\t{clean(reason)}")
+            step, preview = plan["steps"][args.step], load_json(args.preview_file)
+            verdict, reason = assess(step, preview, args.preview_rc, NodeNames.saved(args.repo_root))
+            review = "-"
+            if verdict == "same" and step["kind"] in menu_review.ACTIONS:
+                document, _ = envelope_result(preview)
+                review = menu_review.fingerprint(step["kind"], step["facts"].get("spec", ""), document)
+                if "review" in step and step["review"] != _reviewed_records(step, document):
+                    verdict, reason = "differs", "the storage records changed after review. Check the files again"
+            print(f"{verdict}\t{review}\t{clean(reason)}")
         elif args.command == "outcome":
             ran = [plan["steps"][index].get("shown") or " ".join(plan["steps"][index]["command"])
                    for index in args.ran_step]

@@ -497,6 +497,58 @@ class ModelLibraryCLI(unittest.TestCase):
         self.assertEqual(f.events('transfer'), transfers)
         self.success(f.run('purge', '--plan', spec=True))
 
+    def test_reviewed_backup_cannot_write_to_a_different_location(self):
+        from model_library.menu_review import fingerprint
+
+        f = self.fixture()
+        self.acquire_candidate(f)
+        plan = self.success(f.run("archive", "create", "--plan", spec=True))
+        f.env["_PULSAR_STORAGE_REVIEW"] = fingerprint("archive", f.spec["spec_id"], plan)
+        other = self.root / "other"
+        other.mkdir()
+        f.env["PULSAR_COLD_ROOT"] = str(other)
+        self.failure(f.run("archive", "create", "--yes", spec=True), "changed after review")
+        self.assertEqual(list(other.iterdir()), [])
+        f.env["PULSAR_COLD_ROOT"] = plan["archive_root"]
+        self.assertTrue(self.success(f.run("archive", "create", "--yes", spec=True))["verified"])
+
+    def test_reviewed_purge_cannot_remove_a_replacement_at_the_same_location(self):
+        from model_library.menu_review import fingerprint
+
+        f = self.fixture(2)
+        self.acquire_candidate(f, nodes=2)
+        self.success(f.run("prepare", "--yes", spec=True))
+        original = self.success(f.run("purge", "--plan", spec=True))
+        spec = f.spec["spec_id"]
+        self.success(f.run("purge", "--yes", spec=True))
+        self.success(f.run("prepare", "--yes", spec=True))
+        replacement = self.success(f.run("purge", "--plan", spec=True))
+        self.assertEqual(original["plan"]["actions"], replacement["plan"]["actions"])
+        self.assertNotEqual(original["plan"]["views"], replacement["plan"]["views"])
+        f.env["_PULSAR_STORAGE_REVIEW"] = fingerprint("purge", spec, original)
+        f.env["PULSAR_MODEL_LIBRARY_LOCK_FD"] = "9"
+        self.failure(f.run("purge", "--yes", spec=True), "must acquire its own lock")
+        del f.env["PULSAR_MODEL_LIBRARY_LOCK_FD"]
+        self.failure(f.run("purge", "--yes", spec=True), "changed after review")
+        self.assertEqual(self.success(f.run("purge", "--plan", spec=True)), replacement)
+        f.env["_PULSAR_STORAGE_REVIEW"] = fingerprint("purge", spec, replacement)
+        self.assertEqual(self.success(f.run("purge", "--yes", spec=True))["copies_removed"], 1)
+
+    def test_reviewed_protection_and_original_removal_recheck_their_own_plans(self):
+        from model_library.menu_review import fingerprint
+
+        f = self.fixture()
+        self.acquire_candidate(f)
+        self.success(f.run("prepare", "--yes", spec=True))
+        for action in ("pin", "unpin", "purge", "remove"):
+            plan = self.success(f.run(action, "--plan", spec=True))
+            f.env["_PULSAR_STORAGE_REVIEW"] = fingerprint(action, "another-spec", plan)
+            self.failure(f.run(action, "--yes", spec=True), "changed after review")
+            self.assertEqual(self.success(f.run(action, "--plan", spec=True)), plan)
+            f.env["_PULSAR_STORAGE_REVIEW"] = fingerprint(action, f.spec["spec_id"], plan)
+            self.success(f.run(action, "--yes", spec=True))
+            del f.env["_PULSAR_STORAGE_REVIEW"]
+
     def test_a_copy_on_a_node_that_no_longer_serves_is_left_and_purge_removes_it(self):
         # Find-out (1.6.2): a two-node spec on three nodes. After the positions
         # shift, its copy on the node that no longer serves it is ignored by
