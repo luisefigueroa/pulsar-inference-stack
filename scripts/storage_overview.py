@@ -107,7 +107,7 @@ def probe(repo, *args):
     proc = subprocess.run([str(repo / "pulsar"), *args, "--json"], cwd=repo,
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     if proc.returncode in (130, -signal.SIGINT):
-        raise KeyboardInterrupt
+        raise InterruptedError("check interrupted")
     if proc.returncode:
         raise ValueError(f"check exited {proc.returncode}")
     value, _ = envelope_result(json.loads(proc.stdout))
@@ -116,7 +116,7 @@ def probe(repo, *args):
     return value
 
 
-def refresh(cache, section, scope, *, since=0, cancelled=lambda: False):
+def refresh(cache, section, scope, *, since=0, cancelled=lambda: False, foreground=False):
     previous = cache.record(section, scope)
     # Capture the generation before the first command. A later change stays due.
     generation = cache.generation(section)
@@ -143,6 +143,10 @@ def refresh(cache, section, scope, *, since=0, cancelled=lambda: False):
             check_budget_nodes(data.get("nodes"))
         update.update(data=data, checked=time.time(), error=None)
     except (OSError, ValueError, KeyError, TypeError) as exc:
+        # A child interrupt cancels the foreground request. The collector must
+        # keep the last observation, mark it unknown and retry on schedule.
+        if foreground and isinstance(exc, InterruptedError):
+            raise KeyboardInterrupt from exc
         # Keep the last observation and its time. An unsuccessful check never renews it.
         update["error"] = str(exc)
     if not cancelled() and cache.scope() == scope:
@@ -150,7 +154,7 @@ def refresh(cache, section, scope, *, since=0, cancelled=lambda: False):
         atomic_json(cache.directory / f"{scope}-{section}.json", update)
 
 
-def try_refresh(cache, section, scope, *, since=0, cancelled=lambda: False):
+def try_refresh(cache, section, scope, *, since=0, cancelled=lambda: False, foreground=False):
     """One writer probes. A caller that finds the lock busy can read published sections."""
     fd = cache.open_refresh_lock()
     try:
@@ -160,7 +164,7 @@ def try_refresh(cache, section, scope, *, since=0, cancelled=lambda: False):
             return False
         if not cancelled() and cache.scope() == scope:
             # Recheck the record under the lock. Another process may have just published it.
-            refresh(cache, section, scope, since=since, cancelled=cancelled)
+            refresh(cache, section, scope, since=since, cancelled=cancelled, foreground=foreground)
         return True
     finally:
         os.close(fd)
@@ -205,7 +209,7 @@ def capture_for_menu(cache, work, *, since=0, force=False):
                 progress.emit(title)
                 announced = True
             try:
-                finished = try_refresh(cache, section, scope, since=since)
+                finished = try_refresh(cache, section, scope, since=since, foreground=True)
             except (OSError, StorageError):
                 # The shared lock or record could not be written. Node errors are
                 # recorded by refresh() and still follow the ordinary failure path.

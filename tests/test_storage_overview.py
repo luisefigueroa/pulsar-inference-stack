@@ -130,6 +130,24 @@ class StorageOverview(unittest.TestCase):
         self.assertIn("unknown now", so.status("Files", failed, self.cache.generation("files"), time.time()))
         self.assertEqual(self.cache.record("files", "other"), {})
 
+    def test_interrupted_background_check_preserves_the_previous_result_until_retry(self):
+        with patch.object(so, "probe", side_effect=[{"entries": []}, files([])]):
+            so.try_refresh(self.cache, "files", self.scope)
+        for rc in (130, -signal.SIGINT):
+            with self.subTest(rc=rc):
+                previous = self.cache.record("files", self.scope)
+                (self.cache.directory / "service").touch()
+                with patch.object(so.subprocess, "run", return_value=Mock(returncode=rc)):
+                    self.assertTrue(so.try_refresh(self.cache, "files", self.scope))
+                failed = self.cache.record("files", self.scope)
+                self.assertEqual(failed["error"], "check interrupted")
+                self.assertEqual(failed["data"], previous["data"])
+                self.assertEqual(failed["checked"], previous["checked"])
+                with patch.object(so.time, "time", return_value=failed["attempt"] + so.RETRY), \
+                        patch.object(so, "probe", side_effect=[{"entries": []}, files([])]):
+                    self.assertTrue(so.try_refresh(self.cache, "files", self.scope))
+                self.assertIsNone(self.cache.record("files", self.scope)["error"])
+
     def capture_during_refresh(self, *, force=False):
         started = threading.Event()
         joined = threading.Event()
