@@ -449,8 +449,6 @@ def disk_text(records: Records, *, compact: bool = False) -> str:
     incomplete = not known or len(known) < len(room)
     route = f" → {STORAGE}" if deficits or incomplete else ""
     if deficits and not incomplete:
-        if os.environ.get("PULSAR_MENU_SESSION"):
-            route += " → **m**"  # Check and manage in the interactive overview.
         route += f" → {FREE}"
     if compact:
         if deficits:

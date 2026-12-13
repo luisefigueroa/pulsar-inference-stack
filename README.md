@@ -58,8 +58,9 @@ It lists managed downloads and prepared copies, including downloads without
 a recipe. If Pulsar lost its records, choose **Record model files found on
 the nodes…** there. Pulsar verifies the files before recording them.
 
-**Storage…** shows the storage overview. Press `m` for **Check and manage**
-to open the same file management controls. Archive storage is optional.
+**Storage…** shows disk usage and file management together. Use the arrow
+keys and Enter to open **File inventory…**, **Free up space…**, **Move model
+files…** or **Archives…**. Archive storage is optional.
 For a read-only report, use `./pulsar model files`. Cleanup still requires
 a preview and confirmation.
 

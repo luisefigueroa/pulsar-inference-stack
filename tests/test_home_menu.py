@@ -468,7 +468,7 @@ class Home(MenuHarness):
         self.assertEqual(result.returncode, 0, result.stderr)
         # Each intent is its own page; today's catalog menu, inventory menu and Model files page
         # stay under Advanced.
-        self.assertEqual(self.commands(), ["serve menu ", "services menu ", "models menu ", "models menu ",
+        self.assertEqual(self.commands(), ["serve menu ", "services menu ", "models menu ", "models menu --storage",
                                            "cluster menu "])
         self.assertEqual(self.menus(), [HOME, HOME, HOME, MODELS, MODELS, HOME, HOME, HOME])
 
@@ -497,16 +497,16 @@ class Home(MenuHarness):
     def test_browsing_after_storage_requests_no_additional_collection(self):
         session = self.root / "session"
         session.mkdir()
-        (self.root / "scripts/storage_overview.py").write_text(
-            'from pathlib import Path\nimport os, sys\n'
-            'with open(Path(os.environ["PULSAR_MENU_SESSION"]) / "storage-request", "a") as log:\n'
-            '    print(*sys.argv[1:], file=log)\n')
+        # Only the Storage destination can request a collector.
+        manager = self.root / "scripts/models-menu.sh"
+        manager.write_text(manager.read_text().replace('exit "${MENU_RC:-0}"',
+                           'if [ "$1" = --storage ]; then echo view >> "$PULSAR_MENU_SESSION/storage-request"; fi'))
         result = self.run_home(["Storage…", "Models…", "Browse catalog…", "Back", "Exit"],
                                PULSAR_MENU_SESSION=str(session))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.menus(), [HOME, HOME, MODELS, MODELS, HOME])
         self.assertEqual((session / "storage-request").read_text(), "view\n")
-        self.assertEqual(self.commands(), ["models menu (browse)"])
+        self.assertEqual(self.commands(), ["models menu --storage", "models menu (browse)"])
 
     def test_models_cancel_and_interrupt_never_start_management(self):
         for answers, code in ((["esc", "Exit"], 0), (["Back", "Exit"], 0), (["ctrl-c"], 130)):
@@ -540,32 +540,18 @@ class Home(MenuHarness):
                 self.pulsar_log.write_text("")
                 result = self.run_home(answers, MENU_RC="130")
                 self.assertEqual(result.returncode, 130, result.stderr)
-                self.assertEqual(self.commands(), ["models menu "])
+                expected = "models menu --storage" if answers[0] == "Storage…" else "models menu "
+                self.assertEqual(self.commands(), [expected])
 
-    def test_overview_opens_management_on_request_and_comes_back_unless_interrupted(self):
-        (self.root / "scripts/storage_overview.py").write_text(
-            'import os, sys\n'
-            'from pathlib import Path\n'
-            'log = Path(os.environ["PULSAR_LOG"])\n'
-            'first = not log.read_text()\n'
-            'with log.open("a") as stream:\n'
-            '    print("overview", *sys.argv[1:], file=stream)\n'
-            'sys.exit(int(os.environ["OVERVIEW_RC"]) if first else 0)\n')
-        for code, manager in ((0, 0), (1, 0), (10, 0), (130, 0), (10, 130)):
-            with self.subTest(overview=code, manager=manager):
+    def test_storage_returns_directly_to_home_unless_interrupted(self):
+        for code in (0, 1, 90, 130):
+            with self.subTest(storage=code):
                 self.again()
                 self.pulsar_log.write_text("")
-                result = self.run_home(["Storage…", "Exit"], PULSAR_MENU_SESSION=str(self.root),
-                                       OVERVIEW_RC=str(code), MENU_RC=str(manager))
-                interrupted = 130 in (code, manager)
-                self.assertEqual(result.returncode, 130 if interrupted else 0, result.stderr)
-                self.assertEqual(self.menus(), [HOME] * (1 if interrupted else 2))
-                expected = ["overview view"]
-                if code == 10:
-                    expected.append("models menu ")
-                    if not interrupted:
-                        expected.append("overview view")
-                self.assertEqual(self.commands(), expected)
+                result = self.run_home(["Storage…", "Exit"], PULSAR_MENU_SESSION=str(self.root), MENU_RC=str(code))
+                self.assertEqual(result.returncode, 130 if code == 130 else 0, result.stderr)
+                self.assertEqual(self.menus(), [HOME] * (1 if code == 130 else 2))
+                self.assertEqual(self.commands(), ["models menu --storage"])
 
     def test_serve_a_model_returns_home_and_ctrl_c_there_exits(self):
         result = self.run_home(["Serve a model…"], MENU_RC="130")
@@ -953,7 +939,8 @@ class StatusBlock(MenuHarness):
                 self.assertNotIn("none running", text)
                 self.assertIn("unknown", text)
                 self.assertIn("Running services…", text)
-                self.assertIn("Storage… → m → Free up space…", text)
+                self.assertIn("Storage… → Free up space…", text)
+                self.assertNotIn("→ m →", text)
                 self.assertIn("ago", text)
                 self.assertLessEqual(len(result.stdout.splitlines()) + 5 + len(HOME) - 1, 24)
                 self.assertTrue(all(len(line) <= width for line in result.stdout.splitlines()))

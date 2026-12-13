@@ -27,7 +27,11 @@ def session():
             while home.poll() is None:
                 if collector is not None and collector.poll() is not None:
                     # Cache unavailable: wait for a visit that can open it again.
-                    if collector.returncode != 10:
+                    if collector.returncode == 10:
+                        # A lock can open even when publishing the record fails.
+                        # Notify only the visit that requested this collector.
+                        (Path(tmp) / f"storage-unavailable-{attempted_request}").touch()
+                    else:
                         attempted_request = None
                         retry_at = time.monotonic() + 5
                     collector = None
