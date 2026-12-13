@@ -1,5 +1,6 @@
 """Real command routing with synthetic nodes; never contacts serving hardware."""
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -8,9 +9,11 @@ import re
 from pathlib import Path
 import select
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 import unittest.mock
@@ -243,6 +246,7 @@ class TopologyCommands(unittest.TestCase):
         f = self.fixture
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, int(f.env['COLUMNS']), 0, 0))
         process = subprocess.Popen([str(ROOT/'pulsar'), *args], env=f.env, stdin=slave, stdout=slave, stderr=slave)
         os.close(slave)
         # A loaded CI runner takes several times longer than a workstation.
@@ -269,7 +273,7 @@ class TopologyCommands(unittest.TestCase):
     def gum_prompts(self, kind):
         """Headers of Gum menus or questions of Gum confirmations, in order, each as one line.
 
-        The fixture's terminal is COLUMNS=48 wide (its pty reports no size), and
+        The fixture's terminal is 48 columns wide by default, and
         scripts/ui.sh wraps a title or question wider than that between words, so
         the rows are joined again; a menu header's last row is the key hint."""
         return [' '.join((args[args.index('--header')+1].rsplit('\n', 1)[0] if kind == 'choose' else args[-1]).split())

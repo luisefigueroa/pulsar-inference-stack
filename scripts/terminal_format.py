@@ -8,6 +8,7 @@ import re
 import shutil
 import sys
 import textwrap
+import unicodedata
 from typing import TextIO
 
 
@@ -505,6 +506,7 @@ def main(argv: list[str]) -> int:
       --sgr TTY                        shell assignments of the status styles for
                                        output that is (1) or is not (0) a terminal
       --text                           paragraphs from stdin, with their marks
+      --question WIDTH                 plain confirmation at the available width
       --same-as COMMAND                "Same as: COMMAND", wrapped as command_lines does"""
     if argv[:1] == ["--sgr"] and len(argv) == 2:
         class Destination:
@@ -513,6 +515,25 @@ def main(argv: list[str]) -> int:
         sgr = _sgr(colors_enabled(Destination())) if styles_enabled(Destination()) else {}
         for role in ("pass", "warn", "fail"):
             print(f"_SGR_{role.upper()}='{sgr.get(role, '')}'")
+    elif argv[:1] == ["--question"] and len(argv) == 2:
+        # Gum cuts overlong rows. Keep literal paths and repeated spaces,
+        # including when a single name must wrap. Never pass terminal control
+        # characters through a question.
+        width = int(argv[1])
+        question = sys.stdin.read().rstrip("\n")
+        if width < 2 or not question.strip() or any(
+                c != "\n" and unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in question):
+            print("Approval unavailable. The question cannot be displayed safely.", file=sys.stderr)
+            return 1
+        for line in question.split("\n"):
+            # A wide glyph can take two columns. Count conservatively on
+            # those lines so an answer never depends on a clipped ending.
+            cells = 2 if any(unicodedata.east_asian_width(c) in ("W", "F") for c in line) else 1
+            available = width // cells
+            # Start an overlong name on a new row before splitting it.
+            parts = textwrap.wrap(line, available, break_on_hyphens=False, break_long_words=False)
+            for part in parts or [""]:
+                print("\n".join(part[i:i + available] for i in range(0, len(part), available)))
     elif argv == ["--text"]:
         writer = TerminalWriter()
         for line in sys.stdin.read().splitlines():
@@ -526,7 +547,7 @@ def main(argv: list[str]) -> int:
     elif not argv:
         emit_help(sys.stdin.read())
     else:
-        print("usage: terminal_format.py [--checks TITLE [LEVEL TEXT]... | --status LEVEL WORD TEXT | --sgr TTY | --text | --same-as COMMAND]",
+        print("usage: terminal_format.py [--checks TITLE [LEVEL TEXT]... | --status LEVEL WORD TEXT | --sgr TTY | --text | --question WIDTH | --same-as COMMAND]",
               file=sys.stderr)
         return 2
     return 0

@@ -30,6 +30,7 @@ class BundledGum(unittest.TestCase):
 
         THEN is further (ready, keys) stages, each sent once its READY is drawn
         after the previous send: Gum reads a whole burst of input at once.
+        A (rows, columns) pair in place of keys resizes the terminal.
         """
         stages = [(ready, keys), *then]
         self.assertTrue(GUM.is_file() and os.access(GUM, os.X_OK), "bundled Gum is unavailable")
@@ -77,7 +78,14 @@ class BundledGum(unittest.TestCase):
                         pending = pending.replace(query, b"")
                 pending = pending[-64:]
                 if sent < len(stages) and stages[sent][0] in output[since:]:
-                    os.write(master, stages[sent][1])
+                    keys = stages[sent][1]
+                    if isinstance(keys, tuple):
+                        # This PTY is not the child's controlling terminal.
+                        # Deliver the resize notification to its session too.
+                        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", *keys, 0, 0))
+                        os.killpg(process.pid, signal.SIGWINCH)
+                    else:
+                        os.write(master, keys)
                     sent += 1
                     since = len(output)
             text = output.decode(errors="replace")
@@ -193,6 +201,55 @@ fi
                         self.assertRegex(output, r"> \x1b\[7m \x1b\[0m")
                         self.assertNotRegex(output, r"\x1b\[[0-9;]*(3[0-9]|4[0-9]|9[0-7])[0-9;]*m")
                         self.assertNotIn("not submitted", views(output, 24, columns)[-1])
+
+    def test_a_short_window_drops_the_hint_before_the_scope_or_the_safe_answer(self):
+        script = '. "$REPO_DIR/scripts/ui.sh"\nconfirm "$1" no'
+        lines = ["Remove fixture/model from spark-2?", *["More detail"] * 6, "Keep originals and backup."]
+        for color in (False, True):
+            with self.subTest(color=color):
+                setting = "unset NO_COLOR; export PULSAR_COLOR=always\n" if color else ""
+                code, output = self.drive(setting + script, b"\r", ready=b"Yes", args=["\n".join(lines)],
+                                          rows=12, columns=80)
+                self.assertEqual(code, 1, output)
+                screen = "\n".join(views(output, 12, 80)[0])
+                for text in (lines[0], lines[-1], "Yes", "No"):
+                    self.assertIn(text, screen)
+                self.assertNotIn("y yes", screen)
+                # Removing the top and bottom padding buys another two rows.
+                full = [*lines, "Retain copies on spark-3.", "Recreate removed copies before Start."]
+                code, output = self.drive(setting + script, b"\r", ready=b"Yes", args=["\n".join(full)], rows=12)
+                self.assertEqual(code, 1, output)
+                screen = "\n".join(views(output, 12, 80)[0])
+                for text in (full[0], full[-1], "Yes", "No"):
+                    self.assertIn(text, screen)
+                code, output = self.drive(setting + script, b"", ready=b"Approval unavailable",
+                                          args=["\n".join(full + ["One more consequence."])], rows=12)
+                self.assertEqual(code, 1, output)
+                self.assertNotIn("Yes", output)
+
+    def test_a_question_with_a_terminal_control_cannot_approve_or_rewrite_the_screen(self):
+        script = '. "$REPO_DIR/scripts/ui.sh"\nconfirm "$1" no'
+        code, output = self.drive(script, b"", ready=b"Approval unavailable", args=["Erase \x1b[2J this?"])
+        self.assertEqual(code, 1, output)
+        self.assertNotIn("\x1b[2J", output)
+        self.assertNotIn("Yes", output)
+
+    def test_a_terminal_without_a_size_cannot_approve_a_decision(self):
+        script = '. "$REPO_DIR/scripts/ui.sh"\nconfirm "Delete the fixture?" no'
+        code, output = self.drive(script, b"", ready=b"Approval unavailable", columns=0, rows=0)
+        self.assertEqual(code, 1, output)
+        self.assertNotIn("Yes", output)
+
+    def test_a_long_identifier_keeps_its_ending_and_a_resize_clears_yes(self):
+        script = '. "$REPO_DIR/scripts/ui.sh"\nbefore=$(stty -g)\nrc=0\nconfirm "$1" no || rc=$?\n' \
+                 'test "$before" = "$(stty -g)" || exit 2\nexit "$rc"'
+        question = "Stop org/" + "a" * 48 + "-two on spark-3?"
+        # Moving left unmarks No. Enter only after the redraw unmarks Yes.
+        code, output = self.drive(script, b"\x1b[D", ready=b"y yes",
+                                  args=[question], then=[(b" No ", (24, 32)), (b"    Yes ", b"\r")])
+        self.assertEqual(code, 1, output)
+        screen = " ".join("\n".join(views(output.rsplit("\x1b[?25l", 1)[-1], 24, 32)[0]).split())
+        self.assertIn("-two on spark-3?", screen)
 
     def test_answer_shortcuts_override_default(self):
         for keys, expected, default in ((b"y", 0, "no"), (b"n", 1, "yes")):
@@ -824,6 +881,56 @@ exit "$rc"
         code, output, previews = self.review(b"\x1b[A\r", then=[(b"full preview line 1", b"q"),
                                                                     (b"No, change nothing", b"\x1b[A\x1b[A\r")])
         self.assertEqual((code, previews), (0, 1), output)
+
+    def test_the_full_decision_and_no_are_visible_again_after_the_pager_or_an_inline_preview(self):
+        question = ("Remove serving copies of fixture/model on spark-2? Recover 85 GiB. "
+                    "Keep the original files and backup. Backup verified yesterday.")
+        for rows, columns in ((12, 80), (24, 32)):
+            for page in (False, True):
+                with self.subTest(rows=rows, columns=columns, page=page):
+                    log = Path(self.enterContext(tempfile.TemporaryDirectory())) / "preview.log"
+                    script = f"export PREVIEW_LOG={log}" + self.SCRIPT.replace(
+                        "Purge fixture/model: delete 1 prepared copy?", question)
+                    if not page:
+                        script = script.replace("seq 1 40", "seq 1 8")
+                    stages = [(b"full preview line 1", b"q")] if page else []
+                    code, output = self.drive(script, b"\x1b[A\r", ready=b"No, change nothing",
+                                              then=[*stages, (b"No, change nothing", b"\r")], rows=rows, columns=columns)
+                    self.assertEqual(code, 1, output)
+                    self.assertEqual(log.read_text().splitlines(), ["PREVIEW_RAN"])
+                    self.assertEqual("\x1b[?1049h" in output, page)
+                    # Read only what is visible after the preview has closed.
+                    drawn = output.rsplit("\x1b[?1049l" if page else "full preview line 8", 1)[-1]
+                    screen = " ".join("\n".join(views(drawn, rows, columns)[-2]).split())
+                    self.assertIn(question, screen)
+                    self.assertIn("> No, change nothing", screen)
+
+    def test_a_resize_after_selecting_yes_redraws_the_scope_on_no(self):
+        code, output, previews = self.review(b"\x1b[A\x1b[A", then=[
+            (b"> Yes,", (12, 80)), (b"> No, change nothing", b"\r")])
+        self.assertEqual((code, previews), (1, 0), output)
+        self.assertGreaterEqual(output.count("Purge fixture/model:"), 2)
+        self.assertIn("> No, change nothing", views(output, 12, 80)[-2])
+
+    def test_enter_queued_before_the_new_choices_cannot_move_the_default_to_yes(self):
+        # A line feed received before Gum starts can otherwise act as Down.
+        code, output, previews = self.review(b"\x1b[A\x1b[A", then=[
+            (b"> Yes,", (12, 80)), (b"Purge fixture/model:", b"\r"), (b"No, change nothing", b"\r")])
+        self.assertEqual((code, previews), (1, 0), output)
+        self.assertIn("> No, change nothing", views(output, 12, 80)[-2])
+
+    def test_an_oversized_scope_withholds_yes_but_keeps_the_preview_and_cancel(self):
+        log = Path(self.enterContext(tempfile.TemporaryDirectory())) / "preview.log"
+        script = f"export PREVIEW_LOG={log}" + self.SCRIPT.replace("Purge fixture/model:",
+                                                                  "Long consequence\n" * 8 + "Purge fixture/model:")
+        code, output = self.drive(script, b"\x1b[A\r", ready=b"No, change nothing", rows=12,
+                                  then=[(b"full preview line 1", b"q"), (b"No, change nothing", b"\r")])
+        self.assertEqual(code, 1, output)
+        self.assertEqual(log.read_text().splitlines(), ["PREVIEW_RAN"])
+        self.assertNotIn("Yes, purge", output)
+        screen = "\n".join(views(output.rsplit("\x1b[?1049l", 1)[1], 12, 80)[-2])
+        self.assertIn("Approval unavailable", screen)
+        self.assertIn("> No, change nothing", screen)
 
     def test_ctrl_c_in_the_full_preview_returns_130(self):
         code, output, previews = self.review(b"\x1b[A\r", then=[(b"full preview line 1", b"\x03")])

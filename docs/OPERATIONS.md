@@ -79,11 +79,16 @@ The catalog's spec list gives each spec several lines and one cursor stop; when 
 specs do not fit, it pages so the menu title stays on screen, into pages of
 even length that each start with a model's name where the models allow it. A
 key line under the menu title reads `↑/↓ move · enter choose · esc back`; on
-the home menu Esc exits. Without Gum
-or an interactive terminal, a menu opens nothing: it lists the equivalent
-commands, one `./pulsar …` command per line with a `#` comment saying what it
-does, and exits with status 2. A command that would ask for confirmation names
-its `--yes` form. `pulsar models` without a subcommand shows the catalog list instead, with
+the home menu Esc exits.
+
+A Yes or No confirmation shows the whole question with the two answers.
+Resizing the terminal resets the selection to **No**. If the question
+cannot fit, Pulsar declines the action. Enlarge the terminal and try again.
+
+Without Gum or an interactive terminal, a menu lists the equivalent
+commands and exits with status 2. Each line shows a `./pulsar …` command
+and a `#` comment that explains the action. A command that would ask for
+confirmation names its `--yes` form. `pulsar models` without a subcommand shows the catalog list instead, with
 a warning when the terminal lacks Gum. Diagnostic output reports missing prerequisites instead of silently
 choosing other tools or transport.
 
@@ -2431,9 +2436,13 @@ what changes, where, how much, and the headroom left, or that nothing would be
 copied, deleted or changed. A question then names the model, nodes and
 consequence, and says so when nothing would change. Choose **Yes**, **Show full
 preview** or **No, change nothing**; No is selected first, and Esc also changes
-nothing. **Show full preview** opens the complete rendered plan, with exact
-byte counts, in the pager, then returns to the question. A blocked plan names
-its first blockers with their fixes and ends without a question; it offers
+nothing. **Show full preview** shows the complete plan with exact byte
+counts. After you close the preview or resize the terminal, Pulsar shows
+the question again with **No** selected. If the question and choices
+cannot fit together, **Yes** is unavailable. Enlarge the terminal to
+review the decision.
+
+A blocked plan names its first blockers and their fixes. It offers
 **Show full preview**, **Stop** and **Open Live service inventory** when a
 Pulsar service's container blocks it, and **Back**. **Back**
 or Esc leaves the current menu or cancels an action prompt to its containing
