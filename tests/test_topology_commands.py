@@ -301,6 +301,22 @@ class TopologyCommands(unittest.TestCase):
         # The frame is drawn on entry and not again while membership is unchanged.
         self.assertEqual(output.count('Saved membership (no probes)'), 1)
 
+    def test_home_shows_saved_membership_before_ssh_setup_without_probing(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.fixture = f = Fixture(root, enrolled=False)
+        before = f.path.read_bytes()
+        self.use_gum(TOPOLOGY_GUM_HOME='2,esc', TOPOLOGY_GUM_HELP='esc')
+        result, output = self.interactive([], '', '')
+        self.assertEqual(result, 0, output)
+        self.assertEqual(self.gum_prompts('choose'), ['Pulsar Inference Stack'] * 2)
+        self.assertEqual(self.gum_prompts('confirm'), [])
+        self.assertEqual(self.probes(), [])
+        page = (root/'pager.txt').read_text()
+        self.assertIn('Cluster topology: saved', page)
+        self.assertIn('fixture-rank-1 (position 1)', page)
+        self.assertEqual(f.path.read_bytes(), before)
+        self.assertFalse(f.config.exists())
+
     def test_menus_without_gum_name_commands_and_do_not_probe(self):
         f = self.fixture  # TERM=dumb: Gum cannot draw
         for args, expected in ((['topology', 'menu'], 'the topology menu'), (['topology', 'setup'], 'guided setup')):
@@ -575,9 +591,10 @@ class TopologyCommands(unittest.TestCase):
         result, output = self.interactive(['gum'], '', '')
         self.assertEqual(result, 0, output)
         menus = (json.loads(line) for line in (f.root/'menus.jsonl').read_text().splitlines())
-        first_rows = [lines[0].split('\t')[0] for header, lines in menus if header == 'Pulsar Inference Stack']
-        self.assertEqual(first_rows, ['Set up this cluster…', 'Set up this cluster…',
-                                      'Complete SSH setup…', 'Serve a model…'])
+        homes = [[line.split('\t')[0] for line in lines] for header, lines in menus if header == 'Pulsar Inference Stack']
+        self.assertEqual([rows[0] for rows in homes], ['Set up this cluster…', 'Set up this cluster…',
+                                                       'Complete SSH setup…', 'Serve a model…'])
+        self.assertEqual(['View saved cluster information' in rows for rows in homes], [False, False, True, False])
         self.assertEqual(self.gum_prompts('confirm'), ['Save cluster membership with 1 machine?',
                                                       'Record these SSH identities?', 'Record these SSH identities?'])
         self.assertTrue(json.loads(f.path.read_text())['validation']['ssh_identity_enrolled'])

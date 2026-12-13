@@ -41,10 +41,12 @@ REFERENCE = [
     ("Set up this checkout", [
         ("pulsar", "Open the menu on a terminal with Gum. Before setup, the first choice depends on saved "
                    "membership and SSH identities. Home offers **Set up this cluster…**, **Complete SSH setup…** "
-                   "or a preview under **Forget invalid cluster configuration…**. Read-only catalog details and "
-                   "**Help and troubleshooting…** are available. After setup: **Serve a model…**, **Running "
-                   "services…**, **Models and disk space…**, **Cluster…** and **Help and troubleshooting…**, "
-                   "whose **Advanced: single operations…** keeps each single operation. Archives are optional."),
+                   "or a preview under **Forget invalid cluster configuration…**. If membership is confirmed and "
+                   "SSH setup is incomplete, **View saved cluster information** lists machines without contacting "
+                   "them. Read-only catalog details and **Help and troubleshooting…** are available. After setup, "
+                   "Home offers **Serve a model…**, **Running services…**, **Models and disk space…**, **Cluster…** "
+                   "and **Help and troubleshooting…**. Help then includes **Advanced: single operations…**. "
+                   "Archives are optional."),
         ("pulsar topology setup", "First-use setup in five steps: this machine, finding the machines, each "
                                   "machine's prerequisites, then membership and SSH identities, each with its "
                                   "own confirmation. It installs nothing."),

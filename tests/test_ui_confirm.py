@@ -791,7 +791,7 @@ exit "$rc"
 @unittest.skipUnless(platform.system() == "Linux" and platform.machine() == "aarch64",
                      "the bundled Gum requires Linux arm64")
 class BundledGumIntentHome(BundledGum):
-    """The intent home and the Cluster menu with real Gum over fixture records; Esc only, nothing runs."""
+    """Home and the Cluster menu with real Gum over saved fixture records."""
 
     def fixture(self):
         from datetime import datetime, timezone
@@ -811,22 +811,55 @@ class BundledGumIntentHome(BundledGum):
                 f'PULSAR_SERVICE_INVENTORY_FILE={root}/inventory.json PULSAR_STORAGE_BUDGET_FILE={root}/budget.json '
                 f'PULSAR_MODEL_LIBRARY_DIR={root}/model-library PULSAR_COLD_ROOT=\n')
 
+    def before_setup(self, document):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "topology.json"
+        path.write_text(json.dumps(document))
+        return (f'export PULSAR_FORCE_MENU=1 CLUSTER_TOPOLOGY_FILE={shlex.quote(str(path))} PULSAR_COLD_ROOT=\n'
+                'exec "$REPO_DIR/scripts/home.sh"\n')
+
     def test_before_setup_the_primary_choice_fits_at_44_columns(self):
         from tests.test_setup_status import schema1
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "topology.json"
-            for document, label in ((schema1(1), "Complete SSH setup…"),
-                                    ({}, "Forget invalid cluster configuration…")):
-                with self.subTest(label=label):
-                    path.write_text(json.dumps(document))
-                    script = (f'export PULSAR_FORCE_MENU=1 CLUSTER_TOPOLOGY_FILE={path} PULSAR_COLD_ROOT=\n'
-                              'exec "$REPO_DIR/scripts/home.sh"\n')
-                    code, output = self.drive(script, b"\x1b", ready=b"Help and troubleshooting", columns=44)
-                    self.assertEqual(code, 0, output)
-                    _, title, menu = ANSI_TEXT.sub("", output).partition("Pulsar Inference Stack")
-                    self.assertTrue(title, output)
-                    self.assertIn(label, menu)
-                    self.assertIn("Browse the catalog (read-only)", menu)
+        for document, label, show_saved in ((schema1(1), "Complete SSH setup…", True),
+                                            ({}, "Forget invalid cluster configuration…", False)):
+            with self.subTest(label=label):
+                code, output = self.drive(self.before_setup(document), b"\x1b",
+                                          ready=b"Help and troubleshooting", columns=44)
+                self.assertEqual(code, 0, output)
+                _, title, menu = ANSI_TEXT.sub("", output).partition("Pulsar Inference Stack")
+                self.assertTrue(title, output)
+                self.assertIn(label, menu)
+                self.assertIn("Browse the catalog (read-only)", menu)
+                self.assertEqual("View saved cluster information" in menu, show_saved)
+
+    def test_one_saved_machine_stays_visible_on_a_short_terminal(self):
+        from tests.test_setup_status import schema1
+        code, output = self.drive(self.before_setup(schema1(1)), b"\x1b[B\x1b[B\r",
+                                  ready=b"View saved cluster information", rows=12,
+                                  then=[(b"Control: 192.0.2.10", b"q"),
+                                        (b"View saved cluster information", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        _, opened, page = output.partition("\x1b[?1049h")
+        self.assertTrue(opened, output)
+        report = ANSI_TEXT.sub("", page.split("\x1b[?1049l", 1)[0])
+        self.assertIn("rank-0 (position 0)", report)
+        self.assertIn("Control: 192.0.2.10", report)
+
+    def test_saved_cluster_pager_esc_returns_home_and_ctrl_c_exits(self):
+        from tests.test_setup_status import schema1
+        for key, expected in ((b"\x1b", 0), (b"\x03", 130)):
+            with self.subTest(key=key):
+                then = [(b"Cluster topology: saved", key)]
+                if expected == 0:
+                    then.append((b"View saved cluster information", b"\x1b"))
+                code, output = self.drive(self.before_setup(schema1(3)), b"\x1b[B\x1b[B\r",
+                                          ready=b"View saved cluster information", columns=44, then=then)
+                self.assertEqual(code, expected, output)
+                self.assertIn("\x1b[?1049h", output)
+                plain = ANSI_TEXT.sub("", output)
+                self.assertIn("rank-2 (position 2)", plain)
+                if expected == 0:
+                    self.assertIn("> View saved cluster information", plain.rsplit("Pulsar Inference Stack", 1)[1])
 
     def test_the_home_draws_its_status_above_the_six_choices_at_80_by_24(self):
         for columns in (80, 60):
