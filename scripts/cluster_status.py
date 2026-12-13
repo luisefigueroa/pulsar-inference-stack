@@ -347,7 +347,7 @@ def check_items(records: Records) -> list[str]:
 ACTIVE_STATES = ("running", "partial", "degraded")
 
 
-def service_name(service: dict, room: int, *, outside: bool = False) -> str:
+def service_name(service: dict, room: int, *, outside: bool = False, raw: dict | None = None) -> str:
     """One Pulsar service's name, the same on every screen: "MODEL running on
     NODES · port P" while a container runs, else "exited containers of MODEL
     remain on NODES", and " · outside the catalog" for a service whose spec
@@ -358,8 +358,15 @@ def service_name(service: dict, room: int, *, outside: bool = False) -> str:
     model = cut_middle(service["model_id"], room)
     if service["state"] in ACTIVE_STATES:
         text = f"{model} {state} on {where}"
-        if service.get("port"):
-            text += f" ·{KEEP}{_kept('port', service['port'])}"
+        port = service.get("port")
+        if raw is not None:
+            # The configured port can belong to a future launch. Only the
+            # observed API role establishes the port of this running service.
+            ports = [rank.get("observed_api_port") for rank in raw.get("ranks") or []
+                     if str(rank.get("rank")) in ("single", "0")]
+            port = ports[0] if len(ports) == 1 else None
+        if type(port) is int and 1 <= port <= 65535:
+            text += f" ·{KEEP}{_kept('port', port)}"
     else:
         text = f"{state} of {model} {STATUS_WORDS['remain']} on {where}"
     if outside:
@@ -392,11 +399,12 @@ def service_texts(records: Records, entries: list[dict], room: int,
     with the inventory's age (`seen …`), so no text says "last seen" again."""
     live, others = _service_groups(records, entries)
     active, remains = [], []
+    observed = {row.get("conf"): row for row in records.inventory["services"]}
     for outside, services in ((False, live["services"]), (True, others)):
-        for service in services.values():
+        for conf, service in services.items():
             if states is not None and service["state"] not in states:
                 continue
-            text = service_name(service, room, outside=outside and bool(entries))
+            text = service_name(service, room, outside=outside and bool(entries), raw=observed.get(conf, {}))
             (active if service["state"] in ACTIVE_STATES else remains).append(text)
     texts = active + remains
     # Only a complete inventory can say that nothing runs: a node it did not

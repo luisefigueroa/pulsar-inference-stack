@@ -729,6 +729,16 @@ class StatusBlock(MenuHarness):
         self.assertNotIn("probe:", self.pulsar_log.read_text() if self.pulsar_log.exists() else "")
         self.assertEqual(self.catalog_log.read_text(), "list --json\n")
 
+    def test_an_unobserved_api_port_cannot_be_filled_in_from_current_settings(self):
+        document = json.loads(saved_inventory())
+        document["services"][0]["api_port"] = 9123
+        del document["services"][0]["ranks"][0]["observed_api_port"]
+        self.saved_inventory.write_text(json.dumps(document))
+        result = self.run_home(["Exit"])
+        self.assertIn("Services example/model running on fixture-remote", self.block(result))
+        self.assertNotIn("9123", result.stdout)
+        self.assertEqual(self.commands(), [])
+
     def test_an_old_inventory_says_its_age_once_and_none_running_says_so(self):
         old = datetime.now(timezone.utc) - timedelta(minutes=30)
         self.saved_inventory.write_text(saved_inventory(utc(old)))

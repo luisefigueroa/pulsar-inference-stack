@@ -89,6 +89,42 @@ class Results(unittest.TestCase):
         self.assertIs(service_status.verified(observation(self.broken.url))["healthy"], False)
         self.assertIsNone(service_status.verified(observation(None))["healthy"])
 
+    def test_health_survives_an_aged_inventory_only_for_the_same_launch(self):
+        from tests.support.service_cluster import replanned
+        from tests.test_service_verification import Scenario, inventory as classified, service_state
+        from tests.test_services_menu import FromHome, checked
+        menu = FromHome()
+        cluster = Scenario()
+        for case in (menu, cluster):
+            self.addCleanup(case.doCleanups)
+            case.setUp()
+        c = cluster.cluster
+        spec, manifest = c.spec(1)
+        plan = replanned(c.plan(spec, manifest, [0], record=False), port=self.healthy.server.server_port)
+        service_state.save(c.store, plan)
+        c.run(plan)
+        menu.entries(checked(spec_id=spec["spec_id"], geometry={"nodes": 1, "tp": 1, "pp": 1}))
+        menu.topology.write_text(json.dumps(c.topology))
+        (menu.root / "scripts/lib.sh").write_text(":\n")
+        doc = classified(c)
+        menu.inventory(doc)
+        ui = menu.root / "scripts/ui.sh"
+        ui.write_text(ui.read_text() + """
+date() {
+  if [[ $* = +%s && -s "$WORK/status.json" ]]; then echo $(( $(command date +%s) + 90 )); else command date "$@"; fi
+}
+""")
+        rank = doc["services"][0]["ranks"][0]
+        rank["container_id"] = "2" * 64
+        doc["nodes"][rank["node"]]["containers"][0]["id"] = rank["container_id"]
+        menu.fixture("inventory", doc, nth=5)
+        result = menu.run_menu(["enter", "Check health", "Continue", "Refresh service information", "Back", "Back"],
+                               PULSAR_MENU_PARENT="Home", PULSAR_MODEL_LIBRARY_DIR=str(c.store.root))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.healthy.requests, [("/health", None)])
+        self.assertEqual(menu.commands(), ["inventory --json"] * 5)
+        self.assertEqual(menu.text(result).count("Healthy · checked"), 1)
+
     def test_the_probe_goes_straight_to_the_service(self):
         # An environment proxy would intercept the request and see the key.
         with patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1",

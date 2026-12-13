@@ -122,7 +122,7 @@ class Page:
 
     def __init__(self, inventory: dict, entries: list[dict], *, names: NodeNames | None = None,
                  now: float | None = None, status: dict | None = None, topology: dict | None = None,
-                 from_home: bool = False):
+                 from_home: bool = False, repo_root: Path = ROOT):
         self.inventory = inventory
         # The saved cluster, for whether Start would run a service on the nodes it runs on.
         self.topology = topology
@@ -140,6 +140,7 @@ class Page:
         worker = inventory.get("worker") or {}
         self.blind = not self.unobserved and worker.get("status") not in ("ok", "unset")
         self.from_home = from_home
+        self.repo_root = repo_root
         self.incomplete = ""
         if from_home and not self.unobserved:
             # A structurally valid inventory can omit a machine entirely. Check the
@@ -200,7 +201,8 @@ class Page:
         after it."""
         service, outside = self.service(conf)
         room = max(12, width - 4)
-        text = service_name(service, room, outside=outside and bool(self.entries))
+        text = service_name(service, room, outside=outside and bool(self.entries),
+                            raw=self.raw(conf) if self.from_home else None)
         lines = textwrap.wrap(text, width, subsequent_indent="  ", break_long_words=False,
                               break_on_hyphens=False)
         return [_plain(line) for line in lines] or [_plain(text)]
@@ -286,7 +288,10 @@ class Page:
             return everything + [("back", "Back")]
         service, outside = self.service(conf)
         found = []
-        if not outside:
+        if from_home:
+            if not outside and service["state"] == "running" and self.endpoint(conf)[0]:
+                found += [("health", "Check health"), ("request", "How to connect")]
+        elif not outside:
             found.append(("check", "Check it now"))
             if service["state"] == "running":
                 found.append(("connect", "How to connect (a first request to copy)"))
@@ -403,6 +408,36 @@ class Page:
         for index, line in enumerate(named):
             field("Others" if index == 0 else "", line)
 
+    def endpoint(self, conf: str) -> tuple[dict | None, str]:
+        """Join saved launch facts to the capture. Rendering never calls the API."""
+        from scripts.service_connection import connection
+        from scripts.service_status import StatusError
+        from scripts.service_verification import Unverified
+        if self.unobserved or self.blind:
+            return None, "The inventory is incomplete. Refresh service information."
+        try:
+            return connection(self.repo_root, conf, self.inventory), ""
+        except Unverified as exc:
+            return None, str(exc)
+        except (ValueError, KeyError, TypeError, OSError, AttributeError, StatusError):
+            return None, "The service address or launch record is incomplete."
+
+    def _api(self, conf, field, result, when):
+        endpoint, reason = self.endpoint(conf)
+        if not endpoint:
+            field("API", f"Unknown. {reason}")
+            field("Health", "Unknown")
+            return
+        field("Model", f"`{clean(endpoint['served_name'])}` · name for requests")
+        field("API", f"`{endpoint['api_url']}/v1`" + self._loopback(endpoint["api_url"], self.raw(conf)))
+        field("API key", "Required for this service" if endpoint["api_auth"] else "No key required for this service")
+        if (not when or not isinstance(result, dict) or result.get("endpoint") != endpoint
+                or type(result.get("healthy")) is not bool):
+            field("Health", "Not checked. Choose Check health.")
+        else:
+            state = "Healthy" if result["healthy"] else "Did not pass the API health check"
+            field("Health", f"{state} · checked {when}")
+
     def _card(self, conf: str, out: TerminalWriter, field, *, heading: bool) -> None:
         service, outside = self.service(conf)
         if heading:
@@ -441,6 +476,8 @@ class Page:
         elif not active:
             field("State", f"its containers exist, but none is running. **Stop…** removes them; model files are "
                            "kept.")
+        elif self.from_home:
+            self._api(conf, field, result if rc == 0 else None, when)
         else:
             from scripts.connect_card import plan_api_auth, recorded_api_auth, served_name
             name = (served_name(result) if isinstance(result, dict) and rc == 0 else None) or raw.get("served_name")
@@ -611,7 +648,8 @@ def main(argv: list[str] | None = None) -> int:
         from model_library.node_names import topology_path
         topology = load_json(str(topology_path(args.repo_root)))
         page = Page(inventory, _entries(sys.stdin), names=NodeNames.saved(args.repo_root), now=args.now,
-                    status=status, topology=topology if isinstance(topology, dict) else None, from_home=args.from_home)
+                    status=status, topology=topology if isinstance(topology, dict) else None,
+                    from_home=args.from_home, repo_root=args.repo_root)
         if args.command == "services":
             for conf, kind in page.order():
                 print(f"{conf}\t{page.selection(conf) if args.from_home else kind}")

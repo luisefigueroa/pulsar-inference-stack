@@ -1500,7 +1500,7 @@ class BundledGumServe(BundledGum):
         (root / "fixtures/inventory.json").write_text(json.dumps(inventory(service(SPEC), service(OTHER, port=8010))))
         script = "export PULSAR_MENU_PARENT=Home\n" + script.replace("/serve-menu.sh", "/services-menu.sh")
         code, output = self.drive(script, b"\x1b[B\r", ready=b"Stop all services", columns=100, rows=36, then=[
-            (b"> Check it now", b"\x1b[B" * 7 + b"\r"), (b"3 nodes", b"\x1b"),
+            (b"> View logs", b"\x1b[B" * 5 + b"\r"), (b"3 nodes", b"\x1b"),
             (b"> Switch to another model", b"\x1b"), (b"Stop all services", b"\x03")])
         self.assertEqual(code, 130, output)
         self.assertIn("Home › Running services › org/other › Switch to another model", output)
@@ -1632,6 +1632,30 @@ class BundledGumServe(BundledGum):
         self.assertTrue(all(len(line) <= 80 for line in plan))
         commands = (root / "pulsar.log").read_text().splitlines()
         self.assertFalse([line for line in commands if "--json" not in line], commands)
+
+    def test_how_to_connect_keeps_the_request_copyable_on_a_narrow_screen(self):
+        from scripts import connect_card
+        from tests.test_catalog_menu import checked
+        from tests.test_service_verification import Scenario, inventory
+        case = Scenario()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        cluster = case.cluster
+        spec, plan, _ = case.service(1, [0])
+        entry = checked(spec_id=spec["spec_id"], geometry={"nodes": 1, "tp": 1, "pp": 1})
+        root, script = self.fixture()
+        (root / "catalog.json").write_text(json.dumps({"entries": [entry]}))
+        (root / "fixtures/inventory.json").write_text(json.dumps(inventory(cluster)))
+        (root / "topology.json").write_text(json.dumps(cluster.topology))
+        before = "export PULSAR_MENU_PARENT=Home PULSAR_MODEL_LIBRARY_DIR=" + shlex.quote(str(cluster.store.root))
+        script = script.replace("/serve-menu.sh", "/services-menu.sh").replace("exec bash ", before + "\nexec bash ")
+        code, output = self.drive(script, b"\r", ready=b"esc back", columns=44, rows=24, then=[
+            (b"esc back", b"\x1b[B\r"), (b"Continue", b"\r"), (b"esc back", b"\x03")])
+        self.assertEqual(code, 130, output)
+        card = connect_card.card(dict(plan, api_url=f"http://127.0.0.1:{plan['port']}"))
+        request = "\n".join(card[card.index("First request:"):])
+        self.assertIn(request, ANSI_TEXT.sub("", output).replace("\r", ""))
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"] * 2)
 
     def test_running_services_draws_its_card_above_its_choices_at_80_by_24(self):
         import shlex
