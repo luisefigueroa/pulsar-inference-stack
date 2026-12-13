@@ -2045,7 +2045,10 @@ needs, which the operator approves once.
    From Home, check the selected spec, recipe, machines and original file locations.
    Choose **Start model**, **Switch model** or **Restart service** as applicable.
    A stop requires a separate review. **Prepare without starting** runs only the
-   preparation steps. The standalone menu keeps **Go ahead** and
+   reviewed preparation steps. Confirm each image transfer separately. Check
+   the source, destination machines and exact image digest before you confirm.
+   If the transfer plan changes, review it again. Declining leaves completed
+   steps in place and prevents later steps, including stops and starts. The standalone menu keeps **Go ahead** and
    **Get it ready, but do not start**.
 
    From Home, **Change plan… → Serving machines…** reopens the machine or neighboring
@@ -2806,6 +2809,10 @@ operation keeps its own preview and confirmation.
   between pulling the exact catalog digest from its registry and copying the
   serving image from this node. Copying never silently falls back to a pull.
   Staging does not start or replace a service or select a different image.
+  From Browse catalog, the confirmation names the exact image, source and
+  destination machines. Before transferring anything, Pulsar compares the
+  current image, cluster, ordered machines and image states with that review.
+  If they differ, request a new preview.
 
 **Start** continues to run its existing checks. If it refuses the start only
 because of a memory warning, the menu offers one separately confirmed retry

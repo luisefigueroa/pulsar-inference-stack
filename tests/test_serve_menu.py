@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 from scripts import saved_observations as saved  # noqa: E402
 from tests.test_catalog_menu import HOME, checked, inventory, row  # noqa: E402
 from tests.test_cluster_menu import FORBIDDEN  # noqa: E402
-from tests.test_serve_plan import (HF_OK, OTHER, SPEC, envelope, hf, image_plan, prepare_plan,  # noqa: E402
+from tests.test_serve_plan import (HF_OK, IMAGE, OTHER, SPEC, envelope, hf, image_plan, prepare_plan,  # noqa: E402
                                    start_blocked)
 
 TOPOLOGY_ID = "a" * 64
@@ -318,7 +318,7 @@ fi
             saved.keep_changes(self.changes)
 
     def entries(self, *rows):
-        self.catalog.write_text(json.dumps({"entries": list(rows)}))
+        self.catalog.write_text(json.dumps({"entries": [{"image": {"digest": IMAGE}, **row} for row in rows]}))
 
     def fixture(self, key, document=None, rc=None, nth=None):
         name = f"{key}.{nth}" if nth else key
@@ -634,6 +634,26 @@ class Switch(Harness):
                 self.assertNotIn("files are ready", " ".join(review.stdout.split()))
                 self.assertEqual(self.ran(), [])
 
+    def test_failed_preview_cannot_offer_start_or_claim_readiness_despite_printing_success(self):
+        self.inventory(NOTHING_RUNNING)
+        self.fixture("start-plan", envelope({"checks": []}), rc=0)
+        for key in ("prepare-plan", "image-plan", "start-plan"):
+            for ready in (False, True):
+                if ready and key == "start-plan":
+                    continue
+                with self.subTest(key=key, ready=ready):
+                    self.answers = self.root / f"failure-{key}-{ready}"
+                    self.fixture(key, rc=2)
+                    args = ["--ready"] if ready else []
+                    review = self.run_menu(["Cancel"], "--selected-spec", SPEC, *args, PULSAR_MENU_PARENT="Home")
+                    self.assertEqual(review.returncode, 0, review.stderr)
+                    self.assertEqual(review.stdout.count("Blocked:"), 1, review.stdout)
+                    self.assertNotIn("files are ready", review.stdout)
+                    self.assertNotIn("Start model", self.menus()[-1])
+                    self.assertNotIn("Prepare without starting", self.menus()[-1][1:])
+                    self.assertEqual(self.ran(), [])
+                    self.fixture(key, rc=0)
+
     def test_failed_preview_list_never_runs_previews_or_offers_start(self):
         self.inventory(NOTHING_RUNNING)
         env = self.fail_plan_read()
@@ -903,6 +923,95 @@ class Switch(Harness):
         self.assert_plain_choices()
         self.assert_no_unapproved_authority()
 
+    def test_declining_the_image_after_plan_approval_prevents_the_stop_and_start(self):
+        log = self.reviewed_stops()
+        self.fixture("image-plan", envelope(image_plan((0, "ok"), (1, "missing"), (2, "ok"))))
+        result = self.run_menu(["Switch model", "no", "Back"], "--selected-spec", SPEC,
+                               PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn("Copy from this machine to spark-2?", self.confirm_log.read_text())
+        self.assertIn(IMAGE, self.confirm_log.read_text())
+        self.assertIn("image staging cancelled", result.stdout)
+        self.assertFalse(log.exists())
+        self.assertEqual(self.ran(), [])
+
+    def test_failed_image_review_discards_partial_output_and_preserves_interruption(self):
+        log = self.reviewed_stops()
+        self.fixture("image-plan", envelope(image_plan((0, "ok"), (1, "missing"), (2, "ok"))))
+        env = self.fail_plan_read()
+        for code in (2, 130):
+            with self.subTest(code=code):
+                self.answers = self.root / f"image-review-{code}"
+                self.choose_log = self.root / f"choices-{code}"
+                result = self.run_menu(["Switch model", "Back"], "--selected-spec", SPEC,
+                                       PULSAR_MENU_PARENT="Home › Models", FAIL_READ="stage-review",
+                                       FAIL_OUTPUT="partial", FAIL_READ_RC=str(code), **env)
+                self.assertEqual(result.returncode, 130 if code == 130 else 4, result.stdout + result.stderr)
+                if code == 130:
+                    self.assertEqual(len(self.menus()), 1)
+                self.assertFalse(self.confirm_log.exists())
+                self.assertFalse(log.exists())
+                self.assertEqual(self.ran(), [])
+
+    def test_interrupting_image_confirmation_leaves_the_plan_without_a_transfer(self):
+        log = self.reviewed_stops()
+        self.fixture("image-plan", envelope(image_plan((0, "ok"), (1, "missing"), (2, "ok"))))
+        result = self.run_menu(["Switch model", "ctrl-c"], "--selected-spec", SPEC,
+                               PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertFalse(log.exists())
+        self.assertEqual(self.ran(), [])
+
+    def test_image_step_cannot_change_recipe_digest_source_rank_order_or_status(self):
+        log = self.reviewed_stops()
+        before = image_plan((0, "ok"), (1, "missing"), (2, "ok"))
+        self.fixture("image-plan", envelope(before))
+        for index, after in enumerate((dict(before, model=OTHER), dict(before, image=IMAGE[:-1] + "e"),
+                                       dict(before, mode="pull-exact-digest"),
+                                       image_plan((2, "ok"), (1, "missing"), (0, "ok")),
+                                       image_plan((0, "docker-error"), (1, "ok"), (2, "ok")))):
+            with self.subTest(after=after):
+                self.answers = self.root / f"image-answers-{index}"
+                self.fixture("image-plan", envelope(after), nth=2 * (index + 1))
+                result = self.run_menu(["Switch model", "Back"], "--selected-spec", SPEC,
+                                       PULSAR_MENU_PARENT="Home › Models")
+                self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+                self.assertIn("Step 1 did not run", result.stdout)
+                self.assertFalse(self.confirm_log.exists())
+                self.assertFalse(log.exists())
+                self.assertEqual(self.ran(), [])
+
+    def test_an_unknown_rank_cannot_look_like_a_ready_image(self):
+        self.fixture("image-plan", envelope(image_plan((0, "ok"), (1, "docker-error"), (2, "ok"))))
+        result = self.run_menu(["enter"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("could not be verified", " ".join(result.stdout.split()))
+        self.assertNotIn("Switch model", self.menus()[0])
+        self.assertEqual(self.ran(), [])
+
+    def test_lost_copy_source_requires_a_deliberate_change_to_pull(self):
+        present = envelope(image_plan((0, "ok"), (1, "missing"), (2, "ok")))
+        missing = envelope(image_plan((0, "missing"), (1, "missing"), (2, "ok")))
+        self.fixture("image-plan", present)
+        self.fixture("image-plan", missing, nth=3)
+        self.fixture("image-plan", missing, nth=4)
+        pull = "Pull the serving image from its registry instead"
+        copy = "Copy the serving image from this machine instead"
+        result = self.run_menu(["Change plan…", pull, "Change plan…", copy, "Change plan…", pull, "Cancel"],
+                               "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("selected image copy is unavailable", " ".join(result.stdout.split()))
+        blocked, change, reviewed = self.menus()[-3:]
+        self.assertNotIn("Switch model", blocked)
+        self.assertNotIn("Prepare without starting", blocked)
+        self.assertIn("Change plan…", blocked)
+        self.assertIn(pull, change)
+        self.assertNotIn(copy, change)
+        self.assertIn("Switch model", reviewed)
+        self.assertNotIn("Change plan…", reviewed)
+        self.assertFalse(self.confirm_log.exists())
+        self.assertEqual(self.ran(), [])
+
     def test_no_copy_is_offered_where_this_machines_image_was_not_observed(self):
         self.fixture("image-plan", envelope(image_plan((0, "missing"), (1, "ok"), (2, "ok"))))
         result = self.run_menu(["0", "Cancel", "Back"])
@@ -1128,6 +1237,19 @@ class NeedsEverything(Harness):
                                       f"{self.root}/releases/{OTHER}.json"])
         self.assert_plain_choices()
 
+    def interrupted_preparation(self, *args):
+        result = self.run_menu(["Prepare without starting"], "--selected-spec", SPEC, *args,
+                               PULSAR_MENU_PARENT="Home", FAIL_READ="prepare-only",
+                               FAIL_READ_RC="130", FAIL_OUTPUT="partial", **self.fail_plan_read())
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertEqual(self.ran(), [])
+
+    def test_interrupted_preparation_from_serve_runs_no_steps(self):
+        self.interrupted_preparation()
+
+    def test_interrupted_direct_preparation_runs_no_steps(self):
+        self.interrupted_preparation("--ready")
+
     def test_get_a_model_ready_ahead_of_time_plans_without_start_from_the_start(self):
         result = self.run_menu(["0", "Go ahead", "Back"], "--ready")
         # It exits 4 when its plan ran, so Models and disk space… looks at the files again.
@@ -1153,7 +1275,10 @@ class NeedsEverything(Harness):
 
     def test_preparation_from_home_never_requests_stop_approval(self):
         log = self.reviewed_stops()
-        result = self.run_menu(["enter", "Prepare without starting", "Back"], PULSAR_MENU_PARENT="Home")
+        result = self.run_menu(["enter", "Prepare without starting", "yes", "Back"], PULSAR_MENU_PARENT="Home")
+        confirmation = self.confirm_log.read_text()
+        self.assertIn(IMAGE, confirmation)
+        self.assertIn("Pull from the registry to spark-1, spark-3?", confirmation)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(log.exists())
         self.assertEqual(self.ran(), [f"model acquire {SPEC} --node spark-1 --yes",

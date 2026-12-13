@@ -1308,15 +1308,15 @@ class BundledGumServe(BundledGum):
         import shlex
         from tests.test_serve_menu import (OTHER_RUNNING, build_root, changes, root_environment,  # noqa: PLC0415
                                            NOW, utc)
-        from tests.test_serve_plan import OTHER, envelope, image_plan, prepare_plan, start_blocked  # noqa: PLC0415
+        from tests.test_serve_plan import IMAGE, OTHER, envelope, image_plan, prepare_plan, start_blocked  # noqa: PLC0415
         from tests.test_catalog_menu import HOME, checked  # noqa: PLC0415
         from scripts import saved_observations as saved  # noqa: PLC0415
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         build_root(root, ("serve-menu.sh", "cluster-review.sh", "services-menu.sh", "why-not-start.sh"), gum=True)
         fixtures = root / "fixtures"
         (root / "catalog.json").write_text(json.dumps({"entries": [
-            checked(home=HOME, local_state="ready"),
-            checked(spec_id=OTHER, model_id="org/other", home=HOME, local_state="ready")]}))
+            checked(home=HOME, local_state="ready", image={"digest": IMAGE}),
+            checked(spec_id=OTHER, model_id="org/other", home=HOME, local_state="ready", image={"digest": IMAGE})]}))
         saved.save_changes(changes()[0], root / "cluster-changes.json", clock=lambda: utc(NOW))
         for key, document in (("inventory", OTHER_RUNNING),
                               ("prepare-plan", envelope(prepare_plan(("n0", "reuse"), ("n1", "reuse"),

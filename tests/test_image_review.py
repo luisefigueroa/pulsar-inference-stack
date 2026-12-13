@@ -1,0 +1,92 @@
+"""Exercise the real image transfer gate with local command doubles."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from scripts.image_review import fingerprint
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = "ab" * 32
+IMAGE = "example.invalid/fixture@sha256:" + "d" * 64
+
+
+def report(*states):
+    return {"kind": "pulsar-image-check", "model": SPEC, "image": IMAGE, "nodes": len(states),
+            "state": "ok" if all(s == "ok" for s in states) else "missing-on-rank",
+            "ranks": [{"rank": i, "topology_index": i, "state": state} for i, state in enumerate(states)]}
+
+
+class ImageReview(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        directory = self.root / "scripts"
+        directory.mkdir()
+        for name in ("sync-image.sh", "image_review.py"):
+            shutil.copy(ROOT / "scripts" / name, directory)
+        (directory / "lib.sh").write_text(r'''
+REPO_DIR=$PWD
+CLUSTER_NODE_IDS=(one two)
+SERVING_NODE_IDS=(one two)
+CLUSTER_TOPOLOGY_ID=fixture
+PULSAR_DOCKER=docker_double
+NODES=2
+load_conf() { :; }
+resolve_serving_placement() { :; }
+controller_holds_pinned_image() { return 0; }
+die() { echo "$*" >&2; exit 1; }
+usage_die() { die "$@"; }
+shell_join_q() { echo "$*"; }
+ssh_node() { echo "$*" >> transfers; }
+docker_double() { echo "$*" >> transfers; }
+''')
+        check = directory / "check-image.sh"
+        check.write_text("#!/usr/bin/env bash\nif [ -e transfers ]; then cat after; else cat before; fi\n")
+        check.chmod(0o700)
+        (self.root / "after").write_text(json.dumps(report("ok", "ok")))
+        self.initial = report("ok", "missing")
+        self.log = self.root / "transfers"
+
+    def stage(self, document, *flags, mode="pull-exact-digest", topology="fixture", image=IMAGE):
+        (self.root / "before").write_text(json.dumps(document))
+        stamp = fingerprint(self.initial, SPEC, IMAGE, mode, topology, ["one", "two"], ["one", "two"])
+        env = dict(PATH=os.environ["PATH"], IMAGE=image, _PULSAR_IMAGE_REVIEW=stamp)
+        return subprocess.run(["bash", "scripts/sync-image.sh", SPEC, "--json", "--yes", *flags],
+                              cwd=self.root, env=env, capture_output=True, text=True, timeout=15)
+
+    def test_changed_evidence_stops_before_the_first_transfer(self):
+        for plan, options in ((report("missing", "missing"), {}),
+                              (report("missing", "ok"), {}),
+                              (report("ok", "other-name"), {}),
+                              (dict(self.initial, model="c" * 64), {}),
+                              (dict(self.initial, image=IMAGE[:-1] + "e"), {"image": IMAGE[:-1] + "e"}),
+                              (self.initial, {"topology": "previous"}),
+                              (self.initial, {"mode": "stream-from-controller"})):
+            with self.subTest(plan=plan, options=options):
+                result = self.stage(plan, "--pull", **options)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("review", result.stderr.lower())
+                self.assertFalse(self.log.exists())
+        for flag in ((), ("--pull-if-stream-incomplete",)):
+            result = self.stage(self.initial, *flag)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(self.log.exists())
+
+    def test_only_the_reviewed_pull_runs(self):
+        result = self.stage(self.initial, "--pull")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.log.read_text().splitlines(), [f"1 docker pull {IMAGE}"])
+
+    def test_copy_never_pulls(self):
+        result = self.stage(self.initial, mode="stream-from-controller")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual(self.log.read_text().splitlines(), [f"save {IMAGE}", "1 docker load"])
+
+    def test_rank_order_and_unknown_observations_cannot_pass_as_a_review(self):
+        for plan, selected in ((self.initial, ["two", "one"]), (report("ok", "unreachable"), ["one", "two"]),
+                               (report("ok", "docker-error"), ["one", "two"])):
+            with self.assertRaises(ValueError):
+                fingerprint(plan, SPEC, IMAGE, "pull-exact-digest", "fixture", ["one", "two"], selected)

@@ -747,6 +747,18 @@ def envelope_result(document: Any) -> tuple[dict | None, dict | None]:
     return document, None
 
 
+def reviewed_preview(name: str, document: Any, failed: bool) -> dict:
+    """Keep a command's refusal. A failed command cannot establish readiness."""
+    if (isinstance(document, dict) and type(document.get("schema_version")) is int
+            and document["schema_version"] == 1):
+        if document.get("ok") is False and isinstance(document.get("error"), dict):
+            return document
+        if not failed and document.get("ok") is True and isinstance(document.get("result"), dict):
+            return document
+    step = {"image": "serving image", "prepare": "file preparation", "start": "Start"}.get(name, "restore")
+    return {"ok": False, "error": {"message": f"the {step} preview did not finish successfully"}}
+
+
 def image_lacking(plan: dict | None) -> list[str] | None:
     """Topology indexes of serving nodes without the pinned image, or None when unreadable."""
     if not isinstance(plan, dict) or plan.get("kind") != "pulsar-image-check":
@@ -1095,6 +1107,9 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
         copy_possible = mode == "copy"
         if image_source == "pull":
             mode = "pull"
+        elif image_source == "copy" and not copy_possible:
+            blocked.append("The selected image copy is unavailable. Review a registry pull separately.")
+            mode = "copy"
         pull = ["--pull"] if mode == "pull" else []
         steps.append({"kind": "image", "authority": mode == "pull", "projected": False, "node": None,
                       "facts": {"mode": mode, "nodes": lacking, "copy_possible": copy_possible},
@@ -1342,6 +1357,45 @@ def placement_error(inventory: dict, serving: list[str], names: NodeNames, topol
     return None
 
 
+def review_image(plan: dict, row: dict, preview: Any, names: NodeNames, repo: Path) -> None:
+    """Bind a Home stage to the image, ordered node IDs and source shown at review."""
+    from scripts.image_review import checked_preview, fingerprint, question
+    if plan["blocked"] or plan.get("restart") or plan.get("already") or not plan["serving"]:
+        return
+    try:
+        # The first inspection asks about a copy, without authorizing a transfer.
+        proposal = checked_preview(row, preview, range(len(names.order)), "stream-from-controller", repo)
+        step = next((item for item in plan["steps"] if item["kind"] == "image"), None)
+        mode = ("pull-exact-digest" if step and step["facts"]["mode"] == "pull"
+                else "stream-from-controller")
+        stamp = fingerprint(proposal, plan["spec_id"], proposal["image"], mode, _topology_id(repo),
+                            names.order, plan["serving"])
+        if step:
+            step["facts"].update(review=stamp, reference=proposal["image"],
+                                 question=question(proposal, mode, [names(item) for item in names.order]))
+            step["sentence"] += f" Image {proposal['image']}."
+    except (ValueError, KeyError, TypeError, OSError):
+        plan["blocked"].append("The serving image, source or selected machines could not be verified. "
+                               "Check the serving image again.")
+
+
+def prepare_only(plan: dict) -> dict:
+    """Take only the reviewed preparation steps. A different plan needs a new decision."""
+    if not plan.get("review") or not any(action == "ready" for action, _ in choices(plan)):
+        raise ValueError("no reviewed preparation steps")
+    steps = []
+    for step in plan["steps"]:
+        if step["kind"] in ("stop", "start"):
+            break
+        if step["kind"] not in ("register", "restore", "download", "prepare", "image"):
+            raise ValueError("unrecognized preparation step")
+        steps.append(step)
+    if not steps:
+        raise ValueError("no reviewed preparation steps")
+    return {**plan, "ready_only": True, "stopped": [], "steps": steps,
+            "projected": [index for index in plan["projected"] if index < len(steps)]}
+
+
 def review_identity(row: dict, entries: list[dict], names: NodeNames) -> list[str]:
     """Identify the recipe and the original files behind a Home plan."""
     spec = row["spec_id"]
@@ -1477,13 +1531,11 @@ def choices(plan: dict) -> list[tuple[str, str]]:
     if runnable and any(step["kind"] not in ("stop", "start") for step in plan["steps"]):
         label = "Go ahead" if plan.get("ready_only") else "Get it ready, but do not start"
         found.append(("ready", "Prepare without starting" if home else label))
-    # Change… only where something can change: a machine, an eligible pair from Home,
-    # where restored or downloaded files come from and go, or the serving
-    # image's source where both a copy and a pull are possible.
-    if len(plan.get("serving") or []) == 1 or (home and plan.get("pair_choice")) or any(
-            step["kind"] in ("restore", "download")
-            or (step["kind"] == "image" and (step.get("facts") or {}).get("copy_possible"))
-            for step in plan["steps"]):
+    # If the chosen copy source disappeared, Home can still offer a new pull review.
+    image = next((step.get("facts") for step in plan["steps"] if step["kind"] == "image"), None) or {}
+    change_image = image.get("copy_possible") or (home and image.get("mode") == "copy")
+    if (len(plan.get("serving") or []) == 1 or (home and plan.get("pair_choice")) or change_image
+            or any(step["kind"] in ("restore", "download") for step in plan["steps"])):
         found.append(("change", "Change plan…" if home else "Change…"))
     found.append(details)
     return found
@@ -1521,7 +1573,7 @@ def stop_request(plan: dict) -> list[str]:
 
 
 def check_step(plan: dict, index: int, preview: Any, rc: int = 0, *, names: NodeNames | None = None,
-               entries: list[dict] = ()) -> tuple[str, str]:
+               entries: list[dict] = (), repo: Path = ROOT) -> tuple[str, str]:
     """Whether a step's own preview, run when its turn came, still does what the
     approved plan said: ("same" | "skip" | "differs" | "blocked", reason)."""
     names = names or NodeNames()
@@ -1591,6 +1643,20 @@ def check_step(plan: dict, index: int, preview: Any, rc: int = 0, *, names: Node
             return "differs", f"it would also copy the files to {_list([names(item) for item in extra])}"
         return "same", ""
     if kind == "image":
+        if plan.get("review"):
+            from scripts.image_review import checked_preview, fingerprint
+            row = {"spec_id": plan["spec_id"], "image": {"digest": facts.get("reference")},
+                   "geometry": {"nodes": len(plan["serving"])}}
+            mode = "pull-exact-digest" if facts["mode"] == "pull" else "stream-from-controller"
+            try:
+                proposal = checked_preview(row, preview, range(len(names.order)), mode, repo)
+                current = fingerprint(proposal, plan["spec_id"], facts["reference"], mode, _topology_id(repo),
+                                      names.order, plan["serving"])
+            except (ValueError, KeyError, TypeError, OSError):
+                return "blocked", "the image, source or selected machines could not be verified"
+            if current != facts.get("review"):
+                return "differs", "the image staging plan changed. Check the serving image again"
+            return "same", ""
         lacking = image_lacking(document)
         if lacking is None:
             return "blocked", "the image preview did not return its plan"
@@ -1645,7 +1711,10 @@ def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ra
                  "✗ ", "  ", prefix_role="fail")
         out.emit(f"Done: {_count(done, 'step')} before it." if done else "Nothing was changed.")
         if stopped and not stopped_ran:
-            out.emit(f"Still serving: {_list([item['name'] for item in stopped])}.")
+            if plan.get("review"):
+                out.emit("This plan did not stop any service.")
+            else:
+                out.emit(f"Still serving: {_list([item['name'] for item in stopped])}.")
         elif stopped_ran:
             out.emit("Nothing is serving now: the plan stopped what was in the way before this step.")
         choices_.append(("again", "Plan again from the state as it is now"))
@@ -1931,18 +2000,19 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--files-node")
         command.add_argument("--not-found", action="append", default=[])
         command.add_argument("--ready-only", action="store_true")
-        command.add_argument("--image-source", choices=("pull",), help="pull the serving image instead of a copy")
+        command.add_argument("--image-source", choices=("pull", "copy"), help="keep the selected serving image source")
         command.add_argument("--stop", help="a service to stop directly before Start (Switch to another model…)")
         command.add_argument("--restart", action="store_true", help="Stop, then Start, of the recipe's own service")
     compose_.add_argument("--inventory")
     compose_.add_argument("--inventory-error")
+    compose_.add_argument("--failed-preview", action="append", default=[])
     compose_.add_argument("--preview", action="append", default=[], help="NAME=FILE: restore:SNAPSHOT, prepare, "
                           "image or start")
     compose_.add_argument("--hf")
     compose_.add_argument("--out", required=True)
     for command in (listing, previews, compose_):
         command.add_argument("--archive-location", choices=sorted(ARCHIVE_LOCATION))
-    for name in ("render", "steps", "choices", "facts", "model", "stop-request"):
+    for name in ("render", "steps", "choices", "facts", "model", "stop-request", "prepare-only", "stage-review"):
         sub.add_parser(name).add_argument("--plan", required=True)
     sub.choices["render"].add_argument("--brief", action="store_true")
     compose_.add_argument("--from-home", action="store_true")
@@ -2075,7 +2145,10 @@ def main(argv: list[str] | None = None) -> int:
                 key, separator, path = value.partition("=")
                 if not separator:
                     raise ValueError("previews must use NAME=FILE")
-                loaded["restore:None" if key == "restore:-" else key] = load_json(path)
+                document = load_json(path)
+                if args.from_home:
+                    document = reviewed_preview(key, document, key in args.failed_preview)
+                loaded["restore:None" if key == "restore:-" else key] = document
             inventory = load_json(args.inventory)
             error = args.inventory_error
             if args.from_home and serving and isinstance(inventory, dict) and not error:
@@ -2090,6 +2163,7 @@ def main(argv: list[str] | None = None) -> int:
                            image_source=args.image_source, stop=args.stop, restart=args.restart)
             if args.from_home:
                 plan["review"] = review_identity(row, entries, names)
+                review_image(plan, row, loaded.get("image"), names, args.repo_root)
             Path(args.out).write_text(json.dumps(plan, sort_keys=True), encoding="utf-8")
             return 0
         plan = load_json(args.plan)
@@ -2097,6 +2171,14 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("the plan could not be read")
         if args.command == "render":
             sys.stdout.write((decision if args.brief else render)(plan, width=width))
+        elif args.command == "prepare-only":
+            print(json.dumps(prepare_only(plan), sort_keys=True))
+        elif args.command == "stage-review":
+            stages = [step["facts"] for step in plan["steps"] if step["kind"] == "image"]
+            if len(stages) != 1 or not stages[0].get("review") or not stages[0].get("question"):
+                raise ValueError("missing image staging review")
+            print(stages[0]["review"])
+            print(clean(stages[0]["question"]))
         elif args.command == "model":
             print(clean(plan["model_id"]))
         elif args.command == "stop-request":
@@ -2164,7 +2246,7 @@ def main(argv: list[str] | None = None) -> int:
             except (OSError, ValueError, KeyError, TypeError):
                 entries = []
             verdict, reason = check_step(plan, args.step, load_json(args.preview_file), args.preview_rc,
-                                         names=names, entries=entries)
+                                         names=names, entries=entries, repo=args.repo_root)
             print(f"{verdict}\t{clean(reason)}")
         elif args.command == "outcome":
             ran = [plan["steps"][index].get("shown") or " ".join(plan["steps"][index]["command"])

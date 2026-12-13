@@ -67,6 +67,60 @@ class LaunchMenu(unittest.TestCase):
         self.assertEqual(actions, [["pulsar", "image", "check", spec, "--node", "fixture-node"]])
         self.assertEqual(questions, "")
 
+    def test_browse_names_the_reviewed_digest_source_and_destination_and_defaults_to_no(self):
+        fixture = catalog_tests.Catalog()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        spec, result, actions, _, questions = fixture.browse(
+            ["<enter>", "Advanced operations…", "Launch options…", "Stage serving image", "fixture-host",
+             "Pull exact digest from registry", "Back", "Back", "Back", "Back"], confirms=["<enter>"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Pull from the registry to fixture-host?", questions)
+        self.assertIn("@sha256:", questions)
+        self.assertEqual(actions, [["pulsar", "image", "stage", spec, "--node", "fixture-node",
+                                    "--pull", "--plan", "--json"]])
+
+    def test_browse_requires_a_complete_image_review_and_propagates_interruption(self):
+        for mode in ("stamp", "review", "preview"):
+            with self.subTest(mode=mode):
+                fixture = catalog_tests.Catalog()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                fixture.UI += r'''
+python3() {
+  if [[ ${2:-} = scripts.image_review ]]; then
+    if [[ $REVIEW_MODE = stamp ]]; then
+      command python3 "$@" | head -n 1
+      return
+    fi
+    command python3 "$@"
+    return 130
+  elif [[ ${2:-} = model_library.catalog_menu && ${3:-} = image-plan && $REVIEW_MODE = preview ]]; then
+    command python3 "$@"
+    return 130
+  fi
+  command python3 "$@"
+}
+'''
+                _, result, actions, _, questions = fixture.browse(
+                    ["<enter>", "Advanced operations…", "Launch options…", "Stage serving image", "fixture-host",
+                     "<enter>", "Back", "Back", "Back", "Back"], confirms=["yes"],
+                    env_extra=lambda spec: {"REVIEW_MODE": mode})
+                self.assertEqual(result.returncode, 0 if mode == "stamp" else 130, result.stderr)
+                self.assertEqual(questions, "")
+                self.assertEqual(len(actions), 1)
+                self.assertIn("--plan", actions[0])
+
+    def test_same_digest_in_another_repository_cannot_be_approved(self):
+        _, result, actions, _, questions = self.shortcut(
+            "Stage serving image", "Pull exact digest from registry",
+            launch={"image": "example.invalid/another@sha256:" + "b" * 64}, confirms=["yes"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("does not name the selected catalog spec and serving image", result.stderr)
+        self.assertEqual(questions, "")
+        self.assertEqual(len(actions), 1)
+        self.assertIn("--plan", actions[0])
+
     def test_pull_stages_only_after_preview_and_confirmation(self):
         spec, result, actions, _, questions = self.shortcut(
             "Stage serving image", "Pull exact digest from registry", confirms=["yes"])

@@ -1682,33 +1682,18 @@ def other_stop_question(conf: str, name: str, inventory: dict | None = None) -> 
             f"Stop removes any that remain. {STOP_KEEPS} {OUTSIDE_CATALOG}")
 
 
-def render_image_plan(row: dict, response: dict, node_names: dict[int, str], *, mode: str, width=None) -> bool:
+def render_image_plan(row: dict, response: dict, node_names: dict[int, str], *, mode: str, width=None,
+                      repo: Path = ROOT) -> bool:
     """Display the public image stage preview; never inspect or stage an image."""
-    plan = response.get("result")
-    if (type(response.get("schema_version")) is not int or response["schema_version"] != 1 or response.get("ok") is not True
-            or not isinstance(plan, dict) or plan.get("kind") != "pulsar-image-check"
-            or plan.get("operation") != "stage-image" or plan.get("model") != row["spec_id"]
-            or plan.get("image") != row["image"]["digest"]):
-        raise ValueError("image preview does not name the selected catalog spec and serving image")
-    modes = {"pull-exact-digest": "Pull the exact digest from its registry",
-             "stream-from-controller": "Copy the serving image from this node; no registry fallback"}
-    ranks = plan.get("ranks")
-    if (mode not in modes or plan.get("mode") != mode or not isinstance(ranks, list)
-            or type(plan.get("nodes")) is not int or plan["nodes"] != row["geometry"]["nodes"]
-            or len(ranks) != row["geometry"]["nodes"]
-            or any(not isinstance(rank, dict) or type(rank.get("rank")) is not int or rank["rank"] != index
-                   or type(rank.get("topology_index")) is not int or rank["topology_index"] < 0
-                   or rank["topology_index"] not in node_names
-                   or rank.get("state") not in ("ok", "missing", "other-name") for index, rank in enumerate(ranks))):
-        raise ValueError("image preview does not establish every selected rank")
-    if len({rank["topology_index"] for rank in ranks}) != len(ranks):
-        raise ValueError("image preview repeats a selected node")
+    from scripts.image_review import MODES, checked_preview
+    plan = checked_preview(row, response, node_names, mode, repo)
+    ranks = plan["ranks"]
     out = TerminalWriter(width=width)
     out.emit("Serving image staging preview", role="heading")
     out.field("Model", row["model_id"])
     out.field("Spec", row["spec_id"])
     out.field("Image", plan["image"])
-    out.field("Source", modes[plan["mode"]])
+    out.field("Source", MODES[plan["mode"]])
     # A pull records the pinned name over content already there; a copy stages it again.
     renamed = ("will add the pinned name; the content is already here" if plan["mode"] == "pull-exact-digest"
                else "will stage; it holds the same content under another name")
@@ -2301,6 +2286,7 @@ def main(argv: list[str] | None = None) -> int:
     nodes.add_argument("--files", help=files_help)
     image = sub.add_parser("image-plan", help="render an existing public image stage preview")
     image.add_argument("--spec-id", required=True)
+    image.add_argument("--repo-root", type=Path, default=ROOT)
     image.add_argument("--plan-file", required=True)
     image.add_argument("--mode", required=True, choices=("pull-exact-digest", "stream-from-controller"))
     image.add_argument("--node-name", action="append", default=[])
@@ -2458,7 +2444,7 @@ def main(argv: list[str] | None = None) -> int:
                 node_names[int(index)] = name
             if not isinstance(response, dict):
                 raise ValueError("image preview must be a public result envelope")
-            return 0 if render_image_plan(row, response, node_names, mode=args.mode) else 1
+            return 0 if render_image_plan(row, response, node_names, mode=args.mode, repo=args.repo_root) else 1
         if args.command == "view":
             published = published_results(args.repo_root, row["spec_id"])
             fact = live_fact(row, load_live(args.live, [row]),

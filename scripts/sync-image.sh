@@ -191,6 +191,21 @@ if [ "$PULL" = 0 ]; then
   # a registry pull unless the caller passed --pull-if-stream-incomplete.
   controller_holds_pinned_image || die "controller cannot verify the exact pinned ARM64 image; acquire the pinned image on the controller or explicitly pull it on the destination"
 fi
+# A menu approval covers the inspection the operator saw. Compare it to the
+# same report used below to choose destinations, before the first transfer.
+if [ -n "${_PULSAR_IMAGE_REVIEW:-}" ]; then
+  [[ $PULL_FALLBACK = 0 && -z $EXPORT_TAG ]] || die "the reviewed image source changed"
+  reviewed=("$NAME" "$mode" "${CLUSTER_TOPOLOGY_ID:-}" --apply "$IMAGE")
+  for id in "${CLUSTER_NODE_IDS[@]}"; do reviewed+=(--node "$id"); done
+  if [ "$NODES" = 1 ]; then
+    reviewed+=(--serving "${SINGLE_NODE_ID:-}")
+  else
+    for id in "${SERVING_NODE_IDS[@]}"; do reviewed+=(--serving "$id"); done
+  fi
+  current=$(printf '%s' "$report" | python3 "$REPO_DIR/scripts/image_review.py" "${reviewed[@]}") \
+    || die "the reviewed image staging plan could not be checked"
+  [ "$current" = "$_PULSAR_IMAGE_REVIEW" ] || die "the image staging plan changed. Review it again."
+fi
 # A node that holds the pinned content under another name gets no second copy
 # when a pull may follow (--pull-if-stream-incomplete): the pull adds the name
 # and reuses the content already there.

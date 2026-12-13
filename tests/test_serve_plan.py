@@ -21,6 +21,7 @@ NAMES = NodeNames({"n0": "spark-1", "n1": "spark-2", "n2": "spark-3"}, ["n0", "n
 GIB = 1024 ** 3
 SPEC = "ab" * 32
 OTHER = "cd" * 32
+IMAGE = "example.invalid/fixture@sha256:" + "d" * 64
 SIZES = {None: 212 * GIB}
 
 
@@ -48,6 +49,7 @@ def prepare_plan(*actions, eligible=True, details=()):
 
 def image_plan(*states, mode="stream-from-controller"):
     return {"kind": "pulsar-image-check", "operation": "stage-image", "mode": mode, "nodes": len(states),
+            "model": SPEC, "image": IMAGE,
             "ranks": [{"rank": rank, "topology_index": index, "state": state}
                       for rank, (index, state) in enumerate(states)]}
 
