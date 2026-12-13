@@ -886,7 +886,7 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
     silent = [names(item) for item in serving if item in unanswered]
     if silent:
         blocked.append(f"{_list(silent)} did not answer the last cluster check, so Pulsar cannot tell whether "
-                       f"{'it is' if len(silent) == 1 else 'they are'} down or gone. Review what changed… "
+                       f"{'it is' if len(silent) == 1 else 'they are'} down or gone. Review detected changes… "
                        "under Cluster… keeps or leaves out a node that does not answer.")
     # What runs now, from one inventory: this recipe's own service, and others on its nodes.
     if inventory_error or not inventory:
@@ -2153,7 +2153,8 @@ def main(argv: list[str] | None = None) -> int:
     entry = sub.add_parser("entry", help="where the pre-serve change check stands")
     entry.add_argument("--discovered", action="store_true", help="a discovery just ran")
     entry.add_argument("--explain", action="store_true", help="why the check did not finish")
-    entry.add_argument("--save-flags", action="store_true", help="the topology configure flags that save it")
+    entry.add_argument("--save-flags", action="store_true", help="save all or remove missing machines")
+    entry.add_argument("--reviewed", help="the discovery selected for a membership change")
     running = sub.add_parser("running", help="running Pulsar services, to stop before a save")
     running.add_argument("--inventory")
     save = sub.add_parser("save-plan")
@@ -2248,9 +2249,9 @@ def main(argv: list[str] | None = None) -> int:
         location = getattr(args, "archive_location", None) or _archive_location(args.repo_root)
         if args.command == "entry":
             if args.save_flags:
-                # Saving the change leaves out the members that did not answer.
-                if _unanswered(args.repo_root, _topology_id(args.repo_root)):
-                    print("--remove-missing")
+                from scripts.saved_observations import reviewed_discovery
+                changes = reviewed_discovery(args.repo_root, _topology_id(args.repo_root), args.reviewed)
+                print("--remove-missing" if any(not row.get("answered") for row in changes["missing"]) else "save")
                 return 0
             if args.explain:
                 sys.stdout.write(not_checked_text(args.repo_root, width=width))

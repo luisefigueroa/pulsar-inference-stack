@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the cluster now: one report that answers "is the cluster healthy, has
+"""Check cluster health: one report that answers "is the cluster healthy, has
 it changed, and what is it doing?", composed from six read-only commands the
 Cluster menu runs in turn: `topology detect --json` (discovery, which saves the
 changes noticed), `topology check --json`, `ssh-trust check --json`,
@@ -198,7 +198,7 @@ def _change_lines(discovery: dict | None) -> list[tuple[str, str | None]]:
     changes = (discovery or {}).get("changes_noticed")
     if not changes:
         return []
-    review = "**Review what changed…** below"
+    review = "**Review detected changes…** below"
     rows: list[tuple[str, str | None]] = []
     if changes.get("result") == "not-checked":
         issues = "; ".join(changes.get("issues") or []) or "no reason given"
@@ -399,7 +399,7 @@ def render(directory: Path, started: float, finished: float, writer: TerminalWri
             field("Status", node["status"], None if node["status"] == "ready" else "fail")
         for issue in node["issues"]:
             if issue == UNREACHABLE:
-                field("Issue", f"{issue} Check that it is on and reachable; if it is gone, **Review what changed…** "
+                field("Issue", f"{issue} Check that it is on and reachable; if it is gone, **Review detected changes…** "
                                "can save the cluster without it.", "fail", markup=True)
             else:
                 field("Issue", issue, "fail")

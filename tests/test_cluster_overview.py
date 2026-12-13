@@ -1,4 +1,4 @@
-"""Check the cluster now: one report from discovery, the membership check, the
+"""Check cluster health: one report from discovery, the membership check, the
 SSH identity check, diagnostics with every node's prerequisites, inventory and
 model budget, with every saved node shown and a source that failed reported,
 never hidden. What it finds is saved beside the changes noticed."""
@@ -170,11 +170,11 @@ class Overview(unittest.TestCase):
                                       "changes": {"control": {"old": {}, "new": {}}}}],
                             untrusted=[{"address": "printer.local", "possible_reinstall": False}])
         text = " ".join(self.render(self.sources(discovery=(noticed, 1, ""))).split())
-        self.assertIn("rank-2 did not answer; it may be down or gone. Review what changed… below keeps it or saves "
+        self.assertIn("rank-2 did not answer; it may be down or gone. Review detected changes… below keeps it or saves "
                       "the cluster without it", text)
-        self.assertIn("found rank-2, which qualifies but is not a member; Review what changed… below can add it; it "
+        self.assertIn("found rank-2, which qualifies but is not a member; Review detected changes… below can add it; it "
                       "may be rank-2 reinstalled", text)
-        self.assertIn("rank-1: address changed; Review what changed… below shows old against new and saves it", text)
+        self.assertIn("rank-1: address changed; Review detected changes… below shows old against new and saves it", text)
         self.assertIn("printer.local answers, but SSH on this machine does not trust it yet; check its host key with "
                       "ssh -o StrictHostKeyChecking=ask printer.local, then choose Check again", text)
         failed = discovery()
@@ -192,7 +192,7 @@ class Overview(unittest.TestCase):
         self.assertIn("Links failed between some nodes; check the cables and the links' addresses, then choose Check "
                       "again", joined)
         self.assertIn("Issue Node could not be checked through its confirmed control endpoint. Check that it is on "
-                      "and reachable; if it is gone, Review what changed… can save the cluster without it.", joined)
+                      "and reachable; if it is gone, Review detected changes… can save the cluster without it.", joined)
         self.assertIn("Identity did not match (host-key-changed); if the machine was reinstalled or its host key "
                       "rotated, verify the new key with its console or administrator, then run ./pulsar ssh-trust "
                       "enroll --accept-key-change", joined)
@@ -549,7 +549,7 @@ choose_index() {
                           "Listing services and memory (5/6)…", "Reading storage budgets (6/6)…"])
         self.assertEqual(result.stdout.count("Cluster check\n"), 2)
         self.assertIn("rank-0 (this node)", result.stdout)
-        self.assertEqual(self.menus()[0], ["Cluster check", "Show the report again", "Check again", "Back"])
+        self.assertEqual(self.menus()[0], ["Cluster check", "Show report again", "Check again", "Back"])
 
     def test_the_findings_are_saved_beside_the_changes_noticed(self):
         from scripts import saved_observations as saved
@@ -579,13 +579,13 @@ choose_index() {
         (self.fixtures / "topology detect").write_text(json.dumps(noticed))
         result = self.run_overview(["0"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.menus()[0], ["Cluster check", "Review what changed…", "Show the report again",
+        self.assertEqual(self.menus()[0], ["Cluster check", "Review detected changes…", "Show report again",
                                            "Check again", "Back"])
         # Design rule 1: no choice outside Advanced uses a low-level term.
         from tests.test_cluster_menu import FORBIDDEN
         self.assertEqual([label for label in self.menus()[0][1:] if FORBIDDEN.search(label)], [])
         self.assertEqual(self.log(), self.SOURCES + ["review from-check=1"])
-        # The review's Check the cluster now checks again here.
+        # The review's Check cluster health checks again here.
         (self.root / "pulsar.log").unlink()
         (self.root / "choose.log").unlink()
         result = self.run_overview(["0", "esc"], REVIEW_RC="10")
@@ -611,7 +611,7 @@ choose_index() {
     SUMMARY = re.compile(r"(?m)^Checked   \d\d:\d\d:\d\d · .*$")
 
     def test_this_checks_summary_follows_each_check_but_not_show_the_report_again(self):
-        # First check, Show the report again, Check again, Back.
+        # First check, Show report again, Check again, Back.
         result = self.run_overview(["0", "1", "2"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.count("Cluster check\n"), 3)
@@ -644,6 +644,28 @@ choose_index() {
         result = self.run_overview(["esc"])
         self.assertIn("the cluster check was not saved", result.stderr)
         self.assertEqual(len(self.SUMMARY.findall(result.stdout)), 1, result.stdout)
+
+    def test_a_failed_check_record_keeps_the_previous_observation_even_with_complete_output(self):
+        from scripts import saved_observations as saved
+        saved.save_changes(changes(), self.changes)
+        before = self.changes.read_bytes()
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text(ui.read_text() + '''
+python3() {
+  command python3 "$@" || return $?
+  if [[ ${3:-} = --check-record ]]; then return "$RECORD_RC"; fi
+}
+''')
+        interrupted = self.run_overview(["esc"], RECORD_RC="130")
+        self.assertEqual(interrupted.returncode, 130, interrupted.stderr)
+        self.assertEqual(self.changes.read_bytes(), before)
+        self.assertFalse((self.root / "choose.log").exists())
+        failed = self.run_overview(["esc"], RECORD_RC="2")
+        self.assertEqual(failed.returncode, 0, failed.stderr)
+        self.assertIn("cluster check was not saved", failed.stderr)
+        self.assertEqual(self.changes.read_bytes(), before)
+        self.assertEqual(len(self.SUMMARY.findall(failed.stdout)), 1)
+        self.assertEqual(self.log(), self.SOURCES * 2)
 
     def test_no_summary_after_ctrl_c_or_a_report_that_could_not_be_shown(self):
         stopped = self.run_overview([], PULSAR_RC="130")
@@ -699,7 +721,7 @@ class BundledGumCheck(test_ui_confirm.BundledGum):
         found = []
         for closed in [match.end() for match in re.finditer(re.escape(self.LEAVE_PAGER), output)]:
             after = ANSI.sub("", output[closed:]).replace("\r", "")
-            menu = after.index("Show the report again")
+            menu = after.index("Show report again")
             line = re.search(r"Checked   \d\d:\d\d:\d\d · [^\n]*(?:\n {10}[^\n]*)*", after[:menu])
             if line:
                 self.assertTrue(all(len(row) <= columns for row in line.group().splitlines()), line.group())
@@ -710,27 +732,27 @@ class BundledGumCheck(test_ui_confirm.BundledGum):
         noticed = discovery(missing=[{"hostname": "rank-2", "node_id": "node-2", "position": 2, "answered": False}])
         (self.root / "fixtures/topology detect").write_text(json.dumps(noticed))
         review = self.root / "scripts/cluster-review.sh"
-        review.write_text('#!/usr/bin/env bash\n[ "$PULSAR_MENU_PARENT" = "Home › Cluster › Cluster check" ] || exit 1\n'
+        review.write_text('#!/usr/bin/env bash\n[ "$PULSAR_MENU_PARENT" = "Home › Cluster › Check cluster health" ] || exit 1\n'
                           'echo "Back from review"\nexit 11\n')
         review.chmod(0o755)
         script = 'export PULSAR_MENU_PARENT="Home › Cluster"\n' + self.script
         code, output = self.drive(script, b"q", ready=b"Changes noticed", then=[
-            (b"> Review what changed", b"\r"), (b"> Review what changed", b"\x1b")])
+            (b"> Review detected changes", b"\r"), (b"> Review detected changes", b"\x1b")])
         self.assertEqual(code, 0, output)
         self.assertEqual(output.count("Back from review"), 1)
         self.assertEqual(output.count(self.LEAVE_PAGER), 1)
-        self.assertEqual(output.count("Home › Cluster › Cluster check"), 2)
+        self.assertEqual(output.count("Home › Cluster › Check cluster health"), 2)
 
     def test_this_checks_line_stays_under_the_closed_pager_and_after_check_again(self):
-        # The first check, Show the report again, Check again, then Esc.
+        # The first check, Show report again, Check again, then Esc.
         for columns in (80, 60):
             with self.subTest(columns=columns):
                 code, output = self.drive(self.script, b"q", ready=b"Changes noticed", columns=columns,
-                                          then=[(b"Show the report again", b"\r"),
+                                          then=[(b"Show report again", b"\r"),
                                                 (b"Changes noticed", b"q"),
-                                                (b"Show the report again", b"\x1b[B\r"),
+                                                (b"Show report again", b"\x1b[B\r"),
                                                 (b"Changes noticed", b"q"),
-                                                (b"Show the report again", b"\x1b")])
+                                                (b"Show report again", b"\x1b")])
                 self.assertEqual(code, 0, output)
                 summaries = self.summaries(output, columns)
                 self.assertEqual(len(summaries), 3, output)

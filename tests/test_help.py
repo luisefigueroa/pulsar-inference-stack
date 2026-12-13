@@ -176,6 +176,15 @@ class Help(unittest.TestCase):
         for marker in ("`", "**", "]("):
             self.assertNotIn(marker, text)
 
+    def test_cluster_help_uses_the_health_and_review_choices_from_home(self):
+        for guide in ("terms", "labels"):
+            with self.subTest(guide=guide):
+                text = " ".join(self.run_help(("help", guide), 80).split())
+                self.assertIn("Check cluster health", text)
+                self.assertIn("Review detected changes…", text)
+                self.assertNotIn("Check the cluster now", text)
+                self.assertNotIn("Review what changed…", text)
+
     def test_labels_page_shows_every_row_of_the_docs_table_under_its_field(self):
         lines = (ROOT / "docs/OPERATIONS.md").read_text().split("## Catalog labels\n", 1)[1].split("\n## ", 1)[0]
         rows = [line.strip("|").split(" | ") for line in lines.splitlines() if line.startswith("| ")][2:]

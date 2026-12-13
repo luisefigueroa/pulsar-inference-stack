@@ -1233,7 +1233,7 @@ class BundledGumIntentHome(BundledGum):
                                   ready=b"Help and troubleshooting", columns=32)
         self.assertEqual(code, 0, output)
         screen = "\n".join(views(output, 24, 32)[-2])
-        for word in ("Cluster    2/3 answered", "Services   ", "Storage    ", "Review what changed…",
+        for word in ("Cluster    2/3 answered", "Services   ", "Storage    ", "Review detected changes…",
                      "Pulsar Inference Stack", "esc exit", "> Serve a model…", "  Exit"):
             self.assertIn(word, screen)
 
@@ -1244,7 +1244,7 @@ class BundledGumIntentHome(BundledGum):
                 code, output = self.drive(self.fixture() + '"$REPO_DIR/scripts/home.sh"; echo "HOME rc=$?"\n',
                                           b"\x1b[B" * 4 + b"\r", ready=b"Help and troubleshooting",
                                           columns=columns, rows=60,
-                                          then=[(b"Start over: forget this cluster", b"\x1b"),
+                                          then=[(b"Forget this cluster", b"\x1b"),
                                                 (b"Help and troubleshooting", b"\x1b")])
                 self.assertEqual(code, 0, output)
                 self.assertEqual(output.count("nothing selected"), 2, output)
@@ -1258,6 +1258,27 @@ class BundledGumIntentHome(BundledGum):
                 self.assertGreater(screen.rindex("Cluster    3 machines"), screen.index("Changes    fixture-node-3"))
                 # Nothing extra after the last Esc: the next line is the shell's own.
                 self.assertEqual([line for line in lines if line][-1], "HOME rc=0")
+
+    def test_api_key_information_stays_readable_and_returns_to_settings(self):
+        import shutil
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "scripts").mkdir()
+        for name in ("ui.sh", "cluster-menu.sh", "menu-settings.sh"):
+            shutil.copy2(ROOT / "scripts" / name, root / "scripts" / name)
+        script = (self.fixture() + f'export PYTHONPATH={shlex.quote(str(ROOT))} PULSAR_MENU_PARENT=Home '
+                  f'VLLM_API_KEY=fixture-redacted REPO_DIR={root}\nexec "$REPO_DIR/scripts/cluster-menu.sh"\n')
+        for columns, rows in ((44, 24), (80, 12)):
+            with self.subTest(columns=columns):
+                code, output = self.drive(script, b"\x1b[B" * 4 + b"\r", ready=b"Run diagnostics",
+                                          columns=columns, rows=rows, then=[
+                                              (b"Archive location", b"\x1b[B\r"), (b"navigate", b"q"),
+                                              (b"> API key information", b"\x03")])
+                self.assertEqual(code, 130, output)
+                report = output.split("\x1b[?1049h", 1)[1].split("\x1b[?1049l", 1)[0]
+                self.assertIn("API key for future launches", report)
+                self.assertIn("VLLM_API_KEY", report)
+                self.assertNotIn("fixture-redacted", output)
+                self.assertFalse((root / ".env").exists())
 
     def test_archive_settings_return_to_their_caller_or_go_home_without_writing(self):
         import shutil
@@ -1276,23 +1297,23 @@ class BundledGumIntentHome(BundledGum):
             with self.subTest(home=home):
                 then = [(b"> Archive location", b"\r"), (b"> Set archive location", b"\x1b[A\r" if home else b"\x1b")]
                 if not home:
-                    then += [(b"> Archive location", b"\x1b"), (b"Start over: forget this cluster", b"\x03")]
-                code, output = self.drive(script, b"\x1b[B" * 2 + b"\r", ready=b"Start over: forget this cluster",
+                    then += [(b"> Archive location", b"\x1b"), (b"Forget this cluster", b"\x03")]
+                code, output = self.drive(script, b"\x1b[B" * 4 + b"\r", ready=b"Forget this cluster",
                                           columns=110, rows=32, then=then)
                 self.assertEqual(code, 90 if home else 130, output)
                 self.assertIn("Home › Cluster › Settings › Archive storage", output)
                 if not home:
-                    self.assertIn("> Settings… (archive location, API key)", views(output, 32, 110)[-1])
+                    self.assertIn("> Settings…", views(output, 32, 110)[-1])
                 self.assertFalse((root / ".env").exists())
         self.assertEqual((root / "log").read_text().splitlines(), ["configure archive-root menu"] * 2)
 
     def test_the_cluster_menu_draws_its_frame_and_offers_review(self):
         code, output = self.drive(self.fixture() + 'exec "$REPO_DIR/scripts/cluster-menu.sh"\n', b"\x1b",
-                                  ready=b"Start over: forget this cluster")
+                                  ready=b"Forget this cluster")
         self.assertEqual(code, 0, output)
         plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", output)
         for text in ("Nodes      3 · full mesh · fixture-node-1, fixture-node-2, fixture-node-3",
-                     "Changes    fixture-node-3 did not answer", "Check the cluster now", "Review what changed…",
+                     "Changes    fixture-node-3 did not answer", "Check cluster health", "Review detected changes…",
                      "Settings… (archive location, API key)", "Back"):
             self.assertIn(text, plain)
 

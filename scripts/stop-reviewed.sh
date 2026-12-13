@@ -34,6 +34,10 @@ if [[ $1 = --reference || $1 = --blocked-plan ]]; then
   args+=("$1" "$2")
   shift 2
 fi
+if [ "$1" = --discovery ]; then
+  args+=("$1" "$2")
+  shift 2
+fi
 for node in "${members[@]}"; do args+=(--node "$node"); done
 
 # No saved menu inventory here. A failed command with some output must

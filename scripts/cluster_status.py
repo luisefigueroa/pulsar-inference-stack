@@ -16,7 +16,8 @@ record that is missing or unreadable is said to be so, never read as fine.
 `home` prints the summary on every visit. When the details do not fit above
 the menu it shows counts and warning destinations instead. Only `frame`
 prints a change key so the Cluster submenu can preserve a report. `review --choices`
-prints the Review screen's choices as `ACTION<TAB>LABEL` lines.
+prints the Review screen's choices as `ACTION<TAB>LABEL` lines. With
+`--with-key`, the first line identifies the discovery shown to the operator.
 """
 from __future__ import annotations
 
@@ -56,8 +57,8 @@ KEEP = " "
 
 # The choices these screens name, as the menus label them.
 CLUSTER = "**Cluster…**"
-CHECK = "**Check the cluster now**"
-REVIEW = "**Review what changed…**"
+CHECK = "**Check cluster health**"
+REVIEW = "**Review detected changes…**"
 SETTINGS = "**Settings…**"
 RUNNING = "**Running services…**"
 STORAGE = "**Storage…**"
@@ -105,7 +106,7 @@ STATUS_WORDS = {
 }
 # Each saved validation.class in words.
 SHAPES = {"roce-full-mesh": "full mesh", RING_CLASS: "ring"}
-FORGET = "**Start over: forget this cluster…**"
+FORGET = "**Forget this cluster…**"
 
 
 def _kept(*words: object) -> str:
@@ -560,13 +561,22 @@ def home_block(records: Records, entries: list[dict], *, width: int | None = Non
     def render(cluster: str, services: list[str], storage: str, attention: list[str]) -> str:
         output = io.StringIO()
         out = TerminalWriter(width=width, stream=output)
-        out.field("Cluster", cluster, label_width=LABEL_WIDTH, markup=True)
+        def field(label: str, text: str, role: str | None = None) -> None:
+            # Keep the review choice intact. Reclaim the label column on
+            # continuation lines if the whole route would otherwise wrap.
+            route = f"{CLUSTER} → {REVIEW}".replace("**", "")
+            if REVIEW in text and out.width < LABEL_WIDTH + len(route):
+                out.emit(text.replace(REVIEW, REVIEW.replace(" ", KEEP)), f"{label:<{LABEL_WIDTH}}", "  ",
+                         prefix_role=role, markup=True)
+            else:
+                out.field(label, text, label_width=LABEL_WIDTH, label_role=role, markup=True)
+
+        field("Cluster", cluster)
         for index, row in enumerate(services):
             out.field("Services" if index == 0 else "", row, label_width=LABEL_WIDTH, markup=True)
         out.field("Storage", storage, label_width=LABEL_WIDTH, markup=True)
         for index, item in enumerate(attention):
-            out.field("Attention" if index == 0 else "", item, label_width=LABEL_WIDTH, markup=True,
-                      label_role="warn" if index == 0 else None)
+            field("Attention" if index == 0 else "", item, "warn" if index == 0 else None)
         return _plain(output.getvalue())
 
     count = len(records.nodes)
@@ -657,7 +667,7 @@ def frame(records: Records, *, width: int | None = None) -> str:
 
 
 def has_review(records: Records) -> bool:
-    """Whether Review what changed… has something to show: a change, or a discovery that did not finish."""
+    """Whether Review detected changes… has something to show: a change, or a discovery that did not finish."""
     return bool(records.changes and records.changes["result"] in ("changed", "not-checked"))
 
 
@@ -727,17 +737,17 @@ def review(records: Records, *, width: int | None = None, serve: bool = False,
         out.field(label, value, label_width=14, label_role=role, markup=True)
 
     changes = records.changes or {}
-    out.emit("Review what changed", role="heading")
+    out.emit("Review detected changes", role="heading")
     field("Saved", ", ".join(f"{node['hostname']}" for node in records.nodes))
     if not changes:
         field("Observed", f"{STATUS_WORDS['since-saved'] if records.stale else STATUS_WORDS['not-checked-yet']}; "
                           f"{CHECK} looks")
-        return _plain(output.getvalue()), [("check", "Check the cluster now"), ("back", "Back")]
+        return _plain(output.getvalue()), [("check", "Check cluster health"), ("back", "Back")]
     field("Observed", f"by discovery {_ago(changes['observed_at'], records.now)}")
     if changes["result"] == "not-checked":
         field("Not checked", f"{STATUS_WORDS['did-not-finish']}: {'; '.join(changes['issues']) or 'no reason'}. "
                              f"Nothing can be saved from it; {CHECK} tries again.", "warn")
-        return _plain(output.getvalue()), [("check", "Check the cluster now"), ("back", "Back")]
+        return _plain(output.getvalue()), [("check", "Check cluster health"), ("back", "Back")]
     out.blank()
     shape = changes.get("shape")
     order = [item["hostname"] for item in changes.get("order") or []]
@@ -839,13 +849,13 @@ def review(records: Records, *, width: int | None = None, serve: bool = False,
         field("Refused", f"Saving is refused while a Pulsar service runs: {_list(running)} "
                          f"(seen {_ago(records.inventory['generated_at'], records.now)}). Stop it under {RUNNING} "
                          f"(same as: `./pulsar stop SPEC`), then {CHECK}.", "fail")
-        choices.append(("check", "Check the cluster now"))
+        choices.append(("check", "Check cluster health"))
     elif can_save and unanswered:
         choices.append(("drop", f"Save the cluster without {names}"))
     elif can_save:
         choices.append(("save", "Save the cluster as it is now"))
     else:
-        choices.append(("check", "Check the cluster now"))
+        choices.append(("check", "Check cluster health"))
     commands = {"save": "`./pulsar topology configure`, then `./pulsar ssh-trust enroll`",
                 "drop": "`./pulsar topology configure --remove-missing`, then `./pulsar ssh-trust enroll`"}
     same = [commands[action] for action, _ in choices if action in commands]
@@ -948,7 +958,11 @@ def api_key_text(repo: Path, *, width: int | None = None, environ: dict | None =
         value = ("not configured: the API accepts requests without a key. To require one, set `VLLM_API_KEY` "
                  "in this checkout's .env file or the environment that starts Pulsar, then start the service "
                  "again. The menu takes no secret.")
+    out.emit("API key for future launches", role="heading")
     out.field("API key", value, label_width=LABEL_WIDTH, markup=True)
+    out.blank()
+    out.emit("Running services keep the authentication they used at launch. "
+             "Check **How to connect** under **Running services…** when available.", markup=True)
     return output.getvalue()
 
 
@@ -970,6 +984,8 @@ def main(argv: list[str] | None = None) -> int:
             command.add_argument("--max-lines", type=int)
         if name == "review":
             command.add_argument("--choices", action="store_true")
+            command.add_argument("--with-key", action="store_true")
+            command.add_argument("--reviewed", help="require the discovery used for the menu choices")
             command.add_argument("--serve", action="store_true", help="the screen Serve a model… shows")
             command.add_argument("--ready", action="store_true",
                                  help="the screen Get a model with a recipe ready to serve… shows: no Stop")
@@ -996,12 +1012,18 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(home_block(records, entries, width=args.width, max_lines=args.max_lines))
     elif args.command == "frame":
         # The first line tells the menu when to draw the frame again and
-        # whether Review what changed… has something to show.
+        # whether Review detected changes… has something to show.
         sys.stdout.write(f"key\t{records.key()}\t{'review' if has_review(records) else '-'}\n"
                          f"{frame(records, width=args.width)}")
     else:
+        key = saved.review_key(records.changes)
+        if args.reviewed is not None and args.reviewed != key:
+            print("Cluster changes no longer match. Review the machines again.", file=sys.stderr)
+            return 1
         text, choices = review(records, width=args.width, serve=args.serve or args.ready, ready=args.ready)
         if args.choices:
+            if args.with_key:
+                print(key)
             sys.stdout.write("".join(f"{action}\t{label}\n" for action, label in choices))
         else:
             sys.stdout.write(text)

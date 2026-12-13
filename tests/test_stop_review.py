@@ -4,6 +4,7 @@ import fcntl
 import json
 from pathlib import Path
 
+from scripts import saved_observations as saved
 from scripts import stop_review as review
 from scripts.container_runtime import PREFIX, PLAN_LABEL, SELECTED_SPEC_LABEL, SPEC_LABEL
 from scripts.service_state import recorded_bindings
@@ -416,10 +417,39 @@ REPO_DIR="$SERVICE_FIXTURE"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(c.removed(), [(item["node"], item["id"]) for _, item in ordered])
 
+    def discovery(self, *, missing=2):
+        c = self.cluster
+        path = c.root / "state/cluster-changes.json"
+        absent = [] if missing is None else [{"node_id": c.node_id(missing), "answered": False,
+                                             "position": missing, "hostname": f"machine-{missing}"}]
+        saved.save_changes(dict(topology_id=c.topology_id, result="changed" if absent else "unchanged",
+                                issues=[], missing=absent, found=[], changed=[], untrusted=[]), path)
+        return saved.review_key(saved.load_changes(path))
+
+    def test_a_membership_stop_requires_the_same_discovery_under_the_lock(self):
+        c = self.cluster
+        spec, plan, _ = self.service(1, [0])
+        reference = self.reference()
+        key = self.discovery()
+        args = ("--reference", reference, "--discovery", key, "membership", spec["spec_id"])
+        receipt = self.preview(*args)
+        different = self.discovery(missing=1)
+        self.refuse(receipt, *args)
+        self.refuse(receipt, *args[:3], different, *args[4:])
+        self.discovery(missing=None)
+        self.refuse(receipt, *args)
+        (c.root / "state/cluster-changes.json").unlink()
+        self.refuse(receipt, *args)
+        self.assertTrue(c.recorded(plan))
+        self.assertEqual(self.discovery(), key)
+        result = c.script(COMMAND, "apply", receipt, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(c.removed()), 1)
+
     def test_a_new_service_stops_the_membership_plan_before_any_removals(self):
         c = self.cluster
         spec, plan, _ = self.service(1, [0])
-        args = ("--reference", self.reference(), "membership", spec["spec_id"])
+        args = ("--reference", self.reference(), "--discovery", self.discovery(), "membership", spec["spec_id"])
         receipt = self.preview(*args)
         self.service(1, [1], variant=1)
         self.refuse(receipt, *args)

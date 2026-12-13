@@ -129,10 +129,10 @@ JSON fields, and container labels retain their existing names. The menu's
 | node | A confirmed machine, named by its hostname. |
 | rank | A serving slot in the spec's geometry, always shown with its node, such as `spark-2 (rank 1)`. |
 | controller | The machine that runs `./pulsar` from this checkout and keeps its saved records. It may also be a node. |
-| service inventory | What `./pulsar inventory` observed on every node: Pulsar services, their containers and memory, at one time. The home menu's Serving line shows the last saved one with its age; Running services… and Check the cluster now save a new one. |
-| storage budget | What `./pulsar model budget` observed where each node keeps prepared copies: disk free, the reserve, Pulsar files and what it can still copy. Home shows the last saved budget and its age under Storage. Storage… and Check the cluster now can save a new budget. |
+| service inventory | A record of the services, containers and memory that `./pulsar inventory` observed on each machine. Home shows the age of the last saved inventory. Running services… and Check cluster health save a new one. |
+| storage budget | The free space, reserve, Pulsar files and room for copies that `./pulsar model budget` observed on each machine. Home shows the age of the last saved budget. Storage… and Check cluster health can save a new budget. |
 | membership | The nodes you confirmed for this checkout and saved. A saved node may not be reachable now; `./pulsar topology check` tests each one. |
-| changes noticed | What the last discovery saw against saved membership: machines found that are not members, members that did not answer, and changed addresses or links. Discovery saves it with its time, except during a configuration preview, and the last Check the cluster now keeps its findings beside it; it changes nothing by itself. Cluster… → Review what changed… shows it and saves a change after one question. |
+| changes noticed | The machines, addresses and links that differed from saved membership at the last discovery. Check cluster health saves its findings alongside the discovery results. Cluster… → Review detected changes… shows the differences. Membership changes only after confirmation. |
 | SSH trust | The SSH host identities Pulsar records for each member after you confirm them. Pulsar does not install login keys; key-based SSH login must already work. |
 | fabric | The RoCE (RDMA) links between nodes, which multi-node recipes need. `./pulsar topology check` tests every pair of cabled nodes. |
 | full mesh | A cluster in which every node is cabled to every other. Three machines in a loop are a full mesh. A multi-node recipe serves on the first nodes in saved order, or on any nodes named with `--placement-nodes`, in that order. |
@@ -181,25 +181,25 @@ below are for reading.
 | Lifecycle: files not checked | The files have a home, but no check says whether every serving node is prepared. Choose **Check now**. |
 | Lifecycle: not offered here | The files are ready, but this Stack cannot start the spec. See **List: start unsupported**. |
 | Lifecycle: running | The service was seen running in this menu session. |
-| Cluster: … machines, all answered … ago | Home shows the number of machines and how many answered the last check or discovery. Use **Cluster… → Check the cluster now** to check again. |
-| Cluster: … of … answered | Some machines did not answer the last check or discovery. When space permits, **Attention** names them. Use **Cluster… → Review what changed…** to review a membership change. |
-| Cluster: not observed | The last check could not tell whether a node answered, for example because the membership check itself did not run. It does not mean the node is down; **Check the cluster now** looks again. |
-| Cluster: not checked yet | No check or discovery has been saved for this membership. It does not mean the nodes are down. **Cluster…** → **Check the cluster now** looks. |
-| Cluster: not checked since membership was saved | The saved check describes the membership before its last save, so it is not shown as current. **Check the cluster now** checks the membership as it is. |
-| Cluster: the last discovery did not finish | Discovery stopped before it could compare the machines with saved membership, for the reason given. Nothing was saved from it; **Check the cluster now** tries again. |
+| Cluster: … machines, all answered … ago | Home shows the number of machines and how many answered the last check or discovery. Use **Cluster… → Check cluster health** to check again. |
+| Cluster: … of … answered | Some machines did not answer the last check or discovery. When space permits, **Attention** names them. Use **Cluster… → Review detected changes…** to review a membership change. |
+| Cluster: not observed | The last check could not tell whether a machine answered. For example, the membership check might have failed to run. **Check cluster health** checks again. |
+| Cluster: not checked yet | Pulsar has no saved check or discovery for this membership. Choose **Cluster… → Check cluster health** to check each machine. |
+| Cluster: not checked since membership was saved | The saved check describes the membership before its last save, so it is not shown as current. **Check cluster health** checks the membership as it is. |
+| Cluster: the last discovery did not finish | Discovery stopped before it could compare the machines with saved membership. The report gives the reason. Choose **Check cluster health** to try again. |
 | Cluster: issues | The last discovery found changes or could not finish, or a cluster check found a problem. Open **Cluster…** for details. |
-| Cluster: saved check unreadable | The saved changes record could not be read. The next **Check the cluster now** replaces it. |
+| Cluster: saved check unreadable | The saved changes record could not be read. The next **Check cluster health** replaces it. |
 | Checked: links verified, links failed | Whether the last check found working RoCE links between every pair of cabled nodes. Failed links name their fix in the check's report. |
 | Checked: SSH identities verified, SSH identities did not match | Whether each node presented the SSH identity Pulsar recorded for it at the last check. A mismatch means a reinstalled machine or a changed host key; the report says how to verify and record it again. |
 | Checked: SSH identities recorded, SSH identities not recorded | Recorded SSH identities (*SSH trust*) still need verification. If identities are missing, choose **Complete SSH setup…** on Home. |
 | Changes: none noticed | The last discovery found the machines exactly as saved, with its age. |
-| Changes: did not answer | A node in saved membership did not answer the last discovery. Pulsar cannot tell whether it is down or gone; **Review what changed…** keeps it or saves the cluster without it. |
+| Changes: did not answer | A saved machine did not answer the last discovery. Pulsar cannot tell whether it is down or gone. **Review detected changes…** lets you keep the machine or save the cluster without it. |
 | Changes: kept as only down | You chose to keep a node that did not answer. It stays under **Attention** until it answers, and Pulsar asks again only when a later check sees different changes. |
-| Changes: found …, not a member | Discovery found a machine that qualifies and is not in saved membership. **Review what changed…** can add it. A machine with the hostname of a node that did not answer may be that node reinstalled: Pulsar knows a node by its OS machine ID, so it joins as a new node. |
+| Changes: found …, not a member | Discovery found a machine that qualifies and is not in saved membership. **Review detected changes…** can add it. A machine with the hostname of a node that did not answer may be that node reinstalled: Pulsar knows a node by its OS machine ID, so it joins as a new node. |
 | Changes: answered but cannot be a member | A node in saved membership answered but no longer qualifies, for the reasons given. Fix it on that machine; Pulsar never leaves out a node that answered. |
-| Changes: address, links or position changed | A node's control address, its RoCE links or its position in the saved order differs from saved membership. **Review what changed…** shows old against new before it saves. |
-| Changes: cluster shape changed | Discovery found the machines cabled in another shape than saved: for example a full mesh that is now a *ring*, after a machine was added and the cables close the loop. **Review what changed…** shows the new order around the ring and saves it. |
-| Changes: share no link now, are cabled now | Two machines the saved cluster has cabled share no RoCE link now, or two machines that were not cabled are now. On a ring this is a *cable* that is dead or was moved; **Review what changed…** shows each one, and a machine that answered but no longer fits the cluster blocks the save until its cables are back. |
+| Changes: address, links or position changed | A node's control address, its RoCE links or its position in the saved order differs from saved membership. **Review detected changes…** shows old against new before it saves. |
+| Changes: cluster shape changed | Discovery found the machines cabled in another shape than saved: for example a full mesh that is now a *ring*, after a machine was added and the cables close the loop. **Review detected changes…** shows the new order around the ring and saves it. |
+| Changes: share no link now, are cabled now | Two machines the saved cluster has cabled share no RoCE link now, or two machines that were not cabled are now. On a ring this is a *cable* that is dead or was moved; **Review detected changes…** shows each one, and a machine that answered but no longer fits the cluster blocks the save until its cables are back. |
 | Changes: SSH on this machine does not trust it yet | A machine answered, but OpenSSH on this machine does not trust its host key, so Pulsar could not check it. Verify the key with `ssh -o StrictHostKeyChecking=ask HOST`; Pulsar never accepts a host key for you. |
 | Issues: … | A blocking issue the last check found on a node, with its fix. Warnings, such as a missing `hf` CLI, are in the check's report, not here. |
 | Serve: running on … | The service inventory **Serve a model…** took on entry saw this recipe running on those nodes. Choosing it says there is nothing to do when the machines chosen are the ones it runs on, in that role order. For other machines it says that a recipe runs as one service: **Running services…** → select the service → **Stop service…** first, then serve it there; **Restart…** starts it again where it runs. |
@@ -1910,8 +1910,8 @@ Returning to Home updates the ages even when the records have not changed.
 Ages stay fixed until you leave the screen.
 
 - **Cluster** gives the saved machine count and the result of the last check or discovery.
-  **Cluster… → Check the cluster now** checks again.
-  **Review what changed…** shows changes to the machines or network.
+  **Cluster… → Check cluster health** checks again.
+  **Review detected changes…** shows changes to the machines or network.
 - **Services** describes the last [service inventory](#terms).
   **Running services…** checks again and shows how to connect.
   Only a complete inventory can establish that no service was running.
@@ -1930,7 +1930,7 @@ Use the arrow keys to reach choices on another page.
 
 Every `./pulsar inventory` and `./pulsar model budget` run, including those
 from **Running services…**, **Models on this cluster…**, **Storage…** and
-**Check the cluster now**, saves its observation on the controller in
+**Check cluster health**, saves its observation on the controller in
 `.pulsar/service-inventory.json` and `.pulsar/storage-budget.json`; every
 discovery and cluster check saves `.pulsar/cluster-changes.json`. None is ever
 tracked. A record that is missing reads `not observed yet` or `not checked
@@ -1950,7 +1950,7 @@ needs, which the operator approves once.
    topology detect --json`, which saves the changes noticed) unless the saved
    record is for the saved membership and under ten minutes old. With no
    change, or only nodes kept as only down, the list follows at once. A change
-   opens [Review what changed…](#cluster) with two more choices: **Serve on
+   opens [Review detected changes…](#cluster) with two more choices: **Serve on
    the cluster as saved**, and, while a Pulsar service runs and refuses the
    save, **Stop the running service, save the change, then continue**. The
    second lists the steps and starts on **Cancel**. Stop, saving membership
@@ -2498,7 +2498,7 @@ verified, and the changes noticed with their age, then the blocking issues the
 last check found. Opening it probes nothing. The frame is drawn again only
 when a saved record changed. Its choices:
 
-- **Check the cluster now** runs one read-only report, each source under its
+- **Check cluster health** runs one read-only report, each source under its
   own spinner: discovery (`./pulsar topology detect`, which saves the changes
   noticed), the membership check (`./pulsar topology check`), the SSH identity
   check (`./pulsar ssh-trust check`), diagnostics with every node's
@@ -2517,13 +2517,14 @@ when a saved record changed. Its choices:
   observed, and checks not observed come first, and when a node or a check
   was not observed the line does not say "no blocking issue". So the frame
   above, which still shows the check saved before, is not the only result in
-  view. **Check again** prints a new line; **Show the report again** does
+  view. **Check again** prints a new line; **Show report again** does
   not, because the line is still on screen when the pager closes. Its findings are
   saved beside the changes noticed, so home and this frame show them later.
-  Under the report: **Review what changed…** when
-  discovery noticed a change, **Show the report again**, **Check again** and
+  Under the report: **Review detected changes…** when
+  discovery noticed a change, **Show report again**, **Check again** and
   **Back**. It replaces the earlier home menu's **Cluster overview**.
-- **Review what changed…**, shown when the saved changes hold a change, shows
+- **Run diagnostics** checks the machines with `./pulsar doctor`.
+- **Review detected changes…** appears when discovery found differences. It shows
   saved membership against what the last discovery saw, printed above its
   choices when both fit the terminal and in the pager when they do not, then
   one question:
@@ -2547,16 +2548,21 @@ when a saved record changed. Its choices:
   records the nodes' SSH identities with their own question and fingerprints
   (`./pulsar ssh-trust enroll`), and says that Prepare takes over each copy
   that still verifies, with nothing copied again.
-- **Settings… (archive location, API key)**: **Archive location…** opens the
-  archive menu (`./pulsar configure archive-root menu`); **API key** says
-  whether `VLLM_API_KEY` (or `API_KEY`) is configured and where: this
-  checkout's `.env` file or the environment that started Pulsar. The menu
-  reads `.env` as data and never runs it, so a key that `.env` sets with a
-  shell expression is not known there; start, which sources the file, reads
-  its value. The menu never reads out or takes the key.
-- **Start over: forget this cluster…** runs `./pulsar topology forget`: its
-  plan of what is removed and kept, then a question that starts on No. After a
-  forget, the menu returns home, which offers setup again.
+- **Manage machines…** shows saved machines and lets you check machines,
+  network links and SSH identities. **Discover machines…** and
+  **Look for a machine by address…** show candidates. Neither saves a machine
+  automatically. **Review membership changes…** shows a fresh proposal.
+  Review it before you confirm. You can also choose **Record SSH identities…**
+  or **Run guided setup…**.
+- **Settings…** includes **Archive location…** and **API key information**.
+  The first opens the shared editor (`./pulsar configure archive-root menu`).
+  The second reports where a future launch reads `VLLM_API_KEY` or `API_KEY`.
+  It checks the environment and this checkout's `.env` file without running
+  shell expressions. It never requests or displays the key. Running services
+  keep the authentication settings from their launch.
+- **Forget this cluster…** opens the `./pulsar topology forget` plan. It lists
+  what Pulsar will remove and keep. The confirmation starts on **No**.
+  After you forget the cluster, Home offers setup again.
 
 ### Help and troubleshooting…
 
