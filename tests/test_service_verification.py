@@ -85,6 +85,20 @@ class RecordedLaunch(Scenario):
         self.assertEqual(self.commands(), ["inventory --json", f"observe --service-id {plan['service_id']} --json",
                                            "inventory --json"])
 
+    def test_started_requires_a_current_launch_with_the_exact_plan_and_placement(self):
+        spec, plan, _ = self.service(2, [2, 1])
+        doc = inventory(self.cluster)
+        ids = [r["container_id"] for r in sorted(doc["services"][0]["ranks"], key=lambda r: r["rank"])]
+        verify.started(self.cluster.root, spec["spec_id"], plan["plan_id"], doc, ids)
+        for wrong in ([], ids[:1], ids[::-1], [ids[0], "f" * 64]):
+            with self.subTest(ids=wrong), self.assertRaisesRegex(verify.Unverified, "differs from this Start"):
+                verify.started(self.cluster.root, spec["spec_id"], plan["plan_id"], doc, wrong)
+        with self.assertRaisesRegex(verify.Unverified, "differs from this Start"):
+            verify.started(self.cluster.root, spec["spec_id"], "e" * 64, doc, ids)
+        with self.assertRaises(verify.Unverified):
+            verify.started(self.cluster.root, "a" * 64, plan["plan_id"], doc, ids)
+        self.assertEqual(self.commands(), [])
+
     def test_checks_the_effective_spec_and_refuses_the_unmodified_recipe(self):
         def override(spec, selected_id, facts, prepared):
             effective = serving.apply_overrides(spec, {"container": {"network_mode": "host"}})

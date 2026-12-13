@@ -1840,6 +1840,8 @@ def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ra
         if plan.get("ready_only") or not any(step["kind"] == "start" for step in steps):
             out.emit(f"Ready: {plan['model_id']} has its files and image on {_list(plan['hosts'])}. "
                      "Nothing was started.", "✓ ", "  ")
+        elif guided:
+            out.emit(f"{plan['model_id']} started on {_list(plan['hosts'])}.", "✓ ", "  ")
         else:
             out.emit(f"Serving: {plan['model_id']} started on {_list(plan['hosts'])}. Running services… shows how "
                      "to connect.", "✓ ", "  ")

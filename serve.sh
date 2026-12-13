@@ -204,9 +204,15 @@ SERVICE_ID=$(launch_plan_service_id "$PLAN_FILE")
 launch_rc=0
 if [ "$SINGLE_NODE_REMOTE" = 1 ]; then
   remote_cmd=$(shell_join_q "${CMD[@]}")
-  "$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$SINGLE_NODE_SSH_HOST" "$remote_cmd" || launch_rc=$?
+  CMD=("$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$SINGLE_NODE_SSH_HOST" "$remote_cmd")
 else
   CMD[0]="$PULSAR_DOCKER"
+fi
+if [[ -n $DETACH && -n ${_PULSAR_START_IDS_OUT:-} ]]; then
+  raw_id=$("${CMD[@]}") || launch_rc=$?
+  [ -z "$raw_id" ] || printf '%s\n' "$raw_id"
+  [ "$launch_rc" != 0 ] || record_started_containers "$raw_id"
+else
   "${CMD[@]}" || launch_rc=$?
 fi
 if [ "$launch_rc" != 0 ]; then

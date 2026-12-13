@@ -142,6 +142,34 @@ class ServiceLogs(unittest.TestCase):
         self.assertIn("line 50\n", result.stdout)
         self.assertNotIn("line 49\n", result.stdout)
 
+    def test_selected_logs_report_a_missing_container_and_never_read_its_replacement(self):
+        self.container(0, 0, nodes=2, logs=["first rank"])
+        self.container(1, 1, nodes=2, logs=["replacement"])
+        captured = ",".join(c["id"] for c in self.containers)
+        self.containers[1]["id"] = "d" * 64
+        result = self.run_logs(SPEC, _PULSAR_LOG_CONTAINERS=captured)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("first rank", result.stdout)
+        self.assertNotIn("replacement", result.stdout)
+        self.assertIn("Some selected containers were not seen", result.stderr)
+        self.assertEqual([args[-1] for _, args in self.docker_calls() if args[0] == "logs"],
+                         [self.containers[0]["id"]])
+        self.assert_read_only()
+
+    def test_failed_start_logs_exclude_replacements_of_the_same_recipe(self):
+        self.container(0, 0, nodes=1, state="exited", logs=["first attempt"])
+        captured = self.containers[0]["id"]
+        result = self.run_logs(SPEC, _PULSAR_LOG_CONTAINERS=captured)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("first attempt", result.stdout)
+        self.containers[0].update(id="d" * 64, logs=["replacement"])
+        result = self.run_logs(SPEC, _PULSAR_LOG_CONTAINERS=captured)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("replacement", result.stdout)
+        self.assertIn("different container", result.stderr)
+        self.assertIn("replacement", self.run_logs(SPEC).stdout)
+        self.assert_read_only()
+
     def test_an_exited_one_node_container_is_read_as_rank_zero(self):
         self.container(1, 0, nodes=1, state="exited")
         result = self.run_logs(SPEC, "--rank", "0")

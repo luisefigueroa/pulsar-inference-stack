@@ -532,6 +532,23 @@ class StartOnNamedNodes(Cluster):
                 self.assertEqual([rank['node_id'] for rank in plan['ranks']], [c.node_id(p) for p in positions])
                 self.assertEqual(c.pulsar('stop', self.spec['spec_id']).returncode, 0)
 
+    def test_menu_receives_container_ids_in_role_order_after_a_reversed_pair_start(self):
+        c = self.cluster
+        receipt = c.root / "started.ids"
+        result = self.start((3, 2), _PULSAR_START_IDS_OUT=str(receipt))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        by_node = {item["node"]: item["id"] for item in c.remaining()}
+        self.assertEqual(receipt.read_text().splitlines(), [by_node[c.node_id(i)] for i in (3, 2)])
+
+    def test_menu_receives_the_container_id_after_a_one_node_start(self):
+        c = self.cluster
+        receipt = c.root / "started.ids"
+        spec, _ = c.spec(1)
+        result = c.start(spec["spec_id"], "--node", c.hostname(0), SERVICE_HEALTHY="127.0.0.1",
+                         _PULSAR_START_IDS_OUT=str(receipt))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(receipt.read_text().splitlines(), [c.remaining()[0]["id"]])
+
     def test_this_machine_with_its_other_neighbour(self):
         c = self.cluster
         result = self.start((0, 3))

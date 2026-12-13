@@ -113,6 +113,13 @@ def identify(root, conf, document):
     return target(document, conf, topology["topology_id"], NodeNames.saved(root).order, store)
 
 
+def started(root, conf, plan_id, document, containers):
+    """Match a successful Start to the active service before opening a follow-up."""
+    plan, ids = identify(root, conf, document)
+    if plan["plan_id"] != checked_id(plan_id) or ids != containers:
+        raise Unverified("The running service differs from this Start. Open Running services to check it.")
+
+
 def same_launch(current, expected):
     # Service IDs survive a replacement. Compare both the plan and the containers.
     if current != expected:
@@ -128,17 +135,22 @@ def confirm_observation(plan, observation):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("select", "confirm", "report"))
+    parser.add_argument("action", choices=("select", "confirm", "report", "started"))
     parser.add_argument("--repo-root", required=True, type=Path)
     parser.add_argument("--conf", required=True)
     parser.add_argument("--input", type=Path, required=True)
-    parser.add_argument("--record", type=Path, required=True)
+    parser.add_argument("--plan")
+    parser.add_argument("--containers")
+    parser.add_argument("--record", type=Path)
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--service-id-file", type=Path)
     args = parser.parse_args()
     out = TerminalWriter()
     try:
         document = json.loads(args.input.read_text())
+        if args.action == "started":
+            started(args.repo_root, args.conf, args.plan, document, args.containers.split(","))
+            return 0
         if args.action == "select":
             launch = identify(args.repo_root, args.conf, document)
             if args.reference:

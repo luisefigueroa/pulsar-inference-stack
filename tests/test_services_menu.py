@@ -203,6 +203,90 @@ fi
         self.topology.write_text(json.dumps(cluster.topology))
         return cluster, plan
 
+    def from_start(self, action, answers, *, changed=False, replaced=False):
+        cluster, plan = self.launched()
+        doc = json.loads((self.fixtures / "inventory.json").read_text())
+        ids = [r["container_id"] for r in sorted(doc["services"][0]["ranks"], key=lambda r: r["rank"])]
+        if replaced:
+            ids[0] = "f" * 64
+        result = self.run_menu(answers, "--started", plan["selected_spec_id"], "b" * 64 if changed else plan["plan_id"],
+                               action, ",".join(ids), PULSAR_MENU_PARENT="Home › Serve a model › Started",
+                               PULSAR_MODEL_LIBRARY_DIR=str(cluster.store.root))
+        self.assertEqual(result.returncode, 4 if changed or replaced else 0, result.stdout + result.stderr)
+        return plan, self.text(result)
+
+    def test_start_opens_the_recorded_service_without_a_list_or_another_probe(self):
+        self.from_start("open", ["Back"])
+        self.assertEqual(self.menus()[0][1:5], ["Check health", "How to connect", "View logs", "Verify running service"])
+        self.assertEqual(self.commands(), ["inventory --json"])
+
+    def test_a_slow_inventory_opens_only_the_capture_checked_against_start(self):
+        with (self.root / "scripts/ui.sh").open("a") as stream:
+            stream.write("""
+date() {
+  if [[ $* = +%s && -s $PULSAR_LOG ]]; then echo $(( $(command date +%s) + 90 )); else command date "$@"; fi
+}
+""")
+        self.from_start("open", ["Back"])
+        self.assertEqual(self.commands(), ["inventory --json"])
+
+    def test_refresh_from_start_never_opens_a_replacement_with_the_same_plan(self):
+        cluster, plan = self.launched()
+        updated = json.loads((self.fixtures / "inventory.json").read_text())
+        ranks = sorted(updated["services"][0]["ranks"], key=lambda r: r["rank"])
+        ids = [rank["container_id"] for rank in ranks]
+        ranks[0]["container_id"] = "f" * 64
+        containers = updated["nodes"][ranks[0]["node"]]["containers"]
+        next(item for item in containers if item["id"] == ids[0])["id"] = ranks[0]["container_id"]
+        self.fixture("inventory", updated, nth=2)
+        result = self.run_menu(["Refresh service information", "Continue"], "--started", plan["selected_spec_id"],
+                               plan["plan_id"], "open", ",".join(ids), PULSAR_MENU_PARENT="Home › Serve a model › Started",
+                               PULSAR_MODEL_LIBRARY_DIR=str(cluster.store.root))
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn("differs from this Start", self.text(result))
+        self.assertEqual(self.commands(), ["inventory --json"] * 2)
+        self.assertEqual(self.menus()[-1], ["Service unavailable", "Continue"])
+
+    def test_start_gives_the_first_request_for_the_active_api_role(self):
+        plan, text = self.from_start("request", ["Continue"])
+        self.assertIn(f"http://{plan['ranks'][0]['control_ip']}:{plan['port']}/v1/completions", text)
+        self.assertEqual(self.commands(), ["inventory --json"] * 2)
+
+    def assert_start_log_targets(self, action, answers):
+        launcher = self.root / "pulsar"
+        launcher.write_text(launcher.read_text().replace(
+            '"logs "*) key=logs', '"logs "*) printf %s "$_PULSAR_LOG_CONTAINERS" > log-ids; key=logs'))
+        plan, _ = self.from_start(action, answers)
+        self.assertEqual(self.commands(), ["inventory --json", f"logs {plan['selected_spec_id']}"])
+        doc = json.loads((self.fixtures / "inventory.json").read_text())
+        ordered = sorted(doc["services"][0]["ranks"], key=lambda rank: rank["rank"])
+        self.assertEqual((self.root / "log-ids").read_text(), ",".join(r["container_id"] for r in ordered))
+
+    def test_start_reads_logs_for_the_selected_recipe(self):
+        self.assert_start_log_targets("logs", [])
+
+    def test_log_choice_on_the_opened_service_keeps_the_container_ids_from_start(self):
+        self.assert_start_log_targets("open", ["View logs", "Back"])
+
+    def test_start_does_not_read_a_replacement_container_even_with_the_same_plan(self):
+        _, text = self.from_start("logs", ["Continue"], replaced=True)
+        self.assertIn("differs from this Start", text)
+        self.assertEqual(self.commands(), ["inventory --json"])
+
+    def test_stop_on_the_opened_service_compares_the_launch_shown_after_start(self):
+        log = stop_runner(self.root)
+        plan, _ = self.from_start("open", ["Stop service…", "no", "Back"])
+        [preview] = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(preview[:2], ["preview", "--reference"])
+        self.assertTrue(preview[2])
+        self.assertEqual(preview[3:], ["stop", plan["selected_spec_id"]])
+        self.assertEqual(self.commands(), ["inventory --json"])
+
+    def test_start_refuses_to_open_a_different_launch_of_the_same_recipe(self):
+        _, text = self.from_start("logs", ["Continue"], changed=True)
+        self.assertIn("differs from this Start", text)
+        self.assertEqual(self.commands(), ["inventory --json"])
+
     def test_how_to_connect_confirms_the_recorded_api_role_without_a_health_or_file_check(self):
         cluster, plan = self.launched()
         result = self.run_menu(["enter", "How to connect", "Continue", "Back", "Back"], PULSAR_MENU_PARENT="Home",

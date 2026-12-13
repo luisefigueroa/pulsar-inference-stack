@@ -86,8 +86,18 @@ for ((index = 0; index < count; index++)); do
       unobserved+=("$index")
       break
     fi
-    IFS=$'\t' read -r _ _ _ have_conf rank < <(container_ownership_fields "$meta")
+    IFS=$'\t' read -r observed_id _ _ have_conf rank < <(container_ownership_fields "$meta")
     [ "$have_conf" = "$SPEC" ] || continue
+    # A menu can select a captured service or a failed attempt.
+    # A later launch of the same recipe has different containers.
+    if [ -n "${_PULSAR_LOG_CONTAINERS:-}" ]; then
+      if [[ ! $observed_id =~ ^[a-f0-9]{64}$ || ,$_PULSAR_LOG_CONTAINERS, != *",$observed_id,"* ]]; then
+        warn "skipping a different container on $(human_node_name "$index"). Check Running services."
+        refused=$((refused + 1))
+        continue
+      fi
+      id=$observed_id
+    fi
     reason=""
     if ! container_ownership_is_proven "$meta" "$SPEC"; then
       reason=$(container_ownership_refuse_reason "$meta" "$SPEC")
@@ -149,6 +159,13 @@ trap 'rm -rf "$work"' EXIT
 log_args=(--tail "$TAIL")
 [ "$FOLLOW" = 0 ] || log_args+=(--follow)
 status=0 first=1
+if [ -n "${_PULSAR_LOG_CONTAINERS:-}" ]; then
+  IFS=, read -r -a expected <<<"$_PULSAR_LOG_CONTAINERS"
+  if [ "${#found[@]}" != "${#expected[@]}" ]; then
+    warn "Some selected containers were not seen. Refresh service information."
+    status=3
+  fi
+fi
 for entry in "${found[@]}"; do
   IFS=$'\t' read -r number index id <<<"$entry"
   where="$(human_node_name "$index") (rank $number)"

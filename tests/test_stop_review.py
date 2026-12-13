@@ -365,6 +365,31 @@ class ReviewedStop(Scenario):
         self.refuse(receipt, *args)
         self.assertTrue(c.recorded(plan))
 
+    def test_selected_stop_refuses_a_replacement_even_before_the_question(self):
+        c = self.cluster
+        spec, plan, (container,) = self.service(1, [0])
+        args = ("--reference", self.reference(), "stop", spec["spec_id"])
+        container["id"] = "a" * 64
+        c.write()
+        result = c.script(COMMAND, "preview", *args)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(c.removed())
+        self.assertTrue(c.recorded(plan))
+
+    def test_a_selected_stop_compares_only_the_selected_service_and_its_machines(self):
+        c = self.cluster
+        spec, plan, (container,) = self.service(1, [0])
+        args = ("--reference", self.reference(), "stop", spec["spec_id"])
+        receipt = self.preview(*args)
+        _, other, (unrelated,) = self.service(1, [2], variant=1)
+        result = c.script(COMMAND, "apply", receipt, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(c.removed(), [(c.node_id(0), container["id"])])
+        self.assertFalse(c.recorded(plan))
+        self.assertEqual(c.remaining(), [unrelated])
+        self.assertTrue(c.recorded(other))
+
     def test_a_replacement_under_the_same_spec_and_plan_is_not_approved(self):
         c = self.cluster
         spec, plan, (container,) = self.service(1, [0])
