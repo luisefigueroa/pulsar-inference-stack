@@ -4,7 +4,7 @@ nodes it can go to, its plan from the command's own preview, and its outcome.
 
     python3 -m scripts.download_page nodes --files FILE
     python3 -m scripts.download_page plan --model ORG/NAME --ref REF --host HOST
-            --preview FILE [--preview-rc N] --out FACTS
+            --files SCAN --preview FILE [--preview-rc N] (--out FACTS | --review FACTS) [--brief]
     python3 -m scripts.download_page outcome --model ORG/NAME --commit COMMIT --host HOST
             --action download|reuse --rc N [--manifest FILE] [--kept] COMMAND...
 
@@ -17,8 +17,10 @@ with the exact commit, and runs only when it still says what was approved: a
 plan that kept files already there never becomes a download. `plan` prints the
 screen and writes FACTS, one line of
 ACTION, COMMIT, MANIFEST, SAVE (1 when the run saves the manifest) and the
-choice's label, split by unit separators (0x1F); ACTION is `blocked` when
-nothing can run.
+choice's label, then a digest of the reviewed node, files and archive state.
+These fields are split by unit separators (0x1F) in the menu's temporary
+directory. ACTION is `blocked` when nothing can run. --review checks
+the facts before drawing the decision or passing the final check.
 
 The manifest of the files (their list with sizes and hashes) is saved under
 `.pulsar/manifests/ORG/` of the checkout, which Git ignores. A recipe written later
@@ -30,7 +32,9 @@ same model and commit; any other file there stops the plan.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
+import json
 from pathlib import Path
 import re
 import shlex
@@ -44,6 +48,8 @@ from model_library.catalog_menu import clean  # noqa: E402
 from model_library.file_inventory import _unread  # noqa: E402
 from model_library.integrity import verify_manifest  # noqa: E402
 from model_library.render import short_size  # noqa: E402
+from model_library.source import validate_source  # noqa: E402
+from model_library.state import validate_home  # noqa: E402
 from scripts.serve_plan import envelope_result, load_json  # noqa: E402
 from scripts.terminal_format import MAX_WIDTH, MIN_WIDTH, TerminalWriter, terminal_width  # noqa: E402
 
@@ -64,20 +70,20 @@ def manifest_path(repo_root: Path, model: str, commit: str) -> Path:
     return Path(repo_root) / ".pulsar" / "manifests" / organization / f"{name}@{commit[:12]}.json"
 
 
-def saved_manifest(path: Path, model: str, commit: str) -> str:
-    """`absent`, `same` (PATH is a valid manifest of MODEL at COMMIT) or `other`.
+def saved_manifest(path: Path, model: str, commit: str) -> tuple[str, str]:
+    """Return absent, same or other, with the exact manifest ID on a match.
 
     Only a file the shared verifier accepts is `same`: the commands that take
     the file with --manifest refuse any other."""
     if not (path.exists() or path.is_symlink()):
-        return "absent"
+        return "absent", ""
     try:
         document = verify_manifest(load_json(str(path)))
     except ValueError:
-        return "other"
+        return "other", ""
     if document["model_id"] == model and document["snapshot_revision"] == commit:
-        return "same"
-    return "other"
+        return "same", document["manifest_id"]
+    return "other", ""
 
 
 def nodes(files: dict | None) -> list[str]:
@@ -89,40 +95,67 @@ def nodes(files: dict | None) -> list[str]:
     return found
 
 
-def _source(document: dict) -> tuple[int | None, int | None]:
-    files = (document.get("source") or {}).get("files")
-    if not isinstance(files, list):
-        return None, None
-    sizes = [item.get("size") for item in files if isinstance(item, dict)]
-    whole = len(sizes) == len(files) and all(type(size) is int and size >= 0 for size in sizes)
-    return len(files), sum(sizes) if whole else None
+def _preview_problem(document: dict, model: str, ref: str, commit: str, node: str) -> str | None:
+    """Explain a mismatch separately from a missing or unreadable plan."""
+    action = document.get("action")
+    if document.get("kind") != "pulsar-acquisition-plan" or action not in ("download", "reuse"):
+        return "its preview could not be read"
+    if not COMMIT.fullmatch(commit) or (COMMIT.fullmatch(ref) and ref != commit):
+        return "the preview did not confirm the requested commit"
+    if not node or document.get("selected_node") != node:
+        return "the preview did not confirm the selected machine"
+    try:
+        source = validate_source(document.get("source"))
+    except ValueError:
+        return "the preview did not include a valid file list"
+    if document.get("model_id") != model or source["model_id"] != model or source["snapshot_revision"] != commit:
+        return "the preview and its file list did not confirm the same model and commit"
+    if action == "reuse":
+        try:
+            home = validate_home(document.get("home"))
+        except ValueError:
+            return "the preview did not identify the existing home"
+        if home["node_id"] != node:
+            return "the existing home is on a different machine"
+    # A matching home normally skips the archive search. If a result is
+    # present, it must describe this model and commit for either action.
+    search = document.get("archive_search")
+    if action == "download" or search is not None:
+        if (not isinstance(search, dict) or search.get("archives") != []
+                or search.get("state") not in ("searched", "unreadable", "not-configured")
+                or search.get("model_id") != model or search.get("snapshot_revision") != commit):
+            return "the archive search did not confirm this plan for the selected model and commit"
+    return None
 
 
-def plan(preview, rc: int, *, model: str, ref: str, host: str, repo_root: Path, width: int | None = None
-         ) -> tuple[str, dict]:
-    """(screen, facts) from the command's own preview. facts: action, commit, manifest, save, label."""
+def plan(preview, rc: int, *, model: str, ref: str, host: str, node: str, repo_root: Path,
+         width: int | None = None, brief: bool = False) -> tuple[str, dict]:
+    """Screen and the facts that must still match at execution, from a read-only preview."""
     output = io.StringIO()
     out = TerminalWriter(width=width, stream=output)
-    out.emit(TITLE, role="heading")
-    out.blank()
-    facts = {"action": "blocked", "commit": "", "manifest": "", "save": 0, "label": ""}
+    if not brief:
+        out.emit(TITLE, role="heading")
+        out.blank()
+    facts = {"action": "blocked", "commit": "", "manifest": "", "save": 0, "label": "", "scope": ""}
     document, error = envelope_result(preview)
-    commit = str((document or {}).get("snapshot_revision") or "")
-    action = (document or {}).get("action")
-    if rc != 0 or not isinstance(document, dict) or document.get("kind") != "pulsar-acquisition-plan" \
-            or action not in ("download", "reuse") or not COMMIT.fullmatch(commit):
-        reason = clean((error or {}).get("message") or (f"its preview exited {rc}" if rc else
-                                                        "its preview could not be read"))
+    if not isinstance(document, dict):
+        document = {}
+    commit = str(document.get("snapshot_revision") or "")
+    action = document.get("action")
+    reason = (error or {}).get("message") or (f"its preview exited {rc}" if rc else
+                                              _preview_problem(document, model, ref, commit, node))
+    if reason:
+        reason = clean(reason)
         out.emit(f"{model} at {ref} was not downloaded to {host}: {reason}.".replace("..", "."),
                  "✗ ", "  ", prefix_role="fail")
         out.emit("Nothing was changed.", "  ", "  ")
         return output.getvalue().replace(KEEP, " "), facts
-    count, total = _source(document)
-    size = short_size(total).replace(" ", KEEP) if total is not None else "size unknown"
-    amount = f"{count:,} files, {size}" if count is not None else size
+    files = document["source"]["files"]
+    size = short_size(sum(item["size"] for item in files)).replace(" ", KEEP)
+    amount = f"{len(files):,} files, {size}"
     what = f"{model} at commit {commit[:12]}"
     saved = manifest_path(repo_root, model, commit)
-    state = saved_manifest(saved, model, commit)
+    state, manifest_id = saved_manifest(saved, model, commit)
     if state == "other":
         # Never replaced, and never taken for this model's manifest.
         out.emit(f"{what} was not put on {host}: the file where this page saves its manifest exists and is not the "
@@ -132,24 +165,31 @@ def plan(preview, rc: int, *, model: str, ref: str, host: str, repo_root: Path, 
         out.emit("Nothing was changed.", "  ", "  ")
         return output.getvalue().replace(KEEP, " "), facts
     kept = state == "same"
-    out.emit("Pulsar will:")
-    if action == "download":
-        out.emit(f"Download {what} from Hugging Face to {host} ({amount}) and check the SHA-256 of every file. "
-                 "The files become its home, the copy Pulsar keeps.", "  1. ", "     ")
-        facts["label"] = f"Download {size.replace(KEEP, ' ')} to {host}"
+    facts["label"] = (f"Download {size.replace(KEEP, ' ')} to {host}" if action == "download" else
+                      f"Keep the files found on {host}")
+    if brief:
+        if action == "download":
+            out.emit(f"Download {what} to {host} ({amount}). Check every file.")
+        else:
+            out.emit(f"Check and keep {what} on {host}. Nothing is downloaded.")
+        out.emit("Keep the existing manifest." if kept else "Save a new manifest.")
     else:
-        out.emit(f"Check the files of {what} that are already on {host} against the file list on Hugging Face "
-                 "and keep them as its home, the copy Pulsar keeps. Nothing is downloaded.", "  1. ", "     ")
-        facts["label"] = f"Keep the files found on {host}"
-    if kept:
-        out.emit("Leave the list of its files and their hashes (its manifest) as it is. This file exists and is "
-                 "never replaced:", "  2. ", "     ")
-    else:
-        out.emit("Save the list of its files and their hashes (its manifest). A recipe written later for this "
-                 "model starts from this file:", "  2. ", "     ")
-    # A path on a line of its own is never broken inside, so it can be copied.
-    out.emit_command(shlex.quote(str(saved)), "     ", "       ")
-    out.blank()
+        out.emit("Pulsar will:")
+        if action == "download":
+            out.emit(f"Download {what} from Hugging Face to {host} ({amount}) and check the SHA-256 of every file. "
+                     "The files become its home, the copy Pulsar keeps.", "  1. ", "     ")
+        else:
+            out.emit(f"Check the files of {what} that are already on {host} against the file list on Hugging Face "
+                     "and keep them as its home, the copy Pulsar keeps. Nothing is downloaded.", "  1. ", "     ")
+        if kept:
+            out.emit("Leave the list of its files and their hashes (its manifest) as it is. This file exists and is "
+                     "never replaced:", "  2. ", "     ")
+        else:
+            out.emit("Save the list of its files and their hashes (its manifest). A recipe written later for this "
+                     "model starts from this file:", "  2. ", "     ")
+        # A path on a line of its own is never broken inside, so it can be copied.
+        out.emit_command(shlex.quote(str(saved)), "     ", "       ")
+        out.blank()
     search = document.get("archive_search")
     if isinstance(search, dict) and search.get("state") == "searched":
         out.emit("The archive was searched and holds no copy of these files.")
@@ -157,7 +197,15 @@ def plan(preview, rc: int, *, model: str, ref: str, host: str, repo_root: Path, 
         out.emit("The archive location could not be read in full, so whether it holds these files is unknown.",
                  "Not checked: ", "  ", prefix_role="warn")
     out.emit("Nothing is prepared for serving and nothing starts.")
-    facts.update(action=action, commit=commit, manifest=str(saved), save=0 if kept else 1)
+    # The displayed amount is rounded. Bind approval to all source paths,
+    # byte counts and object hashes, even if that amount does not change.
+    # A fresh verification may change the timestamp without moving the files.
+    home = ([document["home"][key] for key in ("snapshot_manifest_id", "hub_path", "path")]
+            if action == "reuse" else None)
+    archive = [search["state"], search.get("root")] if search is not None else None
+    scope = [node, document["source"], manifest_id, home, archive]
+    digest = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
+    facts.update(action=action, commit=commit, manifest=str(saved), save=0 if kept else 1, scope=digest)
     return output.getvalue().replace(KEEP, " "), facts
 
 
@@ -201,7 +249,11 @@ def main(argv: list[str] | None = None) -> int:
     planner.add_argument("--ref", required=True)
     planner.add_argument("--preview", required=True)
     planner.add_argument("--preview-rc", type=int, default=0)
-    planner.add_argument("--out", required=True)
+    planner.add_argument("--files", required=True)
+    planner.add_argument("--brief", action="store_true")
+    review = planner.add_mutually_exclusive_group(required=True)
+    review.add_argument("--out")
+    review.add_argument("--review")
     result.add_argument("--commit", required=True)
     result.add_argument("--action", choices=("download", "reuse"), required=True)
     result.add_argument("--rc", type=int, required=True)
@@ -225,10 +277,19 @@ def main(argv: list[str] | None = None) -> int:
         if not REF.fullmatch(args.ref):
             print("error: the commit, branch or tag has a character that is not allowed", file=sys.stderr)
             return 2
+        from scripts.models_page import files_document
+        scan = files_document(args.files) or {}
+        selected = [item["node_id"] for item in scan.get("nodes") or [] if isinstance(item, dict)
+                    and item.get("node_id") and clean(item.get("hostname")) == args.host and not _unread(item)]
         screen, facts = plan(load_json(args.preview), args.preview_rc, model=args.model, ref=args.ref,
-                             host=args.host, repo_root=args.repo_root, width=width)
-        Path(args.out).write_text("\x1f".join(str(facts[key]) for key in ("action", "commit", "manifest", "save",
-                                                                        "label")) + "\n", encoding="utf-8")
+                             host=args.host, node=selected[0] if len(selected) == 1 else "", repo_root=args.repo_root,
+                             width=width, brief=args.brief)
+        line = "\x1f".join(str(facts[key]) for key in ("action", "commit", "manifest", "save", "label", "scope")) + "\n"
+        if args.out:
+            Path(args.out).write_text(line, encoding="utf-8")
+        elif facts["action"] == "blocked" or Path(args.review).read_text(encoding="utf-8") != line:
+            print("The download plan changed. Review it again.", file=sys.stderr)
+            return 1
         sys.stdout.write(screen)
         return 0
     sys.stdout.write(outcome(model=args.model, commit=args.commit, host=args.host, action=args.action, rc=args.rc,

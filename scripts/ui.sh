@@ -541,8 +541,9 @@ choose_index() {
   if [[ -v _UI_DECISION_SUMMARY ]]; then
     # Never page the approval away from its scope. Drop the key hint and
     # padding before refusing approval (76). Include all wrapped choices.
-    local lines=${_UI_DECISION_SUMMARY//[!$'\n']/} required
-    required=$((${#lines} + 1))
+    local lines required
+    required=$(PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m scripts.terminal_format \
+      --screen-rows "${columns:-80}" <<<"$_UI_DECISION_SUMMARY") || return "$?"
     for option in "${labels[@]}"; do
       lines=${option//[!$'\n']/}
       required=$((required + ${#lines} + 1))
@@ -786,6 +787,56 @@ wait_continue() {
   choose_index "${1:-Review the output above}" "Continue" >/dev/null || rc=$?
   [ "$rc" -ne 130 ] || return 130
   return 0
+}
+
+# review_plan TITLE COUNT LABEL... RENDERER...
+# The caller pairs the labels with actions, with Cancel first. Set PLAN_CHOICE
+# to the selected index. RENDERER reads the same plan on each visit. It also
+# accepts --brief for the summary under a closed pager. Never rerun a check
+# in order to show the plan or redraw it at the new width.
+review_plan() {
+  local title="$1" count="$2" size columns screen rc shown=0
+  local -a labels=("${@:3:count}")
+  shift $((count + 2))
+  while true; do
+    size=$(_ui_decision_size) || return "$?"
+    columns=$(_ui_terminal_columns) || columns=80
+    # The plan renderers have a minimum width of 32 columns.
+    rc=76
+    if ((columns >= 32)); then
+      screen=$(COLUMNS="$columns" "$@") || return "$?"
+      rc=0
+      PLAN_CHOICE=$(_UI_DECISION_SIZE="$size" _UI_DECISION_SUMMARY="$screen" PULSAR_CHOOSE_DEFAULT=0 \
+        choose_index "$title" "${labels[@]}") || rc=$?
+    fi
+    case "$rc" in
+      75) continue ;;
+      76) ;; # Not enough room for the full plan and every choice.
+      *) return "$rc" ;;
+    esac
+    if [ "$shown" = 1 ]; then
+      if ((columns >= 32)); then
+        screen=$(COLUMNS="$columns" "$@" --brief) || return "$?"
+        rc=0
+        PLAN_CHOICE=$(_UI_DECISION_SIZE="$size" _UI_DECISION_SUMMARY="$screen" PULSAR_CHOOSE_DEFAULT=0 \
+          choose_index "$title" "${labels[@]}" "Show full plan") || rc=$?
+      fi
+      if [ "$rc" = 76 ]; then
+        # Even the essential scope would scroll off. Only inspection or
+        # leaving the plan is possible, regardless of the original indices.
+        [ "$count" = 1 ] || _ui_no_room
+        rc=0
+        PLAN_CHOICE=$(_UI_DECISION_SIZE="$size" PULSAR_CHOOSE_DEFAULT=0 \
+          choose_index "$title" "${labels[0]}" "Show full plan") || rc=$?
+        if [ "$rc" = 0 ] && [ "$PLAN_CHOICE" = 1 ]; then PLAN_CHOICE=$count; fi
+      fi
+      [ "$rc" != 75 ] || continue
+      [ "$rc" = 0 ] || return "$rc"
+      [ "$PLAN_CHOICE" = "$count" ] || return 0
+    fi
+    _UI_PAGER_LINES=0 page_output "" "$@" || return "$?"
+    shown=1
+  done
 }
 
 # confirm_or_review QUESTION ACTION_LABEL PREVIEW_COMMAND...

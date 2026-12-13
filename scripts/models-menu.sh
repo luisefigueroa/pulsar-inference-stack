@@ -256,7 +256,7 @@ run_plan() {
 
 # plan_page TITLE TARGET: the plan, Cancel first, until Cancel or a run.
 plan_page() {
-  local title="$1" target="$2" choice action label rc
+  local title="$1" target="$2" PLAN_CHOICE action label rc
   local -a extra=() actions=() labels=()
   while true; do
     build_plan "$target" "${extra[@]}" \
@@ -264,11 +264,14 @@ plan_page() {
     actions=() labels=()
     while IFS=$'\t' read -r action label; do actions+=("$action"); labels+=("$label"); done \
       < <(models choices-of --plan "$PLAN")
-    show "${#labels[@]}" render --plan "$PLAN" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
-    # The cursor starts on Cancel (D1): approving a plan takes a deliberate move.
-    choice=$(PULSAR_CHOOSE_DEFAULT=0 choose_index "$title" "${labels[@]}") \
+    if [ "${actions[0]:-}" != cancel ]; then
+      printf 'Plan choices unavailable. Nothing changed.\n' >&2
+      return 0
+    fi
+    review_plan "$title" "${#labels[@]}" "${labels[@]}" \
+      python3 -m scripts.models_page render --plan "$PLAN" --repo-root "$REPO_DIR" \
       || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
-    case "${actions[$choice]}" in
+    case "${actions[$PLAN_CHOICE]}" in
       go) run_plan "$title"; return $? ;;
       archive-first) extra=(--archive-first) ;;
       *) return 0 ;;
@@ -321,9 +324,9 @@ intent_page() {
 # The page's own options go before the arguments: outcome takes the command
 # that ran after "--", and nothing after that is an option.
 download() {
-  local command="$1"
+  local verb="$1"
   shift
-  python3 -m scripts.download_page "$command" --repo-root "$REPO_DIR" ${COLUMNS_SEEN:+--width "$COLUMNS_SEEN"} "$@"
+  python3 -m scripts.download_page "$verb" --repo-root "$REPO_DIR" ${COLUMNS_SEEN:+--width "$COLUMNS_SEEN"} "$@"
 }
 
 # download_page: the model, the commit and the node, then the command's own
@@ -331,8 +334,8 @@ download() {
 # run, 130 on Ctrl-C, else 0.
 download_page() {
   local title="Download a model" model ref host choice rc=0 interrupted
-  local action commit manifest save label now_action now_commit rest
-  local -a hosts=() selector=() ran=() saved=()
+  local action commit manifest save label screen PLAN_CHOICE
+  local -a hosts=() selector=() ran=() manifest_args=() plan_args=()
   model=$(prompt_input "Which model on Hugging Face?" "ORG/NAME") || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
   if ! [[ "$model" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
     printf '\n✗ That is not a model name. Write it as on Hugging Face: the organization, a slash, the model.\n' | text
@@ -360,18 +363,20 @@ download_page() {
   spin "Checking what the download would do…" bash -c '"$@" 2>"$0" </dev/null' "$WORK/download.err" \
     "$REPO_DIR/pulsar" "${selector[@]}" --plan --json >"$WORK/download-preview.json" || rc=$?
   [ "$rc" -ne 130 ] || return 130
-  echo
-  download plan --model "$model" --ref "$ref" --host "$host" --preview "$WORK/download-preview.json" \
-    --preview-rc "$rc" --out "$WORK/download.facts" || { wait_continue "$title" || return $?; return 0; }
-  IFS=$'\x1f' read -r action commit manifest save label <"$WORK/download.facts"
+  plan_args=(--model "$model" --ref "$ref" --host "$host" --files "$FILES"
+             --preview "$WORK/download-preview.json" --preview-rc "$rc")
+  screen=$(download plan "${plan_args[@]}" --out "$WORK/download.facts") \
+    || { rc=$?; [ "$rc" -ne 130 ] || return 130; wait_continue "$title" || return $?; return 0; }
+  IFS=$'\x1f' read -r action commit manifest save label _ <"$WORK/download.facts"
   if [ "$action" = blocked ]; then
+    printf '\n%s\n' "$screen"
     wait_continue "$title" || return $?
     return 0
   fi
-  # The cursor starts on Cancel: a download takes a deliberate move.
-  choice=$(PULSAR_CHOOSE_DEFAULT=0 choose_index "$title" "Cancel" "$label") \
+  review_plan "$title" 2 "Cancel" "$label" python3 -m scripts.download_page plan --repo-root "$REPO_DIR" \
+    "${plan_args[@]}" --review "$WORK/download.facts" \
     || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
-  [ "$choice" = 1 ] || return 0
+  [ "$PLAN_CHOICE" = 1 ] || return 0
   # The command's own preview again, now with the exact commit: the run goes
   # ahead only when it still does what was approved. Files that were to be
   # kept and are gone since would otherwise become a download nobody approved.
@@ -380,12 +385,12 @@ download_page() {
     "$REPO_DIR/pulsar" model acquire --model-id "$model" --model-commit "$commit" --node "$host" --plan --json \
     >"$WORK/download-check.json" || rc=$?
   [ "$rc" -ne 130 ] || return 130
-  download plan --model "$model" --ref "$commit" --host "$host" --preview "$WORK/download-check.json" \
-    --preview-rc "$rc" --out "$WORK/download-check.facts" >/dev/null || true
-  now_action="" now_commit=""
-  [ ! -s "$WORK/download-check.facts" ] \
-    || IFS=$'\x1f' read -r now_action now_commit rest <"$WORK/download-check.facts"
-  if [ "$now_action" != "$action" ] || [ "$now_commit" != "$commit" ]; then
+  if download plan --model "$model" --ref "$commit" --host "$host" --files "$FILES" \
+      --preview "$WORK/download-check.json" --preview-rc "$rc" --review "$WORK/download.facts" >/dev/null; then
+    rc=0
+  else
+    rc=$?
+    [ "$rc" -ne 130 ] || return 130
     printf '\n✗ Nothing ran: what the command would do changed after the plan was shown. Choose this again to see the plan as it is now.\n' | text
     # Something changed on the nodes, so the page looks again.
     forget
@@ -394,12 +399,12 @@ download_page() {
   fi
   # The run names the exact commit the preview printed, never the branch or tag.
   ran=(./pulsar model acquire --model-id "$model" --model-commit "$commit" --node "$host")
-  saved=(--manifest "$manifest")
+  manifest_args=(--manifest "$manifest")
   if [ "$save" = 1 ]; then
     mkdir -p -- "$(dirname "$manifest")"
     ran+=(--manifest-out "$manifest")
   else
-    saved+=(--kept)
+    manifest_args+=(--kept)
   fi
   ran+=(--yes)
   resolve "${ran[@]}"
@@ -416,7 +421,7 @@ download_page() {
   forget
   echo
   download outcome --model "$model" --commit "$commit" --host "$host" --action "$action" --rc "$rc" \
-    "${saved[@]}" -- "${ran[@]}"
+    "${manifest_args[@]}" -- "${ran[@]}"
   wait_continue "$title" || return $?
   return "$CHANGED"
 }

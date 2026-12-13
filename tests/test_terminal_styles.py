@@ -90,6 +90,16 @@ class Cards(unittest.TestCase):
         self.assertIn("\x1b[1;94mFirst request:\x1b[0m\n\x1b[36mcurl --fail-with-body", styled)
 
 
+class DecisionRows(unittest.TestCase):
+    def test_styles_do_not_count_but_wrapped_literals_and_wide_names_do(self):
+        from scripts.terminal_format import screen_rows
+        self.assertEqual(screen_rows("\x1b[1m12345\x1b[0m\n\nok", 5), 3)
+        self.assertEqual(screen_rows("/" + "a" * 160, 80), 3)
+        self.assertEqual(screen_rows("1234界1234", 5), 3)
+        with self.assertRaises(ValueError):
+            screen_rows("one\x1b[2Jtwo", 80)
+
+
 class SameAsCommands(unittest.TestCase):
     """A command under Same as pastes as it is shown at every width."""
 

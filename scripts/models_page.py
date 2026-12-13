@@ -7,7 +7,8 @@ the plans that free space, keep a model, back it up and check its archives.
             [--budget FILE] < CATALOG_JSON
     python3 -m scripts.models_page previews|compose --target TARGET --files FILE [--budget FILE]
             [--archive-first] [--preview NAME=FILE]... [--out PLAN] < CATALOG_JSON
-    python3 -m scripts.models_page render|steps|choices-of --plan PLAN
+    python3 -m scripts.models_page render --plan PLAN [--brief]
+    python3 -m scripts.models_page steps|choices-of --plan PLAN
     python3 -m scripts.models_page command --plan PLAN --step I [--preview]
     python3 -m scripts.models_page check-step --plan PLAN --step I --preview-file FILE [--preview-rc N]
     python3 -m scripts.models_page outcome --plan PLAN --done N [--failed I --rc N] [--halted WHY]
@@ -1993,6 +1994,35 @@ def render(plan: dict, *, width: int | None = None) -> str:
     return output.getvalue().replace(KEEP, " ")
 
 
+def decision(plan: dict, *, width: int | None = None) -> str:
+    """The reviewed changes and retained files, without the page layout or instructions."""
+    if plan["blocked"] or not plan["steps"]:
+        return render(plan, width=width)
+    output = io.StringIO()
+    out = TerminalWriter(width=width, stream=output)
+    out.emit(plan["title"], role="heading")
+    if plan.get("unknown"):
+        out.emit(plan["unknown"])
+    for step in plan["steps"]:
+        # Remove records a shorter sentence with the same file set, machine
+        # and size. Keep every effect of the other steps, including releases
+        # of shared copies and any additional copies needed for registration.
+        if step["kind"] == "remove":
+            out.emit(step["summary"] + ".")
+        else:
+            out.emit(step["sentence"])
+    if plan["intent"] in ("cluster", "files"):
+        out.emit(plan["footer"][0])  # Backup status and how to recover.
+        kept = "No archive or manifest is deleted." if plan["intent"] == "files" else "No archive is deleted."
+        if plan["projected"]:
+            kept += " Later steps are estimates. Completed steps stay done."
+        out.emit(kept)
+    else:
+        for line in plan["footer"]:
+            out.emit(line)
+    return output.getvalue().replace(KEEP, " ")
+
+
 def plan_choices(plan: dict) -> list[tuple[str, str]]:
     """Cancel first (D1), then Go ahead only when something runs and nothing blocks."""
     found = [("cancel", "Cancel")]
@@ -2089,7 +2119,10 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--catalog", help="the catalog list JSON; standard input when omitted")
         command.add_argument("--archive-location", choices=sorted(ARCHIVE_LOCATION))
     for name in ("render", "steps", "choices-of"):
-        sub.add_parser(name).add_argument("--plan", required=True)
+        command = sub.add_parser(name)
+        command.add_argument("--plan", required=True)
+        if name == "render":
+            command.add_argument("--brief", action="store_true")
     command_ = sub.add_parser("command")
     command_.add_argument("--plan", required=True)
     command_.add_argument("--step", type=int, required=True)
@@ -2162,7 +2195,7 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(plan, dict) or plan.get("kind") != PLAN_KIND:
             raise ValueError("the plan could not be read")
         if args.command == "render":
-            sys.stdout.write(render(plan, width=width))
+            sys.stdout.write(decision(plan, width=width) if args.brief else render(plan, width=width))
         elif args.command == "steps":
             # INDEX, KIND, whether it has a preview, and its sentence.
             for index, step in enumerate(plan["steps"]):

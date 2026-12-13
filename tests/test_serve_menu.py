@@ -84,6 +84,15 @@ choose_index() {
       echo "UNEXPECTED MENU ANSWER: $answer" >> "$CHOOSE_LOG"; return 1 ;;
   esac
 }
+# Show the whole plan as on a roomy terminal. The bundled Gum tests also
+# exercise paging, the short summary and withheld approval.
+review_plan() {
+  local title="$1" count="$2"
+  local -a labels=("${@:3:count}")
+  shift $((count + 2))
+  "$@" || return "$?"
+  PLAN_CHOICE=$(PULSAR_CHOOSE_DEFAULT=0 choose_index "$title" "${labels[@]}")
+}
 # The next answer is what the operator typed; esc or nothing typed returns 1.
 prompt_input() {
   local n answer

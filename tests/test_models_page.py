@@ -475,6 +475,27 @@ class Plans(unittest.TestCase):
         self.assertNotIn(("archive-first", "Back it up first, then remove it"), mp.plan_choices(first))
         self.assertIn("Its archive is made first and stays", flat(mp.render(first, width=100)))
 
+    def test_the_short_decision_names_every_step_the_recovery_and_the_files_kept(self):
+        found = cluster([recipe()], files([ready_model()]))
+        for first in (False, True):
+            for columns, rows in ((80, 12), (32, 24)):
+                with self.subTest(first=first, columns=columns, rows=rows):
+                    plan = mp.compose(found, f"cluster:{SPEC}", archive_first=first)
+                    view = mp.decision(plan, width=columns)
+                    self.assertLessEqual(len(view.splitlines()) + len(mp.plan_choices(plan)) + 3, rows)
+                    text = flat(view)
+                    self.assertIn("Remove org/model from the cluster", text)
+                    self.assertIn("Delete the copies of org/model on spark-2 and spark-3", text)
+                    self.assertIn("Delete the home of the model files on spark-1", text)
+                    self.assertIn("No archive is deleted", text)
+                    self.assertIn("Later steps are estimates", text)
+                    if first:
+                        self.assertLess(text.index("Copy the model files"), text.index("Delete the copies"))
+                        self.assertIn("verified, never replaced", text)
+                    else:
+                        self.assertIn("no verified archive", text)
+                        self.assertIn("downloading it again", text)
+
     def test_remove_from_the_cluster_with_an_archive_says_it_can_be_restored(self):
         plan = mp.compose(cluster([recipe(archive=archived())], files([ready_model()])), f"cluster:{SPEC}")
         self.assertEqual(mp.plan_choices(plan), [("cancel", "Cancel"), ("go", "Go ahead")])
@@ -527,6 +548,10 @@ class Plans(unittest.TestCase):
         # Once the first Purge ran, the copy is the second recipe's alone, so its Purge deletes it: the
         # plan says so, and that step's own preview at its turn is what the plan said.
         self.assertEqual(second["facts"]["nodes"], ["n1"])
+        decision = flat(mp.decision(plan, width=44))
+        self.assertIn(flat(first["sentence"]), decision)
+        self.assertIn(flat(second["sentence"]), decision)
+        self.assertIn("this step deletes none", decision)
         self.assertEqual(flat(second["sentence"]), "Delete the copies of org/model (2 nodes) on spark-2 (212 GiB).")
         last = purge_preview(("n0", "release-binding"), ("n1", "remove-copy"))
         self.assertEqual(mp.assess(second, last, 0, NAMES), ("same", ""))
