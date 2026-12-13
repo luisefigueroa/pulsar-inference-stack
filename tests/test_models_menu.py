@@ -804,6 +804,77 @@ class Intents(Menu):
 
 
 class LookForFiles(Menu):
+    def register(self, *answers):
+        from tests.test_serve_menu import UI_DOUBLE
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text((ROOT / "scripts/ui.sh").read_text() + UI_DOUBLE)
+        return self.run_menu(answers, "--register", PULSAR_MENU_PARENT="Home › Models")
+
+    def shared_original(self):
+        self.entries(*(recipe(spec, home_node=None, snapshot_revision="c" * 40) for spec in (SPEC, OTHER)))
+        folder = found_home("n0")
+        page = entry(MODEL, "org/model", [folder], specs=[SPEC, OTHER])
+        self.fixture("files", envelope(files([page])))
+        self.fixture("files", envelope(files([{**page, "locations": [{**folder, "registered_home": True}]}])), nth=2)
+        self.fixture("acquire-plan", envelope({"kind": "pulsar-acquisition-plan", "action": "reuse",
+                                               "manifest": {"manifest_id": MODEL},
+                                               "home": {"node_id": "n0", "hub_path": folder["hub_path"],
+                                                        "snapshot_manifest_id": MODEL}}))
+
+    def test_registration_asks_before_choosing_a_recipe_and_returns_to_the_verified_model(self):
+        self.shared_original()
+        pulsar = self.root / "pulsar"
+        pulsar.write_text(pulsar.read_text().replace(
+            "key=acquire-plan ;;", 'key=acquire-plan; echo "${_PULSAR_STORAGE_REVIEW:-}" >> "$TMPDIR/preview" ;;'))
+        result = self.register("1", "Go ahead", "Review registered files…", "Back")
+        self.assertEqual((self.root / "preview").read_text().splitlines(), ["reuse:preview", "reuse:preview"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus()[0][0], "Register files for which recipe?")
+        self.assertIn(OTHER[:8], self.menus()[0][2])
+        self.assertEqual(self.menus()[1], ["Register existing model files", "Cancel", "Go ahead"])
+        self.assertEqual(self.menus()[-1][0], "Manage model")
+        preview = f"model acquire {OTHER} --node spark-1 --plan --json"
+        self.assertEqual(self.commands(), SCAN + [preview, preview, f"model acquire {OTHER} --node spark-1 --yes"] + SCAN)
+        self.assertIn("No download, copy, replacement or deletion is allowed.", self.text(result))
+        self.assert_plain_choices()
+
+    def test_registration_keeps_cancel_first_and_blocks_a_changed_folder(self):
+        self.shared_original()
+        result = self.register("0", "enter")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.commands(), SCAN + [f"model acquire {SPEC} --node spark-1 --plan --json"])
+        self.again()
+        self.fixture("acquire-plan", envelope({"kind": "pulsar-acquisition-plan", "action": "reuse",
+                                               "manifest": {"manifest_id": MODEL},
+                                               "home": {"node_id": "n0", "hub_path": "/another",
+                                                        "snapshot_manifest_id": MODEL}}), nth=2)
+        result = self.register("0", "Go ahead", "Continue")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ran(), [])
+        self.assertIn("original folder changed", self.text(result))
+        self.assertNotIn("Registration complete", [menu[0] for menu in self.menus()])
+
+    def test_registration_withholds_a_copy_before_approval(self):
+        self.entries(recipe(snapshot_revision="c" * 40))
+        self.fixture("files", envelope(files([entry(MODEL, "org/model", [home("n0"), lost_copy("n1")], specs=[SPEC])])))
+        proposal = prepare_preview(("n0", "home-view"), ("n1", "adopt"), ("n2", "copy"))
+        proposal["result"].update(spec_id=SPEC, snapshot_manifest_id=MODEL)
+        proposal["result"]["actions"][1]["path"] = lost_copy("n1")["hub_path"]
+        self.fixture("prepare-plan", proposal)
+        result = self.register("enter")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus(), [["Register existing model files", "Cancel"]])
+        self.assertIn("preparation needs another operation", self.text(result))
+        self.assertEqual(self.commands(), SCAN + [f"model prepare {SPEC} --adopt-unrecorded --plan --json"])
+
+    def test_registration_explains_unusable_files_without_a_recipe(self):
+        self.fixture("files", envelope(files([entry(MODEL, "org/model", [found_home("n0")])])))
+        result = self.register("enter")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus(), [["Register existing model files", "Cancel"]])
+        self.assertIn("there is no recipe", self.text(result))
+        self.assertEqual(self.commands(), SCAN)
+
     def test_it_records_a_home_through_downloads_reuse_then_takes_over_the_copies_with_the_flag(self):
         pulsar = self.root / "pulsar"
         pulsar.write_text(pulsar.read_text().replace(

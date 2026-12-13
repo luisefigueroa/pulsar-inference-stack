@@ -1409,11 +1409,17 @@ node's records were lost with the controller's, Prepare stops at that folder;
 hashing every file, and never changes a folder that does not match (see
 [Prepare all serving nodes](#prepare-all-serving-nodes)).
 
-From the menu, **Models… → Register existing model files…** does both from one scan: a step per home folder found, through
-Download's reuse, then a step per recipe whose copies no record names, with
-what it cannot record and why. Home's **Attention** line suggests it while no
-model has its files recorded; see [Models and disk
-space…](#models-and-disk-space).
+Choose **Models… → Register existing model files…** or **Storage… → Review unregistered files…**.
+Choose a recipe if several match. Review its expected files and machines.
+Pulsar lists the folders it cannot register and explains why.
+It checks original files before offering registration.
+It checks serving copies after any required originals are registered.
+Registration stops if a step would copy, download, replace or delete files.
+Completed registrations remain if a later step fails.
+Refresh model information before trying again.
+
+After success, **Review registered files…** checks each registered folder again.
+Select a file set when several were registered. The model menu opens for those exact files.
 
 Under **Help and troubleshooting…** → **Advanced: single operations…**, the
 catalog menu works one spec at a time: choose **Model files and disk space

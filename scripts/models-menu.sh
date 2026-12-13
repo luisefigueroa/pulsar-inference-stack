@@ -188,6 +188,16 @@ choice_rows() { printf '%s\n' "$@" | wc -l; }
 
 PLAN="$WORK/plan.json"
 
+# Neither registration preview may look up a download if the files disappear.
+resolve_preview() {
+  local operation=$1
+  shift
+  resolve "$@"
+  if [[ ( $operation = find:* || $operation = register ) && ${COMMAND[2]:-} = acquire ]]; then
+    COMMAND=(env _PULSAR_STORAGE_REVIEW=reuse:preview "${COMMAND[@]}")
+  fi
+}
+
 # build_plan TARGET [--archive-first]: the previews that can run now, then the plan.
 build_plan() {
   local target="$1" line index rest rc
@@ -200,7 +210,7 @@ build_plan() {
   while IFS= read -r -u 3 line; do
     index=${line%%$'\t'*} rest=${line#*$'\t'}
     IFS=$'\t' read -r -a command <<<"$rest"
-    resolve "${command[@]}"
+    resolve_preview "$target" "${command[@]}"
     rc=0
     spin "Checking what step $((index + 1)) would do…" bash -c '"$@" 2>"$0" </dev/null' "$WORK/preview.err" \
       "${COMMAND[@]}" >"$WORK/preview-$index.json" || rc=$?
@@ -241,12 +251,7 @@ run_plan() {
     fi
     if [ "${previews[$index]}" = 1 ]; then
       mapfile -t COMMAND < <(models command --plan "$PLAN" --step "$index" --preview)
-      resolve "${COMMAND[@]}"
-      # Registration checks existing originals only, including during
-      # the preview after confirmation. Never fall through to a Hub lookup.
-      if [ "${kinds[$index]}" = register ]; then
-        COMMAND=(env _PULSAR_STORAGE_REVIEW=reuse:preview "${COMMAND[@]}")
-      fi
+      resolve_preview "${kinds[$index]}" "${COMMAND[@]}"
       spin "Checking step $((index + 1)) of $total before it runs…" bash -c '"$@" 2>"$0"' "$WORK/step.err" \
         "${COMMAND[@]}" >"$WORK/step.json" || rc=$?
       [ "$rc" -ne 130 ] || { failed=$index; break; }
@@ -294,7 +299,11 @@ run_plan() {
   forget
   echo
   models outcome "${result[@]}"
-  wait_continue "$title" || return $?
+  if [[ ${2:-} = find:* && -z $failed && ${#ran[@]} -gt 0 ]]; then
+    review_registered || return $?
+  else
+    wait_continue "$title" || return $?
+  fi
   return "$CHANGED"
 }
 
@@ -318,7 +327,7 @@ plan_page() {
     case "${actions[$PLAN_CHOICE]}" in
       go)
         rc=0
-        run_plan "$title" || rc=$?
+        run_plan "$title" "$target" || rc=$?
         [ "$rc" = "$REVIEW_REMOVAL" ] || return "$rc"
         extra=()
         cancelled=$CHANGED ;;
@@ -714,6 +723,52 @@ local_models() {
   done
 }
 
+# Registration from Storage and Models uses the same scan and the same review.
+registration_page() {
+  local title="$1" MODELS_PATH="$MODELS_PATH › $1" spec label menu choice=0 rc
+  local -a specs=() labels=()
+  menu=$(view registration) || return $?
+  while IFS=$'\t' read -r spec label; do
+    [ -n "$spec" ] || continue
+    specs+=("$spec"); labels+=("$label")
+  done <<<"$menu"
+  if (( ${#specs[@]} > 1 )); then
+    choice=$(_UI_MENU_PATH="$MODELS_PATH › Select a recipe" \
+      choose_index "Register files for which recipe?" "${labels[@]}" "Back") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    (( choice < ${#specs[@]} )) || return 0
+  fi
+  plan_page "$title" "find:${specs[$choice]:-report}"
+}
+
+review_registered() {
+  local choice rc menu key label
+  local -a keys=() labels=()
+  choice=$(_UI_MENU_PATH="$MODELS_PATH › Registration complete" \
+    choose_index "Registration complete" "Review registered files…" "Back") \
+    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+  [ "$choice" = 0 ] || return 0
+  capture || return $?
+  if [ -z "$FILES_ERROR" ] && menu=$(view registration --plan "$PLAN"); then
+    while IFS=$'\t' read -r key label; do
+      [ -n "$key" ] || continue
+      keys+=("$key"); labels+=("${label//$'\x1f'/$'\n'}")
+    done <<<"$menu"
+  fi
+  if (( ${#keys[@]} == 0 )); then
+    printf '\nPulsar could not confirm the registered files. Refresh model information.\n' | text
+    wait_continue "Review registered files" || return $?
+    return 0
+  fi
+  if (( ${#keys[@]} > 1 )); then
+    choice=$(_UI_MENU_PATH="$MODELS_PATH › Review registered files" \
+      choose_index "Review registered files" "${labels[@]}" "Back") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    (( choice < ${#keys[@]} )) || return 0
+  fi
+  selected_model "${keys[$choice]}"
+}
+
 # Enter the selected task directly. The standalone page below keeps its existing choices.
 model_task() {
   local MODELS_PATH="${PULSAR_MENU_PARENT:-Home › Models}" rc=0
@@ -731,7 +786,7 @@ model_task() {
   fi
   case "$1" in
     --download) download_form || rc=$? ;;
-    --register) plan_page "Register existing model files" find || rc=$? ;;
+    --register) registration_page "Register existing model files" || rc=$? ;;
   esac
   [[ $rc != 90 && $rc != 130 ]] || return "$rc"
   return 0
@@ -796,7 +851,7 @@ storage_page() {
       find)
         capture || return $?
         [ -z "$FILES_ERROR" ] || continue
-        plan_page "Review unregistered files" find || rc=$? ;;
+        registration_page "Review unregistered files" || rc=$? ;;
       again) forget ;;
       *) return 1 ;;
     esac

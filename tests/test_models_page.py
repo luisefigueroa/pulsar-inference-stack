@@ -1186,6 +1186,97 @@ class LookForFiles(unittest.TestCase):
         plan = mp.compose(cluster([row], document), "find")
         self.assertEqual([(step["kind"], step["facts"]["nodes"]) for step in plan["steps"]], [("adopt", ["n1"])])
 
+    def test_registration_checks_every_folder_and_machine_after_recording_the_original(self):
+        collection = files([entry(MODEL, "org/model", [found_home("n0"), lost_copy("n1")], specs=[SPEC])])
+        found = cluster([recipe(home_node=None, snapshot_revision="c" * 40)], collection)
+        plan = mp.compose(found, f"find:{SPEC}")
+        self.assertEqual(plan["blocked"], [])
+        original, copies = plan["steps"]
+        self.assertTrue(original["preview_now"])
+        self.assertTrue(copies["projected"])
+        self.assertIn(f"manifest {MODEL}", flat(mp.render(plan, width=180)))
+        self.assertIn("spark-1, spark-2 and spark-3", flat(mp.render(plan, width=180)))
+        proposal = prepare_preview(("n0", "home-view"), ("n1", "adopt"), ("n2", "reuse"))
+        preview = proposal["result"]
+        preview.update(spec_id=SPEC, snapshot_manifest_id=MODEL)
+        preview["actions"][1]["path"] = lost_copy("n1")["hub_path"]
+        self.assertEqual(mp.assess(copies, proposal, names=NAMES)[0], "same")
+        for extra in ({"spec_id": OTHER}, {"snapshot_manifest_id": DRAFT}, {"actions": preview["actions"][:2]}):
+            with self.subTest(extra=extra):
+                self.assertEqual(mp.assess(copies, {"ok": True, "result": {**preview, **extra}}, names=NAMES)[0],
+                                 "differs")
+        for change in ({"path": "/another"}, {"node_id": "n0"}, {"action": "copy"}, {"action": "rebind"},
+                       {"action": "reuse"}, {"action": "replace"}, {"action": "remove-copy"}):
+            with self.subTest(change=change):
+                actions = preview["actions"].copy()
+                actions[1] = {**actions[1], **change}
+                changed = {"ok": True, "result": {**preview, "actions": actions}}
+                self.assertEqual(mp.assess(copies, changed, names=NAMES)[0], "differs")
+        preview["actions"][2]["action"] = "copy"
+        self.assertEqual(mp.assess(copies, proposal, names=NAMES)[0], "differs")
+
+    def test_registration_rejects_a_second_file_set_that_moves_to_another_machine_or_needs_copying(self):
+        from model_library.state import view_key
+        member = {"model_id": "org/model", "model_commit": "c" * 40, "home": {"node_id": "n0"}}
+        row = recipe(snapshots={"target": {**member, "snapshot_manifest_id": MODEL},
+                                "draft": {**member, "model_id": "org/draft", "snapshot_manifest_id": DRAFT}})
+        snapshots, proposals = [], []
+        for role, item in row["snapshots"].items():
+            manifest = item["snapshot_manifest_id"]
+            path = f"/fixture/views/{view_key(SPEC, 'n1', manifest)}"
+            folder = location("n1", hub_path=path)
+            current = entry(manifest, item["model_id"], [home("n0", binding()), folder], specs=[SPEC])
+            current["catalog_specs"][0]["snapshot"] = role
+            snapshots.append(current)
+            proposal = prepare_preview(("n0", "home-view"), ("n1", "adopt"), ("n2", "reuse"))["result"]
+            proposal.update(spec_id=SPEC, snapshot_manifest_id=manifest, snapshot=role)
+            proposal["actions"][1]["path"] = path
+            proposals.append(proposal)
+        combined = {"ok": True, "result": {"kind": "pulsar-preparation-set-plan", "eligible": True,
+                                            "spec_id": SPEC, "snapshots": proposals}}
+        found = cluster([row], files(snapshots))
+        plan = mp.compose(found, f"find:{SPEC}", previews={"0": (combined, 0)})
+        self.assertEqual(plan["blocked"], [])
+        self.assertEqual(mp.plan_choices(plan)[-1][0], "go")
+        self.assertIn("org/draft", mp.render(plan, width=120))
+        step, = plan["steps"]
+        original = proposals[1]["actions"][1]
+        for change in ({"action": "copy"}, {"node_id": "n0"}, {"path": proposals[0]["actions"][1]["path"]}):
+            proposals[1]["actions"][1] = {**original, **change}
+            self.assertEqual(mp.assess(step, combined, names=NAMES)[0], "differs")
+        proposals.pop()
+        self.assertEqual(mp.assess(step, combined, names=NAMES)[0], "differs")
+
+    def test_registration_requires_both_catalog_and_scanned_identity(self):
+        folder = found_home("n0")
+        collection = files([entry(MODEL, "org/model", [folder], specs=[SPEC, OTHER])])
+        for commit in ("c" * 40, "d" * 40):
+            found = cluster([recipe(spec, home_node=None, snapshot_revision=commit) for spec in (SPEC, OTHER)],
+                            collection)
+            self.assertEqual([key for key, _ in mp.registration_options(found)], [SPEC, OTHER])
+            plan = mp.compose(found, f"find:{OTHER}")
+            self.assertEqual(len(plan["steps"]), 1)
+            self.assertEqual(plan["steps"][0]["command"][3], OTHER)
+            self.assertEqual(bool(plan["blocked"]), commit != "c" * 40)
+        self.assertEqual(mp.plan_choices(plan), [("cancel", "Cancel")])
+
+    def test_registration_never_selects_an_unrelated_model_or_unconfirmed_copy_after_refresh(self):
+        row = recipe(snapshot_revision="c" * 40)
+        found = cluster([row], files([entry(MODEL, "org/model", [home("n0"), lost_copy("n1")], specs=[SPEC])]))
+        plan = mp.compose(found, f"find:{SPEC}")
+        folder = lost_copy("n1")
+        saved = {**folder, "bindings": [binding()]}
+        for location in (folder, {**saved, "hub_path": "/moved"}, {**saved, "state": "unknown"},
+                         {**saved, "bindings": [binding(OTHER)]}, saved):
+            current = cluster([row], files([entry(OTHER_FILES, "org/model", [home("n1")]),
+                                            entry(MODEL, "org/model", [home("n0"), location], specs=[SPEC])]))
+            if location == saved:
+                self.assertEqual([key for key, _ in mp.registered_models(current, plan)],
+                                 [mp.model_key(current.entry(MODEL))])
+            else:
+                with self.assertRaisesRegex(ValueError, "Refresh model information"):
+                    mp.registered_models(current, plan)
+
     def test_only_this_plan_passes_the_take_over_flag(self):
         # D7: Serve, Get ready and every other menu never pass it.
         allowed = {"models_page.py", "model-library.sh", "model-library-preparation.sh", "help_pages.py",
