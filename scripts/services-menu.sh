@@ -172,9 +172,17 @@ logs() {
 # Serve a model…'s plan and run, with this page's capture; with no ACTION,
 # Serve a model… itself.
 plan_from_here() {
-  local action="$1" conf="$2" rc=0 at
+  local action="$1" conf="$2" rc=0 at rows
   local -a arguments=()
-  [ -z "$action" ] || mapfile -t arguments < <(view command --conf "$conf" --action "$action")
+  if [ -n "$action" ]; then
+    rows=$(view command --conf "$conf" --action "$action") || rc=$?
+    [ "$rc" != 130 ] || return 130
+    if [[ $rc != 0 || -z $rows ]]; then
+      printf 'The service plan could not be read. Nothing changed.\n' >&2
+      return 0
+    fi
+    mapfile -t arguments <<<"$rows"
+  fi
   rm -f -- "$INVENTORY.at"
   PULSAR_MENU_PARENT="$3" "$REPO_DIR/scripts/serve-menu.sh" "${arguments[@]}" \
     --inventory "$INVENTORY" --inventory-at "$INVENTORY_AT" \

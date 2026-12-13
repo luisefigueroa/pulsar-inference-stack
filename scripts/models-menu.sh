@@ -213,6 +213,11 @@ build_plan() {
   # The list arrives on descriptor 3 and each preview reads /dev/null: a
   # preview that reads its standard input (ssh to a remote node does) must
   # not take the previews still to run. Gum's spinner keeps the terminal.
+  view previews --target "$target" "${extra[@]}" >"$WORK/preview-commands" || {
+    rc=$?
+    [ "$rc" = 130 ] || printf 'Preview commands unavailable. No further steps ran.\n' >&2
+    return "$rc"
+  }
   while IFS= read -r -u 3 line; do
     index=${line%%$'\t'*} rest=${line#*$'\t'}
     IFS=$'\t' read -r -a command <<<"$rest"
@@ -222,7 +227,7 @@ build_plan() {
       "${COMMAND[@]}" >"$WORK/preview-$index.json" || rc=$?
     [ "$rc" -ne 130 ] || return 130
     previews+=(--preview "$index=$WORK/preview-$index.json" --preview-rc "$index=$rc")
-  done 3< <(view previews --target "$target" "${extra[@]}")
+  done 3<"$WORK/preview-commands"
   view compose --target "$target" "${extra[@]}" "${previews[@]}" --out "$PLAN"
 }
 
@@ -264,7 +269,10 @@ run_plan() {
         failed=$index halted="the files could not be checked after backup"
         break
       fi
-      reason=$(view after-backup --plan "$PLAN") || { failed=$index halted="the removal plan could not be rebuilt"; break; }
+      reason=$(view after-backup --plan "$PLAN") || {
+        rc=$? failed=$index halted="the removal plan could not be rebuilt"
+        break
+      }
       case "$reason" in
         same) ;;
         changed)
@@ -412,14 +420,17 @@ completed_storage() {
 
 # plan_page TITLE TARGET: the plan, Cancel first, until Cancel or a run.
 plan_page() {
-  local title="$1" target="$2" PLAN_CHOICE action label rc cancelled=0
+  local title="$1" target="$2" PLAN_CHOICE action label rc cancelled=0 rows
   local -a extra=() actions=() labels=()
   while true; do
     build_plan "$target" "${extra[@]}" \
       || { rc=$?; [ "$rc" -ne 130 ] || return 130; wait_continue "Plan not made" || return $?; return "$cancelled"; }
     actions=() labels=()
-    while IFS=$'\t' read -r action label; do actions+=("$action"); labels+=("$label"); done \
-      < <(models choices-of --plan "$PLAN")
+    rows=$(models choices-of --plan "$PLAN") || {
+      [ "$?" != 130 ] || return 130
+      rows=""
+    }
+    while IFS=$'\t' read -r action label; do actions+=("$action"); labels+=("$label"); done <<<"$rows"
     if [ "${actions[0]:-}" != cancel ]; then
       printf 'Plan choices unavailable. No further steps ran.\n' >&2
       return "$cancelled"
