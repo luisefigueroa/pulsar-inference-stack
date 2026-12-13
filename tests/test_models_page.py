@@ -703,6 +703,44 @@ class Plans(unittest.TestCase):
         self.assertEqual(mp.assess(steps[0], purge)[0], "differs")
         self.assertEqual(mp.assess(keep, pin)[0], "differs")
 
+    def test_missing_directory_keeps_only_its_own_recorded_path_for_purge_and_unpin(self):
+        from model_library.local import prepared_record
+        for pinned in (False, True):
+            model = ready_model(pinned=pinned)
+            missing = model["locations"][1]
+            del missing["path"]
+            record = prepared_record(
+                {"schema_version": 1, "kind": "pulsar-home", "snapshot_manifest_id": MODEL, "node_id": "n1",
+                 "hub_path": missing["hub_path"], "path": missing["hub_path"] + "/snapshot",
+                 "verification": {"snapshot_manifest_id": MODEL}, "verified_at": utc(NOW)},
+                spec_id=SPEC, topology_id="fixture", rank=1, pinned=pinned)
+            missing.update(state="missing", bindings=[record])
+            found = cluster([recipe()], files([model]))
+            preview = purge_preview(("n0", "release-binding"), ("n1", "remove-copy"), ("n2", "remove-copy"))
+            views = preview["result"]["plan"]["views"]
+            views[1] = dict(record)
+            if pinned:
+                for view in views:
+                    view["pinned"] = True
+                preview = {"kind": "pulsar-retention-plan", "action": "unpin", "views": views}
+            for prefix in (("unkeep:",) if pinned else ("purge:", "cluster:")):
+                plan = mp.compose(found, prefix + SPEC)
+                step = plan["steps"][0]
+                self.assertEqual(mp.assess(step, preview), ("same", ""))
+                if not pinned:
+                    self.assertIn("1 missing copy on spark-2", flat(mp.decision(plan, width=80)))
+                    self.assertIn("212 GiB", flat(step["sentence"]))
+                    self.assertNotIn("424 GiB", flat(step["sentence"]))
+                views[1]["path"] += "/other"
+                self.assertEqual(mp.assess(step, preview)[0], "differs")
+                views[1] = dict(record)
+            for diff in ({"node_id": "n2"}, {"hub_path": "/other"}, {"path": "../relative"},
+                         {"is_home_view": True}, {"snapshot_manifest_id": OTHER_FILES}):
+                missing["bindings"] = [dict(record, **diff)]
+                self.assertIsNone(mp._copy_scope(cluster([recipe()], files([model])), SPEC, purge=not pinned), diff)
+            missing.update(bindings=[record], state="unknown")
+            self.assertIsNone(mp._copy_scope(cluster([recipe()], files([model])), SPEC, purge=not pinned))
+
     def test_keep_and_stop_keeping_are_pin_and_unpin(self):
         found = cluster([recipe()], files([ready_model()]))
         self.assertEqual(mp.intent_choices(found, "keep"), [(f"keep:{SPEC}", "Keep org/model on the cluster"), ("back", "Back")])

@@ -1443,16 +1443,29 @@ def _copy_scope(cluster: Cluster, spec: str, *, purge: bool) -> list[list] | Non
     copies = []
     manifests = set(cluster.manifests(spec).values())
     for entry, location in cluster.bound(spec):
-        identity = [location.get("node_id"), entry.get("snapshot_manifest_id"), location.get("hub_path"),
-                    location.get("path")]
-        if (not all(isinstance(value, str) and value for value in identity) or identity[1] not in manifests
-                or not location.get("bindings_observed") or location.get("kind") not in ("home", "prepared")):
-            return None
         bindings = location["bindings"]
         own = [row for row in bindings if row.get("spec_id") == spec]
         if len(own) != 1 or type(own[0].get("pinned")) is not bool:
             return None
         home = location["kind"] == "home"
+        path = location.get("path")
+        if path is None and location.get("state") == "missing":
+            # Discovery cannot read the payload path from a missing directory.
+            # Use only its own validated binding, never a path from another copy.
+            from model_library.state import StorageError, validate_view
+            try:
+                record = validate_view(own[0])
+            except StorageError:
+                return None
+            if (record["node_id"] != location.get("node_id") or record["hub_path"] != location.get("hub_path")
+                    or record["snapshot_manifest_id"] != entry.get("snapshot_manifest_id")
+                    or record["is_home_view"] != home):
+                return None
+            path = record["path"]
+        identity = [location.get("node_id"), entry.get("snapshot_manifest_id"), location.get("hub_path"), path]
+        if (not all(isinstance(value, str) and value for value in identity) or identity[1] not in manifests
+                or not location.get("bindings_observed") or location.get("kind") not in ("home", "prepared")):
+            return None
         key = [*identity, home, own[0]["pinned"]]
         if purge:
             key += ["release-binding" if home or len(bindings) > 1 else "remove-copy", len(bindings) - 1]
@@ -1498,12 +1511,24 @@ def _pending_copies(items, spec: str, *, scan: bool) -> list[list[str]] | None:
     return sorted(copies)
 
 
+def _missing_copies(cluster: Cluster, spec: str) -> tuple[list[str], str]:
+    """Purge releases missing copies too. Their directories contribute no measured bytes."""
+    missing = [location["node_id"] for _, location in cluster.bound(spec)
+               if location.get("state") == "missing" and location["kind"] == "prepared"
+               and len(location["bindings"]) == 1]
+    if not missing:
+        return [], ""
+    return missing, (f" Release {_count(len(missing), 'missing copy', 'missing copies')} on "
+                     f"{cluster.hosts(missing)}. If the recorded files are back, Purge deletes them.")
+
+
 def _purge_plan(cluster: Cluster, plan: dict, spec: str) -> None:
     _spec(cluster, spec)
     fact = purge_facts(cluster, spec) or {"freed": {}, "total": 0, "unfinished": [], "homes": [],
                                           "pinned_on": [], "in_use_on": []}
     name = cluster.name(spec)
     clear = plan["intent"] == "clear"
+    missing, release = ([], "") if clear else _missing_copies(cluster, spec)
     unfinished = fact["unfinished"]
     if clear:
         where = cluster.hosts(item["node_id"] for item in unfinished)
@@ -1519,9 +1544,10 @@ def _purge_plan(cluster: Cluster, plan: dict, spec: str) -> None:
                     + (f" and clear {_count(len(unfinished), 'unfinished copy', 'unfinished copies')}"
                        if unfinished else "") + ".")
         changes = f"deletes copies on {where}"
-    plan["steps"].append(_step("purge", sentence, ["./pulsar", "model", "purge", spec, "--yes"],
+    plan["steps"].append(_step("purge", sentence + release, ["./pulsar", "model", "purge", spec, "--yes"],
                                ["./pulsar", "model", "purge", spec, "--plan", "--json"],
-                               {"spec": spec, "nodes": list(fact["freed"]), "clear": clear, "changes": changes,
+                               {"spec": spec, "nodes": list(fact["freed"]) + missing, "clear": clear,
+                                "changes": changes,
                                 "copies": _copy_scope(cluster, spec, purge=True),
                                 "pending": _pending_copies(unfinished, spec, scan=True)},
                                authority=True, entries=cluster.entries))
@@ -1605,16 +1631,20 @@ def _cluster_plan(cluster: Cluster, plan: dict, spec: str) -> None:
         where = cluster.hosts(fact["freed"]) if fact["freed"] else "its nodes"
         clear = (f" and clear {_count(len(fact['unfinished']), 'unfinished copy', 'unfinished copies')}"
                  if fact["unfinished"] else "")
+        missing, release = _missing_copies(remaining, other)
         if fact["freed"]:
             sentence = f"Delete the copies of {cluster.name(other)} on {where} ({_size(fact['total'])}){clear}."
+        elif missing:
+            sentence = f"Release the copies of {cluster.name(other)}{clear}."
         else:
             # Its copies are the home or shared with another recipe here: Purge only lets go of them.
             sentence = (f"Release the copies of {cluster.name(other)}{clear}; their files stay for the steps after "
                         "it, and this step deletes none.")
         plan["steps"].append(_step(
-            "purge", sentence,
+            "purge", sentence + release,
             ["./pulsar", "model", "purge", other, "--yes"], ["./pulsar", "model", "purge", other, "--plan", "--json"],
-            {"spec": other, "nodes": list(fact["freed"]), "clear": False, "changes": f"deletes copies on {where}",
+            {"spec": other, "nodes": list(fact["freed"]) + missing, "clear": False,
+             "changes": f"deletes copies on {where}",
              "before": _copy_scope(cluster, other, purge=True), "copies": _copy_scope(remaining, other, purge=True),
              "pending": _pending_copies(fact["unfinished"], other, scan=True)},
             authority=True, entries=cluster.entries))
