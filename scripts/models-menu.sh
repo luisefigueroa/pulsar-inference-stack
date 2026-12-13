@@ -925,7 +925,13 @@ restore_page() {
       1) title="Select archived files" ;;
       2) title="Select a destination machine" ;;
     esac
-    menu=$(view restore-options "${selectors[@]}") || { rc=$?; [ "$rc" != 130 ] || return 130; return 0; }
+    menu=$(view restore-options "${selectors[@]}") || {
+      rc=$?
+      [ "$rc" != 130 ] || return 130
+      # A failed read can leave partial output. Keep only Back on this step.
+      menu=""
+      printf '\nCould not load the restore choices. Go back to choose again or refresh storage information.\n' | text
+    }
     keys=() labels=()
     while IFS=$'\t' read -r kind key label; do
       case "$kind" in

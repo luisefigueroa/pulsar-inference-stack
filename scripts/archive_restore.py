@@ -24,18 +24,20 @@ def lookup(cluster, row: dict) -> tuple[dict, list[str]]:
     """Find exact manifests. A match is a candidate until Restore verifies every hash."""
     if not cluster.archive_root:
         return {}, ["The archive location is unavailable. Check Archive location."]
-    found, notes = {}, []
+    found, notes, identities = {}, [], {}
     for role, member in members(row).items():
         model = member["model_id"]
         revision = member["model_commit"]
         manifest = member["snapshot_manifest_id"]
         label = f"{clean(role or 'target')} · {clean(model)} @ {clean(revision)[:8]}"
+        # A role without a matching backup can precede one with the same manifest.
+        identity = model, revision
+        if manifest and identities.setdefault(manifest, identity) != identity:
+            raise ValueError("the catalog assigns conflicting models or revisions to one archive manifest")
         if not manifest or not revision:
             notes.append(f"{label} has no exact manifest or revision.")
             continue
         if manifest in found:
-            if (model, revision) != (found[manifest]["model_id"], found[manifest]["revision"]):
-                raise ValueError("the catalog assigns conflicting models to the same archive manifest")
             found[manifest]["roles"].append(role)
             continue
         original = [loc for loc in (cluster.entry(manifest) or {}).get("locations") or []
@@ -64,6 +66,9 @@ def choices(cluster, spec: str = "", selection: str = ""):
             yield "option", key, f"{cluster.name(key)} · {key[:length]}"
         if not cluster.catalog:
             yield "note", "-", "No current catalog recipes are available."
+        return
+    if spec not in cluster.catalog:
+        yield "note", "-", "The selected recipe is no longer in the catalog. Go back to the recipe list."
         return
     row = cluster.catalog[spec]
     found, notes = lookup(cluster, row)

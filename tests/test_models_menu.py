@@ -128,6 +128,31 @@ class Restore(Menu):
         self.assertEqual(self.menus()[5][0], "Select a catalog recipe")
         self.assertEqual(self.commands(), SCAN)
 
+    def test_a_removed_recipe_keeps_the_file_step_and_back_returns_to_the_catalog(self):
+        ui = self.root / "scripts/ui.sh"
+        before, after = ui.read_text().rsplit("choose_index() {", 1)
+        ui.write_text(before + 'choose_index() {\n'
+                      '  if [ "$1" = "Select a catalog recipe" ]; then\n'
+                      '    echo \'{"entries":[]}\' >"$CATALOG"\n'
+                      '  fi\n' + after)
+        text = self.restore(["Restore a model…", "0", "enter", "Back", "Back"])
+        self.assertIn("selected recipe is no longer in the catalog", text)
+        self.assertEqual(self.menus()[2:4], [["Select archived files", "Back"], ["Select a catalog recipe", "Back"]])
+        self.assertEqual(self.commands(), SCAN)
+
+    def test_conflicting_manifests_keep_the_current_step_without_a_restore_choice(self):
+        member = dict(model_id="org/model", model_commit="c" * 40, snapshot_manifest_id=self.key, home=None)
+        self.entries(recipe(snapshots={"target": member, "draft": dict(member, model_id="org/draft")}))
+        for tail, rc in ((["esc", "Back", "Back"], 0), (["ctrl-c"], 130)):
+            with self.subTest(tail=tail):
+                self.again()
+                text = self.restore(["Restore a model…", "0", *tail], rc=rc)
+                self.assertIn("Could not load the restore choices", text)
+                self.assertEqual(self.menus()[2], ["Select archived files", "Back"])
+                if not rc:
+                    self.assertEqual(self.menus()[3][0], "Select a catalog recipe")
+                self.assertEqual(self.commands(), SCAN)
+
     def test_review_defaults_to_cancel_and_back_retraces_the_selection(self):
         self.restore([*self.path, "enter", "Back", "Back", "Back", "Back"])
         self.assertEqual(self.menus()[4], ["Review restore", "Cancel", "Go ahead"])

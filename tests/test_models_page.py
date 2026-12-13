@@ -520,6 +520,17 @@ class ArchiveRestore(unittest.TestCase):
         rows = list(mp.archive_restore.choices(source, SPEC, *args))
         return [(value, label) for kind, value, label in rows if kind == "option"]
 
+    def test_conflicting_roles_block_restore_in_either_catalog_order(self):
+        target = dict(model_id="org/model", model_commit="c" * 40, snapshot_manifest_id=self.key, home=None)
+        for draft in (dict(target, model_id="org/draft"), dict(target, model_commit="d" * 40)):
+            for roles in ({"draft": draft, "target": target}, {"target": target, "draft": draft}):
+                with self.subTest(first=next(iter(roles)), draft=draft):
+                    source = self.source(recipe(snapshots=roles))
+                    with self.assertRaisesRegex(ValueError, "conflicting models or revisions"):
+                        self.options(source)
+                    with self.assertRaisesRegex(ValueError, "conflicting models or revisions"):
+                        mp.compose(source, self.target)
+
     def test_restore_without_local_files_registration_or_receipt_checks_exact_manifest(self):
         other = write_backup(self.archive, size=5)
         source = self.source()
