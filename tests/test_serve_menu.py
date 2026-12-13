@@ -323,6 +323,7 @@ if [[ $1 = -m && ( $2 = scripts.serve_plan || $2 = scripts.models_page ) ]]; the
           ( $3 = "$FAIL_READ" && " $* " != *" --preview "* ) ]]; then
         if [[ $FAIL_AFTER_PREPARE != 1 || -e $FIXTURES/prepare.count ]]; then
             if [[ $FAIL_OUTPUT = partial ]]; then "$TEST_PYTHON" "$@"; fi
+            printf '%s %s\n' "$2" "$3" >> "$FIXTURES/failed-read"
             exit "${FAIL_READ_RC:-2}"
         fi
     fi
@@ -1640,6 +1641,10 @@ class NeedsEverything(Harness):
                                FAIL_READ="selected", FAIL_AFTER_PREPARE="1", FAIL_READ_RC="130",
                                **self.fail_plan_read())
         self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        # The command double records KEY.count for each call, including model prepare.
+        self.assertTrue(any(line.startswith("model prepare ") for line in self.ran()))
+        self.assertTrue((self.fixtures / "prepare.count").exists())
+        self.assertEqual((self.fixtures / "failed-read").read_text().splitlines(), ["scripts.serve_plan selected"])
         self.assertEqual(len(self.menus()), 2)
         self.assertEqual(self.commands().count("inventory --json"), 1)
         self.assertFalse(log.exists())
