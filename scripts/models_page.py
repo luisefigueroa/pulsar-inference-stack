@@ -1542,6 +1542,15 @@ def describe_files(cluster: Cluster, plan: dict) -> None:
     for number, step in enumerate(plan["steps"], 1):
         kind, facts = step["kind"], step["facts"]
         spec = facts.get("spec")
+        if kind == "move":
+            origin, destination = cluster.host(facts["from"]), cluster.host(facts["to"])
+            if facts.get("reuse"):
+                condition = (f"Keep the originals on {origin} until Pulsar verifies the existing files "
+                             f"on {destination}.")
+            else:
+                condition = (f"Nothing is lost: the files on {origin} are deleted only after the copy "
+                             f"on {destination} verifies.")
+            plan["move_help"] = [condition, "If interrupted, check both machines before retrying."]
         whole = kind in ("purge", "pin", "unpin")
         if spec:
             row = cluster.catalog[spec]
@@ -1968,9 +1977,6 @@ def _move_step(cluster: Cluster, plan: dict, name: str, what: str, source: str, 
         command, preview, {**files, "from": source, "to": node, "changes": f"frees {size} on {origin}"},
         authority=True, entries=cluster.entries, summary=title.rstrip(".")))
     plan["footer"] = [f"{destination} · {capacity}. Dependent copies block the move."]
-    plan["move_help"] = [
-        f"Nothing is lost: the files on {origin} are deleted only after the copy on {destination} verifies.",
-        "If interrupted, check both machines before retrying."]
     plan["done"] = f"the files of {name} are on {destination}"
 
 

@@ -1548,6 +1548,9 @@ class MoveAModel(unittest.TestCase):
             self.assertIn("No copy is made", flat(view))
             self.assertIn("spark-3 · 1.80 TiB free after reserve", flat(view))
             self.assertNotIn("Pulsar copies", flat(view))
+            self.assertNotIn("the copy on", flat(view))
+        self.assertIn("Keep the originals on spark-1 until Pulsar verifies the existing files on spark-3.",
+                      flat(mp.render(plan)))
 
     def test_a_short_move_review_still_names_the_other_recipe_and_retirement_condition(self):
         found = cluster([recipe(OTHER, nodes=1), recipe(nodes=1)],
@@ -1564,7 +1567,10 @@ class MoveAModel(unittest.TestCase):
             for word in ("spark-1", "spark-3", "212 GiB", "free after reserve", SPEC[:12], OTHER[:12],
                          "only after verification" if reuse else "verifies them, then deletes them"):
                 self.assertIn(word, flat(brief))
-            self.assertIn("If interrupted, check both machines", flat(mp.render(plan)))
+            full = flat(mp.render(plan))
+            self.assertIn("If interrupted, check both machines", full)
+            self.assertEqual("the copy on spark-3 verifies" in full, not reuse)
+            self.assertEqual("verifies the existing files on spark-3" in full, reuse)
 
     def test_a_target_is_the_plan_free_up_space_makes_for_the_same_move(self):
         found = self.found()
