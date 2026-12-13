@@ -22,6 +22,52 @@ class PreviousService(Scenario):
         self.membership = {"id": c.topology["topology_id"],
                            "members": [[n["node_id"], n["hostname"]] for n in c.topology["nodes"]]}
 
+    def test_pre_stop_check_accepts_only_the_selected_dry_run_or_an_expected_conflict(self):
+        from tests.test_serve_plan import envelope, start_blocked
+        spec = "a" * 64
+        placement = ["--placement-nodes", "worker,api"]
+        command = ["./pulsar", "start", spec, *placement]
+        from scripts.start_checks import CHECK_IDS
+        nodes = self.nodes[2:0:-1]
+        plan = {"spec_id": spec, "membership": self.membership, "serving": nodes,
+                "port_conflicts": start_blocked("port_in_use")["error"]["details"],
+                "steps": [{"kind": "stop", "facts": {"conf": "c" * 64}}, {"kind": "start", "command": command}]}
+        service = container_runtime.service_identifier(spec, self.membership["id"], nodes)
+        other = container_runtime.service_identifier(spec, self.membership["id"], nodes[::-1])
+        checks = [{"id": name, "outcome": "pass"} for name in CHECK_IDS]
+        launch = dict(selected_spec_id=spec, spec_id=spec, lifecycle_action="dry-run", matches_selected_spec=True,
+                      checks=checks, service_id=service, effective_spec={"recipe": {"geometry": {"nodes": 2}}})
+        self.assertEqual(recovery.reviewed_start(plan, placement), command[2:])
+        for rc, result, allowed in (
+                (0, envelope(launch), True), (0, envelope(dict(launch, selected_spec_id="b" * 64)), False),
+                (0, envelope(dict(launch, lifecycle_action="start")), False),
+                (0, envelope(dict(launch, service_id=other)), False),
+                (0, envelope(dict(launch, matches_selected_spec=False)), False),
+                (0, envelope(dict(launch, checks=checks[:-1])), False),
+                (0, envelope(dict(launch, checks=checks + [{"id": "image", "outcome": "fail"}])), False),
+                (0, envelope(dict(launch, effective_spec={"recipe": {"geometry": {"nodes": 3}}})), False),
+                (1, envelope(launch), False), (1, start_blocked("port_in_use", "memory_insufficient"), True),
+                (1, start_blocked("service_exists"), False), (1, start_blocked("image_missing"), False),
+                (1, start_blocked("model_files_not_ready"), False), (1, start_blocked(), False),
+                (1, {"ok": True}, False), (3, start_blocked("port_in_use"), False)):
+            with self.subTest(rc=rc, result=result):
+                if allowed:
+                    self.assertEqual(recovery.before_stop(plan, placement, result, rc), "ready")
+                else:
+                    with self.assertRaises(ValueError):
+                        recovery.before_stop(plan, placement, result, rc)
+        for version in (True, 1.0):
+            with self.assertRaises(ValueError):
+                recovery.before_stop(plan, placement, dict(envelope(launch), schema_version=version), 0)
+        plan["steps"][0]["facts"]["conf"] = spec
+        self.assertEqual(recovery.before_stop(plan, placement, start_blocked("service_exists"), 1), "weights")
+        with self.assertRaisesRegex(ValueError, "port conflict changed"):
+            recovery.before_stop(dict(plan, port_conflicts=[]), placement, start_blocked("port_in_use"), 1)
+        self.assertEqual(recovery.before_stop(dict(plan, restart=True, port_conflicts=[]), placement,
+                                              start_blocked("service_exists", "port_in_use"), 1), "weights")
+        with self.assertRaisesRegex(ValueError, "Start has changed"):
+            recovery.before_stop(plan, placement[:-1] + ["api,worker"], envelope(launch), 0)
+
     def previous(self, *, record=True):
         spec, _, _ = self.service(2, [2, 1], record=record)
         old, requested = spec["spec_id"], "d" * 64

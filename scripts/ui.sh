@@ -780,11 +780,46 @@ confirm() {
   done
 }
 
-# reviewed_stop [--reference INVENTORY] ACTION [SPEC...] — never run
+# Finish Start's read-only checks after approval and before Stop takes its
+# exclusive lock. A running service can block the dry run before file checks.
+check_start_before_stop() {
+  local -a check=(python3 -m scripts.serve_plan before-stop --repo-root "$REPO_DIR" --plan "$1") request
+  local rows preview verdict rc=0
+  rows=$("${check[@]}") || return $?
+  mapfile -t request <<<"$rows"
+  [[ ${request[0]:-} =~ ^[a-f0-9]{64}$ ]] || return 1
+  if [ "${#request[@]}" != 1 ]; then
+    [[ ${#request[@]} = 3 && ( ${request[1]} = --node || ${request[1]} = --placement-nodes ) ]] || return 1
+  fi
+  preview=$(spin "Rechecking the serving requirements before Stop…" \
+    bash -c 'unset PULSAR_LAUNCH_PLAN_OUT; exec "$@" </dev/null 2>/dev/null' _ \
+    "$REPO_DIR/pulsar" start "${request[@]}" --dry-run --json) || rc=$?
+  [ "$rc" != 130 ] || return 130
+  verdict=$("${check[@]}" --preview-rc "$rc" <<<"$preview") || return $?
+  case "$verdict" in
+    ready) return 0 ;;
+    weights)
+      spin "Checking the prepared files before Stop…" bash -c 'exec "$@" </dev/null >/dev/null 2>&1' _ \
+        "$REPO_DIR/scripts/check-weights.sh" "${request[@]}" || {
+          [ "$?" != 130 ] || return 130
+          python3 -m scripts.terminal_format --status fail "✗" \
+            "The prepared files could not be verified. Review the plan again." >&2
+          return 1
+        } ;;
+    *) return 1 ;;
+  esac
+}
+
+# reviewed_stop [--before-start PLAN] [--reference INVENTORY] ACTION [SPEC...] — never run
 # the equivalent CLI command if the reviewed operation refuses the scope.
 # 0 stopped, 1 declined, 2 inspect, 3 review a new plan, 130 interrupted.
 reviewed_stop() {
-  local runner="$REPO_DIR/scripts/stop-reviewed.sh" preview approval question rc
+  local runner="$REPO_DIR/scripts/stop-reviewed.sh" preview approval question rc before=""
+  if [ "${1:-}" = --before-start ]; then
+    [[ -n ${2:-} && ${3:-} = --reference ]] || return 3
+    before=$2
+    shift 2
+  fi
   # A declined second review also invalidates the caller's service list.
   STOP_REVIEW_CHANGED=0
   while true; do
@@ -800,6 +835,11 @@ reviewed_stop() {
       return 3
     fi
     confirm "$question" no || { rc=$?; echo 'Nothing was stopped.'; [ "$rc" -ne 130 ] || return 130; return 1; }
+    if [ -n "$before" ]; then
+      check_start_before_stop "$before" || rc=$?
+      [ "$rc" != 130 ] || return 130
+      [ "$rc" = 0 ] || return 3
+    fi
     STOP_APPLY_STARTED=1
     "$runner" apply "$approval" "$@" || rc=$?
     case "$rc" in

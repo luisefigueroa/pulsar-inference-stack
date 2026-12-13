@@ -927,6 +927,9 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
         return plan
     if restart:
         return _restart(plan, row, entries, inventory, service, stops, hosts, placement, ref)
+    # Keep the dry run's port conflicts for the final check before Stop.
+    # Restart has no earlier Start preview. It checks its own service instead.
+    plan["port_conflicts"] = [record for record in records if record.get("blocker") == "port_in_use"]
     if stop and stop != spec:
         _switch_from(plan, stop, stops, inventory, catalog)
     # What this plan cannot stop. GPU processes are notes: Start measures the
@@ -2156,8 +2159,9 @@ def main(argv: list[str] | None = None) -> int:
     compose_.add_argument("--out", required=True)
     for command in (listing, previews, compose_):
         command.add_argument("--archive-location", choices=sorted(ARCHIVE_LOCATION))
-    for name in ("render", "steps", "choices", "facts", "model", "stop-request", "prepare-only", "stage-review", "checked-membership"):
+    for name in ("render", "steps", "choices", "facts", "model", "stop-request", "prepare-only", "stage-review", "checked-membership", "before-stop"):
         sub.add_parser(name).add_argument("--plan", required=True)
+    sub.choices["before-stop"].add_argument("--preview-rc", type=int)
     sub.choices["render"].add_argument("--brief", action="store_true")
     compose_.add_argument("--from-home", action="store_true")
     command_ = sub.add_parser("command")
@@ -2353,6 +2357,16 @@ def main(argv: list[str] | None = None) -> int:
             print(clean(stages[0]["question"]))
         elif args.command == "model":
             print(clean(plan["model_id"]))
+        elif args.command == "before-stop":
+            from scripts.serve_recovery import before_stop, reviewed_start
+            stop_request(plan)
+            checked_membership(plan, names, args.repo_root)
+            row = {"geometry": {"nodes": len(plan["serving"])}}
+            placement = placement_args(row, names, plan["serving"], ",".join(plan["serving"]))
+            if args.preview_rc is None:
+                print(*reviewed_start(plan, placement), sep="\n")
+            else:
+                print(before_stop(plan, placement, json.load(sys.stdin), args.preview_rc))
         elif args.command == "stop-request":
             print(*stop_request(plan), sep="\n")
         elif args.command == "steps":

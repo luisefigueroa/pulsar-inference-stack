@@ -806,7 +806,8 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
           break
         fi
         mapfile -t targets <<<"$request"
-        _PULSAR_SERVE_TOPOLOGY="$membership" reviewed_stop --reference "$INVENTORY" "${targets[@]}" || rc=$?
+        _PULSAR_SERVE_TOPOLOGY="$membership" reviewed_stop --before-start "$PLAN" \
+          --reference "$INVENTORY" "${targets[@]}" || rc=$?
         forget_inventory
         case "$rc" in
           0) stopped=1 ;;
