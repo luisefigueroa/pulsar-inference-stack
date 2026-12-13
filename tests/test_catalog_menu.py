@@ -1966,15 +1966,15 @@ HOSTS = {"head": ("n0", "spark-1"), "w1": ("n1", "spark-2"), "w2": ("n2", "spark
 
 def inventory(*services, generated_at="2026-09-05T00:08:00Z", unobserved=()):
     """A service inventory document; each service is (spec_id, state, node keys[, matches])."""
-    nodes = {key: {"node_id": node_id, "hostname": host, "confirmed": True,
+    nodes = {key: {"node_id": node_id, "hostname": host, "confirmed": True, "topology_index": index,
                    "probe_status": "unreachable" if key in unobserved else "ok"}
-             for key, (node_id, host) in HOSTS.items()}
+             for index, (key, (node_id, host)) in enumerate(HOSTS.items())}
     rows = [{"service_id": spec, "conf": spec, "state": state, "ownership": "managed", "safe_to_stop": True,
              "matches_selected_spec": rest[0] if rest else True,
              "ranks": [{"rank": str(i), "node": key} for i, key in enumerate(keys)]}
             for spec, state, keys, *rest in services]
-    return {"schema_version": 1, "generated_at": generated_at, "nodes": nodes, "worker": {"status": "ok"},
-            "unmanaged_gpu_processes": [], "services": rows}
+    return {"schema_version": 1, "generated_at": generated_at, "topology_id": "a" * 64,
+            "nodes": nodes, "worker": {"status": "ok"}, "unmanaged_gpu_processes": [], "services": rows}
 
 
 def epoch(minutes_before):

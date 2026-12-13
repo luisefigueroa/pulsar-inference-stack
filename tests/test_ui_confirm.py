@@ -1519,7 +1519,8 @@ class BundledGumServe(BundledGum):
                 option = "--switch-from" if action == "switch" else "--restart"
                 script = f"export PULSAR_MENU_PARENT=Home\n{script.rstrip()} {option} {OTHER}\n"
                 steps = [(b"running on spark-1", b"\r")] if action == "switch" else []
-                steps.extend([(b"Go ahead", b"\x1b[B\r"), (b"machine-0", b"\r"), (b"> Back", b"\r")])
+                label = b"Switch model" if action == "switch" else b"Restart service"
+                steps.extend([(label, b"\x1b[B\r"), (b"machine-0", b"\r"), (b"> Back", b"\r")])
                 code, output = self.drive(script, steps[0][1], ready=steps[0][0], then=steps[1:],
                                           columns=120, rows=40)
                 self.assertEqual(code, 0, output)
@@ -1570,8 +1571,9 @@ class BundledGumServe(BundledGum):
         root, script = self.fixture()
         (root / "fixtures" / "start-plan.json").write_text(json.dumps(start_blocked("prerequisite_failed")))
         code, output = self.drive(script, b"\r", ready=b"running on spark-1", rows=12, then=[
-            (b"Pulsar will:", b"q"), (b"> Cancel", b"\x1b[B\r"), (b"Recipe details", b"\x03")])
+            (b"Planned steps:", b"q"), (b"> Cancel", b"\x1b[B\r"), (b"Recipe details", b"\x03")])
         self.assertEqual(code, 130, output)
+        self.assertNotIn("Pulsar will:", output)
         screen = "\n".join(views(output.rsplit("\x1b[?1049l", 1)[1], 12, 80)[0])
         for label in ("Serve org/model", "Blocked: prerequisite_failed found.", "> Cancel", "Details", "Show full plan"):
             self.assertIn(label, screen)

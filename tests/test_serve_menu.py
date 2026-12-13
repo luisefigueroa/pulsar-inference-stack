@@ -557,7 +557,10 @@ class Switch(Harness):
     def test_selected_recipe_reaches_only_its_plan_and_defaults_to_cancel(self):
         result = self.run_menu(["enter"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models › org/model")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.menus(), [["Serve model", "Cancel", "Go ahead", "Details"]])
+        self.assertEqual(self.menus(), [["Serve model", "Cancel", "Switch model", "Recipe details…"]])
+        self.assertIn(f"Selected spec {SPEC[:12]}", " ".join(result.stdout.split()))
+        self.assertIn("Original files spark-1", " ".join(result.stdout.split()))
+        self.assertIn("Review the listed stops separately.", result.stdout)
         self.assertIn(f"start {SPEC} --dry-run --json", self.commands())
         self.assertEqual(self.ran(), [])
 
@@ -585,12 +588,51 @@ class Switch(Harness):
                 with self.subTest(stage=stage, code=code):
                     self.answers = self.root / f"{stage}-{code}"
                     args = () if stage == "list" else ("--selected-spec", SPEC)
-                    answers = ["enter", "Go ahead"] if stage == "list" else ["Go ahead"]
+                    answers = ["enter", "Start model"] if stage == "list" else ["Start model"]
                     result = self.run_menu(answers, *args, PULSAR_MENU_PARENT="Home", FAIL_READ=stage,
                                            FAIL_READ_RC=str(code), FAIL_OUTPUT="partial", **env)
                     self.assertEqual(result.returncode, 130 if code == 130 else 0, result.stdout + result.stderr)
                     self.assertEqual(self.menus(), [])
                     self.assertEqual(self.ran(), [])
+
+    def test_start_requires_one_observation_of_each_selected_machine_in_the_saved_cluster(self):
+        self.fixture("start-plan", envelope({"checks": []}), rc=0)
+        for change in ("dropped", "duplicate", "unconfirmed", "position", "unset", "cluster"):
+            with self.subTest(change=change):
+                doc = inventory()
+                machine = doc["nodes"]["w1"]
+                if change == "dropped":
+                    del doc["nodes"]["w1"]
+                elif change == "duplicate":
+                    doc["nodes"]["duplicate"] = machine.copy()
+                elif change == "unconfirmed":
+                    machine["confirmed"] = False
+                elif change == "position":
+                    machine["topology_index"] = 2
+                elif change == "unset":
+                    machine["probe_status"] = "unset"
+                else:
+                    doc["topology_id"] = "b" * 64
+                self.inventory(doc)
+                self.answers = self.root / f"inventory-{change}"
+                review = self.run_menu(["Cancel"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home")
+                self.assertEqual(review.returncode, 0, review.stdout + review.stderr)
+                self.assertNotIn("Start model", self.menus()[-1])
+                self.assertIn("Running services could not be checked", " ".join(review.stdout.split()))
+                self.assertEqual(self.ran(), [])
+
+    def test_failed_inventory_cannot_offer_start_or_claim_files_are_ready(self):
+        self.fixture("start-plan", envelope({"checks": []}), rc=0)
+        for code, result in ((2, NOTHING_RUNNING), (0, {})):
+            with self.subTest(code=code):
+                self.fixture("inventory", result, rc=code)
+                self.answers = self.root / f"inventory-{code}"
+                review = self.run_menu(["Cancel"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home")
+                self.assertEqual(review.returncode, 0, review.stdout + review.stderr)
+                self.assertNotIn("Start model", self.menus()[-1])
+                self.assertIn("Running services could not be checked", " ".join(review.stdout.split()))
+                self.assertNotIn("files are ready", " ".join(review.stdout.split()))
+                self.assertEqual(self.ran(), [])
 
     def test_failed_preview_list_never_runs_previews_or_offers_start(self):
         self.inventory(NOTHING_RUNNING)
@@ -598,18 +640,19 @@ class Switch(Harness):
         for code in (2, 130):
             with self.subTest(code=code):
                 self.answers = self.root / f"previews-{code}"
+                self.choose_log = self.root / f"previews-{code}.log"
                 result = self.run_menu(["Continue"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home",
                                        FAIL_READ="previews", FAIL_READ_RC=str(code), FAIL_OUTPUT="partial", **env)
                 self.assertEqual(result.returncode, 130 if code == 130 else 0, result.stdout + result.stderr)
                 if code == 2:
                     self.assertIn("Preview commands unavailable", result.stderr)
-                self.assertFalse(any("Go ahead" in menu for menu in self.menus()))
+                self.assertEqual(self.menus(), [] if code == 130 else [["Plan not made", "Continue"]])
                 self.assertEqual(set(self.commands()), {"inventory --json"})
                 self.assertEqual(self.ran(), [])
 
     def test_interrupted_plan_details_cannot_open_change_plan(self):
         self.fixture("image-plan", envelope(image_plan((0, "ok"), (1, "missing"), (2, "ok"))))
-        result = self.run_menu(["Change…"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home",
+        result = self.run_menu(["Change plan…"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home",
                                FAIL_READ="facts", FAIL_READ_RC="130", FAIL_OUTPUT="partial", **self.fail_plan_read())
         self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
         self.assertEqual([menu[0] for menu in self.menus()], ["Serve model"])
@@ -638,7 +681,7 @@ class Switch(Harness):
     def test_selected_preparation_omits_start_and_stop_even_when_another_service_is_running(self):
         result = self.run_menu(["enter"], "--ready", "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.menus(), [["Prepare without starting", "Cancel", "Details"]])
+        self.assertEqual(self.menus(), [["Prepare without starting", "Cancel", "Recipe details…"]])
         self.assertTrue(any(line.startswith(f"model prepare {SPEC} ") for line in self.commands()))
         self.assertFalse(any(line.startswith(("start ", "stop ")) for line in self.commands()))
         self.assertEqual(self.ran(), [])
@@ -655,13 +698,13 @@ class Switch(Harness):
 
     def test_a_selected_run_tells_the_catalog_to_discard_prior_captures(self):
         self.reviewed_stops()
-        result = self.run_menu(["Go ahead", "yes", "Back"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        result = self.run_menu(["Switch model", "yes", "Back"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
         self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
         self.assertEqual(self.ran(), [f"start {SPEC}"])
 
     def test_the_plan_does_not_authorize_a_stop_or_start_after_a_declined_stop(self):
         log = self.reviewed_stops()
-        result = self.run_menu(["enter", "Go ahead", "esc", "Back"], PULSAR_MENU_PARENT="Home")
+        result = self.run_menu(["enter", "Switch model", "esc", "Back"], PULSAR_MENU_PARENT="Home")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.ran(), [])
         self.assertEqual(json.loads(log.read_text())[-2:], ["blocker", OTHER])
@@ -672,7 +715,7 @@ class Switch(Harness):
         log = self.reviewed_stops()
         self.inventory(inventory((SPEC, "stale", ["head", "w1", "w2"]), (OTHER, "running", ["head", "w1", "w2"])))
         self.fixture("start-plan", start_blocked("service_exists", "port_in_use"), rc=1)
-        result = self.run_menu(["enter", "Go ahead", "yes", "Back"], "--switch-from", OTHER,
+        result = self.run_menu(["enter", "Switch model", "yes", "Back"], "--switch-from", OTHER,
                                PULSAR_MENU_PARENT="Home › Running services › org/other")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         preview, applied = [json.loads(line) for line in log.read_text().splitlines()]
@@ -683,7 +726,7 @@ class Switch(Harness):
 
     def test_changed_identity_requires_a_new_plan_and_does_not_offer_restoration(self):
         log = self.reviewed_stops(apply=(3,))
-        result = self.run_menu(["Go ahead", "yes", "enter"], "--restart", OTHER, PULSAR_MENU_PARENT="Home")
+        result = self.run_menu(["Restart service", "yes", "enter"], "--restart", OTHER, PULSAR_MENU_PARENT="Home")
         self.assertEqual(result.returncode, 0, result.stderr)
         preview, applied = [json.loads(line) for line in log.read_text().splitlines()]
         self.assertEqual(preview[-2:], ["restart", OTHER])
@@ -695,7 +738,7 @@ class Switch(Harness):
 
     def test_a_partial_stop_cannot_continue_or_offer_an_automatic_retry(self):
         log = self.reviewed_stops(apply=(1,))
-        result = self.run_menu(["enter", "Go ahead", "yes", "Back"], PULSAR_MENU_PARENT="Home")
+        result = self.run_menu(["enter", "Switch model", "yes", "Back"], PULSAR_MENU_PARENT="Home")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(log.read_text().splitlines()), 2)
         self.assertEqual(self.ran(), [])
@@ -704,7 +747,7 @@ class Switch(Harness):
 
     def test_interrupting_stop_review_leaves_the_enclosing_plan(self):
         log = self.reviewed_stops()
-        result = self.run_menu(["enter", "Go ahead", "ctrl-c"], PULSAR_MENU_PARENT="Home")
+        result = self.run_menu(["enter", "Switch model", "ctrl-c"], PULSAR_MENU_PARENT="Home")
         self.assertEqual(result.returncode, 130, result.stderr)
         self.assertEqual(self.ran(), [])
         self.assertEqual(json.loads(log.read_text())[-2:], ["blocker", OTHER])
@@ -714,7 +757,7 @@ class Switch(Harness):
 
     def test_an_interrupted_stop_preview_reports_no_removal_and_leaves_the_menu(self):
         log = self.reviewed_stops(preview=130)
-        result = self.run_menu(["enter", "Go ahead"], PULSAR_MENU_PARENT="Home")
+        result = self.run_menu(["enter", "Switch model"], PULSAR_MENU_PARENT="Home")
         self.assertEqual(result.returncode, 130, result.stderr)
         self.assertEqual(json.loads(log.read_text())[0], "preview")
         self.assertIn("No service was stopped. Start did not run.", result.stdout)
@@ -723,7 +766,7 @@ class Switch(Harness):
 
     def test_an_interrupted_stop_after_dispatch_requires_inspection(self):
         log = self.reviewed_stops(apply=(130,))
-        result = self.run_menu(["enter", "Go ahead", "yes"], PULSAR_MENU_PARENT="Home")
+        result = self.run_menu(["enter", "Switch model", "yes"], PULSAR_MENU_PARENT="Home")
         self.assertEqual(result.returncode, 130, result.stderr)
         self.assertEqual([json.loads(line)[0] for line in log.read_text().splitlines()], ["preview", "apply"])
         self.assertIn("Stop did not finish. Check Running services before retrying. Start did not run.", result.stdout)
@@ -1110,7 +1153,7 @@ class NeedsEverything(Harness):
 
     def test_preparation_from_home_never_requests_stop_approval(self):
         log = self.reviewed_stops()
-        result = self.run_menu(["enter", "Get it ready, but do not start", "Back"], PULSAR_MENU_PARENT="Home")
+        result = self.run_menu(["enter", "Prepare without starting", "Back"], PULSAR_MENU_PARENT="Home")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(log.exists())
         self.assertEqual(self.ran(), [f"model acquire {SPEC} --node spark-1 --yes",

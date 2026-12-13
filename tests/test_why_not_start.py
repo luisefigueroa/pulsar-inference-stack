@@ -174,17 +174,21 @@ class SelectedRecovery(Harness):
     def test_diagnosis_keeps_the_selected_neighbours_in_role_order(self):
         from tests.test_serve_pair_question import HOSTS, IDS, RingHarness, recipe, ring_inventory, ring_topology
         from tests.test_serve_plan import image_plan, prepare_plan
-        RingHarness.use_topology(self, ring_topology(self.root))
+        topology = ring_topology(self.root)
+        RingHarness.use_topology(self, topology)
         self.entries(recipe())
-        self.inventory(ring_inventory())
+        self.inventory(dict(ring_inventory(), topology_id=topology["topology_id"]))
         self.fixture("start-plan", start_blocked("model_files_not_ready"), rc=1)
-        self.fixture("prepare-plan", envelope(prepare_plan((IDS[2], "reuse"), (IDS[3], "reuse"))))
+        self.fixture("prepare-plan", envelope(prepare_plan((IDS[2], "reuse"), (IDS[3], "copy"))))
         self.fixture("image-plan", envelope(image_plan((2, "ok"), (3, "ok"))))
         result = self.run_menu(["3", "Serve a model…", "Cancel", "Back"], "--selected-spec", SPEC,
                                PULSAR_MENU_PARENT="Home › Models")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.commands()[0], f"start {SPEC} --placement-nodes {IDS[2]},{IDS[3]} --dry-run --json")
         self.assertIn(f"start {SPEC} --placement-nodes {HOSTS[2]},{HOSTS[3]} --dry-run --json", self.commands())
+        plan = next(menu for menu in self.menus() if menu[0] == "Serve model")
+        self.assertIn("Start model", plan)
+        self.assertIn("Prepare without starting", plan)
         self.assertEqual(self.ran(), [])
 
 
