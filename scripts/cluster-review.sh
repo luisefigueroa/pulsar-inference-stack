@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Review what changed… (Cluster menu): saved membership against what the last
+# Review detected changes… (Cluster menu): saved membership against what the last
 # discovery saw (scripts/cluster_status.py review), then one question:
 #   Save the cluster as it is now          ./pulsar topology configure
 #   Save the cluster without NODE          ./pulsar topology configure --remove-missing
@@ -40,33 +40,56 @@ ui_keep_styles
 
 status() { python3 -m scripts.cluster_status "$@" --repo-root "$REPO_DIR"; }
 
-# saved_id: the saved membership's topology_id, or nothing.
-saved_id() { python3 -m scripts.cluster_status saved-id --repo-root "$REPO_DIR" 2>/dev/null || true; }
+# A partial read cannot establish that this review saved new membership.
+saved_id() {
+  local id
+  id=$(status saved-id) || return $?
+  [ -n "$id" ] || return 1
+  printf '%s\n' "$id"
+}
+
+unconfirmed_save() {
+  [ "$1" != 130 ] || return 130
+  printf '\nThe save could not be verified. Check membership before recording SSH identities.\n'
+  wait_continue "Check membership" || return $?
+  return 1
+}
 
 # save ARGS...: configure asks its own question; identities follow a save.
 save() {
   local before after rc=0 nodes
-  before=$(saved_id)
-  "$REPO_DIR/pulsar" topology configure "$@" || rc=$?
+  before=$(saved_id) || {
+    [ "$?" != 130 ] || return 130
+    printf '\nSaved membership is unavailable. No change was requested.\n'
+    wait_continue "Check membership" || return $?
+    return 1
+  }
+  _PULSAR_SETUP_CONFIGURE=1 "$REPO_DIR/pulsar" topology configure "$@" || rc=$?
   [ "$rc" -ne 130 ] || return 130
-  after=$(saved_id)
+  if [ "$rc" = 125 ]; then
+    # A different writer may have changed the file while the prompt was open.
+    printf '\nSave cancelled.\n'
+    return 0
+  fi
   if [ "$rc" -ne 0 ]; then
     printf '\n✗ The cluster was not saved; the reason is above. Nothing changed.\n'
     wait_continue "Cluster not saved" || return
     return 0
   fi
-  if [ -z "$after" ] || [ "$before" = "$after" ]; then
+  after=$(saved_id) || { unconfirmed_save "$?"; return $?; }
+  if [ "$before" = "$after" ]; then
     printf '\nNothing was saved; the cluster is unchanged.\n'
     return 0
   fi
-  nodes=$(python3 -m scripts.cluster_status node-count --repo-root "$REPO_DIR" 2>/dev/null || echo 0)
+  nodes=$(status node-count) || { unconfirmed_save "$?"; return $?; }
+  [[ $nodes =~ ^[1-9][0-9]*$ ]] || { unconfirmed_save 1; return $?; }
   if [ "$nodes" -gt 1 ]; then
     printf '\nThe cluster is saved. Next, Pulsar records each node'"'"'s SSH identity; it shows the fingerprints and asks first.\n'
     rc=0
     "$REPO_DIR/pulsar" ssh-trust enroll || rc=$?
     [ "$rc" -ne 130 ] || return 130
     if [ "$rc" -ne 0 ]; then
-      printf '\n✗ The SSH identities were not recorded; the reason is above. Choose Check the cluster now to see what is left.\n'
+      printf '\n✗ The SSH identities were not recorded; the reason is above. Choose Check cluster health to see what is left.\n'
     fi
   fi
   python3 -m scripts.terminal_format --text <<'SAVED'
@@ -79,28 +102,40 @@ SAVED
 # Back and Esc from a review inside a check return to the existing report.
 review_path="" back_status=0 home_rows=0
 if [[ -n ${PULSAR_MENU_PARENT:-} && ${#SERVE[@]} = 0 ]]; then
-  review_path="$PULSAR_MENU_PARENT › Review what changed"
+  review_path="$PULSAR_MENU_PARENT › Review detected changes"
   [[ $PULSAR_MENU_PARENT != "Home › "*" › "* ]] || home_rows=1
   [ "${_PULSAR_REVIEW_FROM_CHECK:-0}" != 1 ] || back_status=11
 fi
 
+choices=$(status review --choices --with-key "${SERVE[@]}") || {
+  [ "$?" != 130 ] || exit 130
+  printf 'Recovery choices unavailable. No further action taken.\n' >&2
+  exit 1
+}
+reviewed=${choices%%$'\n'*}
+if [[ ! $reviewed =~ ^[a-f0-9]{64}$ ]]; then
+  printf 'The discovery could not be identified. Review the machines again.\n' >&2
+  exit 1
+fi
+choices=${choices#*$'\n'}
 labels=() actions=() back=""
 while IFS=$'\t' read -r action label; do
   [ -n "$action" ] || continue
   if [ "$action" = back ]; then back=${#actions[@]}; fi
   actions+=("$action"); labels+=("$label")
-done < <(status review --choices "${SERVE[@]}")
+done <<<"$choices"
 # The screen prints above its choices when both fit the terminal's rows, as
 # the recipe frame does (a blank line, the screen, then Gum's choices and its
 # five rows); otherwise it opens in the pager, rendered at the pager's width.
 # The width is read before the capture: a captured stdout hides the terminal.
 columns=$(_ui_terminal_columns) || columns=""
 rc=0
-screen=$(status review ${columns:+--width "$columns"}) || rc=$?
+screen=$(status review --reviewed "$reviewed" "${SERVE[@]}" ${columns:+--width "$columns"}) || rc=$?
+[ "$rc" -ne 130 ] || exit 130
 [ "$rc" -eq 0 ] || { printf '✗ The review could not be shown; review the error above.\n'; exit 1; }
 lines=$(printf '%s\n' "$screen" | wc -l)
 if rows=$(_ui_terminal_rows) && [ $((lines + 1 + ${#labels[@]} + home_rows + 5)) -gt "$rows" ]; then
-  page_output "" python3 -m scripts.cluster_status review --repo-root "$REPO_DIR" || rc=$?
+  page_output "" python3 -m scripts.cluster_status review --reviewed "$reviewed" "${SERVE[@]}" --repo-root "$REPO_DIR" || rc=$?
   [ "$rc" -ne 130 ] || exit 130
   [ "$rc" -eq 0 ] || { printf '✗ The review could not be shown; review the error above.\n'; exit 1; }
 else
@@ -111,26 +146,34 @@ if [ -z "$back" ]; then
   exit 1
 fi
 choice=$(_UI_MENU_PATH="$review_path" PULSAR_CHOOSE_DEFAULT="$back" \
-  choose_index "Review what changed" "${labels[@]}") \
+  choose_index "Review detected changes" "${labels[@]}") \
   || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; exit "$back_status"; }
 case "${actions[$choice]}" in
   save) save ;;
   drop) save --remove-missing ;;
   keep)
-    if python3 -m scripts.saved_observations keep-cluster-changes --repo-root "$REPO_DIR"; then
+    # Recheck current membership, then compare the discovery under the record lock.
+    status review --choices --reviewed "$reviewed" "${SERVE[@]}" >/dev/null || exit $?
+    if python3 -m scripts.saved_observations keep-cluster-changes --reviewed "$reviewed" --repo-root "$REPO_DIR"; then
       printf '\nKept as a member. It stays under Attention until it answers, and Pulsar asks again only when a later check sees different changes.\n' \
         | python3 -m scripts.terminal_format --text
+    else
+      exit "$?"
     fi ;;
   serve) exit 20 ;;
-  stop-save) exit 21 ;;
+  stop-save)
+    # Serve reads the exact discovery behind these choices on descriptor 3.
+    if [ "${2:-}" = --stop-review ]; then printf '%s\n' "$reviewed" >&3; fi
+    exit 21 ;;
   check)
     # Inside the check, the check runs again there; elsewhere it runs here.
     [ "${_PULSAR_REVIEW_FROM_CHECK:-0}" != 1 ] || exit 10
     [ -n "$review_path" ] || exec "$REPO_DIR/scripts/cluster-overview.sh"
-    before=$(saved_id)
+    before=$(saved_id) || exit $?
     PULSAR_MENU_PARENT="$review_path" "$REPO_DIR/scripts/cluster-overview.sh" || exit $?
     # Show the latest review only while it belongs to this membership.
-    [[ -n $before && $before = "$(saved_id)" ]] || exit 0
+    after=$(saved_id) || exit $?
+    [ "$before" = "$after" ] || exit 0
     exec "$REPO_DIR/scripts/cluster-review.sh" ;;
   *) exit "$back_status" ;;
 esac

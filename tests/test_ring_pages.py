@@ -67,7 +67,7 @@ class RingRefusalWords(unittest.TestCase):
         self.assertIn('Blocked: spark-1 and spark-3 are not cabled to each other: the cluster is a ring, and this '
                       'recipe needs every one of its nodes cabled to the others. No menu choice resolves it on this '
                       'cluster.', flat)
-        self.assertNotIn('Check the cluster now', flat)
+        self.assertNotIn('Check cluster health', flat)
         self.assertEqual(start_reasons.choices(document, 1), [('again', 'Check again'), ('back', 'Back')])
 
 
@@ -173,8 +173,8 @@ class ReviewWhatChanged(unittest.TestCase):
         self.assertIn('Cable fixture-ring-bravo and fixture-ring-echo share no link now', words)
         self.assertIn('Not usable fixture-ring-echo (position 2) and fixture-ring-alpha (position 3) answered, but '
                       'are not cabled to every other machine in the cluster. Pulsar does not save the cluster without '
-                      'a machine that answered: restore the cables and choose Check the cluster now. To set the '
-                      'cluster up anew instead, Start over: forget this cluster… under Cluster… removes the saved '
+                      'a machine that answered: restore the cables and choose Check cluster health. To set the '
+                      'cluster up anew instead, Forget this cluster… under Cluster… removes the saved '
                       'cluster first.', words)
         self.assertEqual(words.count('Not usable'), 1)
         self.assertNotIn('largest directly connected', words)

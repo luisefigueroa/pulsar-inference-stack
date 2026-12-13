@@ -782,8 +782,8 @@ class StatusBlock(MenuHarness):
         text = self.block(result)
         self.assertIn("Services unknown; fixture-remote not observed", text)
         self.assertIn("Cluster 2 machines · 1 of 2 answered less than a minute ago", text)
-        self.assertIn("Attention fixture-remote did not answer (less than a minute ago); Cluster… → Review what "
-                      "changed…", text)
+        self.assertIn("Attention fixture-remote did not answer (less than a minute ago); Cluster… → Review detected "
+                      "changes…", text)
 
     def test_a_node_the_last_check_could_not_observe_is_not_counted_as_silent(self):
         # Without the membership check, the check saves no answer: unknown, not "did not answer".

@@ -172,7 +172,7 @@ entry_check() {
         rc=0
         # Review can save different members, even when the operator goes Back later.
         DISCARD_CAPTURE=1
-        "$REPO_DIR/scripts/cluster-review.sh" "$REVIEW" || rc=$?
+        "$REPO_DIR/scripts/cluster-review.sh" "$REVIEW" --stop-review 3>"$WORK/discovery" || rc=$?
         case "$rc" in
           90|130) return "$rc" ;;
           20) return 0 ;;
@@ -193,25 +193,39 @@ entry_check() {
 # record the nodes' SSH identities, each with its own question where it has
 # one, then go on to the list, whose plan copies again where needed and starts.
 stop_save_continue() {
-  local conf name hosts PLAN_CHOICE rc=0 nodes index
+  local conf name hosts PLAN_CHOICE rc=0 nodes index rows options state discovery
   local -a confs=() names=() refused=() flags=() services=()
+  # A partial list or removal option cannot authorize a stop or membership save.
+  rows=$("$REPO_DIR/pulsar" models list --json 2>/dev/null | serve_plan running --inventory "$INVENTORY") || rc=$?
+  discovery=$(<"$WORK/discovery") || return 1
+  if [ "$rc" = 0 ]; then options=$(serve_plan entry --save-flags --reviewed "$discovery") || rc=$?; fi
+  [ "$rc" != 130 ] || return 130
+  if [[ $rc != 0 || ( $options != save && $options != --remove-missing ) ]]; then
+    printf '\nThe membership plan could not be read. Nothing was stopped or saved.\n' | text
+    wait_continue "Not saved" || return $?
+    return 1
+  fi
   while IFS=$'\t' read -r conf name hosts; do
     [ -n "$conf" ] || continue
     if [ "$conf" = refused ]; then refused+=("$name"); continue; fi
+    if [[ ! $conf =~ ^[a-f0-9]{64}$ || ! $name =~ [^[:space:]] || ! $hosts =~ [^[:space:]] ]]; then
+      refused+=("the service list is incomplete")
+      break
+    fi
     confs+=("$conf"); names+=("$name"); services+=(--service "$name" "$hosts")
-  done < <("$REPO_DIR/pulsar" models list --json 2>/dev/null | serve_plan running --inventory "$INVENTORY")
+  done <<<"$rows"
   if [ "${#refused[@]}" -gt 0 ] || [ "${#confs[@]}" -eq 0 ]; then
     { echo; printf '✗ Pulsar cannot stop what runs from here: %s\n' "${refused[*]:-no running service was identified}"; } | text
     wait_continue "Not saved" || return $?
     return 1
   fi
-  mapfile -t flags < <(serve_plan entry --save-flags)
+  [ "$options" = save ] || flags+=("$options")
   review_plan "Stop, save, then continue" 2 "Cancel" "Go ahead" \
     python3 -m scripts.serve_plan save-plan --repo-root "$REPO_DIR" "${services[@]}" "${flags[@]}" \
     || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 1; }
   [ "$PLAN_CHOICE" = 1 ] || return 1
   if [ -n "$SERVE_PATH" ]; then
-    reviewed_stop --reference "$INVENTORY" membership "${confs[@]}" || rc=$?
+    reviewed_stop --reference "$INVENTORY" --discovery "$discovery" membership "${confs[@]}" || rc=$?
     forget_inventory
     [ "$rc" -ne 130 ] || return 130
     if [ "$rc" -ne 0 ]; then
@@ -233,22 +247,30 @@ stop_save_continue() {
     done
   fi
   rc=0
-  "$REPO_DIR/pulsar" topology configure "${flags[@]}" || rc=$?
-  [ "$rc" -ne 130 ] || return 130
-  if [ "$rc" -ne 0 ] || [ "$(serve_plan entry --discovered)" = changed ]; then
-    printf '\n✗ The cluster was not saved; the reason is above. Nothing is serving now: %s stopped.\n' \
-      "${names[*]}" | text
+  # A declined save and a concurrent writer can leave valid membership on disk.
+  # Use the same distinct cancellation result as guided setup.
+  _PULSAR_SETUP_CONFIGURE=1 "$REPO_DIR/pulsar" topology configure "${flags[@]}" || rc=$?
+  if [ "$rc" = 125 ]; then
+    printf '\nSave cancelled. Pulsar stopped %s. Review the cluster before serving again.\n' "${names[*]}" | text
     wait_continue "Not saved" || return $?
     return 1
   fi
-  nodes=$(python3 -m scripts.cluster_status node-count --repo-root "$REPO_DIR" 2>/dev/null || echo 0)
+  if [ "$rc" = 0 ]; then state=$(serve_plan entry --discovered) || rc=$?; fi
+  if [ "$rc" = 0 ]; then nodes=$(python3 -m scripts.cluster_status node-count --repo-root "$REPO_DIR") || rc=$?; fi
+  [ "$rc" != 130 ] || return 130
+  if [[ $rc != 0 || ! $state =~ ^(unchanged|kept|not-checked)$ || ! $nodes =~ ^[1-9][0-9]*$ ]]; then
+    printf '\nPulsar stopped %s but could not confirm the saved membership. Review the cluster before serving again.\n' \
+      "${names[*]}" | text
+    wait_continue "Check membership" || return $?
+    return 1
+  fi
   if [ "$nodes" -gt 1 ]; then
     rc=0
     "$REPO_DIR/pulsar" ssh-trust enroll || rc=$?
     [ "$rc" -ne 130 ] || return 130
     [ "$rc" -eq 0 ] || printf '\n✗ The SSH identities were not recorded; the reason is above.\n' | text
   fi
-  printf '\nThe cluster is saved, and nothing is serving. Choose the model to serve.\n' | text
+  printf '\nThe cluster is saved. Choose the model to serve.\n' | text
   capture_inventory || return $?
   return 0
 }

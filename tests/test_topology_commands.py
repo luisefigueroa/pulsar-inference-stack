@@ -336,6 +336,71 @@ class TopologyCommands(unittest.TestCase):
         self.assertEqual(f.calls(), [])
         self.assertEqual(f.path.read_bytes(), before)
 
+    def test_manage_machines_shows_saved_membership_without_opening_a_probe(self):
+        from tests.test_cluster_menu import FORBIDDEN
+        f = self.fixture
+        before = f.path.read_bytes(), f.config.read_bytes()
+        self.use_gum(TOPOLOGY_GUM_HOME="4,6", TOPOLOGY_GUM_CLUSTER="2,5", TOPOLOGY_GUM_CHOICE="0,8",
+                     PULSAR_COLD_ROOT=str(f.root), COLUMNS="96")
+        result, output = self.interactive(["gum"], "", "")
+        self.assertEqual(result, 0, output)
+        path = "Home › Cluster › Manage machines"
+        self.assertEqual(self.gum_prompts("choose"), ["Pulsar Inference Stack", "Home › Cluster", path, path,
+                                                      "Home › Cluster", "Pulsar Inference Stack"])
+        labels = self.menu_choices()[path]
+        self.assertEqual(labels, ["Show saved machines", "Check machines and network", "Discover machines…",
+                                  "Look for a machine by address…", "Review membership changes…", "Check SSH identities",
+                                  "Record SSH identities…", "Run guided setup…", "Back"])
+        for label in labels:
+            self.assertIsNone(FORBIDDEN.search(label))
+        self.assertIn("fixture-rank-0", output)
+        self.assertEqual(self.probes(), [])
+        self.assertEqual(self.gum_prompts("confirm"), [])
+        self.assertEqual(before, (f.path.read_bytes(), f.config.read_bytes()))
+
+    def test_a_machine_address_only_enters_the_discovery_review(self):
+        f = self.fixture
+        before = f.path.read_bytes(), f.config.read_bytes()
+        self.use_gum(TOPOLOGY_GUM_HOME="4,6", TOPOLOGY_GUM_CLUSTER="2,esc", TOPOLOGY_GUM_CHOICE="3,esc",
+                     TOPOLOGY_GUM_INPUT="alias-1", TOPOLOGY_GUM_REVIEW="esc",
+                     PULSAR_COLD_ROOT=str(f.root), COLUMNS="110")
+        result, output = self.interactive(["gum"], "", "")
+        self.assertEqual(result, 0, output)
+        path = "Home › Cluster › Manage machines › Review discovered machines"
+        labels = self.menu_choices()[path]
+        self.assertIn("Add a hostname or IP address…", labels)
+        self.assertIn("Remove an added address…", labels)
+        self.assertIn("Added: alias-1", output)
+        self.assertEqual(self.gum_prompts("confirm"), [])
+        self.assertEqual(before, (f.path.read_bytes(), f.config.read_bytes()))
+
+    def test_declined_membership_review_returns_to_its_caller_without_enrolling(self):
+        f = self.fixture
+        before = f.path.read_bytes(), f.config.read_bytes()
+        self.use_gum(TOPOLOGY_GUM_HOME="4,6", TOPOLOGY_GUM_CLUSTER="2,esc", TOPOLOGY_GUM_CHOICE="3,4,esc",
+                     TOPOLOGY_GUM_INPUT="alias-1", TOPOLOGY_GUM_REVIEW="0,esc", TOPOLOGY_CONFIRM_RC="1",
+                     PULSAR_COLD_ROOT=str(f.root), COLUMNS="110")
+        result, output = self.interactive(["gum"], "", "")
+        self.assertEqual(result, 0, output)
+        path = "Home › Cluster › Manage machines"
+        review = path + " › Review discovered machines"
+        self.assertEqual(self.gum_prompts("choose"), ["Pulsar Inference Stack", "Home › Cluster", path, review,
+                                                      review, path, path, "Home › Cluster", "Pulsar Inference Stack"])
+        self.assertEqual(self.gum_prompts("confirm"), ["Save cluster membership with 2 machines?"] * 2)
+        self.assertEqual(output.count("Added: alias-1"), 2)
+        self.assertEqual(before, (f.path.read_bytes(), f.config.read_bytes()))
+
+    def test_interrupt_while_entering_an_address_does_not_discover_or_save(self):
+        f = self.fixture
+        before = f.path.read_bytes(), f.config.read_bytes()
+        self.use_gum(TOPOLOGY_GUM_HOME="4,6", TOPOLOGY_GUM_CLUSTER="2,esc", TOPOLOGY_GUM_CHOICE="3,esc",
+                     TOPOLOGY_GUM_INPUT="ctrl-c", PULSAR_COLD_ROOT=str(f.root))
+        result, output = self.interactive(["gum"], "", "")
+        self.assertEqual(result, 130, output)
+        self.assertEqual(self.probes(), [])
+        self.assertEqual(self.gum_prompts("confirm"), [])
+        self.assertEqual(before, (f.path.read_bytes(), f.config.read_bytes()))
+
     def test_gum_root_entry_and_back_does_not_probe(self):
         f = self.fixture
         f.env.pop('NO_COLOR', None)
@@ -344,7 +409,7 @@ class TopologyCommands(unittest.TestCase):
         # topology, Back three times to the home menu, then Exit.
         # An unexpected return to an unrecognised menu must fail the
         # route assertion instead of selecting its sixth item forever.
-        self.use_gum(TOPOLOGY_GUM_HOME='4,5,6', TOPOLOGY_GUM_CLUSTER='3', TOPOLOGY_GUM_HELP='6,7',
+        self.use_gum(TOPOLOGY_GUM_HOME='4,5,6', TOPOLOGY_GUM_CLUSTER='5', TOPOLOGY_GUM_HELP='6,7',
                      TOPOLOGY_GUM_ADVANCED='3,5', TOPOLOGY_GUM_CHOICE='5,esc', PULSAR_COLD_ROOT=str(f.root))
         result, output = self.interactive(['gum'], '', '')
         self.assertEqual(result, 0, output)

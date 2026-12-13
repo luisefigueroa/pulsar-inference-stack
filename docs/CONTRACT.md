@@ -612,8 +612,8 @@ only down; it is dropped as soon as a discovery's `found`, `missing` or
 `changed` differ from what was kept. `check` (`checked_at`, `links` and
 `identities`, each `verified`, `failed` or `not-checked`, and `nodes`, each
 with `hostname`, `node_id`, `answered` true, false or null, and `failures` and
-`warnings` as text for people) is what the last **Check the cluster now**
-found.
+`warnings` as text for people) records the results of the last
+**Check cluster health** report.
 
 Change note, 2026-11-09: the saved changes record gained the optional `kept`
 and `check` fields. Nothing was removed or renamed.

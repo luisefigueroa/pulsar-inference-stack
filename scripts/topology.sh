@@ -24,6 +24,18 @@ writer.emit("New SSH trust requires separate authorization. Existing low-level t
 PYHELP
 }
 
+# An address is input to discovery only. Neither entry point saves or trusts it.
+read_candidate() {
+  local candidate rc
+  while true; do
+    candidate=$(prompt_input "Management hostname or IP" "node-b or 192.0.2.20") || { rc=$?; return "$rc"; }
+    case "$candidate" in
+      ""|-*|*[!A-Za-z0-9._:@%+-]*) echo 'Enter one hostname or IP, without spaces or SSH options.' >&2 ;;
+      *) printf '%s\n' "$candidate"; return 0 ;;
+    esac
+  done
+}
+
 # Shared by fresh setup and the menu's explicit membership reconfiguration.
 # Candidate addresses live only in this interaction; discovery keeps its normal
 # strict SSH policy. A successful preview is not permission to save membership.
@@ -54,9 +66,14 @@ review_candidates() {
         fi
       } | python3 "$REPO_DIR/scripts/terminal_format.py"
       labels=("Add a machine by hostname or IP")
+      [ "${_PULSAR_MANAGE_MACHINES:-0}" != 1 ] || labels=("Add a hostname or IP address…")
       actions=(add)
       if [ "${#added[@]}" -gt 0 ]; then
-        labels+=("Remove an added address")
+        if [ "${_PULSAR_MANAGE_MACHINES:-0}" = 1 ]; then
+          labels+=("Remove an added address…")
+        else
+          labels+=("Remove an added address")
+        fi
         actions+=(remove)
       fi
       labels+=("Retry discovery" "Machine still missing? SSH help" "Back")
@@ -73,12 +90,7 @@ review_candidates() {
       case "${actions[$choice]}" in
         continue) return 0 ;;
         add)
-          if candidate=$(prompt_input "Management hostname or IP" "node-b or 192.0.2.20"); then
-            case "$candidate" in
-              -*|*[!A-Za-z0-9._:@%+-]*)
-                echo 'Enter one hostname or IP, without spaces or SSH options.'
-                continue ;;
-            esac
+          if candidate=$(read_candidate); then
             for i in "${added[@]}"; do
               [ "$i" != "$candidate" ] || { echo "$candidate is already added."; continue 2; }
             done
@@ -152,6 +164,53 @@ change_membership() {
     [[ $rc != 90 && $rc != 130 ]] || return "$rc"
     [ -n "$path" ] || return "$rc"
     selected=$choice
+  done
+}
+
+# Cluster's machine tasks share the discovery review, configuration and
+# fingerprint review used by guided setup. The standalone menu stays separate.
+manage_machines() {
+  local path="$PULSAR_MENU_PARENT › Manage machines" choice rc candidate selected=0
+  local -a candidates=()
+  while true; do
+    choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$selected" \
+      choose_index "Manage machines" "Show saved machines" "Check machines and network" \
+        "Discover machines…" "Look for a machine by address…" "Review membership changes…" \
+        "Check SSH identities" "Record SSH identities…" "Run guided setup…" "Back") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    selected=$choice rc=0
+    case "$choice" in
+      0) page_output "" "$0" show || rc=$? ;;
+      1) page_output "Checking machines and network…" "$0" check || rc=$? ;;
+      2|3)
+        candidates=()
+        if [ "$choice" = 3 ]; then
+          candidate=$(read_candidate) || { rc=$?; [ "$rc" != 130 ] || return 130; continue; }
+          candidates=(--candidate "$candidate")
+        fi
+        # A declined save returns to the same candidate list. Only a
+        # completed save returns to Home to reread membership and trust.
+        while true; do
+          PULSAR_MENU_PARENT="$path" review_candidates "${candidates[@]}" || { rc=$?; break; }
+          rc=0
+          _PULSAR_SETUP_CONFIGURE=1 "$0" configure "${REVIEW_CANDIDATES[@]}" || rc=$?
+          [ "$rc" -ne 0 ] || return 90
+          [ "$rc" = 125 ] || break
+          candidates=("${REVIEW_CANDIDATES[@]}")
+        done ;;
+      4)
+        # Configure shows a fresh proposal and asks before it saves.
+        _PULSAR_SETUP_CONFIGURE=1 "$0" configure || rc=$?
+        [ "$rc" -ne 0 ] || return 90 ;;
+      5) page_output "Checking SSH identities…" "$REPO_DIR/scripts/topology-ssh-trust.sh" check || rc=$? ;;
+      6) "$REPO_DIR/scripts/topology-ssh-trust.sh" enroll || rc=$? ;;
+      7)
+        PULSAR_MENU_PARENT="$path › Run guided setup" "$0" setup || rc=$?
+        [ "$rc" -ne 130 ] || return 130
+        return 90 ;;
+      *) return 0 ;;
+    esac
+    [[ $rc != 90 && $rc != 130 ]] || return "$rc"
   done
 }
 
@@ -266,8 +325,8 @@ INTRO
         step 3 "Check each machine"
         each_machine "$SETUP_WORK/discovery.json"
         step 4 "Save"
-        # Standalone configure keeps exit 0 for a declined save. Only this
-        # coordinator requests a distinct cancellation result; file existence
+        # Standalone configure keeps exit 0 for a declined save. The menus
+        # request a distinct cancellation result because file existence
         # cannot tell a save from a concurrent writer after a declined prompt.
         if _PULSAR_SETUP_CONFIGURE=1 "$0" configure \
             "${setup_detect_flags[@]}" "${setup_configure_flags[@]}"; then
@@ -324,6 +383,10 @@ SAVED
       "./pulsar topology check" "check saved nodes and fabric" "./pulsar topology setup" "guided setup" \
       "./pulsar topology detect" "discover machines; saves nothing" "./pulsar topology configure" "save membership"
     ui_keep_styles
+    if [[ ${_PULSAR_MANAGE_MACHINES:-0} = 1 && -n ${PULSAR_MENU_PARENT:-} ]]; then
+      manage_machines
+      exit $?
+    fi
     # Each action runs as a child and returns here; Back leaves this menu.
     # Saved membership and the check's report open in the pager when long.
     # Each choice says what it does to the nodes: reads saved records, checks

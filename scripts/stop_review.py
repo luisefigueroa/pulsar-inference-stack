@@ -264,6 +264,7 @@ def main():
     parser.add_argument("--topology")
     parser.add_argument("--node", action="append", default=[])
     parser.add_argument("--approved")
+    parser.add_argument("--discovery", help="the change selected for a membership save")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--reference", help="the inventory used to select the service or build the plan")
     source.add_argument("--blocked-plan", help="the file plan that identified a blocking service")
@@ -282,6 +283,14 @@ def main():
             if args.blocked_plan:
                 with open(args.blocked_plan, encoding="utf-8") as stream:
                     check_mounts(review, json.load(stream))
+        if args.action == "membership":
+            from scripts import saved_observations as saved
+            require(args.reference and args.discovery, "review the cluster change first")
+            try:
+                saved.reviewed_discovery(saved.ROOT, args.topology, args.discovery)
+            except (OSError, ValueError) as exc:
+                raise Refusal("the cluster change could not be confirmed. Review it again") from exc
+            review["discovery"] = args.discovery
         if args.approved is None:
             print(fingerprint(review))
             print(question(review))

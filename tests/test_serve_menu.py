@@ -320,9 +320,11 @@ class Harness(unittest.TestCase):
         wrapper.write_text(first + "\n" + r'''
 if [[ $1 = -m && ( $2 = scripts.serve_plan || $2 = scripts.models_page ) ]]; then
     if [[ ( $FAIL_READ = recovery && $3 = outcome && " $* " = *" --choices "* ) ||
+          ( $FAIL_READ = save-flags && $3 = entry && $4 = --save-flags ) ||
           ( $3 = "$FAIL_READ" && " $* " != *" --preview "* ) ]]; then
         if [[ $FAIL_AFTER_PREPARE != 1 || -e $FIXTURES/prepare.count ]]; then
             if [[ $FAIL_OUTPUT = partial ]]; then "$TEST_PYTHON" "$@"; fi
+            if [[ $FAIL_OUTPUT = no-hosts ]]; then "$TEST_PYTHON" "$@" | cut -f1,2; fi
             printf '%s %s\n' "$2" "$3" >> "$FIXTURES/failed-read"
             exit "${FAIL_READ_RC:-2}"
         fi
@@ -460,7 +462,7 @@ class Entry(Harness):
         result = self.run_menu(["Serve on the cluster as saved", "0", "Cancel", "Back"])
         self.assertEqual(result.returncode, 0, result.stderr)
         review = self.menus()[0]
-        self.assertEqual(review, ["Review what changed", "Keep spark-3; it is only down",
+        self.assertEqual(review, ["Review detected changes", "Keep spark-3; it is only down",
                                   "Save the cluster without spark-3", "Serve on the cluster as saved", "Back"])
         plan = self.menus()[2]
         self.assertNotIn("Go ahead", plan)
@@ -487,7 +489,7 @@ class Entry(Harness):
             with self.subTest(args=args):
                 self.answers = self.root / (args[0] if args else "serve")
                 start = len(self.commands())
-                result = self.run_menu(["Check the cluster now"], *args,
+                result = self.run_menu(["Check cluster health"], *args,
                                        PULSAR_MENU_PARENT="Home › Help and troubleshooting › Why will a model not start?")
                 self.assertEqual(result.returncode, 90, result.stderr)
                 self.assertEqual(self.commands()[start:], ["inventory --json", "cluster check"])
@@ -514,8 +516,27 @@ class Entry(Harness):
         self.assertEqual(self.ran(), [])
         preview = json.loads(log.read_text())
         self.assertEqual(preview[:2], ["preview", "--reference"])
+        self.assertEqual(preview[3:5], ["--discovery", saved.review_key(saved.load_changes(self.changes))])
         self.assertEqual(preview[-2:], ["membership", OTHER])
         self.assertIn("cluster was not saved", result.stdout)
+
+    def test_a_discovery_change_during_membership_review_cannot_request_a_stop(self):
+        self.save_changes(*changes(missing=["n2"]))
+        (self.root / "service-inventory.json").write_text(json.dumps({**OTHER_RUNNING, "generated_at": utc(NOW)}))
+        log = self.reviewed_stops()
+        updated = self.root / "answered.json"
+        saved.save_changes(changes()[0], updated)
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text(ui.read_text().replace("choose_index() {", '''choose_index() {
+  if [ "$1" = "Review detected changes" ]; then cp "$NEW_CHANGES" "$PULSAR_CLUSTER_CHANGES_FILE"; fi
+'''))
+        result = self.run_menu(["Stop the running service, save the change, then continue", "Continue"],
+                               PULSAR_MENU_PARENT="Home", NEW_CHANGES=str(updated))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Nothing was stopped or saved", " ".join(result.stdout.split()))
+        self.assertEqual(self.changes.read_bytes(), updated.read_bytes())
+        self.assertFalse(log.exists())
+        self.assertEqual(self.ran(), [])
 
     def test_a_scope_change_blocks_both_membership_and_enrollment(self):
         self.save_changes(*changes(missing=["n2"]))
@@ -530,6 +551,60 @@ class Entry(Harness):
         preview, applied = [json.loads(line) for line in log.read_text().splitlines()]
         self.assertEqual(preview[-2:], ["membership", OTHER])
         self.assertEqual(applied[2:], preview[1:])
+
+    def test_failed_read_cannot_pass_a_partial_stop_list_or_membership_option_to_review(self):
+        self.save_changes(*changes(missing=["n2"]))
+        (self.root / "service-inventory.json").write_text(json.dumps({**OTHER_RUNNING, "generated_at": utc(NOW)}))
+        log = self.reviewed_stops()
+        env = self.fail_plan_read()
+        for stage in ("running", "save-flags"):
+            for rc in (2, 130):
+                with self.subTest(stage=stage, rc=rc):
+                    self.answers = self.root / f"{stage}-{rc}"
+                    result = self.run_menu(["Stop the running service, save the change, then continue", "Continue"],
+                                           PULSAR_MENU_PARENT="Home", FAIL_READ=stage, FAIL_READ_RC=str(rc),
+                                           FAIL_OUTPUT="partial", **env)
+                    self.assertEqual(result.returncode, 130 if rc == 130 else 0, result.stdout + result.stderr)
+                    self.assertFalse(log.exists())
+                    self.assertEqual(self.ran(), [])
+                    if rc == 2:
+                        self.assertIn("Nothing was stopped or saved", " ".join(result.stdout.split()))
+
+    def test_a_membership_stop_needs_complete_services_and_an_explicit_save_option(self):
+        self.save_changes(*changes(missing=["n2"]))
+        (self.root / "service-inventory.json").write_text(json.dumps({**OTHER_RUNNING, "generated_at": utc(NOW)}))
+        log = self.reviewed_stops()
+        env = self.fail_plan_read()
+        for stage, output in (("running", "no-hosts"), ("save-flags", "empty")):
+            with self.subTest(stage=stage):
+                self.answers = self.root / stage
+                result = self.run_menu(["Stop the running service, save the change, then continue", "Continue"],
+                                       PULSAR_MENU_PARENT="Home", FAIL_READ=stage, FAIL_READ_RC="0",
+                                       FAIL_OUTPUT=output, **env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.menus()[-1], ["Not saved", "Continue"])
+                self.assertFalse(log.exists())
+                self.assertEqual(self.ran(), [])
+
+    def test_a_declined_save_cannot_enroll_a_concurrent_writers_machines(self):
+        self.save_changes(*changes(missing=["n2"]))
+        (self.root / "service-inventory.json").write_text(json.dumps({**OTHER_RUNNING, "generated_at": utc(NOW)}))
+        other = topology()
+        other.update(topology_id="b" * 64, nodes=other["nodes"][:2])
+        new = self.root / "saved-elsewhere.json"
+        new.write_text(json.dumps(other))
+        launcher = self.root / "pulsar"
+        launcher.write_text(launcher.read_text().replace('exit "$rc"', '''
+if [[ $key = configure && ${_PULSAR_SETUP_CONFIGURE:-} = 1 ]]; then exit 125; fi
+exit "$rc"'''))
+        log = self.reviewed_stops()
+        result = self.run_menu(["Stop the running service, save the change, then continue", "1", "yes", "Continue"],
+                               SAVED_TOPOLOGY=str(new), PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Save cancelled", result.stdout)
+        self.assertEqual(self.topology.read_bytes(), new.read_bytes())
+        self.assertEqual(self.ran(), ["topology configure --remove-missing"])
+        self.assertEqual(log.read_text().count('"apply"'), 1)
 
     def test_a_running_service_offers_stop_save_then_continue(self):
         self.save_changes(*changes(missing=["n2"]))
@@ -563,7 +638,7 @@ class Entry(Harness):
         result = self.run_menu(["Get it ready on the cluster as saved", "Back"], "--ready")
         self.assertEqual(result.returncode, 0, result.stderr)
         review = self.menus()[0]
-        self.assertEqual(review[0], "Review what changed")
+        self.assertEqual(review[0], "Review detected changes")
         self.assertIn("Get it ready on the cluster as saved", review)
         self.assertNotIn("Serve on the cluster as saved", review)
         self.assertFalse([label for label in review if label.startswith("Stop ")], review)

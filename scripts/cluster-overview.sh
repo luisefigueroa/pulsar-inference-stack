@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check the cluster now (Cluster menu): runs discovery, the membership check,
+# Check cluster health (Cluster menu): runs discovery, the membership check,
 # the SSH identity check, diagnostics with every node's prerequisites, the
 # service inventory and the storage budget in turn, each under a spinner
 # naming it, then shows one report built from their JSON
@@ -13,11 +13,11 @@
 # (cluster_overview.py --summary): its time, blocking issues, how many nodes
 # answered, checks not observed and warnings, so the Cluster menu's older frame
 # above is not the only result in view. It follows each check: the first,
-# Check again and the check again after Review what changed…. Show the report
+# Check again and the check again after Review detected changes…. Show the report
 # again prints none: the pager has its own screen, so the line is still there
 # when it closes. Ctrl-C and a report that could not be shown print none.
 #
-# Under the report: Review what changed… when discovery noticed a change (the
+# Under the report: Review detected changes… when discovery noticed a change (the
 # fix this menu can run; it returns to the Cluster menu), Show the report
 # again, Check again and Back.
 set -euo pipefail
@@ -54,8 +54,17 @@ source_json() {
 # Saving never changes what the operator sees, except for one warning.
 save_check() {
   [ "${PULSAR_SELFTEST:-0}" != 1 ] || [ -n "${PULSAR_CLUSTER_CHANGES_FILE:-}" ] || return 0
-  python3 "$REPO_DIR/scripts/cluster_overview.py" "$WORK" --check-record 2>/dev/null \
-    | python3 -m scripts.saved_observations save-cluster-check --repo-root "$REPO_DIR" || true
+  # Do not replace a saved observation with output from a failed reader.
+  local record="$WORK/check.json"
+  python3 "$REPO_DIR/scripts/cluster_overview.py" "$WORK" --check-record >"$record" 2>/dev/null || {
+    [ "$?" != 130 ] || return 130
+    printf 'The cluster check was not saved. The previous record is unchanged.\n' >&2
+    return 0
+  }
+  python3 -m scripts.saved_observations save-cluster-check --repo-root "$REPO_DIR" <"$record" || {
+    [ "$?" != 130 ] || return 130
+    printf 'Could not confirm that the cluster check was saved.\n' >&2
+  }
 }
 
 STARTED="" FINISHED=""
@@ -68,7 +77,7 @@ observe() {
   source_json 5 inventory "Listing services and memory" inventory || return
   source_json 6 budget "Reading storage budgets" model budget || return
   FINISHED=$(date +%s)
-  save_check
+  save_check || return $?
   show || return
   summary
 }
@@ -77,13 +86,16 @@ observe() {
 # takes the report with it, and the Cluster menu's frame above still shows the
 # check saved before this one. The line is counted from the same sources as
 # the report (never from the saved record, which a failed save leaves old). A
-# report printed in place already shows its Result line. Show the report again
+# report printed in place already shows its Result line. Show report again
 # prints no second line: the first is still on screen when the pager closes.
 # A summary that fails prints its error here and the menu continues.
 summary() {
   [ "${PAGE_OUTPUT_IN_PLACE:-}" != 1 ] || return 0
   echo
-  python3 "$REPO_DIR/scripts/cluster_overview.py" "$WORK" --started "$STARTED" --summary || true
+  python3 "$REPO_DIR/scripts/cluster_overview.py" "$WORK" --started "$STARTED" --summary || {
+    [ "$?" != 130 ] || return 130
+    return 0
+  }
 }
 
 show() {
@@ -110,12 +122,16 @@ raise SystemExit(0 if (d.get("changes_noticed") or {}).get("result") in ("change
 }
 
 observe || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit "$rc"; }
-CHECK_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Cluster check}"
+CHECK_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Check cluster health}"
 focus="" start=0
 while true; do
   labels=() actions=()
-  if changed; then labels+=("Review what changed…"); actions+=(review); fi
-  labels+=("Show the report again" "Check again" "Back"); actions+=(show check back)
+  if changed; then
+    labels+=("Review detected changes…"); actions+=(review)
+  else
+    [ "$?" != 130 ] || exit 130
+  fi
+  labels+=("Show report again" "Check again" "Back"); actions+=(show check back)
   [ -z "$focus" ] || start=$(menu_position "$focus" "${actions[@]}")
   choice=$(_UI_MENU_PATH="$CHECK_PATH" PULSAR_CHOOSE_DEFAULT="$start" choose_index "Cluster check" "${labels[@]}") \
     || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; exit 0; }
