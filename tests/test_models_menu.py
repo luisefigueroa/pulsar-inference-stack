@@ -1372,6 +1372,79 @@ class DownloadWithoutARecipe(Menu):
                 self.assertEqual(self.commands(), SCAN + [self.PLAN, self.CHECK,
                                                           self.CHECK.replace("--plan --json", "--yes")] + SCAN)
 
+    def failed_download(self, *tail, failure=130, status=0):
+        self.fixture("acquire-plan", acquire_plan())
+        self.fixture("acquire", rc=failure)
+        result = self.form(NEW, "main", "spark-2", "Download 212 GiB to spark-2", *tail)
+        self.assertEqual(result.returncode, status, result.stderr)
+        self.assertIn("outcome is not confirmed", self.text(result))
+        self.assertNotIn("Download complete", [menu[0] for menu in self.menus()])
+        self.assertEqual(len(self.ran()), 1)
+        self.assert_plain_choices()
+        return result
+
+    def test_failed_download_recovery_defaults_to_back_and_never_replays_a_download(self):
+        for tail, status in ((["enter"], 0), (["esc"], 0), (["ctrl-c"], 130), (["Home"], 90),
+                             (["Check model files", "enter"], 0), (["Check model files", "ctrl-c"], 130)):
+            with self.subTest(tail=tail):
+                result = self.failed_download(*tail, status=status)
+                self.assertIn("was interrupted", self.text(result))
+                self.assertEqual(self.commands(), SCAN + [self.PLAN, self.CHECK, self.ran()[0]]
+                                 + (SCAN if len(tail) > 1 else []))
+                self.assertIn("Download recovery\t1", self.default_log.read_text())
+
+    def test_recovery_rebuilds_the_preview_for_the_commit_that_ran_only_after_checking_the_files(self):
+        result = self.failed_download("Check model files", "Review download again…", "enter", failure=1)
+        self.assertIn("did not finish", self.text(result))
+        self.assertEqual(self.commands(), SCAN + [self.PLAN, self.CHECK, self.ran()[0]] + SCAN + [self.CHECK])
+        self.assertEqual(self.menus()[-1][:2], ["Step 4 of 4 · Review download", "Cancel"])
+        self.assertIn("Requested revision " + COMMIT, self.text(result))
+
+    def test_interruption_after_registration_offers_the_matching_files_without_a_retry(self):
+        from release_spec import build_snapshot_manifest
+        saved = build_snapshot_manifest(model_id=NEW, snapshot_revision=COMMIT, files=[
+            {"path": "weights.bin", "size": 3, "sha256": "b" * 64}])
+        self.manifest().parent.mkdir(parents=True)
+        self.manifest().write_text(json.dumps(saved))
+        found = entry(saved["manifest_id"], NEW, [home("n1")])
+        self.fixture("files", envelope(files([found])), nth=2)
+        self.failed_download("Check model files", "Manage downloaded model…", "Back")
+        self.assertEqual(self.menus()[-2], ["Download recovery", "Manage downloaded model…", "Back"])
+        self.assertEqual(self.menus()[-1][0], "Manage model")
+        self.assertEqual(self.commands(), SCAN + [self.PLAN, self.CHECK, self.ran()[0]] + SCAN)
+
+    def test_failed_file_check_cannot_open_another_download_review_even_with_a_readable_inventory(self):
+        self.fixture("files", envelope(files([])), nth=2, rc=1)
+        result = self.failed_download("Check model files", "Continue")
+        self.assertIn("could not confirm the destination", self.text(result))
+        self.assertEqual(self.menus()[-1], ["Check model files", "Continue"])
+        self.assertEqual(self.commands(), SCAN + [self.PLAN, self.CHECK, self.ran()[0], "model files --json"])
+
+    def test_recovery_and_download_choices_exclude_retired_machines(self):
+        from model_library.file_inventory import OUTSIDE_MEMBERSHIP
+        inventory = files([])
+        inventory["nodes"].append(dict(node("n9", "retired", unread=True), error=OUTSIDE_MEMBERSHIP))
+        self.fixture("files", envelope(inventory))
+        self.failed_download("Check model files", "enter")
+        self.assertNotIn("retired", self.menus()[0])
+        self.assertEqual(self.menus()[-1], ["Download recovery", "Review download again…", "Back"])
+        self.assertEqual(self.commands(), SCAN + [self.PLAN, self.CHECK, self.ran()[0]] + SCAN)
+
+    def test_recovery_refuses_a_reassigned_machine_an_incomplete_scan_or_a_different_home(self):
+        partial = files([])
+        partial["nodes"][1]["scopes"][0]["status"] = "partial"
+        for changed in (partial, files([], nodes=files([])["nodes"][:2]),
+                        files([], nodes=[*files([])["nodes"], node("n3", "other")]),
+                        files([], nodes=[node("n0", "spark-2"), node("n1", "spark-1")]),
+                        files([], nodes=[node("n0", "spark-1", unread=True), node("n1", "spark-2")]),
+                        files([entry(MODEL, NEW, [home("n0")])]),
+                        dict(files([]), issues=["incomplete inventory"])):
+            with self.subTest(nodes=changed["nodes"]):
+                self.fixture("files", envelope(changed), nth=2)
+                result = self.failed_download("Check model files", "Continue")
+                self.assertIn("could not confirm the destination", self.text(result))
+                self.assertEqual(self.commands(), SCAN + [self.PLAN, self.CHECK, self.ran()[0]] + SCAN)
+
     def test_form_reports_missing_manifest_and_never_guesses_a_selection(self):
         self.fixture("acquire-plan", acquire_plan())
         result = self.form(NEW, "main", "spark-2", "Download 212 GiB to spark-2",

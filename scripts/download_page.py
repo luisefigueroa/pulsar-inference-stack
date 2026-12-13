@@ -48,7 +48,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from model_library.catalog_menu import clean  # noqa: E402
-from model_library.file_inventory import _unread  # noqa: E402
+from model_library.file_inventory import OUTSIDE_MEMBERSHIP, _unread  # noqa: E402
+from model_library.node_names import NodeNames  # noqa: E402
 from model_library.integrity import verify_manifest  # noqa: E402
 from model_library.render import short_size  # noqa: E402
 from model_library.source import validate_source  # noqa: E402
@@ -94,7 +95,8 @@ def nodes(files: dict | None) -> list[str]:
     """The hostnames of the nodes that answered the page's scan, in its order."""
     found = []
     for node in (files or {}).get("nodes") or []:
-        if isinstance(node, dict) and node.get("hostname") and not _unread(node):
+        if (isinstance(node, dict) and node.get("hostname")
+                and node.get("error") != OUTSIDE_MEMBERSHIP and not _unread(node)):
             found.append(clean(node["hostname"]))
     return found
 
@@ -236,6 +238,10 @@ def outcome(*, model: str, commit: str, host: str, action: str, rc: int, manifes
             chosen = shlex.quote(manifest)
             out.emit_command(f"./pulsar model archive create --manifest {chosen} --plan", "  ", "    ")
             out.emit_command(f"./pulsar model remove --manifest {chosen} --plan", "  ", "    ")
+    elif form:
+        event = "was interrupted" if rc == 3 or 128 < rc < 160 else "did not finish"
+        out.emit(f"The download of {what} to {host} {event}. Its outcome is not confirmed. "
+                 "Check model files before reviewing a new plan.", "✗ ", "  ", prefix_role="fail")
     elif rc in (3, 130) or 128 < rc < 160:
         out.emit(f"The download of {what} to {host} was interrupted. Its outcome is not confirmed; choose this "
                  "again to see what is there before any retry.", "✗ ", "  ", prefix_role="fail")
@@ -245,6 +251,43 @@ def outcome(*, model: str, commit: str, host: str, action: str, rc: int, manifes
     out.emit("Same as:")
     out.emit_command(" ".join(shlex.quote(part) for part in command), "  ", "    ")
     return output.getvalue().replace(KEEP, " ")
+
+
+def can_review(scan: dict, model: str, commit: str, node: str, manifest: str, names: NodeNames) -> bool:
+    """Only rebuild a preview for the original destination after a fresh, complete file scan."""
+    machines = scan.get("nodes")
+    entries = scan.get("snapshots")
+    if not isinstance(machines, list) or not isinstance(entries, list) or scan.get("issues"):
+        return False
+    seen = set()
+    for item in machines:
+        # The inventory keeps old records for machines that have left the cluster.
+        if isinstance(item, dict) and item.get("error") == OUTSIDE_MEMBERSHIP:
+            continue
+        if (not isinstance(item, dict) or not isinstance(item.get("node_id"), str) or not item["node_id"]
+                or not names.hostnames or names.hostnames.get(item["node_id"]) != item.get("hostname")
+                or item["node_id"] in seen or item.get("status") != "observed" or item.get("issues") or _unread(item)):
+            return False
+        seen.add(item["node_id"])
+        homes = [s for s in item.get("scopes") or [] if isinstance(s, dict) and s.get("kind") == "home"]
+        if not homes or any(s.get("status") not in ("observed", "not-found") for s in homes):
+            return False
+    if node not in seen or len(seen) != len(names.order) or seen != set(names.order):
+        return False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return False
+        if entry.get("model_id") != model or entry.get("model_commit") != commit:
+            continue
+        if manifest and entry.get("snapshot_manifest_id") != manifest:
+            return False
+        for location in entry.get("locations") or []:
+            if not isinstance(location, dict):
+                return False
+            if location.get("kind") == "home" and location.get("state") != "missing":
+                if location.get("node_id") != node or location.get("state") != "present":
+                    return False
+    return True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -262,6 +305,7 @@ def main(argv: list[str] | None = None) -> int:
     locate.add_argument("--manifest", required=True)
     locate.add_argument("--node-id", required=True)
     locate.add_argument("--expected-manifest", required=True)
+    locate.add_argument("--recover", action="store_true")
     planner.add_argument("--form", action="store_true")
     result.add_argument("--form", action="store_true")
     planner.add_argument("--ref", required=True)
@@ -295,21 +339,28 @@ def main(argv: list[str] | None = None) -> int:
         from scripts.models_page import files_document
         scan = files_document(args.files) or {}
         selected = [item["node_id"] for item in scan.get("nodes") or [] if isinstance(item, dict)
-                    and item.get("node_id") and clean(item.get("hostname")) == args.host and not _unread(item)]
+                    and item.get("node_id") and item.get("error") != OUTSIDE_MEMBERSHIP
+                    and clean(item.get("hostname")) == args.host and not _unread(item)]
     if args.command == "locate":
         from scripts.models_page import model_key
         state, manifest = saved_manifest(Path(args.manifest), args.model, args.commit)
-        if (state != "same" or selected != [args.node_id]
-                or (args.expected_manifest and manifest != args.expected_manifest)):
+        if (state == "other" or selected != [args.node_id]
+                or (args.expected_manifest and manifest and manifest != args.expected_manifest)):
+            return 1
+        if args.recover and not can_review(scan, args.model, args.commit, args.node_id,
+                                           args.expected_manifest or manifest, NodeNames.saved(args.repo_root)):
             return 1
         found = [entry for entry in scan.get("snapshots") or [] if isinstance(entry, dict)
                  and entry.get("snapshot_manifest_id") == manifest and entry.get("model_id") == args.model
                  and entry.get("model_commit") == args.commit]
-        if len(found) != 1 or not any(loc.get("node_id") == selected[0] and loc.get("registered_home")
-                                      and loc.get("state") == "present"
-                                      for loc in found[0].get("locations") or [] if isinstance(loc, dict)):
+        if state == "same" and len(found) == 1 and any(
+                loc.get("node_id") == args.node_id and loc.get("registered_home") and loc.get("state") == "present"
+                for loc in found[0].get("locations") or [] if isinstance(loc, dict)):
+            print(model_key(found[0]))
+        elif args.recover:
+            print("review")
+        else:
             return 1
-        print(model_key(found[0]))
         return 0
     if args.command == "plan":
         if not REF.fullmatch(args.ref):

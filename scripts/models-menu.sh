@@ -96,6 +96,7 @@ text() { python3 -m scripts.terminal_format --text; }
 CHANGED=4
 REVIEW_REMOVAL=5
 BACK_TO_DESTINATION=6
+REVIEW_DOWNLOAD=7
 MODELS_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Models and disk space}"
 
 COMMAND=()
@@ -136,8 +137,8 @@ capture() {
   spin "Checking model files on every node…" bash -c '"$@" 2>"$0"' "$WORK/files.err" \
     "$REPO_DIR/pulsar" model files --json >"$FILES" || rc=$?
   [ "$rc" -ne 130 ] || return 130
-  if [[ ${1:-} = after-backup && $rc != 0 ]]; then
-    FILES_ERROR="the file scan after backup exited $rc"
+  if [[ ( ${1:-} = after-backup || ${1:-} = after-download ) && $rc != 0 ]]; then
+    FILES_ERROR="the file scan after ${1#after-} exited $rc"
     return 0
   fi
   # A node that did not answer still gives a document; the page names that node.
@@ -563,8 +564,15 @@ download_form() {
         host=${hosts[$choice]} step=4 ;;
       4)
         review_download "$model" "$ref" "$host" form || rc=$?
-        [ "$rc" = "$BACK_TO_DESTINATION" ] || return "$rc"
-        step=3 ;;
+        case "$rc" in
+          "$BACK_TO_DESTINATION") step=3 ;;
+          "$REVIEW_DOWNLOAD")
+            # The branch or tag may have moved. Keep the commit that ran.
+            IFS=$'\x1f' read -r _ ref _ <"$WORK/download.facts"
+            ref_text=$ref
+            mapfile -t hosts < <(download nodes --files "$FILES") ;;
+          *) return "$rc" ;;
+        esac ;;
     esac
   done
 }
@@ -657,10 +665,47 @@ review_download() {
     "${manifest_args[@]}" -- "${ran[@]}"
   if [[ $mode = form && $rc = 0 ]]; then
     download_result "$model" "$commit" "$host" "$manifest" "$node" "$expected" || return $?
+  elif [ "$mode" = form ]; then
+    download_recovery "$model" "$commit" "$host" "$manifest" "$node" "$expected" || return $?
   else
     wait_continue "$title" || return $?
   fi
   return "$CHANGED"
+}
+
+# Never infer the result from the exit code. Inspection and a new preview
+# are separate choices. Neither can resume the download.
+download_recovery() {
+  local model="$1" commit="$2" host="$3" manifest="$4" node="$5" expected="$6" choice selected="" rc label
+  local path="$MODELS_PATH › $model on $host"
+  choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT=1 choose_index "Download recovery" "Check model files" "Back") \
+    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+  [ "$choice" = 0 ] || return 0
+  capture after-download || return $?
+  rc=0
+  if [ -z "$FILES_ERROR" ]; then
+    selected=$(download locate --recover --files "$FILES" --model "$model" \
+      --commit "$commit" --host "$host" --manifest "$manifest" --node-id "$node" \
+      --expected-manifest "$expected") || rc=$?
+    [ "$rc" -ne 130 ] || return 130
+  fi
+  if [[ -n $FILES_ERROR || $rc != 0 || -z $selected ]]; then
+    printf '\nThe file check could not confirm the destination or file state. Refresh model information.\n' | text
+    wait_continue "Check model files" || return $?
+    return 0
+  fi
+  if [ "$selected" = review ]; then
+    printf '\nNo matching registered files and saved manifest were confirmed on %s. A new plan checks what can be reused at commit %s.\n' "$host" "$commit" | text
+    label="Review download again…"
+  else
+    printf '\nThe registered files and saved manifest match %s at commit %s on %s.\n' "$model" "$commit" "$host" | text
+    label="Manage downloaded model…"
+  fi
+  choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT=1 choose_index "Download recovery" "$label" "Back") \
+    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+  [ "$choice" = 0 ] || return 0
+  [ "$selected" != review ] || return "$REVIEW_DOWNLOAD"
+  selected_model "$selected"
 }
 
 download_result() {
@@ -669,7 +714,7 @@ download_result() {
     choose_index "Download complete" "Manage downloaded model…" "Back") \
     || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
   [ "$choice" = 0 ] || return 0
-  capture || return $?
+  capture after-download || return $?
   if [ -z "$FILES_ERROR" ] && selected=$(download locate --files "$FILES" --model "$model" \
       --commit "$commit" --host "$host" --manifest "$manifest" --node-id "$node" \
       --expected-manifest "$expected"); then

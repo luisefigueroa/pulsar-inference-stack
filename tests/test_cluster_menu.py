@@ -441,6 +441,7 @@ MENUS = {
     ("models-menu.sh", '"Which node should keep the files?"'): ["tests.test_models_menu"],
     ("models-menu.sh", '"Destination machine"'): ["tests.test_models_menu.DownloadWithoutARecipe"],
     ("models-menu.sh", '"Download complete"'): ["tests.test_models_menu.DownloadWithoutARecipe"],
+    ("models-menu.sh", '"Download recovery"'): ["tests.test_models_menu.DownloadWithoutARecipe"],
     ("models-menu.sh", '"Register files for which recipe?"'): ["tests.test_models_menu.LookForFiles"],
     ("models-menu.sh", '"Registration complete"'): ["tests.test_models_menu.LookForFiles"],
     ("models-menu.sh", '"Review registered files"'): ["tests.test_models_menu.LookForFiles"],

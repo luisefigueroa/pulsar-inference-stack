@@ -880,6 +880,13 @@ After success, choose **Manage downloaded model…** to open the matching files.
 If Pulsar cannot confirm the manifest, refresh model information.
 To recover a missing manifest, select the same revision and machine to reuse verified files.
 
+After a failure or interruption, choose **Check model files**.
+Pulsar checks the original machine and the saved manifest.
+If both match the registered files, choose **Manage downloaded model…**.
+If the scan is incomplete, refresh model information first.
+Otherwise, **Review download again…** requests a new plan for the exact commit.
+The cursor starts on **Back** during recovery and **Cancel** on the new plan.
+
 The form saves the manifest under
 `.pulsar/manifests/<org>/` in the checkout, which Git ignores. It never
 replaces a file there, and it uses a file already there only when that file is

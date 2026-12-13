@@ -65,6 +65,7 @@ choose_index() {
     "") echo "UNEXPECTED MENU" >> "$CHOOSE_LOG"; return 1 ;;
     esc) return 1 ;;
     ctrl-c) return 130 ;;
+    Home) [[ ${_UI_MENU_PATH:-} = *" › "*" › "* ]] && return 90; return 1 ;;
     enter) printf '%s\n' "${PULSAR_CHOOSE_DEFAULT:-0}" ;;
     [0-9]*) printf '%s\n' "$answer" ;;
     *)
