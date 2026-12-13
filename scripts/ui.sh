@@ -149,7 +149,11 @@ _ui_require_gum() {
 
 # _ui_gum ARGS... runs Gum; without color it runs with NO_COLOR=1.
 _ui_gum() {
-  if pulsar_color_enabled; then
+  if [ "$1" = choose ] && [ -n "${_UI_DECISION_SIZE:-}" ]; then
+    local -a gum=("$GUM_CMD")
+    if ! pulsar_color_enabled; then gum=(env NO_COLOR=1 "$GUM_CMD"); fi
+    _ui_gum_at_size "$_UI_DECISION_SIZE" "${gum[@]}" "$@"
+  elif pulsar_color_enabled; then
     "$GUM_CMD" "$@"
   else
     NO_COLOR=1 "$GUM_CMD" "$@"
@@ -188,7 +192,7 @@ _ui_gum_choose_style_args() {
       --selected.foreground="$PULSAR_ACCENT"
     )
   fi
-  GUM_CHOOSE_STYLE_ARGS+=(--padding "1 0")
+  GUM_CHOOSE_STYLE_ARGS+=(--padding "${1:-1 0}")
 }
 
 # Without colour Gum's confirm marks the selected answer with nothing at all
@@ -209,10 +213,11 @@ _ui_gum_confirm_style_args() {
     GUM_CONFIRM_STYLE_ARGS+=(
       --prompt.foreground= --selected.foreground= --selected.background=
       --unselected.foreground= --unselected.background=
-      --selected.bold --selected.underline --no-show-help
+      --selected.bold --selected.underline
     )
   fi
-  GUM_CONFIRM_STYLE_ARGS+=(--padding "1 0")
+  GUM_CONFIRM_STYLE_ARGS+=(--padding "${1:-1 0}")
+  if [ "${2:-}" != native ]; then GUM_CONFIRM_STYLE_ARGS+=(--no-show-help); fi
 }
 
 _ui_gum_style_frame_args() {
@@ -491,7 +496,7 @@ choose_index() {
         # An individual choice can exceed even a page of its own. Keep its
         # beginning and end, including any distinguishing suffix.
         local room=$((limit - ${#gap}))
-        if ((room >= 3)); then
+        if ((room >= 3)) && [[ ! -v _UI_DECISION_SUMMARY ]]; then
           mapfile -t parts <<<"$candidate"
           if ((${#parts[@]} > room)); then
             printf -v candidate '%s\n' "${parts[@]:0:room/2}" "…" "${parts[@]: -((room-1)/2)}"
@@ -531,18 +536,38 @@ choose_index() {
       height=$((rows - 5))
     fi
   fi
-  _ui_gum_choose_style_args
+  local padding="1 0"
+  hint=$'\n'"$hint"
+  if [[ -v _UI_DECISION_SUMMARY ]]; then
+    # Never page the approval away from its scope. Drop the key hint and
+    # padding before refusing approval (76). Include all wrapped choices.
+    local lines=${_UI_DECISION_SUMMARY//[!$'\n']/} required
+    required=$((${#lines} + 1))
+    for option in "${labels[@]}"; do
+      lines=${option//[!$'\n']/}
+      required=$((required + ${#lines} + 1))
+    done
+    if [ -n "$rows" ] && ((required + 5 > rows)); then
+      padding="0 0" hint=""
+      ((required + 2 <= rows)) || return 76
+    fi
+    [ -n "$_UI_DECISION_SUMMARY" ] || return 76
+    printf '\n%s\n' "$_UI_DECISION_SUMMARY" >&2
+    height=$#
+  fi
+  _ui_gum_choose_style_args "$padding"
   set +e
   # Capture the selection on stdout only. Do NOT redirect Gum stderr: the
   # interactive TUI is drawn on stderr; silencing it makes the menu invisible.
   out=$(if [ "$cards" = 1 ]; then printf '%s' "$input"; else printf '%s\n' "${entries[@]}"; fi | _ui_gum choose \
     "${GUM_CHOOSE_STYLE_ARGS[@]}" "${initial[@]}" "${card_args[@]}" \
-    --label-delimiter=$'\t' --height="$height" --no-show-help --header "$title"$'\n'"$hint")
+    --label-delimiter=$'\t' --height="$height" --no-show-help --header "$title$hint")
   rc=$?
   set -e
   if [ "$rc" -eq 130 ]; then
     return 130
   fi
+  if [ "$rc" = 75 ] && [ -n "${_UI_DECISION_SIZE:-}" ]; then return 75; fi
   # Esc: Gum's "nothing selected" line goes, so the screen keeps what was there.
   [ "$rc" -ne 1 ] || [ -n "${out:-}" ] || _ui_gum_esc_line "nothing selected"
   if [ "$rc" -ne 0 ] || [ -z "${out:-}" ]; then
@@ -557,40 +582,105 @@ choose_index() {
   printf '%s\n' "$((selected - 1))"
 }
 
-# confirm MSG [yes|no]
-# Returns 0 if affirmed, 1 if declined, 130 on Ctrl-C.
-confirm() {
-  local msg="$1"
-  local default="${2:-no}" rc columns
-  _ui_require_gum || return
-  # Gum cuts a prompt line wider than the terminal, and draws the prompt one
-  # column in: it wraps between words, a column short of the edge on each side.
-  if columns=$(_ui_terminal_columns) && [ "$columns" -gt 4 ]; then
-    msg=$(_ui_wrap "$((columns - 2))" "$msg")
+# Run only the Gum process that reads a decision at SIZE. A terminal resize
+# invalidates even an answer already moving through the input queue. Wait for
+# Gum to restore the terminal before the caller redraws with the safe default.
+# The subshell keeps its signal handler out of the surrounding menu.
+_ui_gum_at_size() (
+  local size="$1" pid rc=0 resized=0
+  shift
+  if [ -z "$size" ]; then exec "$@"; fi
+  trap 'resized=1' WINCH
+  [ "$size" = "$(stty size <&2)" ] || return 75
+  # Enter typed before Gum switches to raw input can arrive as a Down
+  # keystroke and move No to Yes. Ignore input queued for an earlier view.
+  python3 -c 'import termios; termios.tcflush(2, termios.TCIFLUSH)' || return "$?"
+  # An explicit stdin keeps the keyboard (confirm) or label pipe (choose)
+  # open for the background command. A foreground wait defers the trap.
+  "$@" <&0 &
+  pid=$!
+  if [ "$resized" = 0 ]; then wait "$pid" || rc=$?; fi
+  trap '' WINCH
+  if [ "$resized" = 1 ]; then
+    if kill -TERM "$pid" 2>/dev/null; then
+      wait "$pid" || rc=$?
+    fi
+    [ "$rc" -ne 130 ] || return 130
+    return 75
   fi
-  _ui_gum_confirm_style_args
-  local -a gum=(_ui_gum)
-  if ! pulsar_color_enabled; then
-    # Plain mode: no colour flag is passed (see _ui_gum_confirm_style_args),
-    # and the selected answer keeps its bold and underline.
-    msg+=$'\n'"$_UI_CONFIRM_HINT"
-    gum=(env -u NO_COLOR "$GUM_CMD")
-  fi
-  set +e
-  # Leave stderr open — Gum confirm draws its TUI on stderr.
-  # Gum defaults to Yes when --default is omitted; pass both values explicitly.
-  if [ "$default" = yes ]; then
-    "${gum[@]}" confirm \
-      "${GUM_CONFIRM_STYLE_ARGS[@]}" \
-      --default=true "$msg"
-  else
-    "${gum[@]}" confirm \
-      "${GUM_CONFIRM_STYLE_ARGS[@]}" \
-      --default=false "$msg"
-  fi
-  rc=$?
-  set -e
+  [ "$rc" -ne 130 ] || return 130
+  [ "$size" = "$(stty size <&2)" ] || return 75
+  # Only this helper may request a redraw.
+  [ "$rc" -ne 75 ] || return 1
   return "$rc"
+)
+
+# The summary is plain text. Render it at the actual width of this prompt,
+# even if the caller's COLUMNS still describes a previous window.
+_ui_question() {
+  PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m scripts.terminal_format --question "$1" <<<"$2"
+}
+
+_ui_no_room() {
+  local columns
+  columns=$(_ui_terminal_columns) || columns=80
+  _ui_wrap "$columns" 'Approval unavailable. Enlarge the terminal to see the whole decision.' >&2
+}
+
+# Read both dimensions together. A real prompt needs a known window.
+_ui_decision_size() {
+  local size
+  [ -t 2 ] || return 0  # noninteractive test double
+  if size=$(stty size <&2) && [[ "$size" =~ ^[1-9][0-9]*\ [1-9][0-9]*$ ]]; then
+    printf '%s\n' "$size"
+  else
+    _ui_no_room
+    return 1
+  fi
+}
+
+# confirm MSG [yes|no]
+# Returns 0 if affirmed, 1 if declined or the decision cannot fit, 130 on Ctrl-C.
+confirm() {
+  local question="$1" default=false msg hint rc size columns rows breaks padding help
+  _ui_require_gum || return
+  if [ "${2:-no}" = yes ]; then default=true; fi
+  while true; do
+    size=$(_ui_decision_size) || return "$?"
+    if [ -n "$size" ]; then
+      rows=${size%% *} columns=${size##* }
+    else
+      columns=$(_ui_terminal_columns) || columns=80
+      rows=$(_ui_terminal_rows) || rows=""
+    fi
+    # Gum draws one column in. The buttons and padding use four more rows.
+    if ((columns < 25)); then _ui_no_room; return 1; fi
+    msg=$(_ui_question "$((columns - 2))" "$question") || return "$?"
+    breaks=${msg//[!$'\n']/}
+    padding="1 0" help=""
+    local -a gum=("$GUM_CMD")
+    if ! pulsar_color_enabled; then
+      # Keep bold and underline for the selected answer in plain mode.
+      gum=(env -u NO_COLOR "$GUM_CMD")
+    fi
+    hint=$_UI_CONFIRM_HINT
+    if ((${#hint} > columns - 2)); then hint="←/→ move · y yes · n no"; fi
+    if pulsar_color_enabled && ((columns >= 40)) && { [[ -z "$rows" ]] || ((${#breaks} + 7 <= rows)); }; then
+      # The native hint takes a line and a blank row in color.
+      help=native
+    elif [[ -z "$rows" ]] || ((${#breaks} + 6 <= rows)); then
+      msg+=$'\n'"$hint"
+    elif ((${#breaks} + 5 > rows)); then
+      if ((${#breaks} + 3 > rows)); then _ui_no_room; return 1; fi
+      padding="0 0"
+    fi
+    _ui_gum_confirm_style_args "$padding" "$help"
+    rc=0
+    _ui_gum_at_size "$size" "${gum[@]}" confirm "${GUM_CONFIRM_STYLE_ARGS[@]}" \
+      --default="$default" "$msg" || rc=$?
+    [ "$rc" = 75 ] || return "$rc"
+    default=false
+  done
 }
 
 # spin TITLE CMD...
@@ -699,19 +789,29 @@ wait_continue() {
 }
 
 # confirm_or_review QUESTION ACTION_LABEL PREVIEW_COMMAND...
-# Prints QUESTION, then offers "Yes, <action label>", "Show full preview" and
-# "No, change nothing", with No selected first. Gum cuts a long header, so the
-# question prints above the choice. Show full preview runs PREVIEW_COMMAND
-# through page_output and asks again. Returns 0 only for yes, 1 for no or Esc,
-# and 130 after Ctrl-C at the choice or in the pager.
+# Redraw the full decision after the preview or a resize. Return 0 only for
+# a visible, explicit Yes, 1 for No or Esc and 130 for Ctrl-C.
 confirm_or_review() {
-  local question="$1" action="$2" choice rc
+  local question="$1" action="$2" choice rc size columns summary
   shift 2
   _ui_require_gum || return
-  printf '\n%s\n' "$question" | python3 "$REPO_DIR/scripts/terminal_format.py"
   while true; do
-    choice=$(PULSAR_CHOOSE_DEFAULT=2 choose_index "$action" "Yes, ${action,,}" "Show full preview" \
-      "No, change nothing") || return
+    size=$(_ui_decision_size) || return "$?"
+    columns=$(_ui_terminal_columns) || columns=80
+    rc=0
+    if ((columns < 25)); then _ui_no_room; return 1; fi
+    summary=$(_ui_question "$columns" "$question") || return "$?"
+    choice=$(_UI_DECISION_SIZE="$size" _UI_DECISION_SUMMARY="$summary" PULSAR_CHOOSE_DEFAULT=2 \
+      choose_index "$action" "Yes, ${action,,}" "Show full preview" "No, change nothing") || rc=$?
+    if [ "$rc" = 76 ]; then
+      _ui_no_room
+      rc=0
+      choice=$(_UI_DECISION_SIZE="$size" PULSAR_CHOOSE_DEFAULT=1 \
+        choose_index "$action" "Show full preview" "No, change nothing") || rc=$?
+      [ "$rc" -ne 0 ] || choice=$((choice + 1))
+    fi
+    [ "$rc" -ne 75 ] || continue
+    [ "$rc" -eq 0 ] || return "$rc"
     case "$choice" in
       0) return 0 ;;
       1) page_output "" "$@" || { rc=$?; [ "$rc" -ne 130 ] || return 130; } ;;
