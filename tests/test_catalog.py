@@ -1283,8 +1283,8 @@ emit_frame() {
         self.assertEqual(actions, [["status.sh", spec]])
         self.assertNotIn("Which machine", choices)
 
-    def reviewed(self, spec):
-        self.reviews = stop_runner(self.root / "shell")
+    def reviewed(self, spec, *, apply=(0,)):
+        self.reviews = stop_runner(self.root / "shell", apply=apply)
         return {"PULSAR_MENU_PARENT": "Home › Help and troubleshooting › Advanced"}
 
     def test_a_catalog_stop_from_home_uses_only_the_reviewed_service(self):
@@ -1297,6 +1297,24 @@ emit_frame() {
         self.assertIn("machine-0", questions)
         self.assertEqual([json.loads(line) for line in self.reviews.read_text().splitlines()],
                          [["preview", "stop", spec], ["apply", "0" * 64, "stop", spec]])
+
+    def test_partial_reviewed_stop_invalidates_both_running_and_absent_observations(self):
+        self.UI = (ROOT / "scripts/ui.sh").read_text() + self.UI
+        for running in (True, False):
+            with self.subTest(running=running):
+                if not running:
+                    self.setUp()
+                _, result, actions, choices, _ = self.run_menu(
+                    ["Check running services (service inventory)", "#0", "Stop", "Back", "Back"],
+                    inventory=self.live_inventory() if running else self.blocking_inventory(),
+                    confirms=["yes"], env_extra=lambda spec: self.reviewed(spec, apply=(1,)))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(actions, [["pulsar", "inventory", "--json"]])
+                self.assertEqual(self.reviews.read_text().count('"apply"'), 1)
+                last = " ".join(result.stdout.split()).rpartition("Running?")[2]
+                self.assertTrue(last.startswith(" not observed since Stop"), last)
+                self.assertIn("service outcome unconfirmed", result.stdout)
+                self.assertIn("Live status (suggested)", choices.strip().split("\n\n")[-2])
 
     def test_clearing_a_blocker_needs_its_own_review_and_does_not_resume_removal(self):
         from release_spec.tests.test_serving_guard import FIXTURES

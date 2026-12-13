@@ -392,7 +392,7 @@ def suggestion(row: dict, offered: list[str], archive_location: str, after: str 
         return "check", "storage outcome unconfirmed; inspect current files before retrying"
     if after == "storage-failed":
         return "check", "the last storage change did not succeed; inspect current files before retrying"
-    if after == "service-interrupted" and not superseded:
+    if after in ("service-interrupted", "service-failed") and not superseded:
         return "status", "service outcome unconfirmed; current service state is unknown"
     if after == "image-interrupted" and "image-check" in offered:
         return "image-check", "staging outcome unconfirmed; inspect the serving image before retrying"
@@ -2123,7 +2123,7 @@ def main(argv: list[str] | None = None) -> int:
     view.add_argument("--service-outcome", action="append", default=[], help=outcome_help)
     view.add_argument("--files", help=files_help)
     view.add_argument("--after", choices=sorted(MUTATIONS | INTERRUPTIONS
-                                                | {"start", "stop", "check", "check-failed", "storage-failed"}))
+                                                | {"start", "stop", "check", "check-failed", "storage-failed", "service-failed"}))
     view.add_argument("--after-at", type=int, help="when --after happened, as a Unix time")
     preview = sub.add_parser("preview", help="a storage preview's summary lines; catalog JSON on stdin")
     preview.add_argument("--spec-id", required=True)

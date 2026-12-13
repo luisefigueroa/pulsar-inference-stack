@@ -435,10 +435,14 @@ stop_from_catalog() {
   local action="$1" spec="$2" rc=0
   reviewed_stop "$action" "$spec" || rc=$?
   [[ $rc != 130 && $rc != 1 ]] || return "$rc"
+  # reviewed_stop uses 2 for a possibly partial stop. Service outcomes
+  # use the CLI codes, where 2 means rejection before any changes.
+  [ "$rc" -ne 2 ] || rc=1
   OPERATION_RC=$rc OPERATION_INTERRUPTED=0 HOLD_SCREEN=1
   if [ "$rc" -ne 3 ]; then
-    SERVICE_OUTCOME[$spec]="stop:$rc:$(date +%s)"
-    if [ "$rc" = 0 ]; then LAST_RESULT[$spec]=stop LAST_AT[$spec]=$(date +%s); fi
+    LAST_AT[$spec]=$(date +%s)
+    SERVICE_OUTCOME[$spec]="stop:$rc:${LAST_AT[$spec]}"
+    if [ "$rc" = 0 ]; then LAST_RESULT[$spec]=stop; else LAST_RESULT[$spec]=service-failed; fi
   fi
   return 0
 }
