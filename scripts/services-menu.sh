@@ -3,9 +3,9 @@
 #
 # Entering takes one service inventory (./pulsar inventory --json). The last
 # one saved on disk is not reused: a Stop or a Start run elsewhere, from
-# another menu or the command line, does not change it. The page opens
-# on the service when there is one, on a list when there are several, and
-# says so when there is none; a node that did not answer makes what runs
+# another menu or the command line, does not change it. Home always opens
+# the list, including a sole service. Only that list can stop all services.
+# A node that did not answer makes what runs
 # there unknown, not absent. Each fact on a service's card says where it came
 # from and how old it is (scripts/services_page.py). Its choices:
 #   Check it now      ./pulsar status SPEC: its API, key and health
@@ -16,9 +16,8 @@
 #   Switch to another model…
 #                     the Serve list; its plan stops this service directly
 #                     before Start (serve-menu.sh --switch-from)
-#   Stop…             ./pulsar stop SPEC, after today's question
-#   Stop every service…
-#                     ./pulsar stop --all --yes, after today's question
+#   Stop service…     check the selected service, confirm, then recheck under lock
+#   Stop all services…  same review for all managed containers on the list
 # GPU work and containers Pulsar did not start are named read-only and
 # offered nothing. A service outside the catalog can be stopped and its logs
 # read; it gets no Check it now, Restart or Switch. The capture is reused
@@ -54,6 +53,10 @@ same_as() { python3 -m scripts.terminal_format --same-as "$1"; }
 CHANGED=4
 SERVICES_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Running services}"
 
+LIST_FOCUS=""
+HOME_ARGS=()
+[ -z "$SERVICES_PATH" ] || HOME_ARGS=(--from-home)
+
 COMMAND=()
 resolve() {
   COMMAND=("$@")
@@ -82,13 +85,13 @@ capture_inventory() {
     "$REPO_DIR/pulsar" inventory --json >"$INVENTORY.next" || rc=$?
   [ "$rc" -ne 130 ] || return 130
   # A node that did not answer still gives a document; the page names that node.
-  if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d,dict) and "services" in d' \
-      "$INVENTORY.next" 2>/dev/null; then
+  if [[ -z $SERVICES_PATH || $rc = 0 ]] && page services --inventory "$INVENTORY.next" <<<"$CATALOG" >/dev/null 2>"$WORK/inventory-read.err"; then
     mv -f -- "$INVENTORY.next" "$INVENTORY"
     INVENTORY_AT=$now INVENTORY_ERROR=""
   else
     rm -f -- "$INVENTORY.next" "$INVENTORY"
     INVENTORY_AT=0 INVENTORY_ERROR="the service inventory exited $rc without a readable result"
+    if [[ -n $SERVICES_PATH && $rc != 0 ]]; then INVENTORY_ERROR="the service inventory exited $rc"; fi
   fi
 }
 # A Stop or a Start makes the capture and the last check stale.
@@ -166,9 +169,35 @@ plan_from_here() {
   return "$CHANGED"
 }
 
+# From Home, a cached row selects a service. Only a fresh preview can
+# authorize a stop. Never fall back to an unbounded command on refusal.
+stop_from_home() {
+  local rc=0
+  reviewed_stop "$@" || rc=$?
+  case "$rc" in
+    1)
+      [ "$STOP_REVIEW_CHANGED" = 0 ] || forget
+      return 0 ;;
+    130) return 130 ;;
+  esac
+  forget
+  wait_continue "Stop" || return $?
+  return "$CHANGED"
+}
+
+# A detailed inventory can stop a service. Refresh the list on return.
+details() {
+  local rc=0
+  PULSAR_MENU_PARENT="$SERVICES_PATH" "$REPO_DIR/pulsar" inventory menu || rc=$?
+  [[ $rc != 90 && $rc != 130 ]] || return "$rc"
+  forget
+  return "$CHANGED"
+}
+
 # stop_one CONF: today's question, then ./pulsar stop. Returns CHANGED when it ran.
 stop_one() {
   local conf="$1" question rc=0 name
+  if [ -n "$SERVICES_PATH" ]; then stop_from_home stop "$conf"; return $?; fi
   capture_inventory || return $?
   if ! question=$(view question --conf "$conf" 2>/dev/null); then
     printf '\nStop is not offered for it now; the card says why.\n' | text
@@ -192,6 +221,7 @@ stop_one() {
 # stop_every: stop --all's question, naming each service it removes, then the command.
 stop_every() {
   local question rc=0
+  if [ -n "$SERVICES_PATH" ]; then stop_from_home stop-all; return $?; fi
   capture_inventory || return $?
   if ! question=$(view question --all 2>/dev/null); then
     printf '\nNo Pulsar service was seen just now; nothing was stopped.\n' | text
@@ -229,10 +259,10 @@ service_page() {
     fi
     mapfile -t status < <(status_args "$conf")
     echo
-    view screen --conf "$conf" "${status[@]}"
+    view screen "${HOME_ARGS[@]}" --conf "$conf" "${status[@]}"
     actions=() labels=()
     while IFS=$'\t' read -r action label; do actions+=("$action"); labels+=("$label"); done \
-      < <(view choices --conf "$conf" "${status[@]}")
+      < <(view choices "${HOME_ARGS[@]}" --conf "$conf" "${status[@]}")
     [ -z "$focus" ] || start=$(menu_position "$focus" "${actions[@]}")
     choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$start" \
       choose_index "Running services" "${labels[@]}") \
@@ -243,10 +273,11 @@ service_page() {
       check) check_now "$conf" || rc=$? ;;
       connect) connect "$conf" || rc=$? ;;
       logs) logs "$conf" || rc=$? ;;
+      again) forget ;;
       restart) plan_from_here restart "$conf" "$path" || rc=$? ;;
       switch) plan_from_here switch "$conf" "$path" || rc=$? ;;
       stop) stop_one "$conf" || rc=$? ;;
-      stop-all) stop_every || rc=$? ;;
+      stop-all) [ -z "$SERVICES_PATH" ] || return 1; stop_every || rc=$? ;;
       *) return 0 ;;
     esac
     [[ $rc != 90 && $rc != 130 ]] || return "$rc"
@@ -254,9 +285,9 @@ service_page() {
   done
 }
 
-# list_page: one choice per service by its name, then Stop every service… and Back.
+# list_page: remember the selection by spec ID or action across a refresh.
 list_page() {
-  local choice rc action label conf body focus="" start=0
+  local choice rc action label conf body start=0
   local -a confs=() options=() actions=()
   while true; do
     capture_inventory || return $?
@@ -265,20 +296,26 @@ list_page() {
     while IFS=$'\t' read -r conf body; do
       confs+=("$conf"); options+=("${body//$'\x1f'/$'\n'}")
     done < <(view names)
-    [ "${#confs[@]}" -gt 1 ] || return "$CHANGED"
-    while IFS=$'\t' read -r action label; do actions+=("$action"); options+=("$label"); done < <(view choices)
+    [[ -n $SERVICES_PATH || ${#confs[@]} -gt 1 ]] || return "$CHANGED"
+    while IFS=$'\t' read -r action label; do actions+=("$action"); options+=("$label"); done \
+      < <(view choices "${HOME_ARGS[@]}")
     echo
-    view screen
-    [ -z "$focus" ] || start=$(menu_position "$focus" "${confs[@]}")
+    view screen "${HOME_ARGS[@]}"
+    [ -z "$LIST_FOCUS" ] || start=$(menu_position "$LIST_FOCUS" "${confs[@]}" "${actions[@]}")
     choice=$(_UI_MENU_PATH="$SERVICES_PATH" PULSAR_CHOOSE_DEFAULT="$start" \
       choose_index "Running services" "${options[@]}") \
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
     rc=0
     if [ "$choice" -lt "${#confs[@]}" ]; then
-      [ -z "$SERVICES_PATH" ] || focus=${confs[$choice]}
+      [ -z "$SERVICES_PATH" ] || LIST_FOCUS=${confs[$choice]}
       service_page "${confs[$choice]}" || rc=$?
     else
-      case "${actions[$((choice - ${#confs[@]}))]}" in
+      action=${actions[$((choice - ${#confs[@]}))]}
+      [ -z "$SERVICES_PATH" ] || LIST_FOCUS=$action
+      case "$action" in
+        serve) plan_from_here "" "" "$SERVICES_PATH" || rc=$? ;;
+        again) forget; return "$CHANGED" ;;
+        inventory) details || rc=$? ;;
         stop-all) stop_every || rc=$? ;;
         *) return 0 ;;
       esac
@@ -311,18 +348,30 @@ while true; do
   if [ -n "$INVENTORY_ERROR" ]; then
     printf '\n✗ Running services could not be checked: %s. What runs is unknown, not absent.\n' \
       "$INVENTORY_ERROR" | text
-    choice=$(_UI_MENU_PATH="$SERVICES_PATH" PULSAR_CHOOSE_DEFAULT=1 choose_index "Running services" "Look again" "Back") \
+    labels=("Look again" "Back")
+    [ -z "$SERVICES_PATH" ] || labels=("Refresh services" "Detailed inventory…" "Back")
+    choice=$(_UI_MENU_PATH="$SERVICES_PATH" PULSAR_CHOOSE_DEFAULT=$((${#labels[@]} - 1)) \
+      choose_index "Running services" "${labels[@]}") \
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; exit 0; }
-    [ "$choice" = 0 ] || exit 0
+    if [[ -n $SERVICES_PATH && $choice = 1 ]]; then
+      details || rc=$?
+      [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
+    elif [ "$choice" != 0 ]; then
+      exit 0
+    fi
     forget
     continue
   fi
-  mapfile -t found < <(view services | cut -f1)
-  case "${#found[@]}" in
-    0) none_page || rc=$? ;;
-    1) service_page "${found[0]}" || rc=$? ;;
-    *) list_page || rc=$? ;;
-  esac
+  if [ -n "$SERVICES_PATH" ]; then
+    list_page || rc=$?
+  else
+    mapfile -t found < <(view services | cut -f1)
+    case "${#found[@]}" in
+      0) none_page || rc=$? ;;
+      1) service_page "${found[0]}" || rc=$? ;;
+      *) list_page || rc=$? ;;
+    esac
+  fi
   [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
   [ "$rc" -eq "$CHANGED" ] || exit 0
 done
