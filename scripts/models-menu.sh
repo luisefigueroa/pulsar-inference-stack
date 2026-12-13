@@ -93,6 +93,7 @@ COLUMNS_SEEN=$(_ui_terminal_columns) || COLUMNS_SEEN=""
 models() { python3 -m scripts.models_page "$@" --repo-root "$REPO_DIR" ${COLUMNS_SEEN:+--width "$COLUMNS_SEEN"}; }
 text() { python3 -m scripts.terminal_format --text; }
 CHANGED=4
+MODELS_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Models and disk space}"
 
 COMMAND=()
 resolve() {
@@ -287,6 +288,7 @@ plan_page() {
 # returns CHANGED, so the page looks again.
 intent_page() {
   local intent="$1" title="$2" choice rc target label
+  local path="${MODELS_PATH:+$MODELS_PATH › $2}" focus="" start=0
   local -a targets=() labels=()
   while true; do
     capture || return $?
@@ -296,17 +298,21 @@ intent_page() {
     while IFS=$'\t' read -r target label; do targets+=("$target"); labels+=("${label//$'\x1f'/$'\n'}"); done \
       < <(view options "$intent")
     show "$(choice_rows "${labels[@]}")" screen "$intent" "${READ[@]}" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
-    choice=$(choose_index "$title" "${labels[@]}") || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+    [ -z "$focus" ] || start=$(menu_position "$focus" "${targets[@]}")
+    choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$start" choose_index "$title" "${labels[@]}") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
     [ "${targets[$choice]}" != back ] || return 0
     target=${targets[$choice]}
+    [ -z "$path" ] || focus=$target
     if [[ "$target" == pick:* ]]; then
       # Move a model to another node…: the operator names the node; no plan chooses it.
       local -a places=() hosts=()
       while IFS=$'\t' read -r target label; do places+=("$target"); hosts+=("${label//$'\x1f'/$'\n'}"); done \
         < <(view destinations --manifest "${targets[$choice]#pick:}")
       [ "${#places[@]}" -gt 0 ] || continue
-      choice=$(choose_index "Which node should keep the files?" "${hosts[@]}" "Back") \
-        || { rc=$?; [ "$rc" -ne 130 ] || return 130; continue; }
+      choice=$(_UI_MENU_PATH="${path:+$path › Which node should keep the files?}" \
+        choose_index "Which node should keep the files?" "${hosts[@]}" "Back") \
+        || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; continue; }
       [ "$choice" -lt "${#places[@]}" ] || continue
       target=${places[$choice]}
     fi
@@ -354,8 +360,9 @@ download_page() {
     wait_continue "$title" || return $?
     return 0
   fi
-  choice=$(choose_index "Which node should keep the files?" "${hosts[@]}" "Back") \
-    || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+  choice=$(_UI_MENU_PATH="${MODELS_PATH:+$MODELS_PATH › Download $model › Which node should keep the files?}" \
+    _UI_KEEP_PARENT=1 choose_index "Which node should keep the files?" "${hosts[@]}" "Back") \
+    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
   [ "$choice" -lt "${#hosts[@]}" ] || return 0
   host=${hosts[$choice]}
   selector=(model acquire --model-id "$model" --model-commit "$ref" --node "$host")
@@ -428,6 +435,7 @@ download_page() {
 
 # ---------------------------------------------------------------------------
 
+focus="" start=0
 while true; do
   rc=0
   capture || rc=$?
@@ -435,8 +443,8 @@ while true; do
   if [ -n "$FILES_ERROR" ]; then
     printf '\n✗ Models and disk space could not be checked: %s. What is on the nodes is unknown, not absent.\n' \
       "$FILES_ERROR" | text
-    choice=$(PULSAR_CHOOSE_DEFAULT=1 choose_index "Models and disk space" "Look again" "Back") \
-      || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
+    choice=$(_UI_MENU_PATH="$MODELS_PATH" PULSAR_CHOOSE_DEFAULT=1 choose_index "Models and disk space" "Look again" "Back") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; exit 0; }
     [ "$choice" = 0 ] || exit 0
     forget
     continue
@@ -459,7 +467,11 @@ while true; do
   [ -z "$screen" ] || PAGE_OUTPUT_HINT='↑/↓ scroll · q storage actions' \
     show_screen "$(choice_rows "${labels[@]}")" "$screen" page "${READ[@]}" \
     || { rc=$?; [ "$rc" -ne 130 ] || exit 130; }
-  choice=$(choose_index "Models and disk space" "${labels[@]}") || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
+  [ -z "$focus" ] || start=$(menu_position "$focus" "${actions[@]}")
+  choice=$(_UI_MENU_PATH="$MODELS_PATH" PULSAR_CHOOSE_DEFAULT="$start" \
+    choose_index "Models and disk space" "${labels[@]}") \
+    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; exit 0; }
+  [ -z "$MODELS_PATH" ] || focus=${actions[$choice]}
   rc=0
   case "${actions[$choice]}" in
     free) intent_page free "Free up space" || rc=$? ;;
@@ -471,15 +483,15 @@ while true; do
     find) plan_page "Record model files" find || rc=$? ;;
     download)
       download_page || rc=$?
-      [ "$rc" -eq 130 ] || rc=0 ;;
+      [[ $rc = 90 || $rc = 130 ]] || rc=0 ;;
     ready)
       # Serve a model…'s list and plan, without Start. It exits 4 when its plan
       # ran; then the page looks again, and otherwise reuses its scan.
-      "$REPO_DIR/scripts/serve-menu.sh" --ready || rc=$?
+      PULSAR_MENU_PARENT="$MODELS_PATH" "$REPO_DIR/scripts/serve-menu.sh" --ready || rc=$?
       [ "$rc" -ne 4 ] || forget
-      [ "$rc" -eq 130 ] || rc=0 ;;
+      [[ $rc = 90 || $rc = 130 ]] || rc=0 ;;
     again) forget ;;
     *) exit 0 ;;
   esac
-  [ "$rc" -ne 130 ] || exit 130
+  [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
 done

@@ -2054,12 +2054,16 @@ operations… → Catalog and storage**.
 It checks files and disk space when fresh observations are unavailable.
 Back or Esc from either choice returns to Models. Back or Esc there returns to Home.
 
-When you enter the catalog from Home, the title shows your route. A
-narrow terminal shortens the beginning of the route. From the third
-submenu, **Home** follows **Back**. It returns directly to Home and
-selects the destination you opened. Confirmation screens do not offer
-this shortcut. Returning to the catalog selects the same recipe if it
-is still listed, even when another recipe now occupies its old row.
+When you enter the catalog, file management, running services or serving
+from Home, the title shows your route. A narrow terminal shortens the
+beginning of the route. From the third submenu, **Home** follows **Back**.
+It returns directly to Home and selects the destination you opened.
+Confirmation screens do not offer this shortcut.
+
+Back returns to the recipe, service or file choice you opened if it is
+still listed, even when another item now occupies its old row. For example,
+leaving **Switch to another model…** without running a plan takes you back
+to the service that opened the list. A plan always starts on **Cancel**.
 
 ### Models and disk space…
 

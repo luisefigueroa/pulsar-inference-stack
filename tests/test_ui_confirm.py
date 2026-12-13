@@ -1216,7 +1216,7 @@ class BundledGumServe(BundledGum):
         from tests.test_catalog_menu import HOME, checked  # noqa: PLC0415
         from scripts import saved_observations as saved  # noqa: PLC0415
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        build_root(root, gum=True)
+        build_root(root, ("serve-menu.sh", "cluster-review.sh", "services-menu.sh"), gum=True)
         fixtures = root / "fixtures"
         (root / "catalog.json").write_text(json.dumps({"entries": [
             checked(home=HOME, local_state="ready"),
@@ -1274,6 +1274,54 @@ class BundledGumServe(BundledGum):
         self.assertIn("    3 nodes · running on spark-1, spark-2, spark-3", screen)
         self.assertTrue(all(len(line) <= 80 for line in screen))
         # Only the inventory ran; nothing was approved.
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
+
+    def test_comparison_returns_to_details_then_cancel_then_the_selected_recipe(self):
+        root, script = self.fixture()
+        code, output = self.drive("export PULSAR_MENU_PARENT=Home\n" + script,
+                                  b"\x1b[B\r", ready=b"running on spark-1", columns=100, rows=36, then=[
+            (b"> Cancel", b"\x1b[A\r"), (b"> Recipe details", b"\x1b[B" * 2 + b"\r"),
+            (b"3 nodes", b"\x1b"), (b"> Compare with another recipe", b"\x1b"),
+            (b"> Cancel", b"\x1b"), (b"running on spark-1", b"\x03")])
+        self.assertEqual(code, 130, output)
+        screens = views(output, 36, 100)
+        self.assertIn("Home › Serve a model › org/other › Details › Compare with another recipe", output)
+        # Ctrl+C leaves the last menu visible. Esc would erase it.
+        self.assertEqual([line for screen in screens for line in screen if line.startswith("> ")],
+                         ["> org/model", "> Cancel", "> Recipe details", "> org/model",
+                          "> Compare with another recipe", "> Cancel", "> org/other"])
+        for screen in screens:
+            if "> Cancel" in screen:
+                self.assertNotIn("  Home", screen)
+        commands = (root / "pulsar.log").read_text().splitlines()
+        self.assertTrue(all("--json" in line for line in commands), commands)
+        self.assertEqual(commands.count("inventory --json"), 1)
+
+    def test_home_from_an_unavailable_inventory_never_requests_a_retry(self):
+        root, script = self.fixture()
+        (root / "fixtures/inventory.json").write_text("null")
+        (root / "fixtures/inventory.rc").write_text("1")
+        script = ('export PULSAR_MENU_PARENT="Home › Help and troubleshooting › Diagnosis"\n'
+                  + script.replace("/serve-menu.sh", "/services-menu.sh"))
+        code, output = self.drive(script, b"\x1b[B\r", ready=b"> Back")
+        self.assertEqual(code, 90, output)
+        self.assertIn("  Home", views(output, 24, 80)[0])
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
+
+    def test_switch_returns_to_the_same_service_then_the_same_list_item(self):
+        from tests.test_services_menu import inventory, service
+        from tests.test_serve_plan import SPEC, OTHER
+        root, script = self.fixture()
+        (root / "fixtures/inventory.json").write_text(json.dumps(inventory(service(SPEC), service(OTHER, port=8010))))
+        script = "export PULSAR_MENU_PARENT=Home\n" + script.replace("/serve-menu.sh", "/services-menu.sh")
+        code, output = self.drive(script, b"\x1b[B\r", ready=b"Stop every service", columns=100, rows=36, then=[
+            (b"> Check it now", b"\x1b[B" * 4 + b"\r"), (b"3 nodes", b"\x1b"),
+            (b"> Switch to another model", b"\x1b"), (b"Stop every service", b"\x03")])
+        self.assertEqual(code, 130, output)
+        self.assertIn("Home › Running services › org/other › Switch to another model", output)
+        screens = views(output, 36, 100)
+        self.assertIn("> Switch to another model…", screens[-2])
+        self.assertIn("> org/other running on spark-1, spark-2, spark-3 · port 8010", screens[-1])
         self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
 
     def test_a_short_switch_keeps_both_services_after_each_review_and_enter_cancels(self):
@@ -1451,10 +1499,36 @@ class BundledGumModels(BundledGum):
                                   then=[(b"Check and manage", b"m"), (b"Look again", b"\x1b"),
                                         (b"Check and manage", b"q"), (b"esc exit", b"\x1b")])
         self.assertEqual(code, 0, output)
-        self.assertEqual(output.count("Home › Storage"), 2)
+        titles = [line[line.index("Home › Storage"):].strip() for line in ANSI_TEXT.sub("", output).splitlines()
+                  if "Home › Storage" in line]
+        self.assertEqual(titles, ["Home › Storage", "Home › Storage › Models and disk space", "Home › Storage"])
         self.assertIn("> Storage…", ANSI_TEXT.sub("", output).rsplit("Pulsar Inference Stack", 1)[1])
         self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["model files --json", "model budget --json"])
         self.assertEqual(list(root.glob("pulsar-menu-*")), [])
+
+    def test_home_from_free_up_space_skips_both_file_management_and_the_overview(self):
+        root, script = self.fixture(session=True)
+        code, output = self.drive(script, b"\x1b[B" * 3 + b"\r", ready=b"esc exit", columns=120, rows=40, then=[
+            (b"Check and manage", b"m"), (b"Look again", b"\x1b[B" * 4 + b"\r"),
+            (b"> Remove org/model", b"\x1b[A\r"), (b"esc exit", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        after = ANSI_TEXT.sub("", output).split("Home › Storage › Models and disk space › Free up space", 1)[1]
+        self.assertNotIn("Home › Storage", after)
+        self.assertIn("> Storage…", after)
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["model files --json", "model budget --json"])
+        self.assertEqual(list(root.glob("pulsar-menu-*")), [])
+
+    def test_cancel_restores_the_serving_copies_then_free_up_space(self):
+        from tests.test_serve_plan import SPEC
+        root, script = self.fixture()
+        script = 'export PULSAR_MENU_PARENT="Home › Models"\n' + script
+        code, output = self.drive(script, b"\x1b[B" * 4 + b"\r", ready=b"Look again", rows=32, then=[
+            (b"> Remove org/model", b"\x1b[B\r"), (b"> Cancel", b"\x1b"),
+            (b"> Remove org/model from spark-2 and spark-3", b"\x1b"), (b"> Free up space", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        self.assertIn("Home › Models › Models and disk space › Free up space", output)
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(),
+                         ["model files --json", "model budget --json", f"model purge {SPEC} --plan --json"])
 
     def test_the_page_draws_room_and_models_above_its_choices_on_a_short_terminal(self):
         root, script = self.fixture()

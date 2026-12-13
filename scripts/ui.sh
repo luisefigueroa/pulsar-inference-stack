@@ -427,6 +427,19 @@ _ui_wrap() {
   printf '%s\n' "$out"
 }
 
+# menu_position KEY KEYS... returns to an ordinary menu item by identity.
+# A missing item starts the new list at its first row. Confirmations and
+# recovery screens always set their own safe default.
+menu_position() {
+  local key="$1" value position=0
+  shift
+  for value in "$@"; do
+    if [ "$key" = "$value" ]; then printf '%s\n' "$position"; return 0; fi
+    position=$((position + 1))
+  done
+  printf '0\n'
+}
+
 # choose_index HEADER OPTION...
 # Prints the selected zero-based option index. Gum shows each label and
 # returns its hidden index, so a label's whole row is available to its text.
@@ -443,7 +456,8 @@ _ui_wrap() {
 # Ordinary submenus can pass their path in _UI_MENU_PATH. From the third
 # submenu on, Home follows Back and returns 90 through each caller. A
 # standalone command, confirmation, input or report has no menu path.
-# Set _UI_KEEP_PARENT when the preceding title names the selected object.
+# Set _UI_KEEP_PARENT to 1 or 2 to keep the parent or grandparent that
+# names the selected object.
 # Returns 1 on Esc or cancel and 130 on Ctrl-C, so a nested menu can
 # step back on Esc and leave entirely on Ctrl-C.
 choose_index() {
@@ -470,7 +484,10 @@ choose_index() {
     # Drop ancestors first. Keep the last title, including its object,
     # intact even if the title itself must wrap.
     while ((columns > 0 && ${#header} > columns)) && [[ $path == *" › "* ]]; do
-      if [[ ${_UI_KEEP_PARENT:-} = 1 && $path != *" › "*" › "* ]]; then break; fi
+      case "${_UI_KEEP_PARENT:-}" in
+        1) [[ $path == *" › "*" › "* ]] || break ;;
+        2) [[ $path == *" › "*" › "*" › "* ]] || break ;;
+      esac
       path=${path#*" › "}
       header="… › $path"
     done

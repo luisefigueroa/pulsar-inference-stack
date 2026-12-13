@@ -1857,7 +1857,7 @@ def main(argv: list[str] | None = None) -> int:
     compose_.add_argument("--out", required=True)
     for command in (listing, previews, compose_):
         command.add_argument("--archive-location", choices=sorted(ARCHIVE_LOCATION))
-    for name in ("render", "steps", "choices", "facts"):
+    for name in ("render", "steps", "choices", "facts", "model"):
         sub.add_parser(name).add_argument("--plan", required=True)
     sub.choices["render"].add_argument("--brief", action="store_true")
     command_ = sub.add_parser("command")
@@ -1998,6 +1998,8 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("the plan could not be read")
         if args.command == "render":
             sys.stdout.write((decision if args.brief else render)(plan, width=width))
+        elif args.command == "model":
+            print(clean(plan["model_id"]))
         elif args.command == "steps":
             # INDEX, KIND, whether it needs authority, whether it has a preview,
             # its snapshot (- when none or unnamed) and its sentence.

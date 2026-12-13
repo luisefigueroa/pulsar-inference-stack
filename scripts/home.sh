@@ -104,7 +104,7 @@ models_menu() {
     rc=0
     case "${actions[$choice]}" in
       browse) PULSAR_MENU_PARENT="Home › Models" catalog_menu --read-only || rc=$? ;;
-      local_models) "$REPO_DIR/scripts/models-menu.sh" || rc=$? ;;
+      local_models) PULSAR_MENU_PARENT="Home › Models" "$REPO_DIR/scripts/models-menu.sh" || rc=$? ;;
       *) return 0 ;;
     esac
     [[ $rc != 90 && $rc != 130 ]] || return "$rc"
@@ -277,10 +277,10 @@ choice=$(_UI_CHOOSE_ABOVE=$((${#breaks} + 1)) PULSAR_CHOOSE_ESC="exit" PULSAR_CH
 action=${home_actions[$choice]}
 rc=0
 case "$action" in
-  serve) "$REPO_DIR/scripts/serve-menu.sh" || rc=$? ;;
-  services) "$REPO_DIR/scripts/services-menu.sh" || rc=$? ;;
+  serve) PULSAR_MENU_PARENT=Home "$REPO_DIR/scripts/serve-menu.sh" || rc=$? ;;
+  services) PULSAR_MENU_PARENT=Home "$REPO_DIR/scripts/services-menu.sh" || rc=$? ;;
   models) models_menu || rc=$? ;;
-  storage) storage_menu || rc=$? ;;
+  storage) PULSAR_MENU_PARENT="Home › Storage" storage_menu || rc=$? ;;
   cluster) "$REPO_DIR/scripts/cluster-menu.sh" || rc=$? ;;
   forget) "$REPO_DIR/pulsar" topology forget || rc=$? ;;
   setup) "$REPO_DIR/pulsar" topology setup || rc=$? ;;
