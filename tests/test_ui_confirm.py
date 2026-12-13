@@ -1129,12 +1129,15 @@ class BundledGumIntentHome(BundledGum):
                 code, output = self.drive(script, b"\x1b[B" * 2 + b"\r", ready=b"esc exit",
                                           columns=columns, rows=32, then=[
                     (b"Checks files", b"\r"), (b"Browse catalog", b"\x1b[B\r"),
-                    (b"Compare recipes", b"\x1b[A\r"), (b"esc exit", b"\x1b")])
+                    (b"Compare recipes", b"\x1b[A" * 3 + b"\r"), (b"esc exit", b"\x1b")])
                 self.assertEqual(code, 0, output)
                 screens = ["\n".join(screen) for screen in views(output, 32, columns)]
                 recipe = next(view for view in screens if "> View recipe" in view)
                 self.assertIn("  Back\n  Home", recipe)
                 self.assertIn("Home › Models › Browse catalog › " if columns == 80 else "… › ", recipe)
+                self.assertIn("Serve model…", recipe)
+                self.assertIn("Prepare without starting…", recipe)
+                self.assertIn("Diagnose startup problems…", recipe)
                 self.assertIn("Verify files…", recipe)
                 self.assertIn("Advanced operations…", recipe)
                 self.assertNotIn("(read-only)", recipe)
@@ -1309,6 +1312,23 @@ class BundledGumServe(BundledGum):
         (fixtures / "start-plan.rc").write_text("1")
         exports = "".join(f"export {key}={shlex.quote(value)}\n" for key, value in root_environment(root).items())
         return root, exports + f'exec bash {shlex.quote(str(root / "scripts/serve-menu.sh"))}\n'
+
+    def test_enter_from_a_selected_recipe_cancels_without_opening_a_picker_or_changing_services(self):
+        from tests.test_serve_plan import SPEC
+        for mode in ("", " --ready"):
+            with self.subTest(mode=mode):
+                root, script = self.fixture()
+                script = ('export PULSAR_MENU_PARENT="Home › Models › Browse catalog › org/model"\n'
+                          + script.rstrip() + f"{mode} --selected-spec {SPEC}\n")
+                code, output = self.drive(script, b"\r", ready=b"Cancel", columns=100, rows=36)
+                self.assertEqual(code, 0, output)
+                screen = views(output, 36, 100)[-2]
+                self.assertIn("> Cancel", screen)
+                self.assertNotIn("Search by model name", output)
+                commands = (root / "pulsar.log").read_text().splitlines()
+                self.assertTrue(all("--json" in line for line in commands), commands)
+                self.assertEqual(f"start {SPEC} --dry-run --json" in commands, not mode)
+                self.assertFalse(any(line.startswith("stop ") for line in commands))
 
     def test_enter_from_a_refused_start_never_retries_or_restarts_a_previous_service(self):
         from tests.test_serve_menu import NOTHING_RUNNING

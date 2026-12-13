@@ -536,6 +536,57 @@ class Switch(Harness):
         self.fixture("start-plan", start_blocked("port_in_use"), rc=1)
         (self.fixtures / "stop.inventory").write_text(json.dumps(NOTHING_RUNNING))
 
+    def test_selected_recipe_reaches_only_its_plan_and_defaults_to_cancel(self):
+        result = self.run_menu(["enter"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models › org/model")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus(), [["Serve model", "Cancel", "Go ahead", "Details"]])
+        self.assertIn(f"start {SPEC} --dry-run --json", self.commands())
+        self.assertEqual(self.ran(), [])
+
+    def test_a_diagnosed_machine_no_longer_eligible_cannot_be_replaced_by_the_default(self):
+        self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home=HOME, local_state="ready"))
+        self.inventory(NOTHING_RUNNING)
+        (self.fixtures / "low-memory-n1").touch()
+        result = self.run_menu(["enter"], "--selected-spec", SPEC, "--node", "n1", PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("diagnosed placement is no longer available", result.stderr)
+        self.assertEqual(self.menus(), [["Machine selection", "Continue"]])
+        self.assertEqual(self.commands(), ["inventory --json"])
+
+    def test_a_recipe_removed_during_membership_review_cannot_reach_the_plan(self):
+        self.save_changes(*changes(missing=["n2"]))
+        self.fixture("updated", {"entries": [checked(spec_id=OTHER, model_id="org/other")]})
+        (self.root / "scripts/cluster-review.sh").write_text(
+            '#!/usr/bin/env bash\ncat "$FIXTURES/updated.json" > "$CATALOG_FILE"\nexit 20\n')
+        result = self.run_menu(["enter"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertEqual(self.menus(), [["Recipe unavailable", "Continue"]])
+        self.assertEqual(self.commands(), ["inventory --json"])
+
+    def test_selected_preparation_omits_start_and_stop_even_when_another_service_is_running(self):
+        result = self.run_menu(["enter"], "--ready", "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus(), [["Prepare without starting", "Cancel", "Details"]])
+        self.assertTrue(any(line.startswith(f"model prepare {SPEC} ") for line in self.commands()))
+        self.assertFalse(any(line.startswith(("start ", "stop ")) for line in self.commands()))
+        self.assertEqual(self.ran(), [])
+
+    def test_removed_guarded_and_short_selections_cannot_fall_through_to_another_recipe(self):
+        self.entries(checked(start_supported=False, start_unsupported_reason="guard_unsupported"),
+                     checked(spec_id=OTHER, model_id="org/other", home=HOME, local_state="ready"))
+        for selected, rc in (("c" * 64, 1), (SPEC, 1), (OTHER[:12], 2)):
+            with self.subTest(selected=selected):
+                self.answers.with_suffix(".n").unlink(missing_ok=True)
+                result = self.run_menu(["enter"], "--selected-spec", selected, PULSAR_MENU_PARENT="Home › Models")
+                self.assertEqual(result.returncode, rc, result.stderr)
+                self.assertEqual(self.commands(), [])
+
+    def test_a_selected_run_tells_the_catalog_to_discard_prior_captures(self):
+        self.reviewed_stops()
+        result = self.run_menu(["Go ahead", "yes", "Back"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertEqual(self.ran(), [f"start {SPEC}"])
+
     def test_the_plan_does_not_authorize_a_stop_or_start_after_a_declined_stop(self):
         log = self.reviewed_stops()
         result = self.run_menu(["enter", "Go ahead", "esc", "Back"], PULSAR_MENU_PARENT="Home")

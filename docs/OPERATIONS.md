@@ -2081,7 +2081,13 @@ machine count, compare recipes and read published results without checking
 machines. **Check running services** reads the service inventory.
 **Check model files on machines** opens the file inventory and disk budget.
 
-Select a recipe. **View recipe** shows its configuration. **Verify files…**
+Select a recipe. **View recipe** is the default and shows its saved configuration.
+For supported recipes, **Serve model…** and **Prepare without starting…** open
+the planner for that exact recipe. Preparation never stops or starts a service.
+**Diagnose startup problems…** runs Start's checks without starting the model.
+Each shortcut checks the selected recipe before it contacts machines.
+
+**Verify files…**
 offers a file check, a full audit and backup verification where available.
 An audit hashes every required file and can take many minutes. Backup
 verification covers all declared archives.

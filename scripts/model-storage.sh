@@ -836,7 +836,8 @@ recipe_group() {
 recipe_menu() {
   local spec="$1" read_only="${2:-0}" kind a b c index rc default group title="Choose one operation"
   local parent="${3:-}" path="" focus="" has_launch has_storage home_rows=0 columns above
-  local -a view_args=() keys=()
+  local -a view_args=() keys=() guide=()
+  local guided
   if [ "$read_only" = 1 ]; then view_args+=(--read-only); title="Catalog spec (read-only)"; fi
   if [ "$BROWSE_PAGE" = 1 ]; then view_args+=(--browse); title="Selected recipe"; fi
   local -a header=() next=() frame=() main=() main_labels=()
@@ -848,10 +849,11 @@ recipe_menu() {
     VIEW=$(printf '%s' "$ROW_JSON" | catalog_menu view --spec-id "$spec" \
       --repo-root "$REPO_DIR" --archive-location "$(archive_location)" "${view_args[@]}" "${LIVE_ARGS[@]}" \
       ${LAST_RESULT[$spec]:+--after "${LAST_RESULT[$spec]}"} ${LAST_AT[$spec]:+--after-at "${LAST_AT[$spec]}"}) || return 0
-    header=(); next=(); main=(); main_labels=(); has_launch=0 has_storage=0 default=""
+    header=(); next=(); main=(); main_labels=(); has_launch=0 has_storage=0 default="" guided=0
     while IFS=$'\t' read -r kind a b c; do
       case "$kind" in
         recipe) RECIPE_NODES="$a"; RECIPE_MODEL="$b" ;;
+        guided) guided=1 ;;
         header) header+=("$a") ;;
         next) next+=("$a") ;;
         option)
@@ -863,8 +865,16 @@ recipe_menu() {
       esac
     done <<<"$VIEW"
     if [ "$BROWSE_PAGE" = 1 ]; then
-      labels=("View recipe" "Published results" "Compare recipes…" "Verify files…" "Advanced operations…" "Back")
-      keys=(details results compare verify_group advanced_group back)
+      labels=() keys=()
+      if [ "$guided" = 1 ]; then
+        labels+=("Serve model…" "Prepare without starting…"); keys+=(serve ready)
+      fi
+      # Repeated Enter in a local browser opens only local recipe details.
+      default=${#keys[@]}
+      labels+=("View recipe" "Published results" "Compare recipes…" "Verify files…")
+      keys+=(details results compare verify_group)
+      if [ "$guided" = 1 ]; then labels+=("Diagnose startup problems…"); keys+=(diagnose); fi
+      labels+=("Advanced operations…" "Back"); keys+=(advanced_group back)
     else
       labels=("${main_labels[@]}")
       keys=("${main[@]}")
@@ -916,6 +926,20 @@ recipe_menu() {
     group="${keys[$index]}"
     focus=$group
     case "$group" in
+      serve|ready|diagnose)
+        case "$group" in
+          serve) guide=("$REPO_DIR/scripts/serve-menu.sh") ;;
+          ready) guide=("$REPO_DIR/scripts/serve-menu.sh" --ready) ;;
+          diagnose) guide=("$REPO_DIR/scripts/why-not-start.sh") ;;
+        esac
+        rc=0
+        PULSAR_MENU_PARENT="$path" "${guide[@]}" --selected-spec "$spec" || rc=$?
+        [[ $rc != 90 && $rc != 130 ]] || return "$rc"
+        if [ "$rc" = 4 ]; then
+          # A guided run can affect another service and more than one file set.
+          LIVE_FILE="" LIVE_REFRESHED=0 SERVICE_OUTCOME=() LAST_RESULT=() LAST_AT=()
+          [ -z "$CATALOG_WORK" ] || rm -f -- "$CATALOG_WORK/files.json"
+        fi ;;
       verify_group|advanced_group|launch_group|storage_group)
         rc=0
         recipe_group "${group%_group}" "$spec" "$path" 1 || rc=$?

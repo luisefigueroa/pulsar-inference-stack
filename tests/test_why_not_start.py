@@ -47,6 +47,29 @@ class WhyNotStart(Harness):
     def text(self, result):
         return " ".join(result.stdout.split())
 
+    def test_selected_diagnosis_runs_one_dry_run_and_returns_to_the_recipe(self):
+        self.blocked("port_in_use")
+        result = self.run_menu(["enter"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models › org/model")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus(), [["Diagnose startup problems", "Serve a model…", "Check again", "Back"]])
+        self.assertEqual(self.commands(), [f"start {SPEC} --dry-run --json"])
+
+    def test_serve_from_a_selected_diagnosis_retains_the_full_spec(self):
+        self.blocked("port_in_use")
+        result = self.run_menu(["Serve a model…", "Back"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.commands(), [f"start {SPEC} --dry-run --json", f"serve menu --selected-spec {SPEC}"])
+
+    def test_nested_service_and_cluster_visits_invalidate_the_catalog_capture(self):
+        for code, label, command in (("service_exists", "Running services…", "services menu "),
+                                     ("node_unreachable", "Check the cluster now", "cluster check ")):
+            with self.subTest(label=label):
+                self.answers = self.root / code
+                self.blocked(code)
+                result = self.run_menu([label, "Back"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+                self.assertEqual(result.returncode, 4, result.stderr)
+                self.assertEqual(self.commands()[-2:], [f"start {SPEC} --dry-run --json", command])
+
     def test_each_blocker_is_said_with_its_fix_as_an_intent(self):
         self.blocked("model_files_not_ready", fix="./pulsar start abababababab --replace --pull-image")
         result = self.run_menu(["0", "Serve a model…", "Back"])
@@ -127,6 +150,42 @@ class WhyNotStart(Harness):
         self.assertIn("Which machine should serve org/model?\t1", self.default_log.read_text().splitlines())
         self.assertEqual(self.commands(), [f"start {SPEC} --node spark-1 --dry-run --json"])
         self.assertIn("Same as: ./pulsar start abababababab --node spark-1 --dry-run", self.text(result))
+
+
+class SelectedRecovery(Harness):
+    MENUS = ("why-not-start.sh", *Harness.MENUS)
+    MENU = "why-not-start.sh"
+
+    def test_diagnosis_and_plan_use_the_same_machine_without_a_second_question(self):
+        from tests.test_serve_menu import NOTHING_RUNNING
+        from tests.test_serve_plan import image_plan, prepare_plan
+        self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home=HOME, local_state="ready"))
+        self.inventory(NOTHING_RUNNING)
+        self.fixture("start-plan", start_blocked("model_files_not_ready"), rc=1)
+        self.fixture("prepare-plan", envelope(prepare_plan(("n1", "reuse"))))
+        self.fixture("image-plan", envelope(image_plan((1, "ok"))))
+        result = self.run_menu(["1", "Serve a model…", "Cancel", "Back"], "--selected-spec", SPEC,
+                               PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.commands()[0], f"start {SPEC} --node n1 --dry-run --json")
+        self.assertIn(f"start {SPEC} --node spark-2 --dry-run --json", self.commands())
+        self.assertEqual(self.ran(), [])
+
+    def test_diagnosis_keeps_the_selected_neighbours_in_role_order(self):
+        from tests.test_serve_pair_question import HOSTS, IDS, RingHarness, recipe, ring_inventory, ring_topology
+        from tests.test_serve_plan import image_plan, prepare_plan
+        RingHarness.use_topology(self, ring_topology(self.root))
+        self.entries(recipe())
+        self.inventory(ring_inventory())
+        self.fixture("start-plan", start_blocked("model_files_not_ready"), rc=1)
+        self.fixture("prepare-plan", envelope(prepare_plan((IDS[2], "reuse"), (IDS[3], "reuse"))))
+        self.fixture("image-plan", envelope(image_plan((2, "ok"), (3, "ok"))))
+        result = self.run_menu(["3", "Serve a model…", "Cancel", "Back"], "--selected-spec", SPEC,
+                               PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.commands()[0], f"start {SPEC} --placement-nodes {IDS[2]},{IDS[3]} --dry-run --json")
+        self.assertIn(f"start {SPEC} --placement-nodes {HOSTS[2]},{HOSTS[3]} --dry-run --json", self.commands())
+        self.assertEqual(self.ran(), [])
 
 
 class Screen(unittest.TestCase):

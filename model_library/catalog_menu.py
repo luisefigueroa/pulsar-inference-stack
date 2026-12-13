@@ -241,6 +241,11 @@ def start_unsupported(row: dict) -> str | None:
     return START_UNSUPPORTED.get(row.get("start_unsupported_reason"), "this Stack cannot start this spec")
 
 
+def guided_recipe(row: dict) -> bool:
+    """The shared planner rejects historical and unsupported recipes, even for preparation."""
+    return not row.get("historical") and start_unsupported(row) is None
+
+
 def members(row: dict) -> dict[str | None, dict]:
     """Required snapshots by name; a schema-2 spec has one unnamed snapshot."""
     if isinstance(row.get("snapshots"), dict):
@@ -1040,8 +1045,12 @@ def header(row: dict, hidden: dict[str, str], suggested: tuple[str, str] | None,
     buffer.truncate()
     destination = actions[suggested[0]]
     if browse:
-        group = BROWSE_PATHS[operation_groups(suggested[0], browse=True)[0]]
-        destination = f"{group} → {destination}"
+        guided = {"start": "Serve model", "prepare": "Prepare without starting"}
+        if suggested[0] in guided and guided_recipe(row):
+            destination = guided[suggested[0]]
+        else:
+            group = BROWSE_PATHS[operation_groups(suggested[0], browse=True)[0]]
+            destination = f"{group} → {destination}"
     field("Next", f"{destination} — {suggested[1]}")
     return body, buffer.getvalue().splitlines()
 
@@ -1217,6 +1226,8 @@ def view_lines(row: dict, archive_location: str, *, after: str | None = None,
                               same_files=same_files, browse=browse)
     lines += ["header\t" + frame_line(line) for line in body]
     lines += ["next\t" + frame_line(line) for line in next_lines]
+    if browse and not read_only and guided_recipe(row):
+        lines.append("guided\tyes")
     list_width = (width or terminal_width()) - 2
     for action in offered:
         label = BROWSE_LABELS[action] if browse else option_label(action, suggested, list_width)
