@@ -588,7 +588,8 @@ blocked_plan() {
 # opens the whole rendered plan. Returns 0 only after an explicit yes; No is
 # selected first, and Esc also changes nothing.
 plan_and_confirm() {
-  local action="$1" label="$2" spec="$3" plan question rc
+  local action="$1" label="$2" spec="$3" plan question rc scope=""
+  local -a FULL_PREVIEW=("${FULL_PREVIEW[@]}")
   shift 3
   local -a render_args=(--operation "$1") plan_args=()
   [ "$1" != archive ] || render_args+=(--archive-action create)
@@ -608,6 +609,16 @@ plan_and_confirm() {
     return 1
   fi
   plan_args=(--spec-id "$spec" --action "$action" --plan-file "$plan")
+  if [ "$BROWSE_PAGE" = 1 ]; then
+    if ! scope=$(printf '%s' "$ROW_JSON" | catalog_menu scope "${plan_args[@]}" \
+        ${MENU_SNAPSHOT:+--snapshot "$MENU_SNAPSHOT"}); then
+      rm -f "$plan"
+      HOLD_SCREEN=1
+      return 1
+    fi
+    FULL_PREVIEW=(bash -c 'python3 -m scripts.terminal_format --question "${COLUMNS:-80}" <<<"$1" &&
+      python3 -m model_library.render "${@:3}" <"$2"' _ "$scope")
+  fi
   echo
   set +e
   printf '%s' "$ROW_JSON" | catalog_menu preview "${plan_args[@]}"
@@ -630,6 +641,7 @@ plan_and_confirm() {
   # Gum Ctrl-C (130) at the question or in the pager leaves the menu, as at
   # any other prompt.
   rc=0
+  if [ -n "$scope" ]; then question="$scope"$'\n'"$question"; fi
   confirm_or_review "$question" "$label" "${FULL_PREVIEW[@]}" "$plan" "${render_args[@]}" || rc=$?
   case "$action:$rc" in
     pin:0|unpin:0|purge:0|remove:0|archive:0|move:0|acquire:0|restore:0|prepare:0)
@@ -666,8 +678,10 @@ perform_action() {
     MENU_SNAPSHOT="${snapshots[0]}"
   elif [ "${#snapshots[@]}" -gt 1 ]; then
     [ -z "$PICKER_PATH" ] || choices+=("Back")
-    choice=$(_UI_MENU_PATH="${PICKER_PATH:+$PICKER_PATH › Select a required snapshot}" _UI_KEEP_PARENT="$PICKER_KEEP" \
-      choose_index "Select a required snapshot" "${choices[@]}") || return $?
+    local selector="Select a required snapshot"
+    [ "$BROWSE_PAGE" = 0 ] || selector="Select a required file set"
+    choice=$(_UI_MENU_PATH="${PICKER_PATH:+$PICKER_PATH › $selector}" _UI_KEEP_PARENT="$PICKER_KEEP" \
+      choose_index "$selector" "${choices[@]}") || return $?
     [ "$choice" -lt "${#snapshots[@]}" ] || return 1
     MENU_SNAPSHOT="${snapshots[$choice]}"
   fi
@@ -694,6 +708,13 @@ perform_action() {
       fi ;;
   esac
   [ -z "$MENU_NODE" ] || args+=(--node "$MENU_NODE")
+  if [ "$BROWSE_PAGE" = 1 ]; then
+    case "$action" in
+      check|audit|verify)
+        printf '%s' "$ROW_JSON" | catalog_menu scope --spec-id "$spec" --action "$action" \
+          ${MENU_NODE:+--node "$MENU_NODE"} || { HOLD_SCREEN=1; return 1; } ;;
+    esac
+  fi
   case "$action" in
     check) run_operation check "$label" "$spec" "$RECIPE_MODEL" "$REPO_DIR/scripts/model-library.sh" check "$spec" "${args[@]}" ;;
     status) run_operation status "$label" "$spec" "$RECIPE_MODEL" "$REPO_DIR/scripts/status.sh" "$spec" "${args[@]}" ;;
@@ -1040,18 +1061,22 @@ browse() {
   done
 }
 
-# reclaim_menu SPEC PARENT — the recipe's own Stop, Unpin, Purge and Remove home, in
+# reclaim_menu SPEC PARENT MANIFEST — the recipe's own Stop, Unpin, Purge and Remove home, in
 # that order and only where the recipe offers them; each runs with its usual
 # preview and confirmation, so pins and container references still hold.
 reclaim_menu() {
   local spec="$1" kind a b c index rc action path="" focus="" start="" OPERATION_RC
-  local -a header=() actions=() action_labels=()
+  local -a header=() actions=() action_labels=() selected=()
+  if [ "$BROWSE_PAGE" = 1 ]; then selected=(--browse --inventory-manifest "$3"); fi
   while true; do
     ROW_JSON=$(catalog show "$spec" --json) || return 0
     live_args
-    VIEW=$(printf '%s' "$ROW_JSON" | catalog_menu view --spec-id "$spec" \
+    VIEW=$(printf '%s' "$ROW_JSON" | catalog_menu view --spec-id "$spec" "${selected[@]}" \
       --repo-root "$REPO_DIR" --archive-location "$(archive_location)" "${LIVE_ARGS[@]}" \
-      ${LAST_RESULT[$spec]:+--after "${LAST_RESULT[$spec]}"} ${LAST_AT[$spec]:+--after-at "${LAST_AT[$spec]}"}) || return 0
+      ${LAST_RESULT[$spec]:+--after "${LAST_RESULT[$spec]}"} ${LAST_AT[$spec]:+--after-at "${LAST_AT[$spec]}"}) || {
+        if [ "$BROWSE_PAGE" = 1 ]; then wait_continue "File inventory" || return $?; fi
+        return 0
+      }
     header=(); actions=(); action_labels=()
     for action in stop unpin purge remove; do
       while IFS=$'\t' read -r kind a b c; do
@@ -1107,7 +1132,7 @@ files_snapshot_menu() {
   [ "${#specs[@]}" -gt 0 ] || return 0
   # Standalone file management has always refreshed after the recipe.
   if [ "${#specs[@]}" -eq 1 ]; then
-    reclaim_menu "${specs[0]}" "$path" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
+    reclaim_menu "${specs[0]}" "$path" "$snapshot" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
     [ -n "$path" ] || FILES_REFRESH=1
     return 0
   fi
@@ -1117,7 +1142,7 @@ files_snapshot_menu() {
       choose_index "Clean up through which spec?" "${labels[@]}" "Back") \
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
     [ "$index" -lt "${#specs[@]}" ] || return 0
-    reclaim_menu "${specs[$index]}" "$path" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
+    reclaim_menu "${specs[$index]}" "$path" "$snapshot" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
     [ -n "$path" ] || FILES_REFRESH=1
     [ "$FILES_REFRESH" -eq 0 ] || return 0
     start=$index
@@ -1217,6 +1242,7 @@ case "$command" in
     . "$REPO_DIR/scripts/ui.sh"
     require_gum "model files and disk space" "./pulsar model files" "model placement across all confirmed nodes"
     ui_keep_styles
+    [ -z "${PULSAR_MENU_PARENT:-}" ] || BROWSE_PAGE=1
     free_disk_space ;;
   list|show|results) catalog "$command" "$@" ;;
   check) exec "$REPO_DIR/scripts/model-library.sh" check "$@" ;;

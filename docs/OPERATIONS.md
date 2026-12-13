@@ -2129,7 +2129,20 @@ verification covers all declared archives.
 **Advanced operations…** groups the eligible operations for this recipe.
 **Launch options…** checks prerequisites and serving images. It can also
 stage an exact image after approval. **Storage and archive…** includes
-the file audit and backup verification shortcuts. See the
+the file audit and backup verification shortcuts.
+
+Download, restore, move, backup and removal of original files each use one
+file set. For recipes with several sets, select the name, such as target
+or draft. Check the full revision and the recorded original location.
+Recovery lists sets without a recorded location first.
+From file inventory, **Remove original files…** stays on the selected
+file set. If only another set has recorded originals, this action stays hidden.
+
+Preparation, protection and removal of serving copies apply to the entire
+recipe. Review the affected machines for each set. Releasing a reference
+can leave the original files or a shared copy on the machine.
+
+See the
 [standalone catalog](#before-cluster-setup) for read-only browsing before setup.
 
 **Models on this cluster…** opens [Models and disk space](#models-and-disk-space).
