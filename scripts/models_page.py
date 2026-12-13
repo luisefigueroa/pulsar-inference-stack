@@ -1465,6 +1465,24 @@ def _folder_recipe(cluster: Cluster, entry: dict, location: dict) -> tuple[str, 
 
 
 
+def _originals_absent(cluster: Cluster, manifest: str | None) -> bool:
+    """Only a complete search can distinguish missing originals from folders we cannot register."""
+    order = cluster.names.order
+    if not manifest or not order or cluster.unread or cluster.files.get("issues"):
+        return False
+    seen = [item["node_id"] for item in cluster.nodes]
+    if len(seen) != len(order) or set(seen) != set(order):
+        return False
+    for node in cluster.nodes:
+        scopes = [item for item in node.get("scopes") or [] if item.get("kind") == "home"]
+        if (node.get("status") != "observed" or node.get("issues") or not scopes
+                or any(item.get("status") not in ("observed", "not-found") for item in scopes)):
+            return False
+    return not any(loc.get("kind") == "home" and loc.get("state") != "missing"
+                   for item in cluster.snapshots if item.get("snapshot_manifest_id") == manifest
+                   for loc in item.get("locations") or [])
+
+
 def find_items(cluster: Cluster, selected: str = "") -> dict:
     """What the page's scan found that no record names, on the nodes that answered:
 
@@ -1475,6 +1493,8 @@ def find_items(cluster: Cluster, selected: str = "") -> dict:
     unknown   nodes that did not answer, whose files are unknown, not absent
     """
     register, adopt, cannot = [], {}, []
+    inspect = "Inspect the folders in Storage → File inventory before trying again"
+    get_back = inspect if selected else GET_BACK
     required = set(cluster.manifests(selected).values()) if selected in cluster.catalog else set()
     other_originals = set()
     waiting = set()
@@ -1499,13 +1519,19 @@ def find_items(cluster: Cluster, selected: str = "") -> dict:
                           f"{cluster.hosts(location['node_id'] for location in recorded)}, and Pulsar records one "
                           "home, so it does not record these (read-only).")
             continue
+        if any(not item.get("bindings_observed", True) for item in found):
+            cannot.append(f"Original file records for {name} on {where} could not be read. {inspect}.")
+            continue
         broken = [location for location in found if location.get("state") != "present"]
         if broken:
             reason = clean(broken[0].get("error") or "not every file is there at its expected size")
             cannot.append(f"Files of {name} on {cluster.hosts(item['node_id'] for item in broken)} could not be "
-                          f"read as a complete copy ({reason}). {GET_BACK}.")
+                          f"read as a complete copy ({reason}). {get_back}.")
             continue
         if len(found) > 1:
+            if selected:
+                cannot.append(f"Multiple original folders for {name} were found on {where}. {inspect}.")
+                continue
             cannot.append(f"Files of {name} were found on {where}. Download records one home and stops when it "
                           "finds two, so neither is recorded; remove the one you do not need outside Pulsar, then "
                           "Look again.")
@@ -1514,7 +1540,7 @@ def find_items(cluster: Cluster, selected: str = "") -> dict:
         choices = move_specs(cluster, entry, location["node_id"])
         if not choices:
             cannot.append(f"Files of {name} on {cluster.host(location['node_id'])}: its recipes keep their files on "
-                          f"their serving nodes, and this node serves none of them. {GET_BACK}.")
+                          f"their serving nodes, and this node serves none of them. {get_back}.")
             continue
         if selected:
             eligible = [pair for pair in choices if pair[0] == selected]
@@ -1579,10 +1605,13 @@ def find_items(cluster: Cluster, selected: str = "") -> dict:
                         if manifests[role] in other_originals:
                             cannot.append(f"The serving copy on {cluster.host(node)} needs the original files for "
                                           f"{label} registered first. Then review this recipe again.")
-                        else:
-                            cannot.append(f"The serving copy on {cluster.host(node)} needs {label}. No registered "
-                                          "original was confirmed. Prepare without starting restores or downloads "
+                        elif _originals_absent(cluster, manifests[role]):
+                            cannot.append(f"The serving copy on {cluster.host(node)} needs {label}. No original "
+                                          "files were found. Prepare without starting restores or downloads "
                                           "these files. Review the plan before proceeding.")
+                        else:
+                            cannot.append(f"The serving copy on {cluster.host(node)} needs {label}. Original files "
+                                          f"may already exist. {inspect}.")
                     continue
                 cannot.append(f"A copy of {recipe} on {cluster.host(node)}: the model has no home on the cluster, "
                               f"the copy Pulsar keeps, to record it against. {READY_LABEL} "

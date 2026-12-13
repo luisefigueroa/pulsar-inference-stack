@@ -879,6 +879,19 @@ class LookForFiles(Menu):
         self.assertEqual(self.menus()[-1], ["Register existing model files", "Cancel"])
         self.assertEqual(self.commands(), SCAN)
 
+    def test_registration_sends_ambiguous_originals_to_inventory_without_download_advice(self):
+        self.entries(recipe(home_node=None, snapshot_revision="c" * 40))
+        original = entry(MODEL, "org/model", [found_home("n0"), found_home("n2"), lost_copy("n1")], specs=[SPEC])
+        self.fixture("files", envelope(files([original])))
+        result = self.register("enter")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.text(result)
+        self.assertIn("spark-1 and spark-3", text)
+        self.assertIn("File inventory", text)
+        self.assertNotIn("restores or downloads", text)
+        self.assertEqual(self.menus(), [["Register existing model files", "Cancel"]])
+        self.assertEqual(self.commands(), SCAN)
+
     def test_registration_withholds_a_copy_before_approval(self):
         self.entries(recipe(snapshot_revision="c" * 40))
         self.fixture("files", envelope(files([entry(MODEL, "org/model", [home("n0"), lost_copy("n1")], specs=[SPEC])])))

@@ -1308,6 +1308,44 @@ class LookForFiles(unittest.TestCase):
                 step, = mp.compose(scanned, f"find:{OTHER}")["steps"]
                 self.assertEqual(step["kind"], "register")
 
+    def test_only_a_complete_home_scan_without_originals_suggests_a_restore_or_download(self):
+        row = recipe(home_node=None, snapshot_revision="c" * 40)
+        for case in ("absent", "known-missing", "unread", "omitted", "partial", "no scope", "issue", "duplicate",
+                     "unread folder", "broken", "unread records", "another machine"):
+            with self.subTest(case=case):
+                nodes = [node("n0", "spark-1"), node("n1", "spark-2"),
+                         node("n2", "spark-3", unread=case in ("unread", "unread folder"))]
+                folders = [lost_copy("n1")]
+                if case == "omitted":
+                    nodes.pop()
+                elif case == "partial":
+                    nodes[-1]["scopes"][0]["status"] = "partial"
+                elif case == "no scope":
+                    nodes[-1]["scopes"].pop(0)
+                elif case == "issue":
+                    nodes[-1]["issues"].append("unreadable directory")
+                elif case == "duplicate":
+                    folders.extend([found_home("n0"), found_home("n2")])
+                elif case in ("unread folder", "another machine"):
+                    folders.append(found_home("n2"))
+                elif case == "broken":
+                    folders.append(dict(found_home("n2"), state="incomplete"))
+                elif case == "unread records":
+                    folders.append(dict(found_home("n2"), bindings_observed=False))
+                elif case == "known-missing":
+                    folders.append(dict(found_home("n2"), state="missing"))
+                source = cluster([dict(row, geometry={"nodes": 2}) if case == "another machine" else row],
+                                 files([entry(MODEL, "org/model", folders, specs=[SPEC])], nodes=nodes))
+                plan = mp.compose(source, f"find:{SPEC}")
+                self.assertFalse(plan["steps"])
+                text = " ".join(plan["cannot"])
+                if case in ("absent", "known-missing"):
+                    self.assertIn("restores or downloads", text)
+                else:
+                    self.assertIn("File inventory", text)
+                    self.assertNotIn("download", text.lower())
+                    self.assertNotIn("restore", text.lower())
+
     def test_registration_requires_both_catalog_and_scanned_identity(self):
         folder = found_home("n0")
         collection = files([entry(MODEL, "org/model", [folder], specs=[SPEC, OTHER])])

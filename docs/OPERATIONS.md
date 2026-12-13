@@ -1413,7 +1413,8 @@ Choose **Models… → Register existing model files…** or **Storage… → Re
 Choose a recipe if several match. Review its expected files and machines.
 Pulsar lists the folders it cannot register and explains why.
 If the originals are on another recipe’s serving machine, choose the suggested recipe to register them.
-If another file set is missing, review **Prepare without starting…** for its restore or download.
+If a machine did not answer or several original folders exist, check **Storage… → File inventory…** first.
+When a complete scan finds no originals for a set, review **Prepare without starting…** for its restore or download.
 Then review the serving copies for the first recipe again.
 Pulsar checks original files before offering registration.
 It checks serving copies after any required originals are registered.
