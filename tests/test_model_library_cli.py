@@ -1213,6 +1213,8 @@ class ModelLibraryCLI(unittest.TestCase):
         self.success(f.run("remove", "--yes", spec=True))
         f.cfg["hub_unavailable"] = True
         f.save()
+        f.env["_PULSAR_STORAGE_REVIEW"] = "reuse:preview"
+        self.failure(f.run(*args, "--plan", spec=True), "Nothing was downloaded")
         f.env["_PULSAR_STORAGE_REVIEW"] = review
         self.failure(f.run(*args, "--yes", spec=True), "Nothing was downloaded")
         self.assertEqual(len(f.events("download")), 1)
@@ -1872,6 +1874,33 @@ class ModelLibraryCLI(unittest.TestCase):
         self.assertEqual(second["actions"][0]["action"], "copy")
         with self.assertRaises(ValueError):
             preparation_member(plan, "missing")
+
+    def test_reviewed_preparation_binds_rehashed_copies_through_the_verification_cache(self):
+        from model_library.menu_review import fingerprint
+
+        f = self.speculative_fixture(nodes=2, draft_home=1)
+        self.success(f.run("prepare", "--yes", spec=True))
+        previous = self.recipe_variant(f)
+        transfers = f.events("transfer")
+        for view in Store(f.state).views(spec_id=previous["spec_id"]):
+            path = Path(view["path"]) / "weights.bin"
+            observed = path.stat()
+            os.utime(path, ns=(observed.st_atime_ns, observed.st_mtime_ns + 1_000_000))
+
+        plan = self.success(f.run("prepare", "--plan", spec=True))
+        stamps = [step["source_view"]["verification"] for member in plan["snapshots"]
+                  for step in member["actions"] if step["action"] == "bind"]
+        self.assertEqual([stamp["method"] for stamp in stamps], ["sha256", "sha256"])
+        review = fingerprint("prepare", f.spec["spec_id"], plan)
+        stamps[0]["method"] = "metadata"
+        self.assertEqual(fingerprint("prepare", f.spec["spec_id"], plan), review)
+        stamps[0]["files"]["weights.bin"][-1] += 1
+        self.assertNotEqual(fingerprint("prepare", f.spec["spec_id"], plan), review)
+
+        f.env["_PULSAR_STORAGE_REVIEW"] = review
+        self.success(f.run("prepare", "--yes", spec=True))
+        self.assertEqual(f.events("transfer"), transfers)
+        self.assertEqual(len(Store(f.state).views(spec_id=f.spec["spec_id"])), 4)
 
     def test_reviewed_preparation_checks_every_file_set_before_creating_any_copy(self):
         from model_library.menu_review import fingerprint

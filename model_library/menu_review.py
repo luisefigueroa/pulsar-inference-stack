@@ -18,6 +18,11 @@ def _preparation(document: dict) -> dict:
     for item in document.get("actions") or []:
         if "source_view" in item:
             source = {k: v for k, v in item["source_view"].items() if k != "verified_at"}
+            # After hashing a shared copy, this invocation can reuse its
+            # verification stamp. Keep the manifest, paths and file metadata.
+            stamp = source["verification"]
+            if stamp.get("method") in ("sha256", "metadata"):
+                source["verification"] = {k: v for k, v in stamp.items() if k != "method"}
             item = {**item, "source_view": source}
         actions.append(item)
     return {**document, "budgets": budgets, "actions": actions}

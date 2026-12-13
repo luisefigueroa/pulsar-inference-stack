@@ -240,6 +240,11 @@ run_plan() {
     if [ "${previews[$index]}" = 1 ]; then
       mapfile -t COMMAND < <(models command --plan "$PLAN" --step "$index" --preview)
       resolve "${COMMAND[@]}"
+      # Registration checks existing originals only, including during
+      # the preview after confirmation. Never fall through to a Hub lookup.
+      if [ "${kinds[$index]}" = register ]; then
+        COMMAND=(env _PULSAR_STORAGE_REVIEW=reuse:preview "${COMMAND[@]}")
+      fi
       spin "Checking step $((index + 1)) of $total before it runs…" bash -c '"$@" 2>"$0"' "$WORK/step.err" \
         "${COMMAND[@]}" >"$WORK/step.json" || rc=$?
       [ "$rc" -ne 130 ] || { failed=$index; break; }
