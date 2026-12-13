@@ -175,7 +175,9 @@ stop_from_home() {
   local rc=0
   reviewed_stop "$@" || rc=$?
   case "$rc" in
-    1) return 0 ;;  # Declined.
+    1)
+      [ "$STOP_REVIEW_CHANGED" = 0 ] || forget
+      return 0 ;;
     130) return 130 ;;
   esac
   forget

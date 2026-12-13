@@ -190,12 +190,26 @@ class FromHome(Page):
 
     def test_stop_all_refuses_changed_scope_and_requires_new_approval(self):
         self.inventory(inventory(service(SPEC), service(OTHER)))
+        self.fixture("inventory", inventory(service(OTHER)), nth=2)
         log = stop_runner(self.root, apply=(3,))
         self.walk("Stop all services…", "yes", "no", "Back")
         self.assertEqual([json.loads(row) for row in log.read_text().splitlines()],
                          [["preview", "stop-all"], ["apply", "0" * 64, "stop-all"], ["preview", "stop-all"]])
         self.assertIn("machine-0", self.questions()[0])
         self.assertIn("machine-1", self.questions()[1])
+        self.assertEqual(self.inventories(), 2)
+        self.assertIn("org/other running", self.menus()[-1][1])
+        self.assertNotIn("org/model", " ".join(self.menus()[-1]))
+
+    def test_declining_a_changed_single_stop_discards_the_previous_card(self):
+        self.fixture("inventory", inventory(service(OTHER)), nth=2)
+        log = stop_runner(self.root, apply=(3,))
+        text = self.walk("enter", "Stop service…", "yes", "esc", "Back")
+        self.assertIn("That service was not seen", text)
+        self.assertEqual(self.inventories(), 2)
+        self.assertIn("org/other running", self.menus()[-1][1])
+        self.assertEqual([json.loads(row) for row in log.read_text().splitlines()],
+                         [["preview", "stop", SPEC], ["apply", "0" * 64, "stop", SPEC], ["preview", "stop", SPEC]])
 
     def test_an_outside_service_has_its_own_review_and_no_global_control(self):
         self.inventory(inventory(service(THIRD)))
