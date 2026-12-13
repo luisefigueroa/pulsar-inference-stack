@@ -1515,6 +1515,12 @@ What cannot go is listed with its reason: a serving model, a kept model, a
 shared copy, or a container Pulsar did not start. **Keep a model on the cluster…** is
 Pin and Unpin by that name. See [Models and disk space…](#models-and-disk-space).
 
+For menu actions that pin, unpin, purge, back up files or remove originals,
+Pulsar checks the reviewed step again while it holds the storage lock.
+A backup must still select the same files and archive location. If the records
+changed, the step stops. Check the files again before you proceed.
+Earlier steps that completed stay in effect.
+
 ### Pin or reclaim prepared copies
 
 The commands below are alternatives, not a sequence to run together. Pinning

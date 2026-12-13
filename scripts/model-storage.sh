@@ -165,6 +165,8 @@ run_operation() {
   set +e
   if [ "$action" = check ]; then
     "$@" --json >"$result"
+  elif [ -n "${MENU_STORAGE_REVIEW:-}" ]; then
+    _PULSAR_STORAGE_REVIEW="$MENU_STORAGE_REVIEW" "$@"
   else
     "$@"
   fi
@@ -629,6 +631,11 @@ plan_and_confirm() {
   # any other prompt.
   rc=0
   confirm_or_review "$question" "$label" "${FULL_PREVIEW[@]}" "$plan" "${render_args[@]}" || rc=$?
+  case "$action:$rc" in
+    pin:0|unpin:0|purge:0|remove:0|archive:0)
+      MENU_STORAGE_REVIEW=$(python3 -m model_library.menu_review "$action" "$spec" <"$plan") || rc=$?
+      [[ $MENU_STORAGE_REVIEW =~ ^[0-9a-f]{64}$ ]] || rc=1 ;;
+  esac
   rm -f "$plan"
   [ "$rc" -ne 0 ] || return 0
   echo 'Nothing changed.'
@@ -649,7 +656,7 @@ perform() {
 
 # perform_action ACTION LABEL SPEC — gathers snapshot and node, previews, confirms, runs.
 perform_action() {
-  local action="$1" label="$2" spec="$3" rc question choice
+  local action="$1" label="$2" spec="$3" rc question choice MENU_STORAGE_REVIEW=""
   local -a args=() snapshots=() choices=()
   MENU_SNAPSHOT="" MENU_NODE=""
   # Each snapshot line names the snapshot the operation takes, then its choice label.

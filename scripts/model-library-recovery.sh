@@ -17,12 +17,13 @@ archive_create() {
     . "$REPO_DIR/scripts/model-transfer.sh"
     model_transfer_plan_route "$rank" 0 || true
   fi
-  if [ "$PLAN" -eq 1 ]; then
+  if [ "$PLAN" -eq 1 ] || [ -n "${_PULSAR_STORAGE_REVIEW:-}" ]; then
     result=$(model_json kind pulsar-archive-plan snapshot_manifest_id "$MANIFEST_ID" home: "$HOME_JSON" archive_root "$PULSAR_COLD_ROOT")
     if [ "$ROUTE_PASSES" != '[]' ] || [ -n "$ROUTE_REFUSAL" ]; then
       result=$(model_transfer_route_plan "$result" "$(json_fields "$HOME_JSON" node_id)") || die "could not check the copy route"
     fi
-    emit_result "$result"; return
+    if [ "$PLAN" -eq 1 ]; then emit_result "$result"; return; fi
+    check_storage_review "$result"
   fi
   [ "$YES" -eq 1 ] || die "archive creation requires --yes"
   phase 1 3 "verifying the home on $(human_node_name "$(model_physical_rank "$(json_fields "$HOME_JSON" node_id)")")"

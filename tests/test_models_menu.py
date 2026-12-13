@@ -243,9 +243,9 @@ class FreeUpSpace(Menu):
 
     def test_removing_from_the_cluster_without_an_archive_can_back_it_up_first(self):
         self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": {"node_id": "n0"},
-                                               "archive_root": str(self.archive)}))
+                                               "archive_root": str(self.archive), "snapshot_manifest_id": MODEL}))
         self.fixture("remove-plan", envelope({"kind": "pulsar-home-removal-plan", "eligible": True,
-                                              "home": {"node_id": "n0"}, "blockers": []}))
+                                              "snapshot_manifest_id": MODEL, "home": {"node_id": "n0"}, "blockers": []}))
         result = self.run_menu(["Free up space…", "Remove org/model from the cluster: frees 636 GiB",
                                 "Back it up first, then remove it", "Go ahead", "Continue", "Back", "Back"],
                                **self.with_archive())
@@ -267,9 +267,9 @@ class FreeUpSpace(Menu):
     def test_a_preview_that_reads_stdin_does_not_take_the_previews_after_it(self):
         # ssh to a remote node reads its standard input; the plan's later previews still run.
         self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": {"node_id": "n0"},
-                                               "archive_root": str(self.archive)}))
+                                               "archive_root": str(self.archive), "snapshot_manifest_id": MODEL}))
         self.fixture("remove-plan", envelope({"kind": "pulsar-home-removal-plan", "eligible": True,
-                                              "home": {"node_id": "n0"}, "blockers": []}))
+                                              "snapshot_manifest_id": MODEL, "home": {"node_id": "n0"}, "blockers": []}))
         answers = ["Free up space…", "Remove org/model from the cluster: frees 636 GiB",
                    "Back it up first, then remove it", "Cancel", "Back", "Back"]
         expected = self.run_menu(answers, **self.with_archive())
@@ -296,6 +296,16 @@ class FreeUpSpace(Menu):
         self.assertEqual(self.ran(), [])
         self.assertIn("✗ Step 1 did not run: it would also delete copies on spark-1. Pulsar stopped before it, so it "
                       "can ask again.", self.text(result))
+
+    def test_same_paths_with_replaced_records_need_a_new_review(self):
+        changed = purge_plan("n1", "n2")
+        changed["result"]["plan"]["views"][1]["verification"] = {"files": {"weights": [4, 5]}}
+        self.fixture("purge-plan", changed, nth=2)
+        result = self.run_menu(["Free up space…", "Remove org/model from spark-2 and spark-3: frees 424 GiB",
+                                "Go ahead", "Continue", "Back", "Back"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ran(), [])
+        self.assertIn("Step 1 did not run: the storage records changed after review", self.text(result))
 
     def test_an_added_copy_on_an_approved_machine_blocks_the_run(self):
         extra = purge_preview(("n0", "release-binding"), ("n1", "remove-copy"), ("n2", "remove-copy"),
@@ -335,7 +345,7 @@ class FreeUpSpace(Menu):
         self.fixture("purge-plan", purge_preview(*both, spec=OTHER, shared=True), nth=2)
         self.fixture("purge-plan", purge_preview(("n0", "release-binding"), ("n1", "remove-copy"), spec=OTHER), nth=4)
         self.fixture("remove-plan", envelope({"kind": "pulsar-home-removal-plan", "eligible": True,
-                                              "home": {"node_id": "n0"}, "blockers": []}))
+                                              "snapshot_manifest_id": MODEL, "home": {"node_id": "n0"}, "blockers": []}))
         result = self.run_menu(["Free up space…", "Remove org/model from the cluster: frees at least 212 GiB",
                                 "Go ahead", "Continue", "Back", "Back"])
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -396,6 +406,7 @@ class FilesWithNoRecipe(Menu):
         self.scan()
         for key, kind in (("remove-plan", "pulsar-home-removal-plan"), ("archive-plan", "pulsar-archive-plan")):
             self.fixture(key, envelope({"kind": kind, "snapshot_manifest_id": self.files_id,
+                                        **({"archive_root": str(self.archive)} if key == "archive-plan" else {}),
                                         "home": {"node_id": "n1"}, "eligible": True, "blockers": []}))
 
     def scan(self, archive=None):
@@ -545,6 +556,19 @@ class Intents(Menu):
         self.assertIn(f"Same as: ./pulsar model pin {SPEC[:12]} --yes", text)
         self.assert_plain_choices()
 
+    def test_backup_stops_when_the_file_set_or_archive_location_changes(self):
+        current = {"kind": "pulsar-archive-plan", "home": {"node_id": "n0"},
+                   "archive_root": str(self.archive), "snapshot_manifest_id": MODEL}
+        self.fixture("archive-plan", envelope(current))
+        for change in ({"snapshot_manifest_id": DRAFT}, {"archive_root": str(self.root / "another")}):
+            self.fixture("archive-plan", envelope({**current, **change}), nth=2)
+            result = self.run_menu(["Back up a model to the archive…", "Back up org/model", "Go ahead", "Continue",
+                                    "Back", "Back"], **self.with_archive())
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Step 1 did not run", self.text(result))
+            self.assertEqual(self.ran(), [])
+            self.again()
+
     def test_back_up_a_model_covers_both_of_its_snapshots_in_one_plan(self):
         member = {"model_id": "org/model", "model_commit": "c" * 40, "archive": None}
         self.entries(recipe(snapshots={
@@ -552,10 +576,10 @@ class Intents(Menu):
             "draft": {**member, "model_id": "org/draft", "snapshot_manifest_id": DRAFT, "home": {"node_id": "n1"}}}))
         self.fixture("files", envelope(files([ready_model(), entry(DRAFT, "org/draft", [home("n1", binding())], 4 * G,
                                                                     specs=[SPEC])])))
-        self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": {"node_id": "n0"}}), nth=1)
-        self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": {"node_id": "n1"}}), nth=2)
-        self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": {"node_id": "n0"}}), nth=3)
-        self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": {"node_id": "n1"}}), nth=4)
+        for index, (manifest, host) in enumerate([(MODEL, "n0"), (DRAFT, "n1")] * 2, 1):
+            self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": {"node_id": host},
+                                                   "archive_root": str(self.archive), "snapshot_manifest_id": manifest}),
+                         nth=index)
         result = self.run_menu(["Back up a model to the archive…", "Back up org/model", "Go ahead", "Continue", "Back", "Back"],
                                **self.with_archive())
         self.assertEqual(result.returncode, 0, result.stderr)

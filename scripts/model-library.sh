@@ -156,6 +156,11 @@ fi
 case "$OP" in
   prepare|info|check|pin|unpin|purge) [ -n "$SPEC_ID" ] || usage_die "$OP requires a spec id" ;;
 esac
+# A reviewed menu operation must acquire its own lock. An inherited variable
+# alone does not show that this process holds the exclusive lock.
+if [ -n "${_PULSAR_STORAGE_REVIEW:-}" ]; then
+  [ -z "${PULSAR_MODEL_LIBRARY_LOCK_FD:-}" ] || die "A reviewed storage step must acquire its own lock."
+fi
 # Preview commands and archive verification never write model-library records.
 if [ "$PLAN" -eq 0 ] && [ "$OP" != files ]; then
   case "$OP:$ARCHIVE_ACTION" in

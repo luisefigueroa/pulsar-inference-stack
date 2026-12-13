@@ -201,23 +201,29 @@ build_plan() {
 # outcome names the commands that ran. Returns CHANGED, or 130.
 run_plan() {
   local title="$1" index kind preview sentence verdict reason rc=0 interrupted done=0 total failed="" halted=""
+  local review
   local -a indexes=() kinds=() previews=() sentences=() ran=()
   while IFS=$'\t' read -r index kind preview sentence; do
     indexes+=("$index"); kinds+=("$kind"); previews+=("$preview"); sentences+=("$sentence")
   done < <(models steps --plan "$PLAN")
   total=${#indexes[@]}
   for index in "${indexes[@]}"; do
-    rc=0 verdict=same reason=""
+    rc=0 verdict=same reason="" review=""
     if [ "${previews[$index]}" = 1 ]; then
       mapfile -t COMMAND < <(models command --plan "$PLAN" --step "$index" --preview)
       resolve "${COMMAND[@]}"
       spin "Checking step $((index + 1)) of $total before it runs…" bash -c '"$@" 2>"$0"' "$WORK/step.err" \
         "${COMMAND[@]}" >"$WORK/step.json" || rc=$?
       [ "$rc" -ne 130 ] || { failed=$index; break; }
-      IFS=$'\t' read -r verdict reason < <(models check-step --plan "$PLAN" --step "$index" \
+      IFS=$'\t' read -r verdict review reason < <(models check-step --plan "$PLAN" --step "$index" \
         --preview-file "$WORK/step.json" --preview-rc "$rc")
       rc=0
     fi
+    case "${kinds[$index]}:$verdict" in
+      pin:same|unpin:same|purge:same|remove:same|archive:same)
+        [[ $review =~ ^[0-9a-f]{64}$ ]] || { failed=$index halted="its review could not be checked"; break; } ;;
+      *) review="" ;;
+    esac
     case "$verdict" in
       same) ;;
       skip)
@@ -233,7 +239,7 @@ run_plan() {
     interrupted=0
     trap 'interrupted=1' INT
     set +e
-    "${COMMAND[@]}"
+    _PULSAR_STORAGE_REVIEW="$review" "${COMMAND[@]}"
     rc=$?
     set -e
     trap - INT
