@@ -1464,16 +1464,50 @@ def _folder_recipe(cluster: Cluster, entry: dict, location: dict) -> tuple[str, 
     return None
 
 
+def _originals_absent(cluster: Cluster, manifest: str | None) -> bool:
+    """Only a complete search can distinguish missing originals from folders we cannot register."""
+    from model_library.file_inventory import OUTSIDE_MEMBERSHIP
+    order = cluster.names.order
+    if not manifest or not order or cluster.unread or cluster.files.get("issues"):
+        return False
+    current = [node for node in cluster.nodes if node.get("error") != OUTSIDE_MEMBERSHIP]
+    seen = [item["node_id"] for item in current]
+    if len(seen) != len(order) or set(seen) != set(order):
+        return False
+    for node in current:
+        scopes = [item for item in node.get("scopes") or [] if item.get("kind") == "home"]
+        if (node.get("status") != "observed" or node.get("issues") or not scopes
+                or any(item.get("status") not in ("observed", "not-found") for item in scopes)):
+            return False
+        # An interrupted download has no manifest yet. Its directory is
+        # reported separately even when the home scan itself succeeded.
+        homes = {Path(scope["path"]) for scope in scopes if scope.get("path")}
+        if len(homes) != len(scopes):
+            return False
+        for item in node.get("unidentified") or []:
+            path = item.get("path")
+            if item.get("kind") == "home" or not isinstance(path, str) or not path or Path(path).parent in homes:
+                return False
+    return not any(loc.get("kind") == "home" and loc.get("state") != "missing"
+                   for item in cluster.snapshots if item.get("snapshot_manifest_id") == manifest
+                   for loc in item.get("locations") or [])
 
-def find_items(cluster: Cluster) -> dict:
+
+def find_items(cluster: Cluster, selected: str = "") -> dict:
     """What the page's scan found that no record names, on the nodes that answered:
 
     register  one item per found home folder Download can record (its own reuse)
     adopt     one item per recipe whose prepared copies no record names, with their nodes
+    waiting   recipe and node pairs with serving copies that still need original files
     cannot    (text) for each found folder neither can record, with why and what gets it back
     unknown   nodes that did not answer, whose files are unknown, not absent
     """
     register, adopt, cannot = [], {}, []
+    inspect = "Inspect the folders in Storage → File inventory before trying again"
+    get_back = inspect if selected else GET_BACK
+    required = set(cluster.manifests(selected).values()) if selected in cluster.catalog else set()
+    other_originals = set()
+    waiting = set()
     order = cluster.names.order
     for entry in cluster.snapshots:
         manifest = entry.get("snapshot_manifest_id")
@@ -1495,13 +1529,19 @@ def find_items(cluster: Cluster) -> dict:
                           f"{cluster.hosts(location['node_id'] for location in recorded)}, and Pulsar records one "
                           "home, so it does not record these (read-only).")
             continue
+        if any(not item.get("bindings_observed", True) for item in found):
+            cannot.append(f"Original file records for {name} on {where} could not be read. {inspect}.")
+            continue
         broken = [location for location in found if location.get("state") != "present"]
         if broken:
             reason = clean(broken[0].get("error") or "not every file is there at its expected size")
             cannot.append(f"Files of {name} on {cluster.hosts(item['node_id'] for item in broken)} could not be "
-                          f"read as a complete copy ({reason}). {GET_BACK}.")
+                          f"read as a complete copy ({reason}). {get_back}.")
             continue
         if len(found) > 1:
+            if selected:
+                cannot.append(f"Multiple original folders for {name} were found on {where}. {inspect}.")
+                continue
             cannot.append(f"Files of {name} were found on {where}. Download records one home and stops when it "
                           "finds two, so neither is recorded; remove the one you do not need outside Pulsar, then "
                           "Look again.")
@@ -1510,11 +1550,23 @@ def find_items(cluster: Cluster) -> dict:
         choices = move_specs(cluster, entry, location["node_id"])
         if not choices:
             cannot.append(f"Files of {name} on {cluster.host(location['node_id'])}: its recipes keep their files on "
-                          f"their serving nodes, and this node serves none of them. {GET_BACK}.")
+                          f"their serving nodes, and this node serves none of them. {get_back}.")
             continue
+        if selected:
+            eligible = [pair for pair in choices if pair[0] == selected]
+            if not eligible:
+                if manifest in required:
+                    other_originals.add(manifest)
+                    alternatives = sorted({spec for spec, _ in choices})
+                    labels = [registration_label(cluster, spec) for spec in alternatives]
+                    cannot.append(f"The original files of {name} on {where} are outside this recipe's serving "
+                                  f"machines. Folder {clean(location['hub_path'])}. To register them, choose "
+                                  f"{' or '.join(labels)}.")
+                continue
+            choices = eligible
         spec, snapshot = choices[0]
         register.append({"spec": spec, "snapshot": snapshot, "node": location["node_id"], "manifest": manifest,
-                         "size": entry.get("payload_bytes"), "name": name})
+                         "size": entry.get("payload_bytes"), "name": name, "folder": location["hub_path"]})
     registered = {item["manifest"] for item in register}
     for entry in cluster.snapshots:
         for location in entry.get("locations") or []:
@@ -1533,6 +1585,8 @@ def find_items(cluster: Cluster) -> dict:
                               "a recipe outside this catalog, so nothing here can record it (read-only).")
                 continue
             spec, _ = match
+            if selected and spec != selected:
+                continue
             recipe = cluster.name(spec)
             if location.get("state") != "present":
                 reason = clean(location.get("error") or "not every file is there at its expected size")
@@ -1546,9 +1600,29 @@ def find_items(cluster: Cluster) -> dict:
                               "so Prepare never looks there (read-only).")
                 continue
             homes = cluster.homes(spec)
-            missing = [snapshot for snapshot, home in homes.items() if not home
-                       and cluster.manifests(spec).get(snapshot) not in registered]
+            manifests = cluster.manifests(spec)
+            missing = [role for role, home in homes.items() if not home and manifests[role] not in registered]
             if missing:
+                # Prepare adopts all sets together. Explain each prerequisite once per machine.
+                if (spec, node) in waiting:
+                    continue
+                waiting.add((spec, node))
+                if selected:
+                    required_files = members(row)
+                    for role in missing:
+                        model = clean(required_files[role].get("model_id") or recipe)
+                        label = f"{role or 'target'} · {model}"
+                        if manifests[role] in other_originals:
+                            cannot.append(f"The serving copy on {cluster.host(node)} needs the original files for "
+                                          f"{label} registered first. Then review this recipe again.")
+                        elif _originals_absent(cluster, manifests[role]):
+                            cannot.append(f"The serving copy on {cluster.host(node)} needs {label}. No original "
+                                          "files were found. Prepare without starting restores or downloads "
+                                          "these files. Review the plan before proceeding.")
+                        else:
+                            cannot.append(f"The serving copy on {cluster.host(node)} needs {label}. Original files "
+                                          f"may already exist. {inspect}.")
+                    continue
                 cannot.append(f"A copy of {recipe} on {cluster.host(node)}: the model has no home on the cluster, "
                               f"the copy Pulsar keeps, to record it against. {READY_LABEL} "
                               "restores or downloads it; then this choice can take the copy over.")
@@ -1559,6 +1633,7 @@ def find_items(cluster: Cluster) -> dict:
                                           "projected": any(not home for home in homes.values())})
             if node not in item["nodes"]:
                 item["nodes"].append(node)
+            item.setdefault("folders", []).append([entry["snapshot_manifest_id"], node, location["hub_path"]])
     for node in cluster.nodes:
         loose = [item for item in node.get("unidentified") or []
                  if item.get("kind") == "incomplete" and not item.get("preparation_spec_id")]
@@ -1567,7 +1642,8 @@ def find_items(cluster: Cluster) -> dict:
             cannot.append(f"{_count(len(loose), 'download or copy', 'downloads or copies')} on "
                           f"{cluster.host(node['node_id'])} never finished, so there is nothing complete to record. "
                           "Pulsar never deletes files it has no record of.")
-    return {"register": register, "adopt": list(adopt.values()), "cannot": cannot, "unknown": list(cluster.unread)}
+    return {"register": register, "adopt": list(adopt.values()), "waiting": sorted(waiting),
+            "cannot": cannot, "unknown": list(cluster.unread)}
 
 
 def intent_choices(cluster: Cluster, intent: str) -> list[tuple[str, str]]:
@@ -2353,12 +2429,62 @@ def _check_plan(cluster: Cluster, plan: dict, spec: str) -> None:
     plan["done"] = f"every archive of {name} matched its expected file hashes"
 
 
-def _find_plan(cluster: Cluster, plan: dict, _: str) -> None:
+def registration_label(cluster: Cluster, spec: str) -> str:
+    length = id_width(cluster.catalog, minimum=8)
+    return f"{cluster.name(spec)} · {spec[:length]}"
+
+
+def registration_options(cluster: Cluster) -> list[tuple[str, str]]:
+    """Offer every applicable recipe, including those sharing original files."""
+    found = find_items(cluster)
+    specs = {item["spec"] for item in found["adopt"]}
+    specs.update(spec for spec, _ in found["waiting"])
+    for item in found["register"]:
+        entry = cluster.entry(item["manifest"])
+        specs.update(spec for spec, _ in move_specs(cluster, entry, item["node"]))
+    return [(spec, registration_label(cluster, spec)) for spec in sorted(specs)]
+
+
+def registered_models(cluster: Cluster, plan: dict) -> list[tuple[str, str]]:
+    """Match each reviewed folder to the new scan before offering management."""
+    selected = set()
+    for step in plan["steps"]:
+        facts = step["facts"]
+        for manifest, node, path in facts["folders"]:
+            entry = cluster.entry(manifest)
+            if not entry or node in cluster.unread or facts["spec"] not in (model_recipes(cluster, entry) or {}):
+                raise ValueError("refresh model information to check the registered files")
+            found = [loc for loc in entry["locations"] if loc.get("node_id") == node and loc.get("hub_path") == path
+                     and loc.get("state") == "present"]
+            if (len(found) != 1 or (step["kind"] == "register" and not found[0].get("registered_home"))
+                    or (step["kind"] == "adopt" and not any(b.get("spec_id") == facts["spec"]
+                                                            for b in found[0].get("bindings") or []))):
+                raise ValueError("the registered folder could not be confirmed. Refresh model information")
+            selected.add(model_key(entry))
+    return [(key, label) for key, label in local_models(cluster) if key in selected]
+
+
+def _find_plan(cluster: Cluster, plan: dict, selected: str) -> None:
     """Record what the scan found that no record names: each home folder through Download's own reuse,
     then each recipe's prepared copies through Prepare's --adopt-unrecorded, the only place the menu
     passes it (D7). What neither can record is listed with why and what gets the model back."""
-    items = find_items(cluster)
+    items = find_items(cluster, selected)
     plan["title"] = FIND_LABEL.rstrip("…")
+    if selected:
+        plan["title"] = "Register existing model files"
+        if selected != "report":
+            row = cluster.catalog[selected]
+            plan["specs"] = [selected]
+            plan["file_details"] = [f"Recipe {cluster.name(selected)} [{selected}]"]
+            plan["file_summary"] = []
+            for role, member in members(row).items():
+                manifest = member["snapshot_manifest_id"]
+                label = f"{role or 'target'} · {clean(member['model_id'])}"
+                plan["file_details"].append(f"{label} · revision {member['model_commit']} · manifest {manifest}")
+                plan["file_summary"].append(f"{label} · {member['model_commit'][:12]} · files {manifest[:12]}")
+                entry = cluster.entry(manifest)
+                if entry and selected not in (model_recipes(cluster, entry) or {}):
+                    plan["blocked"].append(f"The files for {label} do not match the catalog. Refresh model information.")
     plan["cannot"] = items["cannot"]
     if items["unknown"]:
         hosts = cluster.hosts(items["unknown"])
@@ -2376,8 +2502,11 @@ def _find_plan(cluster: Cluster, plan: dict, _: str) -> None:
             [*command, "--yes"], [*command, "--plan", "--json"],
             {"spec": item["spec"], "snapshot": item["snapshot"], "node": item["node"],
              "manifest": item["manifest"], "changes": f"records the files on {host}"},
-            authority=False, at_turn=True, entries=cluster.entries,
+            authority=False, at_turn=not selected, entries=cluster.entries,
             summary=f"Record the files of {item['name']} found on {host}"))
+        if selected:
+            plan["steps"][-1]["facts"]["folders"] = [[item["manifest"], item["node"], item["folder"]]]
+            plan["file_details"].append(f"Original files on {host} · {clean(item['folder'])}")
     for item in items["adopt"]:
         spec = item["spec"]
         name = cluster.name(spec)
@@ -2397,12 +2526,24 @@ def _find_plan(cluster: Cluster, plan: dict, _: str) -> None:
              "changes": f"records copies on {where}"},
             authority=False, now=not later, entries=cluster.entries,
             summary=f"Take over {copies} of {name} found on {where}"))
+        if selected:
+            count = cluster.catalog[spec]["geometry"]["nodes"]
+            nodes = item["nodes"] if item["one_node"] else cluster.names.order[:count]
+            plan["steps"][-1]["facts"].update(folders=item["folders"], placement=list(nodes),
+                                               sets={k or "target": v for k, v in cluster.manifests(spec).items()},
+                                               copy_to=[])
+            plan["file_details"].append(f"Check serving files on {cluster.hosts(nodes)}")
+            for manifest, node, path in item["folders"]:
+                plan["file_details"].append(f"Serving copy on {cluster.host(node)} · files {manifest[:12]} · {clean(path)}")
     plan["footer"] = ["Every file is hashed when no record names the folder, so each step can take a while. "
                       "Nothing is downloaded, deleted or moved, and a folder whose files do not match stays as it is, "
                       "unrecorded. Each step checks first when its turn comes; if it is blocked or would do more than "
                       "it says, Pulsar stops and asks again. If a step fails, the steps before it stay done and the "
                       "plan stops there."]
     plan["done"] = "the files found are recorded"
+    if selected:
+        plan["footer"] = ["Check every file before registration. No download, copy, replacement or deletion is allowed.",
+                          "If a later step fails, earlier registrations remain. Refresh model information before retrying."]
 
 
 # ---------------------------------------------------------------------------
@@ -2507,6 +2648,8 @@ def assess(step: dict, preview: Any, rc: int = 0, names: NodeNames | None = None
         node = home.get("node_id")
         if node != facts.get("node"):
             return "differs", f"Download would record the files on {names(node)}, not {names(facts.get('node'))}"
+        if "folders" in facts and home.get("hub_path") != facts["folders"][0][2]:
+            return "differs", "the original folder changed. Refresh model information"
         return "same", ""
     if kind == "adopt":
         if plan_blocked(document):
@@ -2515,6 +2658,8 @@ def assess(step: dict, preview: Any, rc: int = 0, names: NodeNames | None = None
         inner = _plan_document(document)
         if inner.get("kind") not in ("pulsar-preparation-plan", "pulsar-preparation-set-plan"):
             return "blocked", "Prepare's preview did not return its plan"
+        if "folders" in facts:
+            return check_registration(facts, inner)
         actions = _plan_actions(document)
         adopted = {str(action["node_id"]) for action in actions if action.get("action") == "adopt"}
         copied = {str(action["node_id"]) for action in actions if action.get("action") == "copy"}
@@ -2530,6 +2675,29 @@ def assess(step: dict, preview: Any, rc: int = 0, names: NodeNames | None = None
                 return "differs", (f"it would also copy the files to {_list([names(node) for node in more])}, "
                                    "which the plan did not say")
         return "same", ""
+    return "same", ""
+
+
+def check_registration(facts: dict, plan: dict) -> tuple[str, str]:
+    """An adoption may depend on a preceding registration. Check every set even in that case."""
+    plans = plan.get("snapshots") if plan.get("kind") == "pulsar-preparation-set-plan" else [plan]
+    if (not plans or plan.get("eligible") is not True or plan.get("spec_id") != facts["spec"]
+            or len(plans) != len(facts["sets"])
+            or {p.get("snapshot") or "target": p.get("snapshot_manifest_id") for p in plans} != facts["sets"]):
+        return "differs", "the recipe or its required files changed. Refresh model information"
+    folders = set()
+    for part in plans:
+        actions = part.get("actions") or []
+        if (part.get("eligible") is not True or part.get("spec_id") != facts["spec"]
+                or [action.get("node_id") for action in actions] != facts["placement"]):
+            return "differs", "the selected machines changed. Review registration again"
+        for action in actions:
+            if action.get("action") == "adopt":
+                folders.add((part["snapshot_manifest_id"], action["node_id"], action.get("path")))
+            elif action.get("action") not in ("home-view", "reuse"):
+                return "differs", "preparation needs another operation. Check the files under Models before registering"
+    if folders != {tuple(item) for item in facts["folders"]}:
+        return "differs", "the serving copies changed. Review registration again"
     return "same", ""
 
 
@@ -2595,7 +2763,9 @@ def render(plan: dict, *, width: int | None = None) -> str:
     if plan.get("unknown"):
         out.emit(plan["unknown"], "Not checked: ", "  ", prefix_role="warn")
         out.blank()
-    if not steps and plan["intent"] == "find":
+    if not steps and plan["intent"] == "find" and plan.get("specs"):
+        out.emit("No files can be registered for the selected recipe yet.")
+    elif not steps and plan["intent"] == "find":
         # Only what the nodes that answered hold: never that a model has no files.
         out.emit("Nothing was found that Pulsar can record" + (" on the nodes that answered." if plan.get("unknown")
                                                               else "."))
@@ -2778,6 +2948,9 @@ def main(argv: list[str] | None = None) -> int:
     destinations = sub.add_parser("destinations")
     destinations.add_argument("--manifest", required=True)
     readers.append(destinations)
+    registration = sub.add_parser("registration")
+    registration.add_argument("--plan", help="Review successfully registered files after a rescan")
+    readers.append(registration)
     recipes = sub.add_parser("move-recipes")
     recipes.add_argument("--target", required=True)
     readers.append(recipes)
@@ -2825,7 +2998,7 @@ def main(argv: list[str] | None = None) -> int:
     width = max(MIN_WIDTH, min(MAX_WIDTH, args.width or terminal_width()))
     try:
         if args.command in ("page", "choices", "screen", "options", "previews", "compose", "destinations",
-                            "move-recipes", "after-backup", "local"):
+                            "move-recipes", "after-backup", "local", "registration"):
             if args.catalog:
                 with open(args.catalog, encoding="utf-8") as stream:
                     entries = _entries(stream)
@@ -2848,6 +3021,10 @@ def main(argv: list[str] | None = None) -> int:
                 for action, label, card in page_cards(cluster, width,
                                                       lambda line: writer.paint(line, ["choice"] * len(line))):
                     print(f"{action}\t{label}\t{card}")
+            elif args.command == "registration":
+                options = (registered_models(cluster, load_json(args.plan)) if args.plan else registration_options(cluster))
+                for key, label in options:
+                    print(f"{key}\t{label}")
             elif args.command == "move-recipes":
                 for target, label in move_recipes(cluster, args.target):
                     print(f"{target}\t{choice_label(label, width)}")

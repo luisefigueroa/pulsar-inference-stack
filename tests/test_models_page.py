@@ -1019,6 +1019,27 @@ def lost_copy(node, spec=SPEC, **fields):
                     **fields)
 
 
+def mixed_originals(shared="target"):
+    """One set has unregistered originals on another recipe's node. The other has only serving copies."""
+    from model_library.state import view_key
+    sets = {"target": {"model_id": "org/model", "snapshot_manifest_id": MODEL, "model_commit": "c" * 40},
+            "draft": {"model_id": "org/draft", "snapshot_manifest_id": DRAFT, "model_commit": "c" * 40}}
+    rows = [recipe(SPEC, nodes=2, home_node=None, snapshots=sets),
+            recipe(OTHER, sets[shared]["model_id"], sets[shared]["snapshot_manifest_id"],
+                   home_node=None, snapshot_revision="c" * 40)]
+    entries = []
+    for role, item in sets.items():
+        manifest = item["snapshot_manifest_id"]
+        copy = location("n1", hub_path=f"/fixture/views/{view_key(SPEC, 'n1', manifest)}")
+        current = entry(manifest, item["model_id"], [copy], specs=[SPEC])
+        current["catalog_specs"][0]["snapshot"] = role
+        if role == shared:
+            current["locations"].append(location("n2", "home", hub_path=f"/fixture/homes/{manifest}"))
+            current["catalog_specs"].append({"spec_id": OTHER, "snapshot": "target", "model_id": item["model_id"]})
+        entries.append(current)
+    return rows, files(entries)
+
+
 def prepare_preview(*actions):
     return {"ok": True, "result": {"kind": "pulsar-preparation-plan", "eligible": True, "blockers": [],
                                    "blocker_details": [], "total_bytes": 212 * G, "budgets": {},
@@ -1185,6 +1206,204 @@ class LookForFiles(unittest.TestCase):
                           entry(DRAFT, "org/draft", [home("n0", binding())], 4 * G, specs=[SPEC])])
         plan = mp.compose(cluster([row], document), "find")
         self.assertEqual([(step["kind"], step["facts"]["nodes"]) for step in plan["steps"]], [("adopt", ["n1"])])
+
+    def test_registration_checks_every_folder_and_machine_after_recording_the_original(self):
+        collection = files([entry(MODEL, "org/model", [found_home("n0"), lost_copy("n1")], specs=[SPEC])])
+        found = cluster([recipe(home_node=None, snapshot_revision="c" * 40)], collection)
+        plan = mp.compose(found, f"find:{SPEC}")
+        self.assertEqual(plan["blocked"], [])
+        original, copies = plan["steps"]
+        self.assertTrue(original["preview_now"])
+        self.assertTrue(copies["projected"])
+        self.assertIn(f"manifest {MODEL}", flat(mp.render(plan, width=180)))
+        self.assertIn("spark-1, spark-2 and spark-3", flat(mp.render(plan, width=180)))
+        proposal = prepare_preview(("n0", "home-view"), ("n1", "adopt"), ("n2", "reuse"))
+        preview = proposal["result"]
+        preview.update(spec_id=SPEC, snapshot_manifest_id=MODEL)
+        preview["actions"][1]["path"] = lost_copy("n1")["hub_path"]
+        self.assertEqual(mp.assess(copies, proposal, names=NAMES)[0], "same")
+        for extra in ({"spec_id": OTHER}, {"snapshot_manifest_id": DRAFT}, {"actions": preview["actions"][:2]}):
+            with self.subTest(extra=extra):
+                self.assertEqual(mp.assess(copies, {"ok": True, "result": {**preview, **extra}}, names=NAMES)[0],
+                                 "differs")
+        for change in ({"path": "/another"}, {"node_id": "n0"}, {"action": "copy"}, {"action": "rebind"},
+                       {"action": "reuse"}, {"action": "replace"}, {"action": "remove-copy"}):
+            with self.subTest(change=change):
+                actions = preview["actions"].copy()
+                actions[1] = {**actions[1], **change}
+                changed = {"ok": True, "result": {**preview, "actions": actions}}
+                self.assertEqual(mp.assess(copies, changed, names=NAMES)[0], "differs")
+        preview["actions"][2]["action"] = "copy"
+        self.assertEqual(mp.assess(copies, proposal, names=NAMES)[0], "differs")
+
+    def test_registration_rejects_a_second_file_set_that_moves_to_another_machine_or_needs_copying(self):
+        from model_library.state import view_key
+        member = {"model_id": "org/model", "model_commit": "c" * 40, "home": {"node_id": "n0"}}
+        row = recipe(snapshots={"target": {**member, "snapshot_manifest_id": MODEL},
+                                "draft": {**member, "model_id": "org/draft", "snapshot_manifest_id": DRAFT}})
+        snapshots, proposals = [], []
+        for role, item in row["snapshots"].items():
+            manifest = item["snapshot_manifest_id"]
+            path = f"/fixture/views/{view_key(SPEC, 'n1', manifest)}"
+            folder = location("n1", hub_path=path)
+            current = entry(manifest, item["model_id"], [home("n0", binding()), folder], specs=[SPEC])
+            current["catalog_specs"][0]["snapshot"] = role
+            snapshots.append(current)
+            proposal = prepare_preview(("n0", "home-view"), ("n1", "adopt"), ("n2", "reuse"))["result"]
+            proposal.update(spec_id=SPEC, snapshot_manifest_id=manifest, snapshot=role)
+            proposal["actions"][1]["path"] = path
+            proposals.append(proposal)
+        combined = {"ok": True, "result": {"kind": "pulsar-preparation-set-plan", "eligible": True,
+                                            "spec_id": SPEC, "snapshots": proposals}}
+        found = cluster([row], files(snapshots))
+        plan = mp.compose(found, f"find:{SPEC}", previews={"0": (combined, 0)})
+        self.assertEqual(plan["blocked"], [])
+        self.assertEqual(mp.plan_choices(plan)[-1][0], "go")
+        self.assertIn("org/draft", mp.render(plan, width=120))
+        step, = plan["steps"]
+        original = proposals[1]["actions"][1]
+        for change in ({"action": "copy"}, {"node_id": "n0"}, {"path": proposals[0]["actions"][1]["path"]}):
+            proposals[1]["actions"][1] = {**original, **change}
+            self.assertEqual(mp.assess(step, combined, names=NAMES)[0], "differs")
+        proposals.pop()
+        self.assertEqual(mp.assess(step, combined, names=NAMES)[0], "differs")
+
+    def test_shared_original_on_another_recipes_machine_has_a_registration_route(self):
+        other = SPEC[:8] + "f" * 56
+        original = found_home("n2")
+        shared = entry(MODEL, "org/model", [original, lost_copy("n1")], specs=[SPEC, other])
+        unrelated = entry(OTHER_FILES, "org/else", [found_home("n0")], specs=[THIRD])
+        rows = [recipe(SPEC, nodes=2, home_node=None, snapshot_revision="c" * 40),
+                recipe(other, home_node=None, snapshot_revision="c" * 40),
+                recipe(THIRD, "org/else", OTHER_FILES, home_node=None, snapshot_revision="c" * 40)]
+        observed = cluster(rows, files([shared, unrelated]))
+        choices = dict(mp.registration_options(observed))
+        self.assertIn(other[:9], choices[other])
+        blocked = mp.compose(observed, f"find:{SPEC}")
+        self.assertEqual(mp.plan_choices(blocked), [("cancel", "Cancel")])
+        self.assertEqual(blocked["steps"], [])
+        text = flat(mp.render(blocked, width=160))
+        for expected in ("spark-2", "spark-3", original["hub_path"], choices[other], "registered first"):
+            self.assertIn(expected, text)
+        for absent in ("org/else", "no home on the cluster", "restores or downloads", "Nothing was found"):
+            self.assertNotIn(absent, text)
+        available = mp.compose(observed, f"find:{other}")
+        step, = available["steps"]
+        self.assertEqual(step["kind"], "register")
+        self.assertEqual(step["facts"]["folders"], [[MODEL, "n2", original["hub_path"]]])
+
+    def test_mixed_originals_explain_registration_and_recovery_for_the_correct_sets(self):
+        for shared, absent in (("target", "draft"), ("draft", "target")):
+            with self.subTest(shared=shared):
+                scanned = cluster(*mixed_originals(shared))
+                self.assertEqual([spec for spec, _ in mp.registration_options(scanned)], [SPEC, OTHER])
+                plan = mp.compose(scanned, f"find:{SPEC}")
+                self.assertEqual(mp.plan_choices(plan), [("cancel", "Cancel")])
+                self.assertEqual(plan["steps"], [])
+                register, = [line for line in plan["cannot"] if "registered first" in line]
+                recover, = [line for line in plan["cannot"] if "restores or downloads" in line]
+                for message, role in ((register, shared), (recover, absent)):
+                    self.assertIn(f"{role} · {scanned.catalog[SPEC]['snapshots'][role]['model_id']}", message)
+                    self.assertIn("spark-2", message)
+                step, = mp.compose(scanned, f"find:{OTHER}")["steps"]
+                self.assertEqual(step["kind"], "register")
+
+    def test_only_a_complete_home_scan_without_originals_suggests_a_restore_or_download(self):
+        row = recipe(home_node=None, snapshot_revision="c" * 40)
+        for case in ("absent", "known-missing", "unread", "omitted", "partial", "no scope", "issue", "duplicate",
+                     "unread folder", "broken", "unread records", "another machine"):
+            with self.subTest(case=case):
+                nodes = [node("n0", "spark-1"), node("n1", "spark-2"),
+                         node("n2", "spark-3", unread=case in ("unread", "unread folder"))]
+                folders = [lost_copy("n1")]
+                if case == "omitted":
+                    nodes.pop()
+                elif case == "partial":
+                    nodes[-1]["scopes"][0]["status"] = "partial"
+                elif case == "no scope":
+                    nodes[-1]["scopes"].pop(0)
+                elif case == "issue":
+                    nodes[-1]["issues"].append("unreadable directory")
+                elif case == "duplicate":
+                    folders.extend([found_home("n0"), found_home("n2")])
+                elif case in ("unread folder", "another machine"):
+                    folders.append(found_home("n2"))
+                elif case == "broken":
+                    folders.append(dict(found_home("n2"), state="incomplete"))
+                elif case == "unread records":
+                    folders.append(dict(found_home("n2"), bindings_observed=False))
+                elif case == "known-missing":
+                    folders.append(dict(found_home("n2"), state="missing"))
+                source = cluster([dict(row, geometry={"nodes": 2}) if case == "another machine" else row],
+                                 files([entry(MODEL, "org/model", folders, specs=[SPEC])], nodes=nodes))
+                plan = mp.compose(source, f"find:{SPEC}")
+                self.assertFalse(plan["steps"])
+                text = " ".join(plan["cannot"])
+                if case in ("absent", "known-missing"):
+                    self.assertIn("restores or downloads", text)
+                else:
+                    self.assertIn("File inventory", text)
+                    self.assertNotIn("download", text.lower())
+                    self.assertNotIn("restore", text.lower())
+
+    def test_registration_checks_unidentified_folders_in_current_home_directories(self):
+        from model_library.file_inventory import OUTSIDE_MEMBERSHIP
+        row = recipe(home_node=None, snapshot_revision="c" * 40)
+        for case in ("retired", "omitted", "pending home", "pending copy", "second home", "unknown path"):
+            with self.subTest(case=case):
+                nodes = [node("n0", "spark-1"), node("n1", "spark-2"), node("n2", "spark-3")]
+                if case == "omitted":
+                    nodes.pop()
+                elif case != "retired":
+                    directory = "/fixture/views" if case == "pending copy" else "/fixture/homes"
+                    if case == "second home":
+                        directory = "/fixture/other"
+                        nodes[-1]["scopes"].append({"kind": "home", "path": directory, "status": "observed"})
+                    item = {"kind": "incomplete"}
+                    if case != "unknown path":
+                        item["path"] = directory + "/.pending-" + "1" * 32
+                    nodes[-1]["unidentified"].append(item)
+                nodes.append(dict(node("n9", "retired", unread=True), error=OUTSIDE_MEMBERSHIP))
+                snapshot = entry(MODEL, "org/model", [lost_copy("n1")], specs=[SPEC])
+                source = cluster([row], files([snapshot], nodes=nodes))
+                plan = mp.compose(source, f"find:{SPEC}")
+                self.assertFalse(plan["steps"])
+                guidance, = [line for line in plan["cannot"] if "serving copy on" in line]
+                if case in ("retired", "pending copy"):
+                    self.assertIn("restores or downloads", guidance)
+                else:
+                    self.assertIn("File inventory", guidance)
+                    self.assertNotIn("restores or downloads", guidance)
+
+    def test_registration_requires_both_catalog_and_scanned_identity(self):
+        folder = found_home("n0")
+        collection = files([entry(MODEL, "org/model", [folder], specs=[SPEC, OTHER])])
+        for commit in ("c" * 40, "d" * 40):
+            found = cluster([recipe(spec, home_node=None, snapshot_revision=commit) for spec in (SPEC, OTHER)],
+                            collection)
+            self.assertEqual([key for key, _ in mp.registration_options(found)], [SPEC, OTHER])
+            plan = mp.compose(found, f"find:{OTHER}")
+            self.assertEqual(len(plan["steps"]), 1)
+            self.assertEqual(plan["steps"][0]["command"][3], OTHER)
+            self.assertEqual(bool(plan["blocked"]), commit != "c" * 40)
+        self.assertEqual(mp.plan_choices(plan), [("cancel", "Cancel")])
+
+    def test_registration_never_selects_an_unrelated_model_or_unconfirmed_copy_after_refresh(self):
+        row = recipe(snapshot_revision="c" * 40)
+        found = cluster([row], files([entry(MODEL, "org/model", [home("n0"), lost_copy("n1")], specs=[SPEC])]))
+        plan = mp.compose(found, f"find:{SPEC}")
+        folder = lost_copy("n1")
+        saved = {**folder, "bindings": [binding()]}
+        for location in (folder, {**saved, "hub_path": "/moved"}, {**saved, "state": "unknown"},
+                         {**saved, "bindings": [binding(OTHER)]}, saved):
+            current = cluster([row], files([entry(OTHER_FILES, "org/model", [home("n1")]),
+                                            entry(MODEL, "org/model", [home("n0"), location], specs=[SPEC])]))
+            if location == saved:
+                self.assertEqual([key for key, _ in mp.registered_models(current, plan)],
+                                 [mp.model_key(current.entry(MODEL))])
+            else:
+                with self.assertRaisesRegex(ValueError, "Refresh model information"):
+                    mp.registered_models(current, plan)
 
     def test_only_this_plan_passes_the_take_over_flag(self):
         # D7: Serve, Get ready and every other menu never pass it.
