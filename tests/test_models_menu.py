@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT))
 from model_library.state import now  # noqa: E402
 from tests.test_models_page import (DRAFT, G, MODEL, OTHER, OTHER_FILES, SPEC, archived, binding, budget,  # noqa: E402
                                     copy_record, entry, files, found_home, home, location, lost_copy, mixed_originals,
-                                    node, prepare_preview, purge_preview, ready_model, recipe)
+                                    node, prepare_preview, purge_preview, ready_model, recipe, restore_preview, write_backup)
 from tests.test_serve_menu import Harness, build_root, root_environment  # noqa: E402
 from tests.test_serve_plan import envelope  # noqa: E402
 
@@ -82,6 +82,150 @@ class Menu(Harness):
             (self.root / name).unlink(missing_ok=True)
         for count in self.fixtures.glob("*.count"):
             count.unlink()
+
+
+class Restore(Menu):
+    def setUp(self):
+        super().setUp()
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text((ROOT / "scripts/ui.sh").read_text() + ui.read_text())
+        (self.root / "scripts/storage_overview.py").write_text(
+            'from pathlib import Path\nimport sys\n'
+            'if sys.argv[3] == "disk":\n'
+            '    (Path(sys.argv[2]) / "selection").write_text("archives")\n'
+            '    raise SystemExit(20)\n')
+        self.key = write_backup(self.archive)
+        self.entries(recipe(manifest=self.key, home_node=None, snapshot_revision="c" * 40))
+        self.fixture("files", envelope(files([])))
+        self.fixture("restore-plan", restore_preview(self.archive, self.key))
+        self.path = ["Restore a model…", "0", "0", "spark-2"]
+        self.command = f"model restore {SPEC} --node spark-2"
+
+    def restore(self, answers, rc=0):
+        result = self.run_menu(answers, "--storage", PULSAR_MENU_PARENT="Home › Storage", **self.with_archive())
+        self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
+        self.assert_plain_choices()
+        self.assert_no_unapproved_authority()
+        return self.text(result)
+
+    def test_a_missing_archive_returns_to_back_instead_of_selecting_the_other_set(self):
+        draft = write_backup(self.archive, "org/draft", 4)
+        member = dict(model_id="org/model", model_commit="c" * 40, snapshot_manifest_id=self.key, home=None)
+        self.entries(recipe(snapshots={"target": member, "draft": dict(member, model_id="org/draft",
+                                                                       snapshot_manifest_id=draft)}))
+        # Simulate an archive leaving the search directory during destination selection.
+        ui = self.root / "scripts/ui.sh"
+        before, after = ui.read_text().rsplit("choose_index() {", 1)
+        ui.write_text(before + 'choose_index() {\n'
+                      '  if [ "$1" = "Select a destination machine" ]; then\n'
+                      f'    mv "$PULSAR_COLD_ROOT/pulsar-snapshots/{self.key}" "$PULSAR_COLD_ROOT/moved"\n'
+                      '  fi\n' + after)
+        text = self.restore(["Restore a model…", "0", "1", "Back", "enter", "Back", "Back"])
+        self.assertIn("previous selection is no longer available", text)
+        self.assertIn("target", self.menus()[2][2])
+        self.assertIn("draft", self.menus()[4][1])
+        self.assertEqual(self.default_log.read_text().splitlines()[4], "Select archived files\t1")
+        self.assertEqual(self.menus()[5][0], "Select a catalog recipe")
+        self.assertEqual(self.commands(), SCAN)
+
+    def test_a_removed_recipe_keeps_the_file_step_and_back_returns_to_the_catalog(self):
+        ui = self.root / "scripts/ui.sh"
+        before, after = ui.read_text().rsplit("choose_index() {", 1)
+        ui.write_text(before + 'choose_index() {\n'
+                      '  if [ "$1" = "Select a catalog recipe" ]; then\n'
+                      '    echo \'{"entries":[]}\' >"$CATALOG"\n'
+                      '  fi\n' + after)
+        text = self.restore(["Restore a model…", "0", "enter", "Back", "Back"])
+        self.assertIn("selected recipe is no longer in the catalog", text)
+        self.assertEqual(self.menus()[2:4], [["Select archived files", "Back"], ["Select a catalog recipe", "Back"]])
+        self.assertEqual(self.commands(), SCAN)
+
+    def test_conflicting_manifests_keep_the_current_step_without_a_restore_choice(self):
+        member = dict(model_id="org/model", model_commit="c" * 40, snapshot_manifest_id=self.key, home=None)
+        self.entries(recipe(snapshots={"target": member, "draft": dict(member, model_id="org/draft")}))
+        for tail, rc in ((["esc", "Back", "Back"], 0), (["ctrl-c"], 130)):
+            with self.subTest(tail=tail):
+                self.again()
+                text = self.restore(["Restore a model…", "0", *tail], rc=rc)
+                self.assertIn("Could not load the restore choices", text)
+                self.assertEqual(self.menus()[2], ["Select archived files", "Back"])
+                if not rc:
+                    self.assertEqual(self.menus()[3][0], "Select a catalog recipe")
+                self.assertEqual(self.commands(), SCAN)
+
+    def test_review_defaults_to_cancel_and_back_retraces_the_selection(self):
+        self.restore([*self.path, "enter", "Back", "Back", "Back", "Back"])
+        self.assertEqual(self.menus()[4], ["Review restore", "Cancel", "Go ahead"])
+        self.assertEqual([row[0] for row in self.menus()[5:]],
+                         ["Select a destination machine", "Select archived files", "Select a catalog recipe", "Archives"])
+        self.assertEqual(self.commands(), SCAN + [self.command + " --plan --json"])
+        self.assertEqual(self.ran(), [])
+
+    def test_restore_previews_again_before_the_exact_command_without_downloading_or_starting(self):
+        text = self.restore([*self.path, "Go ahead", "Continue", "Back"])
+        self.assertEqual(self.commands(), SCAN + [self.command + " --plan --json"] * 2
+                         + [self.command + " --yes"] + SCAN)
+        self.assertIn("restored the selected files", text)
+
+    def refreshed(self, *, node_id="n1", manifest=None):
+        restored = entry(manifest or self.key, "org/model", [home(node_id)], size=3, specs=[SPEC])
+        self.fixture("files", envelope(files([restored])), nth=2)
+
+    def test_return_selects_back_and_prepare_requires_a_separate_choice(self):
+        self.refreshed()
+        (self.root / "scripts/serve-menu.sh").write_text('#!/usr/bin/env bash\necho "plan $*" >> "$PULSAR_LOG"\n')
+        self.restore([*self.path, "Go ahead", "enter", "Back"])
+        self.assertEqual(self.menus()[-2], ["Restore complete", "Prepare model…", "Inspect files…", "Back"])
+        self.assertIn("Restore complete\t2", self.default_log.read_text())
+        self.assertEqual(self.ran(), [self.command + " --yes"])
+        self.again()
+        self.restore([*self.path, "Go ahead", "Prepare model…", "Back"])
+        self.assertEqual(self.ran(), [self.command + " --yes", f"plan --ready --selected-spec {SPEC}"])
+
+    def test_inspect_uses_the_new_location_and_a_changed_destination_offers_no_next_task(self):
+        self.refreshed()
+        text = self.restore([*self.path, "Go ahead", "Inspect files…", "Back"])
+        self.assertIn(self.key, text)
+        self.assertIn("/fixture/home/n1", text)
+        self.assertEqual(self.ran(), [self.command + " --yes"])
+        self.again()
+        self.refreshed(node_id="n0")
+        text = self.restore([*self.path, "Go ahead", "Continue", "Back"])
+        self.assertIn("could not confirm the files", text)
+        self.assertEqual(self.ran(), [self.command + " --yes"])
+
+    def test_failed_restore_never_offers_preparation(self):
+        self.fixture("restore", rc=1)
+        text = self.restore([*self.path, "Go ahead", "enter", "Back"])
+        self.assertEqual(self.menus()[-2], ["Restore inspection", "Inspect files", "Back"])
+        self.assertIn("Restore inspection\t1", self.default_log.read_text())
+        self.assertIn("did not finish", text)
+        self.assertFalse(any(menu[0] == "Restore complete" for menu in self.menus()))
+        self.assertEqual(self.ran(), [self.command + " --yes"])
+
+    def test_interrupted_restore_inspects_the_refreshed_destination_without_retrying(self):
+        self.fixture("restore", rc=130)
+        self.refreshed()
+        text = self.restore([*self.path, "Go ahead", "Inspect files", "Continue", "Back"])
+        for expected in ("was interrupted", "outcome is not confirmed", "Registered originals", "/fixture/home/n1",
+                         self.key, "does not verify hashes or retry"):
+            self.assertIn(expected, text)
+        self.assertEqual(self.ran(), [self.command + " --yes"])
+        self.assertEqual(self.commands().count("model files --json"), 2)
+        self.assertFalse(any(menu[0] == "Restore complete" for menu in self.menus()))
+
+    def test_destination_folder_change_after_review_prevents_restore(self):
+        self.fixture("restore-plan", restore_preview(self.archive, self.key, destination_root="/other"), nth=2)
+        text = self.restore([*self.path, "Go ahead", "Continue", "Back"])
+        self.assertIn("storage records changed", text)
+        self.assertEqual(self.ran(), [])
+
+    def test_no_matching_archive_shows_the_reason_without_a_destination(self):
+        self.entries(recipe(manifest=OTHER_FILES, home_node=None, snapshot_revision="c" * 40))
+        text = self.restore(["Restore a model…", "0", "Back", "Back", "Back"])
+        self.assertIn("no matching archive manifest", text)
+        self.assertEqual(self.menus()[2], ["Select archived files", "Back"])
+        self.assertEqual(self.commands(), SCAN)
 
 
 class LocalModels(Menu):
@@ -182,6 +326,21 @@ class LocalModels(Menu):
         self.assertEqual(self.commands(), SCAN)
         self.assertFalse((self.root / "missing").exists())
         self.assertFalse((self.root / ".env").exists())
+
+    def test_successful_backup_can_be_reviewed_or_managed_without_an_automatic_check(self):
+        self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "snapshot_manifest_id": MODEL,
+                                              "home": {"node_id": "n0"}, "archive_root": str(self.archive)}))
+        receipt = dict(archived(), root=str(self.archive))
+        self.fixture("files", envelope(files([ready_model(archive=receipt)])), nth=2)
+        path = ["0", "Create backup…", "Go ahead"]
+        self.walk([*path, "Verify backup…", "enter", "Back", "Back"], **self.with_archive())
+        self.assertIn(["Backup complete", "Verify backup…", "Manage model…", "Back"], self.menus())
+        self.assertIn(["Verify backup", "Cancel", "Go ahead"], self.menus())
+        self.assertEqual(self.ran(), [f"model archive create {SPEC} --yes"])
+        self.again()
+        self.walk([*path, "Manage model…", "Back", "Back", "Back"], **self.with_archive())
+        self.assertIn("Verify backup", self.menus()[-3])
+        self.assertEqual(self.ran(), [f"model archive create {SPEC} --yes"])
 
     def test_one_scan_supplies_the_model_list_locations_and_actions(self):
         result = self.walk(["enter", "Files and locations", "Back", "Back"], **self.with_archive())

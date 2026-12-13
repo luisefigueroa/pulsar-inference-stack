@@ -1783,7 +1783,7 @@ class BundledGumModels(BundledGum):
         script = script.replace("exec python3 ", f"export PULSAR_COLD_ROOT={shlex.quote(str(archive))}\nexec python3 ")
         code, output = self.drive(script, b"\x1b[B" * 3 + b"\r", ready=b"esc exit", columns=120, rows=40, then=[
             (b"Disk usage by machine", b"\x1b[B" * 4 + b"\r"),
-            (b"Verify backups", b"\x1b[B\r"), (b"> Back", b"\x1b[A\r"), (b"esc exit", b"\x1b")])
+            (b"Verify backups", b"\x1b[B" * 2 + b"\r"), (b"> Back", b"\x1b[A\r"), (b"esc exit", b"\x1b")])
         self.assertEqual(code, 0, output)
         after = ANSI_TEXT.sub("", output).split("Home › Storage › Archives › Verify backups", 1)[1]
         self.assertNotIn("Home › Storage", after)
