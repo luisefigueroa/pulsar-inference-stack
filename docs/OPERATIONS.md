@@ -2199,8 +2199,16 @@ Without Gum the page does not open; it names the commands behind its choices.
 
 ### Before cluster setup
 
-Home shows the [next setup step](#confirm-membership-and-ssh-trust) above
-**Browse the catalog (read-only)**, **Help and troubleshooting…** and **Exit**.
+Home shows the [next setup step](#confirm-membership-and-ssh-trust) first.
+**Browse the catalog (read-only)**, **Help and troubleshooting…** and **Exit**
+are always available.
+
+When membership is confirmed and SSH setup is incomplete, **View saved
+cluster information** appears below the catalog. It runs `./pulsar topology show`
+to display saved machine names, positions and control addresses without
+contacting any machine. Close the report with Esc or `q` to return to Home.
+The cursor stays on this choice while it remains available.
+
 For invalid membership, **Forget invalid cluster configuration…** opens the
 existing preview. Review what Pulsar removes and keeps. The question starts
 on **No**. After a confirmed Forget, Home offers **Set up this cluster…** again.
@@ -2292,7 +2300,7 @@ when a saved record changed. Its choices:
 | **What the labels mean**: the [catalog labels](#catalog-labels) | `./pulsar help labels` |
 | **How serving works**: one sentence for each step from Download to Purge | `./pulsar help workflow` |
 | **Command reference** | `./pulsar help` |
-| **Advanced: single operations…** | today's menus, below |
+| **Advanced: single operations…**, after setup only | today's menus, below |
 
 Each page opens in the pager; closing it returns here, and **Back** or Esc
 returns home.
@@ -2312,8 +2320,7 @@ this layout, unchanged: **Catalog and storage** (`./pulsar models menu`),
 **Model files and disk space (checks nodes now)** (`./pulsar models files`),
 **Live service inventory** (`./pulsar inventory menu`), **Cluster topology**
 (`./pulsar topology menu`) and **Archive storage configuration**
-(`./pulsar configure archive-root menu`). Before setup it offers only **Cluster
-topology (read-only)** (`./pulsar topology show`).
+(`./pulsar configure archive-root menu`).
 
 ### Catalog operations and confirmations
 

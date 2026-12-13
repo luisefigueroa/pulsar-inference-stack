@@ -15,10 +15,10 @@ HOME = ["Pulsar Inference Stack", "Serve a model…", "Running services…", "Mo
         "Help and troubleshooting…", "Exit"]
 FIRST_RUN = ["Pulsar Inference Stack", "Set up this cluster…", "Browse the catalog (read-only)",
              "Help and troubleshooting…", "Exit"]
+SSH_PENDING = [FIRST_RUN[0], "Complete SSH setup…", FIRST_RUN[2], "View saved cluster information", *FIRST_RUN[3:]]
 HELP = ["Help and troubleshooting", "Run diagnostics (checks nodes now)", "What the words mean",
-        "What the labels mean", "How serving works", "Command reference", "Advanced: single operations…", "Back"]
-# After setup, Why will a model not start? comes first.
-HELP_AFTER_SETUP = [HELP[0], "Why will a model not start?", *HELP[1:]]
+        "What the labels mean", "How serving works", "Command reference", "Back"]
+HELP_AFTER_SETUP = [HELP[0], "Why will a model not start?", *HELP[1:-1], "Advanced: single operations…", "Back"]
 ADVANCED = ["Advanced: single operations", "Catalog and storage", "Model files and disk space (checks nodes now)",
             "Live service inventory", "Cluster topology", "Archive storage configuration", "Back"]
 sys.path.insert(0, str(ROOT))
@@ -81,6 +81,7 @@ choose_index() {
     "") echo "UNEXPECTED MENU" >> "$CHOOSE_LOG"; return 1 ;;
     esc) return 1 ;;
     ctrl-c) return 130 ;;
+    enter) printf '%s\n' "${PULSAR_CHOOSE_DEFAULT:-0}" ;;
     [0-9]*) printf '%s\n' "$answer" ;;
     *)
       local index=0 option
@@ -198,7 +199,7 @@ wait_continue() {
             "PULSAR_CLUSTER_CHANGES_FILE": str(self.saved_changes),
         }
         for name in ("PULSAR_COLD_ROOT", "CLUSTER_TOPOLOGY_FILE", "VLLM_API_KEY", "API_KEY", "PULSAR_COLOR",
-                     "PULSAR_MENU_SESSION"):
+                     "PULSAR_MENU_SESSION", "PULSAR_HOME_FOCUS", "PULSAR_CHOOSE_DEFAULT"):
             env.pop(name, None)
         env.update(extra)
         result = subprocess.run(
@@ -251,10 +252,36 @@ class FirstRun(MenuHarness):
         self.enroll(schema1(2))
         result = self.run_home(["Complete SSH setup…", "Exit"], PULSAR_COLD_ROOT="")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.menus(), [[FIRST_RUN[0], "Complete SSH setup…", *FIRST_RUN[2:]]] * 2)
+        self.assertEqual(self.menus(), [SSH_PENDING, SSH_PENDING])
         self.assertIn("Next: Complete SSH setup…", " ".join(result.stdout.split()))
         # Guided setup reuses the saved membership and records the identities.
         self.assertEqual(self.commands(), ["topology setup"])
+
+    def test_saved_information_returns_to_home_without_setup_or_probes(self):
+        self.enroll(schema1(2))
+        pages = self.root / "pages.log"
+        result = self.run_home(["View saved cluster information", "Help and troubleshooting…", "esc", "Exit"],
+                               PAGE_LOG=str(pages))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus(), [SSH_PENDING, SSH_PENDING, HELP, SSH_PENDING])
+        self.assertEqual(self.commands(), ["topology show"])
+        self.assertEqual(pages.read_text(), "\n")
+
+    def test_failed_saved_information_returns_home_and_ctrl_c_exits(self):
+        self.enroll(schema1(1))
+        result = self.run_home(["View saved cluster information", "enter"], PULSAR_RC="1,130")
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(self.menus(), [SSH_PENDING, SSH_PENDING])
+        self.assertEqual(self.commands(), ["topology show", "topology show"])
+        self.assertNotIn("Setup step did not complete", result.stdout)
+
+    def test_a_saved_information_cursor_does_not_follow_a_reused_row(self):
+        # SSH setup finished while the report was open. Its former row now opens Models and disk space.
+        self.enroll()
+        result = self.run_home(["enter", "esc"], PULSAR_HOME_FOCUS="saved_cluster")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus(), [HOME, HOME])
+        self.assertEqual(self.commands(), ["serve menu "])
 
     def test_invalid_membership_offers_forget_instead_of_setup(self):
         (self.root / ".cluster-topology.json").write_text("{broken")
@@ -387,15 +414,6 @@ class Help(MenuHarness):
                                            "configure archive-root menu"])
         self.assertEqual([menu[0] for menu in self.menus()][-3:],
                          ["Advanced: single operations", "Help and troubleshooting", "Pulsar Inference Stack"])
-
-    def test_advanced_before_setup_reads_saved_membership_only(self):
-        pages = self.root / "pages.log"
-        result = self.run_home(["Help and troubleshooting…", "Advanced: single operations…",
-                                "Cluster topology (read-only)", "Back", "Back", "Exit"], PAGE_LOG=str(pages))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.menus()[2], ["Advanced: single operations", "Cluster topology (read-only)", "Back"])
-        self.assertEqual(self.commands(), ["topology show"])
-        self.assertEqual(pages.read_text(), "\n")
 
     def test_a_catalog_error_under_advanced_waits_before_the_menu_returns(self):
         self.enroll()
@@ -830,6 +848,7 @@ class Vocabulary(MenuHarness):
         # The Cluster menu, Review and Settings are checked in tests.test_cluster_menu.
         self.assertIn("Set up this cluster…", labels)
         self.assertIn("Complete SSH setup…", labels)
+        self.assertIn("View saved cluster information", labels)
         self.assertIn("Forget invalid cluster configuration…", labels)
         self.assertIn("Serve a model…", labels)
         self.assertEqual([label for label in labels if FORBIDDEN.search(label)], [])
@@ -849,12 +868,12 @@ class WithoutGum(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             topology = Path(temporary) / "topology.json"
             cases = (
-                (enrolled_two_node(), "./pulsar inventory menu", "single operations"),
-                (None, "./pulsar topology setup", "set up this cluster (next step)"),
-                (schema1(2), "./pulsar topology setup", "complete SSH setup (next step)"),
-                ("{broken", "./pulsar topology forget", "forget invalid cluster configuration (next step)"),
+                (enrolled_two_node(), "./pulsar inventory menu", "single operations", False),
+                (None, "./pulsar topology setup", "set up this cluster (next step)", False),
+                (schema1(2), "./pulsar topology setup", "complete SSH setup (next step)", True),
+                ("{broken", "./pulsar topology forget", "forget invalid cluster configuration (next step)", False),
             )
-            for document, expected, purpose in cases:
+            for document, expected, purpose, show_saved in cases:
                 with self.subTest(purpose=purpose):
                     topology.unlink(missing_ok=True)
                     if document is not None:
@@ -869,6 +888,7 @@ class WithoutGum(unittest.TestCase):
                     self.assertIn("error: the Pulsar menu needs an interactive terminal with Gum", result.stderr)
                     self.assertIn(expected, result.stderr)
                     self.assertIn(purpose, result.stderr)
+                    self.assertEqual("./pulsar topology show" in result.stderr, show_saved)
 
 
 if __name__ == "__main__":

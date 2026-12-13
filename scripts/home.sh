@@ -11,9 +11,10 @@
 # models and answers each of its choices with a plan (scripts/models-menu.sh).
 # Before setup, the first row follows saved membership and SSH identities.
 # Guided setup uses saved membership when only SSH setup remains. Invalid
-# membership goes to the Forget preview. Browsing stays read-only.
-# Help and troubleshooting… holds Advanced: single operations…, including
-# the existing Model files page.
+# membership goes to the Forget preview. Before SSH setup, saved membership
+# opens directly from Home. Browsing stays read-only.
+# After setup, Help and troubleshooting… holds Advanced: single operations…,
+# including the existing Model files page.
 set -euo pipefail
 REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 if [ ! -t 0 ] && [ "${PULSAR_FORCE_MENU:-0}" != 1 ]; then exec "$REPO_DIR/pulsar" help; fi
@@ -38,47 +39,40 @@ catalog_menu() {
   [ "$rc" -eq 0 ] || review_catalog_error "$rc" || return $?
 }
 
-# Advanced: single operations…: today's menus, unchanged, each the same
-# command as before. Before setup, only what reads saved records.
+# Advanced holds the configured menus under Help after setup.
 advanced_menu() {
   local choice rc
   while true; do
     rc=0
-    if [ "$complete" = 1 ]; then
-      choice=$(choose_index "Advanced: single operations" "Catalog and storage" \
-        "Model files and disk space (checks nodes now)" "Live service inventory" "Cluster topology" \
-        "Archive storage configuration" "Back") || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
-      case "$choice" in
-        0) catalog_menu || rc=$? ;;
-        1) "$REPO_DIR/pulsar" models files || rc=$? ;;
-        2) "$REPO_DIR/pulsar" inventory menu || rc=$? ;;
-        3) "$REPO_DIR/scripts/topology.sh" menu || rc=$? ;;
-        4) "$REPO_DIR/pulsar" configure archive-root menu || rc=$? ;;
-        *) return 0 ;;
-      esac
-    else
-      choice=$(choose_index "Advanced: single operations" "Cluster topology (read-only)" "Back") \
-        || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
-      case "$choice" in
-        0) page_output "" "$REPO_DIR/pulsar" topology show || rc=$? ;;
-        *) return 0 ;;
-      esac
-    fi
+    choice=$(choose_index "Advanced: single operations" "Catalog and storage" \
+      "Model files and disk space (checks nodes now)" "Live service inventory" "Cluster topology" \
+      "Archive storage configuration" "Back") || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+    case "$choice" in
+      0) catalog_menu || rc=$? ;;
+      1) "$REPO_DIR/pulsar" models files || rc=$? ;;
+      2) "$REPO_DIR/pulsar" inventory menu || rc=$? ;;
+      3) "$REPO_DIR/scripts/topology.sh" menu || rc=$? ;;
+      4) "$REPO_DIR/pulsar" configure archive-root menu || rc=$? ;;
+      *) return 0 ;;
+    esac
     [ "$rc" -ne 130 ] || return 130
   done
 }
 
 # Help and troubleshooting…: after setup, Why will a model not start?
 # (scripts/why-not-start.sh); then diagnostics, the guides and the command
-# reference, each opening in the pager and returning here, and Advanced.
-# Back or Esc returns home.
+# reference, each opening in the pager and returning here. Advanced is
+# available after setup. Back or Esc returns home.
 help_menu() {
   local choice rc
   local -a labels=() actions=()
   if [ "$complete" = 1 ]; then labels+=("Why will a model not start?"); actions+=(why); fi
   labels+=("Run diagnostics (checks nodes now)" "What the words mean" "What the labels mean" "How serving works"
-    "Command reference" "Advanced: single operations…" "Back")
-  actions+=(doctor terms labels workflow reference advanced back)
+    "Command reference")
+  actions+=(doctor terms labels workflow reference)
+  if [ "$complete" = 1 ]; then labels+=("Advanced: single operations…"); actions+=(advanced); fi
+  labels+=("Back")
+  actions+=(back)
   while true; do
     choice=$(choose_index "Help and troubleshooting" "${labels[@]}") \
       || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
@@ -135,9 +129,13 @@ elif [ "$topology_state" = invalid ]; then
     "./pulsar models list" "browse the catalog" "./pulsar doctor" "diagnostics" \
     "./pulsar help" "commands and guides (help terms, help labels, help workflow)"
 else
+  saved_commands=()
+  if [ "$topology_state" = confirmed ]; then
+    saved_commands+=("./pulsar topology show" "saved cluster membership")
+  fi
   require_gum "the Pulsar menu" "./pulsar topology setup" "${setup_step,} (next step)" \
     "./pulsar models list" "browse the catalog" "./pulsar models show SPEC" "one spec's saved details" \
-    "./pulsar doctor" "diagnostics" "./pulsar topology show" "saved cluster membership" \
+    "${saved_commands[@]}" "./pulsar doctor" "diagnostics" \
     "./pulsar help" "commands and guides (help terms, help labels, help workflow)"
 fi
 ui_keep_styles
@@ -179,7 +177,10 @@ unset PULSAR_HOME_STATUS_SHOWN
 # determines which command runs. Help and Exit belong to both menus.
 home_actions=()
 home_labels=()
+home_default=${PULSAR_CHOOSE_DEFAULT-}
 home_choice() {
+  # Reselect a report by its action only if it still has a row.
+  if [ "$1" = "${PULSAR_HOME_FOCUS-}" ]; then home_default=${#home_actions[@]}; fi
   home_actions+=("$1")
   home_labels+=("$2")
 }
@@ -196,11 +197,16 @@ else
     home_choice setup "$setup_label"
   fi
   home_choice browse "Browse the catalog (read-only)"
+  if [ "$topology_state" = confirmed ]; then
+    home_choice saved_cluster "View saved cluster information"
+  fi
 fi
 home_choice help "Help and troubleshooting…"
 home_choice exit "Exit"
+unset PULSAR_HOME_FOCUS
 
-choice=$(PULSAR_CHOOSE_ESC="exit" choose_index "Pulsar Inference Stack" "${home_labels[@]}") \
+choice=$(PULSAR_CHOOSE_ESC="exit" PULSAR_CHOOSE_DEFAULT="$home_default" \
+  choose_index "Pulsar Inference Stack" "${home_labels[@]}") \
   || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
 action=${home_actions[$choice]}
 rc=0
@@ -212,6 +218,10 @@ case "$action" in
   forget) "$REPO_DIR/pulsar" topology forget || rc=$? ;;
   setup) "$REPO_DIR/pulsar" topology setup || rc=$? ;;
   browse) catalog_menu --read-only || rc=$? ;;
+  saved_cluster)
+    # Even one machine can scroll out of view above Home on a short terminal.
+    _UI_PAGER_LINES=0 page_output "" "$REPO_DIR/pulsar" topology show || rc=$?
+    export PULSAR_HOME_FOCUS="$action" ;;
   help) help_menu || rc=$? ;;
   exit) exit 0 ;;
 esac
