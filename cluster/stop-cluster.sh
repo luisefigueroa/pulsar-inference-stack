@@ -65,6 +65,7 @@ PY_RECORDED
     # Its probes run SSH, which reads standard input: keep the rows of this loop from them.
     stop_recorded_service "$recorded_spec" "$recorded_plan" "./pulsar stop --all --yes" </dev/null || step=$?
     [ "$step" != 0 ] || continue
+    [ "$step" != 130 ] || exit 130
     if [ "$recorded_cluster" = earlier ] && [ "$step" = 3 ]; then
       earlier_left=1
       continue
@@ -78,10 +79,12 @@ PY_RECORDED
     host="${CLUSTER_NODE_SSH_HOSTS[$rank]}"
     step=0
     remove_all_stack_managed_remote "$host" "$rank" || step=$?
+    [ "$step" != 130 ] || exit 130
     rc=$(lifecycle_merge_rc "$rc" "$step")
   done
   step=0
   remove_all_stack_managed_local || step=$?
+  [ "$step" != 130 ] || exit 130
   rc=$(lifecycle_merge_rc "$rc" "$step")
 
   case "$rc" in

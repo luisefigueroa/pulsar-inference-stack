@@ -2242,7 +2242,7 @@ recorded_service_ownership() {
   verdict=$(printf '%s' "$metadata" | python3 "$REPO_DIR/scripts/service_state.py" ownership \
       --state-root "$PULSAR_MODEL_LIBRARY_DIR" --topology-id "${CLUSTER_TOPOLOGY_ID:-}" --position "$index" \
       "${members[@]}" 2>/dev/null) \
-    || verdict=$'refused\tthe saved service records cannot be read'
+    || { [ "$?" != 130 ] || return 130; verdict=$'refused\tthe saved service records cannot be read'; }
   printf '%s\n' "$verdict"
 }
 
@@ -2253,16 +2253,18 @@ recorded_service_ownership() {
 # record instead of its saved position (recorded_service_ownership).
 container_all_candidate_is_safe() {
   local metadata="${1:?}" placement="${2:?}"
-  local id name managed conf rank fields
+  local id name managed conf rank fields verdict
   fields=$(container_ownership_fields "$metadata") || return $?
   IFS=$'\t' read -r id name managed conf rank <<<"$fields"
   [ -n "$id" ] || return 1
   container_managed_label_is_true "$managed" || return 1
   [ -n "$conf" ] || return 1
   [ -n "$rank" ] || return 1
-  case "$(recorded_service_ownership "$metadata" "$placement")" in
+  verdict=$(recorded_service_ownership "$metadata" "$placement") || return $?
+  case "$verdict" in
     owned) return 0 ;;
-    refused*) return 1 ;;
+    none) ;;
+    *) return 1 ;;
   esac
   local nodes
   if ! profile_nodes_for_conf "$conf" >/dev/null 2>&1; then
@@ -2331,8 +2333,13 @@ container_ownership_refuse_reason() {
 
 container_all_refuse_reason() {
   local metadata="${1:?}" placement="${2:?}"
-  local id name managed conf rank nodes
-  IFS=$'\t' read -r id name managed conf rank < <(container_ownership_fields "$metadata")
+  local id name managed conf rank nodes fields
+  fields=$(container_ownership_fields "$metadata") || {
+    [ "$?" != 130 ] || return 130
+    printf 'ownership unavailable\n'
+    return 0
+  }
+  IFS=$'\t' read -r id name managed conf rank <<<"$fields"
   if ! container_managed_label_is_true "$managed"; then
     container_ownership_refuse_reason "$metadata" "" ""
     return
@@ -2342,7 +2349,7 @@ container_all_refuse_reason() {
     return
   fi
   local verdict
-  verdict=$(recorded_service_ownership "$metadata" "$placement")
+  verdict=$(recorded_service_ownership "$metadata" "$placement") || return $?
   if [ "${verdict%%$'\t'*}" = refused ]; then
     printf '%s\n' "${verdict#*$'\t'}"
     return
@@ -2822,7 +2829,7 @@ remove_safe_managed_id_on_node() {
   [[ ${3:-} != required || $observed = "$id" ]] || return 2
   container_all_candidate_is_safe "$meta" "$placement" || {
     [ "$?" != 130 ] || return 130
-    reason=$(container_all_refuse_reason "$meta" "$placement")
+    reason=$(container_all_refuse_reason "$meta" "$placement") || return $?
     warn "refusing id=${id:0:12} on $(human_node_name "$index"): $reason"
     return 2
   }
@@ -3042,7 +3049,7 @@ print(", ".join(dict.fromkeys(names)))
 stop_recorded_service() {
   local spec="${1:?spec required}" plan_id="${2:?launch plan required}" rerun="${3:-}" rows prefix
   local rank label node_id host name run plan spec_label topology index i ids removed=0 where trial_run=""
-  local trial_topology="" changed subject meta probe verdict
+  local trial_topology="" changed subject meta probe verdict observed_plan
   local -a indexes=() hosts=() filters_of=() absent_of=() found=() node_ids=() left=()
   prefix="${PULSAR_MANAGED_LABEL%managed}"
   rows=$(python3 -c '
@@ -3057,7 +3064,11 @@ for row in plan["ranks"]:
                      row.get("hostname") or row["node_id"], plan["container_name"], plan.get("guard_run_id") or "-",
                      plan["plan_id"], plan["spec_id"], plan["topology_id"]]))
 ' "$PULSAR_MODEL_LIBRARY_DIR" "$plan_id") \
-    || { error_line "cannot read the saved launch plan of spec ${spec:0:12}; nothing was removed"; return 1; }
+    || {
+      [ "$?" != 130 ] || return 130
+      error_line "cannot read the saved launch plan of spec ${spec:0:12}; nothing was removed"
+      return 1
+    }
   IFS=$'\t' read -r _ _ _ _ name run _ _ topology <<<"${rows%%$'\n'*}"
   if [ "$CLUSTER_TOPOLOGY_ID" != "$topology" ]; then
     stop_earlier_cluster_record "$spec" "$plan_id" "$name" "$run" "$rerun"
@@ -3111,15 +3122,22 @@ for row in plan["ranks"]:
       elif [ "$probe" -ne 0 ]; then
         stop_unobservable_error "${indexes[$i]}" "$spec"
         return 1
-      elif [ "$(container_launch_plan_field "$meta")" != "$plan_id" ]; then
-        left+=("${ids:0:12} on ${hosts[$i]%% (*}")
-        ids=""
       else
-        verdict=$(recorded_service_ownership "$meta" "${indexes[$i]}")
-        [ "$verdict" != none ] || verdict=$'refused\tis not judged by its record any more'
-        if [ "$verdict" != owned ]; then
-          error_line "container ${ids:0:12} on ${hosts[$i]%% (*} carries the launch plan of $subject, but it ${verdict#*$'\t'}; nothing was removed. Next: ./pulsar inventory"
+        observed_plan=$(container_launch_plan_field "$meta") || {
+          [ "$?" != 130 ] || return 130
+          error_line "cannot read the launch plan label of container ${ids:0:12}; nothing was removed"
           return 1
+        }
+        if [ "$observed_plan" != "$plan_id" ]; then
+          left+=("${ids:0:12} on ${hosts[$i]%% (*}")
+          ids=""
+        else
+          verdict=$(recorded_service_ownership "$meta" "${indexes[$i]}") || return $?
+          [ "$verdict" != none ] || verdict=$'refused\tis not judged by its record any more'
+          if [ "$verdict" != owned ]; then
+            error_line "container ${ids:0:12} on ${hosts[$i]%% (*} carries the launch plan of $subject, but it ${verdict#*$'\t'}; nothing was removed. Next: ./pulsar inventory"
+            return 1
+          fi
         fi
       fi
     fi
@@ -3203,11 +3221,11 @@ stop_unobservable_error() {
 # Named stop by proven labels. Conf file is extra geometry when present.
 # Every confirmed Docker endpoint is probed before mutation. An unobservable
 # node blocks removal (a live rank could be stranded).
-# Exit: 0 stopped or absent; 2 refused; 1 unobservable/operational.
+# Exit: 0 stopped or absent; 2 refused; 1 unobservable/operational; 130 interrupted.
 # Sets STOP_NAMED_NOTHING_FOUND=1 when no matching service was running.
 stop_named_service_by_labels() {
   local conf="${1:?conf required}" node_selector="${2:-}"
-  local count index ids id meta probe=0 placement reason rank have_conf
+  local count index ids id meta probe=0 placement reason rank have_conf fields
   local -a found_indices=() found_ids=() found_ranks=()
   local filtered_indices=() filtered_ids=() i
   STOP_NAMED_NOTHING_FOUND=0
@@ -3239,14 +3257,20 @@ stop_named_service_by_labels() {
         stop_unobservable_error "$index" "$conf" "$node_selector"
         return 1
       fi
-      IFS=$'\t' read -r _ _ _ have_conf rank < <(container_ownership_fields "$meta")
+      fields=$(container_ownership_fields "$meta") || {
+        [ "$?" != 130 ] || return 130
+        warn "cannot read ownership of id=${id:0:12} on $(human_node_name "$index")"
+        return 1
+      }
+      IFS=$'\t' read -r _ _ _ have_conf rank <<<"$fields"
       [ "$have_conf" = "$conf" ] || continue
-      if ! container_all_candidate_is_safe "$meta" "$placement"; then
-        reason=$(container_all_refuse_reason "$meta" "$placement")
+      container_all_candidate_is_safe "$meta" "$placement" || {
+        [ "$?" != 130 ] || return 130
+        reason=$(container_all_refuse_reason "$meta" "$placement") || return $?
         warn "refusing $(conf_label_display "$conf") id=${id:0:12} on $(human_node_name "$index"): $reason"
         report_refused_leftover "$meta" "$(human_node_name "$index")"
         return 2
-      fi
+      }
       found_indices+=("$index")
       found_ids+=("$id")
       found_ranks+=("$rank")
@@ -3325,10 +3349,10 @@ report_refused_leftover() {
 }
 
 # Remove local --all candidates that are safe for head placement.
-# Exit 0 all ok; 1 operational error; 2 any refused candidate left intact.
+# Exit 0 all ok; 1 operational error; 2 refused candidate left intact; 130 interrupted.
 # Operational error (1) is sticky: later refusals must not overwrite it.
 remove_all_stack_managed_local() {
-  local ids id meta conf rank reason rc=0 short probe
+  local ids id meta conf rank reason rc=0 short probe fields
   ids=$(list_managed_container_ids_local) || {
     warn "local docker error listing managed containers"
     return 1
@@ -3349,14 +3373,21 @@ remove_all_stack_managed_local() {
       rc=$(lifecycle_merge_rc "$rc" 1)
       continue
     fi
-    IFS=$'\t' read -r _ _ _ conf rank < <(container_ownership_fields "$meta")
-    if ! container_all_candidate_is_safe "$meta" "head"; then
-      reason=$(container_all_refuse_reason "$meta" "head")
+    fields=$(container_ownership_fields "$meta") || {
+      [ "$?" != 130 ] || return 130
+      warn "cannot read ownership of id=${id:0:12} on $(human_node_name 0)"
+      rc=$(lifecycle_merge_rc "$rc" 1)
+      continue
+    }
+    IFS=$'\t' read -r _ _ _ conf rank <<<"$fields"
+    container_all_candidate_is_safe "$meta" "head" || {
+      [ "$?" != 130 ] || return 130
+      reason=$(container_all_refuse_reason "$meta" "head") || return $?
       warn "refusing managed candidate id=${id:0:12} on $(human_node_name 0): $reason"
       report_refused_leftover "$meta" "$(human_node_name 0)"
       rc=$(lifecycle_merge_rc "$rc" 2)
       continue
-    fi
+    }
     short="${id:0:12}"
     probe=0
     meta=$(container_ownership_inspect_local "$id") || probe=$?
@@ -3368,13 +3399,14 @@ remove_all_stack_managed_local() {
       rc=$(lifecycle_merge_rc "$rc" 1)
       continue
     fi
-    if ! container_all_candidate_is_safe "$meta" "head"; then
-      reason=$(container_all_refuse_reason "$meta" "head")
+    container_all_candidate_is_safe "$meta" "head" || {
+      [ "$?" != 130 ] || return 130
+      reason=$(container_all_refuse_reason "$meta" "head") || return $?
       warn "refusing id=$short on $(human_node_name 0) after revalidation: $reason"
       report_refused_leftover "$meta" "$(human_node_name 0)"
       rc=$(lifecycle_merge_rc "$rc" 2)
       continue
-    fi
+    }
     log "removing stack-managed id=$short $(conf_label_display "$conf") rank=$rank on $(human_node_name 0)"
     if ! "$PULSAR_DOCKER" rm -f "$id" >/dev/null; then
       warn "docker rm -f failed for id=$short"
@@ -3391,7 +3423,7 @@ remove_all_stack_managed_local() {
 
 remove_all_stack_managed_remote() {
   local host="${1:?}" placement="${2:-worker}"
-  local ids id meta conf rank reason rc=0 short remote_rm probe node
+  local ids id meta conf rank reason rc=0 short remote_rm probe node fields
   # People read the node's hostname; SSH takes its address.
   node=$(human_node_name "$(placement_index_for_role "$placement" || echo 1)")
   ids=$(list_managed_container_ids_remote "$host") || {
@@ -3414,14 +3446,21 @@ remove_all_stack_managed_remote() {
       rc=$(lifecycle_merge_rc "$rc" 1)
       continue
     fi
-    IFS=$'\t' read -r _ _ _ conf rank < <(container_ownership_fields "$meta")
-    if ! container_all_candidate_is_safe "$meta" "$placement"; then
-      reason=$(container_all_refuse_reason "$meta" "$placement")
+    fields=$(container_ownership_fields "$meta") || {
+      [ "$?" != 130 ] || return 130
+      warn "cannot read ownership of id=${id:0:12} on $node"
+      rc=$(lifecycle_merge_rc "$rc" 1)
+      continue
+    }
+    IFS=$'\t' read -r _ _ _ conf rank <<<"$fields"
+    container_all_candidate_is_safe "$meta" "$placement" || {
+      [ "$?" != 130 ] || return 130
+      reason=$(container_all_refuse_reason "$meta" "$placement") || return $?
       warn "refusing managed candidate id=${id:0:12} on $node: $reason"
       report_refused_leftover "$meta" "$node"
       rc=$(lifecycle_merge_rc "$rc" 2)
       continue
-    fi
+    }
     short="${id:0:12}"
     probe=0
     meta=$(container_ownership_inspect_remote "$host" "$id") || probe=$?
@@ -3433,13 +3472,14 @@ remove_all_stack_managed_remote() {
       rc=$(lifecycle_merge_rc "$rc" 1)
       continue
     fi
-    if ! container_all_candidate_is_safe "$meta" "$placement"; then
-      reason=$(container_all_refuse_reason "$meta" "$placement")
+    container_all_candidate_is_safe "$meta" "$placement" || {
+      [ "$?" != 130 ] || return 130
+      reason=$(container_all_refuse_reason "$meta" "$placement") || return $?
       warn "refusing id=$short on $node after revalidation: $reason"
       report_refused_leftover "$meta" "$node"
       rc=$(lifecycle_merge_rc "$rc" 2)
       continue
-    fi
+    }
     log "removing stack-managed on $node id=$short $(conf_label_display "$conf") rank=$rank"
     remote_rm="docker rm -f $(printf '%q' "$id") >/dev/null"
     if ! "$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host" "$remote_rm"; then
