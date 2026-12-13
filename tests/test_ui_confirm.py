@@ -1657,7 +1657,7 @@ class BundledGumModels(BundledGum):
     every screen, so nothing is approved."""
 
     def fixture(self, *, session=False):
-        from tests.test_models_page import budget, files, ready_model, recipe  # noqa: PLC0415
+        from tests.test_models_page import budget, files, purge_preview, ready_model, recipe  # noqa: PLC0415
         from model_library.state import now
         from tests.test_serve_menu import build_root, root_environment  # noqa: PLC0415
         from tests.test_serve_plan import envelope  # noqa: PLC0415
@@ -1669,11 +1669,8 @@ class BundledGumModels(BundledGum):
         (root / "catalog.json").write_text(json.dumps({"entries": [recipe()]}))
         current_files = dict(files([ready_model()]), observed_at=now())
         for key, document in (("files", envelope(current_files)), ("budget", envelope(budget())),
-                              ("purge-plan", envelope({"plan": {
-                                  "kind": "pulsar-purge-plan", "eligible": True, "blockers": [], "views": [],
-                                  "actions": [{"node_id": "n1", "action": "remove-copy"},
-                                              {"node_id": "n2", "action": "remove-copy"}]},
-                                  "incomplete_preparations": []}))):
+                              ("purge-plan", purge_preview(("n0", "release-binding"), ("n1", "remove-copy"),
+                                                           ("n2", "remove-copy")))):
             (root / "fixtures" / f"{key}.json").write_text(json.dumps(document))
         exports = "".join(f"export {key}={shlex.quote(value)}\n" for key, value in root_environment(root).items())
         if session:

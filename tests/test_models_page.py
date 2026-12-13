@@ -112,11 +112,19 @@ def ready_model(*, pinned=False, users_on=None, archive=None):
         location("n2", "prepared", binding(pinned=pinned))], specs=[SPEC], archive=archive)
 
 
-def purge_preview(*actions):
-    """Purge's own plan, a (node, action) per copy of the recipe: "release-binding" where the files
-    stay (the home, or a copy another recipe still uses) and "remove-copy" where they are deleted."""
-    return {"ok": True, "result": {"plan": {"kind": "pulsar-purge-plan", "eligible": True, "blockers": [], "views": [],
-                                            "actions": [{"rank": rank, "node_id": node, "action": action}
+def copy_record(node, spec=SPEC, *, pinned=False):
+    kind = "home" if node == "n0" else "prepared"
+    return {"node_id": node, "hub_path": f"/fixture/{kind}/{node}", "path": f"/fixture/{kind}/{node}",
+            "is_home_view": kind == "home",
+            "spec_id": spec, "snapshot_manifest_id": MODEL, "pinned": pinned}
+
+
+def purge_preview(*actions, spec=SPEC, shared=False):
+    """One record per action in Purge order, including releases that retain another recipe's copy."""
+    return {"ok": True, "result": {"plan": {"kind": "pulsar-purge-plan", "eligible": True, "blockers": [],
+                                            "views": [copy_record(node, spec) for node, _ in actions],
+                                            "actions": [{"rank": rank, "node_id": node, "action": action,
+                                                         "retained_bindings": int(shared)}
                                                         for rank, (node, action) in enumerate(actions)]},
                                    "incomplete_preparations": []}}
 
@@ -404,6 +412,34 @@ class FreeUpSpace(unittest.TestCase):
                       "checked, so nothing is offered for it. Choose Look again.", [text for text, _ in blocked])
         self.assertTrue(mp.compose(found, f"purge:{SPEC}")["blocked"])
 
+    def test_cleanup_orders_positive_and_zero_before_unknown_and_counts_every_unfinished_copy(self):
+        stages = [{"path": f"/fixture/views/.pending-{i}", "kind": "incomplete",
+                   "preparation_spec_id": THIRD, "container_references": []} for i in (1, 2)]
+        nodes = [node("n0", "spark-1"), node("n1", "spark-2", unfinished=stages), node("n2", "spark-3")]
+        rows = [recipe(), recipe(OTHER, "org/zero", OTHER_FILES), recipe(THIRD, "org/new", DRAFT, home_node=None)]
+        zero = entry(OTHER_FILES, "org/zero", [home("n0")], size=0, specs=[OTHER])
+        options, _ = self.options(rows, files([ready_model(), zero], nodes=nodes))
+        self.assertEqual([o["size"] for o in options], [636 * G, 424 * G, 0, None])
+        self.assertIn("frees 0 bytes", flat(options[2]["label"]))
+        self.assertEqual(options[3]["label"], "Clear 2 unfinished copies of org/new on spark-2: space to recover is unknown")
+        zero["payload_bytes"] = None
+        options, _ = self.options(rows, files([ready_model(), zero], nodes=nodes))
+        self.assertEqual([o["size"] for o in options], [636 * G, 424 * G, None, None])
+        self.assertIn("space to recover is unknown", options[-1]["label"])
+        self.assertIn("space to recover is unknown", options[-2]["label"])
+
+    def test_counted_copies_with_additional_unfinished_work_show_a_minimum_only(self):
+        stage = {"path": "/fixture/views/.pending-a", "kind": "incomplete",
+                 "preparation_spec_id": SPEC, "container_references": []}
+        nodes = [node("n0", "spark-1", unfinished=[stage]), node("n1", "spark-2"), node("n2", "spark-3")]
+        options, _ = self.options([recipe()], files([ready_model()], nodes=nodes))
+        for option, size in zip(options, (636, 424), strict=True):
+            self.assertIn(f"frees at least {size} GiB", flat(option["label"]))
+            self.assertIn("1 unfinished copy on spark-1 (size unknown)", flat(option["text"]))
+        options, _ = self.options([recipe()], files([dict(ready_model(), payload_bytes=0)], nodes=nodes))
+        self.assertEqual([o["size"] for o in options], [None, None])
+        self.assertTrue(all("space to recover is unknown" in o["label"] for o in options))
+
     def test_unfinished_copies_are_cleared_through_their_recipe_and_unrecorded_ones_never(self):
         stage = {"path": "/fixture/views/.pending-x", "kind": "incomplete", "reason": "incomplete staging",
                  "preparation_spec_id": OTHER, "container_references": []}
@@ -415,7 +451,7 @@ class FreeUpSpace(unittest.TestCase):
         # Unfinished copies have no size in the scan: unknown, never zero, and listed last.
         self.assertIsNone(clear["size"])
         self.assertEqual(removable[-1], clear)
-        self.assertEqual(clear["label"], "Clear 1 unfinished copy of org/other on spark-2: frees an unknown amount")
+        self.assertEqual(clear["label"], "Clear 1 unfinished copy of org/other on spark-2: space to recover is unknown")
         self.assertIn("1 unfinished download or copy on spark-2 has no record naming a recipe. Pulsar never deletes "
                       "files it has no record of.", [text for text, _ in blocked])
 
@@ -536,8 +572,10 @@ class Plans(unittest.TestCase):
             home("n0", binding(), binding(OTHER)), location("n1", "prepared", binding(), binding(OTHER))],
             specs=[SPEC, OTHER])])
         # Before anything runs, each recipe's own preview only releases the copy: the other still uses it.
-        released = purge_preview(("n0", "release-binding"), ("n1", "release-binding"))
-        plan = mp.compose(cluster(rows, document), f"cluster:{SPEC}", previews={"0": (released, 0), "1": (released, 0)})
+        both = (("n0", "release-binding"), ("n1", "release-binding"))
+        released = purge_preview(*both, shared=True)
+        other = purge_preview(*both, spec=OTHER, shared=True)
+        plan = mp.compose(cluster(rows, document), f"cluster:{SPEC}", previews={"0": (released, 0), "1": (other, 0)})
         self.assertEqual([(step["kind"], step["facts"]["spec"]) for step in plan["steps"]],
                          [("purge", SPEC), ("purge", OTHER), ("remove", SPEC)])
         self.assertEqual(plan["blocked"], [])
@@ -553,7 +591,8 @@ class Plans(unittest.TestCase):
         self.assertIn(flat(second["sentence"]), decision)
         self.assertIn("this step deletes none", decision)
         self.assertEqual(flat(second["sentence"]), "Delete the copies of org/model (2 nodes) on spark-2 (212 GiB).")
-        last = purge_preview(("n0", "release-binding"), ("n1", "remove-copy"))
+        last = purge_preview(("n0", "release-binding"), ("n1", "remove-copy"), spec=OTHER)
+        self.assertEqual(mp.assess(second, other, 0, NAMES)[0], "differs")
         self.assertEqual(mp.assess(second, last, 0, NAMES), ("same", ""))
         # The first step approved no deletion: the same preview for it still stops the run.
         self.assertEqual(mp.assess(first, last, 0, NAMES), ("differs", "it would also delete copies on spark-2"))
@@ -594,6 +633,135 @@ class Plans(unittest.TestCase):
                          "actions": [{"node_id": "n0", "action": "remove-copy"}, {"node_id": "n1", "action": "remove-copy"}]},
                 "incomplete_preparations": []}
         self.assertEqual(mp.assess(step, more, 0, NAMES), ("differs", "it would also delete copies on spark-1"))
+
+    def test_unlinked_preparation_is_reviewed_with_its_recipe_without_permitting_a_different_copy(self):
+        from model_library.file_discovery import MISSING_STAGE
+        path = "/fixture/views/.pending-" + "a" * 32
+        stage = {"path": path, "kind": "incomplete", "reason": MISSING_STAGE, "preparation_spec_id": SPEC,
+                 "preparation_snapshot_manifest_id": MODEL, "container_references": []}
+        transaction = {"node_id": "n1", "stage": path, "spec_id": SPEC, "snapshot_manifest_id": MODEL}
+        for target in ("clear:", "purge:", "cluster:"):
+            clearing = target == "clear:"
+            document = files([] if clearing else [ready_model()])
+            document["nodes"][1]["unidentified"] = [stage]
+            found = cluster([recipe()], document)
+            preview = (purge_preview() if clearing else
+                       purge_preview(("n0", "release-binding"), ("n1", "remove-copy"), ("n2", "remove-copy")))
+            preview["result"]["incomplete_preparations"] = [dict(transaction)]
+            plan = mp.compose(found, target + SPEC, previews={"0": (preview, 0)})
+            self.assertEqual(plan["blocked"], [])
+            self.assertIn("No staging directory was found for 1 record on spark-2", flat(mp.decision(plan, width=80)))
+            step = plan["steps"][0]
+            self.assertEqual(mp.assess(step, preview), ("same", ""))
+            preview["result"]["incomplete_preparations"][0]["stage"] += "-other"
+            self.assertEqual(mp.assess(step, preview)[0], "differs")
+
+    def test_clear_matches_the_exact_unfinished_copies_and_rejects_completed_ones(self):
+        stage = {"path": "/fixture/views/.pending-a", "kind": "incomplete", "preparation_spec_id": SPEC,
+                 "preparation_snapshot_manifest_id": MODEL, "container_references": []}
+        transaction = {"stage": stage["path"], "node_id": "n0", "snapshot_manifest_id": MODEL, "spec_id": SPEC}
+
+        def current(*records):
+            preview = purge_preview()
+            preview["result"]["incomplete_preparations"] = list(records)
+            return preview
+
+        found = cluster([recipe()], files([], nodes=[node("n0", "spark-1", unfinished=[stage])]))
+        step = mp.compose(found, "clear:" + SPEC)["steps"][0]
+        self.assertEqual(mp.assess(step, current(transaction)), ("same", ""))
+        self.assertEqual(mp.assess(step, current())[0], "skip")
+        for changed in ({"stage": "/fixture/views/.pending-b"}, {"node_id": "n1"},
+                        {"snapshot_manifest_id": DRAFT}, {"spec_id": OTHER}, {"stage": None}):
+            with self.subTest(changed=changed):
+                proposal = current(dict(transaction, **changed))
+                self.assertIn(mp.assess(step, proposal)[0], ("differs", "blocked"))
+                plan = mp.compose(found, "clear:" + SPEC, previews={"0": (proposal, 0)})
+                self.assertTrue(plan["blocked"])
+                self.assertNotIn(("go", "Go ahead"), mp.plan_choices(plan))
+        for records in (None, 1, [{}], [transaction, transaction]):
+            preview = current()
+            preview["result"]["incomplete_preparations"] = records
+            self.assertEqual(mp.assess(step, preview)[0], "blocked")
+        for action in ("release-binding", "remove-copy"):
+            finished = purge_preview(("n0", action))
+            finished["result"]["incomplete_preparations"] = [transaction]
+            self.assertEqual(mp.assess(step, finished)[0], "differs")
+        finished = current(transaction)
+        finished["result"]["plan"]["views"] = [{"node_id": "n0"}]
+        self.assertEqual(mp.assess(step, finished)[0], "differs")
+
+    def test_unfinished_copies_cannot_be_added_to_serving_or_cluster_removal(self):
+        found = cluster([recipe()], files([ready_model()]))
+        changed = purge_preview(("n1", "remove-copy"), ("n2", "remove-copy"))
+        changed["result"]["incomplete_preparations"] = [
+            {"node_id": "n1", "stage": "/fixture/views/.pending-a", "spec_id": SPEC, "snapshot_manifest_id": MODEL}]
+        for target in ("purge:", "cluster:"):
+            step = mp.compose(found, target + SPEC)["steps"][0]
+            self.assertEqual(mp.assess(step, changed)[0], "differs")
+
+    def test_copy_actions_match_each_set_on_the_same_machine_and_preserve_protection(self):
+        row = recipe(snapshots={"target": {"snapshot_manifest_id": MODEL, "model_id": "org/model"},
+                                "draft": {"snapshot_manifest_id": DRAFT, "model_id": "org/draft"}})
+        draft = location("n1", "prepared", binding(), hub_path="/fixture/draft/n1")
+        found = cluster([row], files([ready_model(), entry(DRAFT, "org/draft", [draft], specs=[SPEC])]))
+        steps = mp.compose(found, "purge:" + SPEC)["steps"]
+        purge = purge_preview(("n0", "release-binding"), ("n1", "remove-copy"), ("n2", "remove-copy"),
+                              ("n1", "remove-copy"))
+        inner = purge["result"]["plan"]
+        inner["views"][-1].update(snapshot_manifest_id=DRAFT, hub_path=draft["hub_path"])
+        keep = mp.compose(found, "keep:" + SPEC)["steps"][0]
+        pin = {"kind": "pulsar-retention-plan", "action": "pin", "views": inner["views"]}
+        for step, preview in ((steps[0], purge), (keep, pin)):
+            self.assertEqual(mp.assess(step, preview), ("same", ""))
+            original = inner["views"][-1]
+            for diff in ({"snapshot_manifest_id": OTHER_FILES}, {"spec_id": OTHER}, {"hub_path": "/fixture/other"},
+                         {"node_id": "n2"}, {"path": "/fixture/other"}, {"pinned": True}, {"is_home_view": True}):
+                inner["views"][-1] = dict(original, **diff)
+                self.assertEqual(mp.assess(step, preview)[0], "differs", diff)
+            inner["views"][-1] = original
+        inner["actions"][-1].update(action="release-binding", retained_bindings=1)
+        self.assertEqual(mp.assess(steps[0], purge)[0], "differs")
+        inner["views"].pop()
+        self.assertEqual(mp.assess(steps[0], purge)[0], "differs")
+        self.assertEqual(mp.assess(keep, pin)[0], "differs")
+
+    def test_missing_directory_keeps_only_its_own_recorded_path_for_purge_and_unpin(self):
+        from model_library.local import prepared_record
+        for pinned in (False, True):
+            model = ready_model(pinned=pinned)
+            missing = model["locations"][1]
+            del missing["path"]
+            record = prepared_record(
+                {"schema_version": 1, "kind": "pulsar-home", "snapshot_manifest_id": MODEL, "node_id": "n1",
+                 "hub_path": missing["hub_path"], "path": missing["hub_path"] + "/snapshot",
+                 "verification": {"snapshot_manifest_id": MODEL}, "verified_at": utc(NOW)},
+                spec_id=SPEC, topology_id="fixture", rank=1, pinned=pinned)
+            missing.update(state="missing", bindings=[record])
+            found = cluster([recipe()], files([model]))
+            preview = purge_preview(("n0", "release-binding"), ("n1", "remove-copy"), ("n2", "remove-copy"))
+            views = preview["result"]["plan"]["views"]
+            views[1] = dict(record)
+            if pinned:
+                for view in views:
+                    view["pinned"] = True
+                preview = {"kind": "pulsar-retention-plan", "action": "unpin", "views": views}
+            for prefix in (("unkeep:",) if pinned else ("purge:", "cluster:")):
+                plan = mp.compose(found, prefix + SPEC)
+                step = plan["steps"][0]
+                self.assertEqual(mp.assess(step, preview), ("same", ""))
+                if not pinned:
+                    self.assertIn("1 missing copy on spark-2", flat(mp.decision(plan, width=80)))
+                    self.assertIn("212 GiB", flat(step["sentence"]))
+                    self.assertNotIn("424 GiB", flat(step["sentence"]))
+                views[1]["path"] += "/other"
+                self.assertEqual(mp.assess(step, preview)[0], "differs")
+                views[1] = dict(record)
+            for diff in ({"node_id": "n2"}, {"hub_path": "/other"}, {"path": "../relative"},
+                         {"is_home_view": True}, {"snapshot_manifest_id": OTHER_FILES}):
+                missing["bindings"] = [dict(record, **diff)]
+                self.assertIsNone(mp._copy_scope(cluster([recipe()], files([model])), SPEC, purge=not pinned), diff)
+            missing.update(bindings=[record], state="unknown")
+            self.assertIsNone(mp._copy_scope(cluster([recipe()], files([model])), SPEC, purge=not pinned))
 
     def test_keep_and_stop_keeping_are_pin_and_unpin(self):
         found = cluster([recipe()], files([ready_model()]))

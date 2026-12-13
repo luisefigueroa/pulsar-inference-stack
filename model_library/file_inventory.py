@@ -13,6 +13,7 @@ import sys
 
 from release_spec import load_spec
 from release_spec.serving import required_snapshots
+from .file_discovery import MISSING_STAGE
 from .integrity import StorageError, verify_manifest
 from .state import Store, now, validate_home, validate_view
 
@@ -577,8 +578,12 @@ def render(document: dict, *, writer=None, snapshot: str | None = None, menu: bo
             for item in node["unidentified"]:
                 if item["kind"] == "incomplete":
                     spec = item.get("preparation_spec_id")
-                    line("Unfinished copy", item["path"] + " — "
-                         + (UNFINISHED_PREPARATION.format(spec=spec) if spec else UNFINISHED))
+                    if spec and item.get("reason") == MISSING_STAGE:
+                        line("Unfinished copy", f"{item['path']} — staging directory absent. Purge on {spec} clears "
+                             "its record and any matching files at the destination.")
+                    else:
+                        line("Unfinished copy", item["path"] + " — "
+                             + (UNFINISHED_PREPARATION.format(spec=spec) if spec else UNFINISHED))
                 else:
                     line("Not recognized", item["path"] + " — " + item["reason"])
         if budget is not None:

@@ -84,6 +84,31 @@ class FileInventory(unittest.TestCase):
         self.assertNotIn("preparation_spec_id", by_path[str(download)])
         self.assertEqual({item["kind"] for item in by_path.values()}, {"incomplete"})
 
+    def test_unlinked_preparation_stays_visible_and_does_not_count_twice(self):
+        from model_library.file_discovery import MISSING_STAGE
+        from model_library.state import view_record_key
+        spec = "a" * 64
+        root = self.view_root
+        path = root / (".pending-" + "1" * 32)
+        tx = dict(kind="pulsar-preparation-staging", node_id="n0", spec_id=spec, pinned=False,
+                  snapshot_manifest_id=self.manifest["manifest_id"], hub_identity=[7, 123],
+                  stage=str(path), destination=str(root / spec))
+        records = Store(root / ".pulsar-node")
+        records.put("transactions", view_record_key(tx), tx)
+        records.put("transactions", "e" * 64, dict(tx, stage=str(self.home_root / path.name)))
+        records.put("transactions", "c" * 64, dict(tx, stage=str(root / (".pending-" + "2" * 32)),
+                                                    destination=str(root / ("b" * 64))))
+        unlinked, = self.scan()["unidentified"]
+        self.assertEqual(unlinked, {"kind": "incomplete", "reason": MISSING_STAGE, "path": str(path),
+                                    "preparation_spec_id": spec,
+                                    "preparation_snapshot_manifest_id": self.manifest["manifest_id"]})
+        self.assertFalse(path.exists())
+        path.mkdir()
+        linked, = self.scan()["unidentified"]
+        self.assertEqual(linked["preparation_spec_id"], spec)
+        self.assertNotEqual(linked["reason"], MISSING_STAGE)
+        self.assertEqual(len(records.records("transactions")), 3)
+
     def test_empty_missing_roots_and_unreadable_roots_are_distinct(self):
         empty = self.scan()
         self.assertEqual({scope["status"] for scope in empty["scopes"]}, {"not-found"})
