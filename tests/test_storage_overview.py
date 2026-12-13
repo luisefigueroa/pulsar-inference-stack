@@ -130,7 +130,7 @@ class StorageOverview(unittest.TestCase):
         self.assertIn("unknown now", so.status("Files", failed, self.cache.generation("files"), time.time()))
         self.assertEqual(self.cache.record("files", "other"), {})
 
-    def test_controls_join_a_refresh_that_already_holds_the_lock(self):
+    def capture_during_refresh(self, *, force=False):
         started = threading.Event()
         joined = threading.Event()
         calls = []
@@ -155,14 +155,22 @@ class StorageOverview(unittest.TestCase):
             worker.start()
             try:
                 self.assertTrue(started.wait(5))
-                self.assertEqual(so.capture_for_menu(self.cache, self.root, since=time.time()), 0)
+                self.assertEqual(so.capture_for_menu(self.cache, self.root, since=time.time(), force=force), 0)
             finally:
                 joined.set()
                 worker.join(5)
             self.assertFalse(worker.is_alive())
             self.assertEqual(so.capture_for_menu(self.cache, self.root), 0)
-        self.assertEqual(calls, [("models", "list"), ("model", "files"), ("model", "budget")])
         self.assertEqual(so.read_json(self.root / "files.json")["nodes"], files([])["nodes"])
+        return calls
+
+    def test_controls_join_a_refresh_that_already_holds_the_lock(self):
+        calls = self.capture_during_refresh()
+        self.assertEqual(calls, [("models", "list"), ("model", "files"), ("model", "budget")])
+
+    def test_after_a_change_the_menu_waits_for_the_lock_then_collects_new_observations(self):
+        calls = self.capture_during_refresh(force=True)
+        self.assertEqual(calls, [("models", "list"), ("model", "files")] * 2 + [("model", "budget")])
 
     def test_controls_do_not_export_a_previous_success_when_the_new_probe_failed(self):
         with patch.object(so, "probe", side_effect=[{"entries": []}, files([]), budget()]):

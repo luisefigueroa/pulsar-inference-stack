@@ -106,6 +106,8 @@ def due(record, generation, now, *, since=0):
 def probe(repo, *args):
     proc = subprocess.run([str(repo / "pulsar"), *args, "--json"], cwd=repo,
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if proc.returncode in (130, -signal.SIGINT):
+        raise KeyboardInterrupt
     if proc.returncode:
         raise ValueError(f"check exited {proc.returncode}")
     value, _ = envelope_result(json.loads(proc.stdout))
@@ -183,11 +185,15 @@ def collect(cache):
         time.sleep(.5)
 
 
-def capture_for_menu(cache, work, *, since=0):
+def capture_for_menu(cache, work, *, since=0, force=False):
     """Export observations to the menu's private directory. Only action previews authorize a change."""
     scope = cache.scope()
     if not scope:
         return 10  # No shared observations here. Use the menu's direct checks.
+    if force:
+        # An in-flight scan can finish after the operation but observe earlier
+        # files. No completion time suffices. Start a new scan under the lock.
+        since = float("inf")
     progress = TerminalWriter()
     changed = "Storage or cluster settings changed during the check. Choose Look again."
     for section, title in zip(SECTIONS, ("Checking model files on every node…", "Reading storage budgets…")):
@@ -480,7 +486,8 @@ if __name__ == "__main__":
                 sys.exit(10)
             try:
                 sys.exit(capture_for_menu(cache, Path(sys.argv[2]).resolve(),
-                                          since=time.time() if sys.argv[3:] == ["--again"] else 0))
+                                          since=time.time() if sys.argv[3:] == ["--again"] else 0,
+                                          force=sys.argv[3:] == ["--after"]))
             except (OSError, ValueError, KeyError) as exc:
                 print(exc, file=sys.stderr)
                 sys.exit(1)

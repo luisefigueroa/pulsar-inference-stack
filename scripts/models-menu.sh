@@ -118,16 +118,19 @@ FILES="$WORK/files.json" BUDGET="$WORK/budget.json" CATALOG="$WORK/catalog.json"
 REFRESH=()
 READ=(--files "$FILES" --budget "$BUDGET" --catalog "$CATALOG")
 capture() {
-  local rc=0 direct=0
-  # A shared scan can start before the operation finishes. Check again
-  # from here and require a successful exit before using the result.
-  case "${1:-}" in after-*) direct=1 ;; esac
-  if [[ $direct = 0 && $FILES_AT != 0 ]]; then return 0; fi
-  if [[ $direct = 0 && -n ${PULSAR_MENU_SESSION:-} ]]; then
-    python3 -u "$REPO_DIR/scripts/storage_overview.py" manage "$WORK" "${REFRESH[@]}" 2>"$WORK/files.err" || rc=$?
+  local rc=0 after=0
+  local -a refresh=("${REFRESH[@]}")
+  # After a change, never accept a scan that started before the command
+  # finished. Publish the new observation for the return to Storage.
+  case "${1:-}" in after-*) after=1; refresh=(--after) ;; esac
+  if [[ $after = 0 && $FILES_AT != 0 ]]; then return 0; fi
+  if [[ -n ${PULSAR_MENU_SESSION:-} && ${1:-} != after-download ]]; then
+    python3 -u "$REPO_DIR/scripts/storage_overview.py" manage "$WORK" "${refresh[@]}" 2>"$WORK/files.err" || rc=$?
     case "$rc" in
       0) FILES_AT=$(date +%s) FILES_ERROR=""; return 0 ;;
-      10) rc=0 ;;  # The overview could not use its cache. Check the nodes directly.
+      10) # A direct result belongs to the direct overview for this visit.
+          if [ "$after" = 1 ]; then PULSAR_MENU_SESSION=""; fi
+          rc=0 ;;
       130) return 130 ;;
       *) FILES_ERROR=$(<"$WORK/files.err"); FILES_ERROR=${FILES_ERROR:-the storage check failed}; return 0 ;;
     esac
@@ -139,7 +142,7 @@ capture() {
   spin "Checking model files on every node…" bash -c '"$@" 2>"$0"' "$WORK/files.err" \
     "$REPO_DIR/pulsar" model files --json >"$FILES" || rc=$?
   [ "$rc" -ne 130 ] || return 130
-  if [[ $direct = 1 && $rc != 0 ]]; then
+  if [[ $after = 1 && $rc != 0 ]]; then
     FILES_ERROR="the file scan after ${1#after-} exited $rc"
     return 0
   fi
@@ -1062,6 +1065,7 @@ storage_page() {
       [ -z "$FILES_ERROR" ] || continue
       REFRESH=()
     fi
+    if [ -z "$PULSAR_MENU_SESSION" ]; then mode=direct; fi
     python3 "$REPO_DIR/scripts/storage_overview.py" "$mode" "$WORK" "$action" || rc=$?
     case "$rc" in
       0) return 0 ;;

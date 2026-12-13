@@ -229,6 +229,43 @@ class Restore(Menu):
                 self.assertEqual(self.ran(), [self.command + " --yes"])
                 self.assertEqual(self.commands()[-1], "model files --json")
 
+    def shared_storage(self):
+        # Drive only the landing choice. Keep the real collector, lock and shared records.
+        helper = (ROOT / "scripts/storage_overview.py").read_text()
+        (self.root / "scripts/storage_overview.py").write_text(helper.replace(
+            'if __name__ == "__main__":', """
+if __name__ == "__main__" and sys.argv[1] == "view":
+    if sys.argv[3] == "disk":
+        (Path(sys.argv[2]) / "selection").write_text("archives")
+        raise SystemExit(20)
+    cache = StorageCache(ROOT)
+    atomic_json(ROOT / "returned.json", cache.record("files", cache.scope())["data"])
+    raise SystemExit(0)
+if __name__ == "__main__":
+"""))
+
+    def test_interrupted_shared_scan_after_restore_exits_without_retrying(self):
+        self.shared_storage()
+        self.refreshed()
+        self.fixture("files", rc=130, nth=2)
+        result = self.run_menu([*self.path, "Go ahead"], "--storage",
+                               PULSAR_MENU_SESSION=str(self.root), PULSAR_MENU_PARENT="Home › Storage",
+                               **self.with_archive())
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertEqual(self.ran(), [self.command + " --yes"])
+        self.assertEqual(self.commands()[-1], "model files --json")
+
+    def test_shared_storage_returns_to_the_same_new_files_as_the_restore_result(self):
+        self.shared_storage()
+        self.refreshed()
+        result = self.run_menu([*self.path, "Go ahead", "enter", "Back"], "--storage",
+                               PULSAR_MENU_SESSION=str(self.root), PULSAR_MENU_PARENT="Home › Storage",
+                               **self.with_archive())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Prepare model…", self.menus()[-2])
+        self.assertIn(self.key, (self.root / "returned.json").read_text())
+        self.assertEqual(self.commands().count("model files --json"), 2)
+
     def test_destination_folder_change_after_review_prevents_restore(self):
         self.fixture("restore-plan", restore_preview(self.archive, self.key, destination_root="/other"), nth=2)
         text = self.restore([*self.path, "Go ahead", "Continue", "Back"])
