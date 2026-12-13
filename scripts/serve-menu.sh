@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Serve a model… (home menu): pick a model, see the plan, approve it once.
+# Serve a model… (home menu): review the plan, then any required stop.
 #
 # 1. The cluster change check: one discovery (./pulsar topology detect --json,
 #    which saves the changes noticed) unless the saved record is for the saved
@@ -37,8 +37,8 @@
 #   --ready             the same change check, list and plan, composed
 #                       without its Stop and Start (serve_plan.py compose
 #                       --ready-only); it exits 4 when the plan ran.
-# Stopping another service and pulling an image are listed steps, approved
-# with the plan (D1). Nothing here passes --replace or --pull-image. Only the
+# The plan lists the image and any conflicting services. From Home, Stop
+# needs separate approval. Nothing here passes --replace or --pull-image. Only the
 # outcome of a Start refused for nothing but its memory warning offers Start
 # with --accept-memory-warn, as a choice of its own.
 set -euo pipefail
@@ -197,17 +197,28 @@ stop_save_continue() {
     python3 -m scripts.serve_plan save-plan --repo-root "$REPO_DIR" "${services[@]}" "${flags[@]}" \
     || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 1; }
   [ "$PLAN_CHOICE" = 1 ] || return 1
-  for index in "${!confs[@]}"; do
-    rc=0
-    "$REPO_DIR/pulsar" stop "${confs[$index]}" || rc=$?
+  if [ -n "$SERVE_PATH" ]; then
+    reviewed_stop --reference "$INVENTORY" membership "${confs[@]}" || rc=$?
     forget_inventory
     [ "$rc" -ne 130 ] || return 130
     if [ "$rc" -ne 0 ]; then
-      printf '\n✗ %s was not stopped; the reason is above. The cluster was not saved.\n' "${names[$index]}" | text
+      printf '\nThe cluster was not saved. Check the services and review the change again.\n' | text
       wait_continue "Not saved" || return $?
       return 1
     fi
-  done
+  else
+    for index in "${!confs[@]}"; do
+      rc=0
+      "$REPO_DIR/pulsar" stop "${confs[$index]}" || rc=$?
+      forget_inventory
+      [ "$rc" -ne 130 ] || return 130
+      if [ "$rc" -ne 0 ]; then
+        printf '\n✗ %s was not stopped; the reason is above. The cluster was not saved.\n' "${names[$index]}" | text
+        wait_continue "Not saved" || return $?
+        return 1
+      fi
+    done
+  fi
   rc=0
   "$REPO_DIR/pulsar" topology configure "${flags[@]}" || rc=$?
   [ "$rc" -ne 130 ] || return 130
@@ -552,7 +563,9 @@ serve_recipe() {
 # when it ran (the outcome was shown), 5 to plan again, 130 on Ctrl-C.
 run_plan() {
   local index kind preview snapshot sentence verdict reason rc interrupted done=0 total
-  local failed="" halted="" choice action label name back=""
+  local failed="" halted="" choice action label name back="" stopped=0 stop_result="" request
+  local STOP_APPLY_STARTED=0
+  local -a targets=()
   local -a indexes=() kinds=() previews=() snapshots=() sentences=() ran=() actions=() labels=()
   while IFS=$'\t' read -r index kind _ preview snapshot sentence; do
     indexes+=("$index"); kinds+=("$kind"); previews+=("$preview"); snapshots+=("$snapshot")
@@ -573,6 +586,31 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
         failed=$index halted="the selected node could not be rechecked before start"
         break
       fi
+    fi
+    # Stop only at its place in the plan. Compare the original inventory
+    # with a new one before asking, then again under the lifecycle lock.
+    if [[ $kind = stop && -n $SERVE_PATH ]]; then
+      if [ "$stopped" = 0 ]; then
+        if [ "$MODE" = ready ] || ! request=$(serve_plan stop-request --plan "$PLAN"); then
+          stop_result=review
+          break
+        fi
+        mapfile -t targets <<<"$request"
+        reviewed_stop --reference "$INVENTORY" "${targets[@]}" || rc=$?
+        forget_inventory
+        case "$rc" in
+          0) stopped=1 ;;
+          1) stop_result=declined; break ;;
+          3) stop_result=review; break ;;
+          130)
+            if [ "$STOP_APPLY_STARTED" = 0 ]; then stop_result=declined; else stop_result=inspect; fi
+            break ;;
+          *) stop_result=inspect; break ;;
+        esac
+      fi
+      # The operation stopped the whole group in plan order.
+      done=$((done + 1)) ran+=(--ran-step "$index")
+      continue
     fi
     # Its own preview, now that its turn has come.
     if [ "$kind" = stop ]; then
@@ -630,13 +668,16 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
   done
   local -a result=(--plan "$PLAN" --done "$done" "${ran[@]}")
 
-  if [ -n "$failed" ]; then
+  if [ -n "$stop_result" ]; then
+    result+=(--stop-result "$stop_result")
+  elif [ -n "$failed" ]; then
     result+=(--failed "$failed" --rc "$rc")
     [ -z "$halted" ] || result+=(--halted "$halted")
     [ "${kinds[$failed]}" != start ] || [ -n "$halted" ] || result+=(--blockers "$WORK/blockers.jsonl")
   fi
   echo
   serve_plan outcome "${result[@]}"
+  [[ -z $stop_result || $rc != 130 ]] || return 130
   # Return to the caller on Enter, even when a refusal offers a memory
   # override or a restart of a service the plan stopped.
   while IFS=$'\t' read -r action label; do

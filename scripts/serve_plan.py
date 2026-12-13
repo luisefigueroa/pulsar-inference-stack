@@ -1448,6 +1448,25 @@ def _restore_blockers(document: dict, names: NodeNames) -> str:
     return "; ".join(found) or "its preview says it cannot run"
 
 
+def stop_request(plan: dict) -> list[str]:
+    """Collect the adjacent steps just before Start for one locked operation."""
+    from model_library.state import checked_id
+    steps = plan["steps"]
+    indexes = [i for i, step in enumerate(steps) if step["kind"] == "stop"]
+    if (plan.get("ready_only") or plan.get("blocked") or not indexes or steps[-1]["kind"] != "start"
+            or indexes != list(range(indexes[0], len(steps) - 1))):
+        raise ValueError("the serving plan does not have a single group of stops immediately before Start")
+    facts = [steps[i]["facts"] for i in indexes]
+    specs = [checked_id(row["conf"]) for row in facts]
+    if len(specs) != len(set(specs)):
+        raise ValueError("the plan names one service more than once")
+    if plan.get("restart"):
+        if specs != [plan["spec_id"]]:
+            raise ValueError("Restart can only stop the service being restarted")
+        return ["restart", *specs]
+    return ["switch" if any(row.get("requested") for row in facts) else "blocker", *specs]
+
+
 def check_step(plan: dict, index: int, preview: Any, rc: int = 0, *, names: NodeNames | None = None,
                entries: list[dict] = ()) -> tuple[str, str]:
     """Whether a step's own preview, run when its turn came, still does what the
@@ -1545,7 +1564,7 @@ def memory_warning(records: list[dict]) -> str | None:
 
 def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ran: list[str] = (),
             stopped_ran: bool = False, halted: str | None = None, memory: str | None = None,
-            width: int | None = None) -> tuple[str, list[tuple[str, str]]]:
+            stop_result: str | None = None, width: int | None = None) -> tuple[str, list[tuple[str, str]]]:
     """What happened: the steps done, a failed step and what it leaves, then the
     commands that ran under Same as. HALTED is why step FAILED did not run:
     its own preview found it blocked, or doing what the plan did not say.
@@ -1557,7 +1576,17 @@ def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ra
     steps = plan["steps"]
     choices_: list[tuple[str, str]] = []
     interrupted = rc in (3, 130) or 128 < rc < 160
-    if halted is not None and failed is not None:
+    if stop_result:
+        if stop_result == "declined":
+            out.emit("Stop cancelled. No service was stopped. Start did not run.")
+        elif stop_result == "review":
+            out.emit("Check the services and machines again. Stop and Start did not run.")
+            choices_.append(("again", "Plan again from the state as it is now"))
+        else:
+            out.emit("Stop did not finish. Check Running services before retrying. Start did not run.", role="fail")
+        if done:
+            out.emit(f"Done before Stop: {_count(done, 'step')}.")
+    elif halted is not None and failed is not None:
         stopped = plan.get("stopped") or []
         out.emit(f"Step {failed + 1} did not run: {halted}. Pulsar stopped before it, so it can ask again.",
                  "✗ ", "  ", prefix_role="fail")
@@ -1858,7 +1887,7 @@ def main(argv: list[str] | None = None) -> int:
     compose_.add_argument("--out", required=True)
     for command in (listing, previews, compose_):
         command.add_argument("--archive-location", choices=sorted(ARCHIVE_LOCATION))
-    for name in ("render", "steps", "choices", "facts", "model"):
+    for name in ("render", "steps", "choices", "facts", "model", "stop-request"):
         sub.add_parser(name).add_argument("--plan", required=True)
     sub.choices["render"].add_argument("--brief", action="store_true")
     command_ = sub.add_parser("command")
@@ -1882,6 +1911,7 @@ def main(argv: list[str] | None = None) -> int:
     result.add_argument("--rc", type=int, default=0)
     result.add_argument("--ran-step", type=int, action="append", default=[], help="a step whose command ran")
     result.add_argument("--halted", help="why the failed step did not run")
+    result.add_argument("--stop-result", choices=("declined", "review", "inspect"))
     result.add_argument("--blockers", help="the blockers the failed Start recorded (PULSAR_START_BLOCKERS_FILE)")
     result.add_argument("--choices", action="store_true")
     for command in sub.choices.values():
@@ -2002,6 +2032,8 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write((decision if args.brief else render)(plan, width=width))
         elif args.command == "model":
             print(clean(plan["model_id"]))
+        elif args.command == "stop-request":
+            print(*stop_request(plan), sep="\n")
         elif args.command == "steps":
             # INDEX, KIND, whether it needs authority, whether it has a preview,
             # its snapshot (- when none or unnamed) and its sentence.
@@ -2083,7 +2115,8 @@ def main(argv: list[str] | None = None) -> int:
                 except (OSError, ValueError):
                     memory = None
             text, found = outcome(plan, done=args.done, failed=args.failed, rc=args.rc, ran=ran,
-                                  stopped_ran=stopped, halted=args.halted, memory=memory, width=width)
+                                  stopped_ran=stopped, halted=args.halted, memory=memory,
+                                  stop_result=args.stop_result, width=width)
             if args.choices:
                 for action, label in found:
                     print(f"{action}\t{label}")

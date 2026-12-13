@@ -1474,6 +1474,26 @@ class BundledGumServe(BundledGum):
         self.assertIn("> org/other running on spark-1, spark-2, spark-3 · port 8010", screens[-1])
         self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
 
+    def test_plan_approval_cannot_also_approve_the_stop(self):
+        from tests.test_catalog import stop_runner
+        from tests.test_serve_plan import OTHER
+        for action in ("switch", "restart"):
+            with self.subTest(action=action):
+                root, script = self.fixture()
+                log = stop_runner(root)
+                option = "--switch-from" if action == "switch" else "--restart"
+                script = f"export PULSAR_MENU_PARENT=Home\n{script.rstrip()} {option} {OTHER}\n"
+                steps = [(b"running on spark-1", b"\r")] if action == "switch" else []
+                steps.extend([(b"Go ahead", b"\x1b[B\r"), (b"machine-0", b"\r"), (b"> Back", b"\r")])
+                code, output = self.drive(script, steps[0][1], ready=steps[0][0], then=steps[1:],
+                                          columns=120, rows=40)
+                self.assertEqual(code, 0, output)
+                self.assertIn("Stop cancelled.", output)
+                call = json.loads(log.read_text())
+                self.assertEqual(call[:2], ["preview", "--reference"])
+                self.assertEqual(call[-2:], [action, OTHER])
+                self.assertTrue(all("--json" in cmd for cmd in (root / "pulsar.log").read_text().splitlines()))
+
     def test_a_short_switch_keeps_both_services_after_each_review_and_enter_cancels(self):
         root, script = self.fixture()
         code, output = self.drive(script, b"\r", ready=b"running on spark-1", rows=12, then=[

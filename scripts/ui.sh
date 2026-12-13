@@ -771,14 +771,16 @@ confirm() {
   done
 }
 
-# reviewed_stop ACTION [SPEC...] — only for an explicit stop. Never run
+# reviewed_stop [--reference INVENTORY] ACTION [SPEC...] — never run
 # the equivalent CLI command if the reviewed operation refuses the scope.
-# 0 stopped, 1 declined, 2 inspect the result, 3 no preview, 130 interrupted.
+# 0 stopped, 1 declined, 2 inspect, 3 review a new plan, 130 interrupted.
 reviewed_stop() {
   local runner="$REPO_DIR/scripts/stop-reviewed.sh" preview approval question rc
   # A declined second review also invalidates the caller's service list.
   STOP_REVIEW_CHANGED=0
   while true; do
+    # An interrupted preview or question has not dispatched any removal.
+    STOP_APPLY_STARTED=0
     rc=0
     preview=$(spin "Checking the services and machines…" "$runner" preview "$@") || rc=$?
     [ "$rc" -ne 130 ] || return 130
@@ -789,11 +791,14 @@ reviewed_stop() {
       return 3
     fi
     confirm "$question" no || { rc=$?; echo 'Nothing was stopped.'; [ "$rc" -ne 130 ] || return 130; return 1; }
+    STOP_APPLY_STARTED=1
     "$runner" apply "$approval" "$@" || rc=$?
     case "$rc" in
       0) return 0 ;;
       3)
         STOP_REVIEW_CHANGED=1
+        # An embedded stop cannot approve a change to the enclosing plan.
+        [ "$1" != --reference ] || return 3
         printf '\nReview the current services and machines again.\n' ;;
       130) printf '\nStop interrupted. Check the services before retrying.\n'; return 130 ;;
       *) return 2 ;;
