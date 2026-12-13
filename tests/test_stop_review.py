@@ -141,6 +141,57 @@ class ReviewedStop(Scenario):
         self.assertIn("Nothing was stopped", result.stderr)
         self.assertEqual(c.removed(), [])
 
+    def reference(self):
+        result = self.cluster.pulsar("inventory", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path = self.cluster.root / "planned.json"
+        path.write_text(result.stdout)
+        return str(path)
+
+    def test_a_replacement_since_planning_is_refused_before_the_stop_question(self):
+        c = self.cluster
+        spec, plan, (container,) = self.service(1, [0])
+        args = ("--reference", self.reference(), "restart", spec["spec_id"])
+        self.preview(*args)
+        container["id"] = "a" * 64
+        c.write()
+        result = c.script(COMMAND, "preview", *args)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("changed since the plan", result.stderr)
+        self.assertTrue(c.recorded(plan))
+        self.assertEqual(c.removed(), [])
+
+    def test_switch_validates_all_stops_before_removing_any_in_the_reviewed_order(self):
+        c = self.cluster
+        first, _, _ = self.service(1, [0])
+        last, _, _ = self.service(1, [1], variant=1)
+        # Creating a second service reloads the first container from disk.
+        one, two = c.containers
+        ordered = sorted([(first["spec_id"], one), (last["spec_id"], two)], reverse=True)
+        args = ("--reference", self.reference(), "switch", *(key for key, _ in ordered))
+        receipt = self.preview(*args)
+        self.refuse(receipt, *args[:3], *reversed(args[3:]))
+        original = ordered[1][1]["id"]
+        ordered[1][1]["id"] = "b" * 64
+        c.write()
+        self.assertIn("b" * 64, [row["id"] for row in c.remaining()])
+        self.refuse(receipt, *args)
+        ordered[1][1]["id"] = original
+        c.write()
+        result = c.script(COMMAND, "apply", receipt, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(c.removed(), [(item["node"], item["id"]) for _, item in ordered])
+
+    def test_a_new_service_stops_the_membership_plan_before_any_removals(self):
+        c = self.cluster
+        spec, plan, _ = self.service(1, [0])
+        args = ("--reference", self.reference(), "membership", spec["spec_id"])
+        receipt = self.preview(*args)
+        self.service(1, [1], variant=1)
+        self.refuse(receipt, *args)
+        self.assertTrue(c.recorded(plan))
+
     def test_a_replacement_under_the_same_spec_and_plan_is_not_approved(self):
         c = self.cluster
         spec, plan, (container,) = self.service(1, [0])

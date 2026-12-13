@@ -756,6 +756,20 @@ class CheckStep(unittest.TestCase):
         return {"kind": step_kind, "facts": facts, "sentence": f"{step_kind}.", "authority": step_kind == "stop",
                 "command": ["./pulsar"], "preview": ["./pulsar"]}
 
+    def test_one_review_covers_the_exact_ordered_group_immediately_before_start(self):
+        stop = self.step("stop", conf=OTHER, requested=True)
+        own = self.step("stop", conf=SPEC)
+        start = self.step("start")
+        self.assertEqual(serve.stop_request(self.plan(self.step("prepare"), own, stop, start)),
+                         ["switch", SPEC, OTHER])
+        self.assertEqual(serve.stop_request(self.plan(own, start, restart=True)), ["restart", SPEC])
+        self.assertEqual(serve.stop_request(self.plan(own, start)), ["blocker", SPEC])
+        for plan in (self.plan(own, start, ready_only=True), self.plan(own, own, start),
+                     self.plan(own, self.step("prepare"), stop, start), self.plan(stop),
+                     self.plan(stop, start, restart=True), self.plan(own, start, blocked=["refused"])):
+            with self.subTest(plan=plan), self.assertRaises(ValueError):
+                serve.stop_request(plan)
+
     def check(self, plan, preview, rc=0, index=0):
         catalog = [{"spec_id": SPEC, "model_id": "org/model", "geometry": {"nodes": 3}},
                    {"spec_id": OTHER, "model_id": "org/other", "geometry": {"nodes": 3}}]

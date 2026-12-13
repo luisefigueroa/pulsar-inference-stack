@@ -288,6 +288,12 @@ class Harness(unittest.TestCase):
         self.save_changes(*changes())
         self.inventory(OTHER_RUNNING)
 
+    def reviewed_stops(self, **results):
+        from tests.test_catalog import stop_runner
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text((ROOT / "scripts/ui.sh").read_text() + UI_DOUBLE)
+        return stop_runner(self.root, **results)
+
     def save_changes(self, record, minutes, kept):
         saved.save_changes(record, self.changes, clock=lambda: utc(NOW - timedelta(minutes=minutes)))
         if kept:
@@ -448,6 +454,35 @@ class Entry(Harness):
         self.assertEqual(self.menus()[1], ["Stop, save, then continue", "Cancel", "Go ahead"])
         self.assertEqual(self.ran(), [])
 
+    def test_stop_and_save_cannot_continue_after_the_separate_stop_is_declined(self):
+        self.save_changes(*changes(missing=["n2"]))
+        (self.root / "service-inventory.json").write_text(json.dumps({**OTHER_RUNNING, "generated_at": utc(NOW)}))
+        before = self.changes.read_bytes()
+        log = self.reviewed_stops()
+        result = self.run_menu(["Stop the running service, save the change, then continue", "Go ahead", "no",
+                                "Continue"], PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.changes.read_bytes(), before)
+        self.assertEqual(self.ran(), [])
+        preview = json.loads(log.read_text())
+        self.assertEqual(preview[:2], ["preview", "--reference"])
+        self.assertEqual(preview[-2:], ["membership", OTHER])
+        self.assertIn("cluster was not saved", result.stdout)
+
+    def test_a_scope_change_blocks_both_membership_and_enrollment(self):
+        self.save_changes(*changes(missing=["n2"]))
+        (self.root / "service-inventory.json").write_text(json.dumps({**OTHER_RUNNING, "generated_at": utc(NOW)}))
+        before = self.changes.read_bytes()
+        log = self.reviewed_stops(apply=(3,))
+        result = self.run_menu(["Stop the running service, save the change, then continue", "Go ahead", "yes",
+                                "Continue"], PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.changes.read_bytes(), before)
+        self.assertEqual(self.ran(), [])
+        preview, applied = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(preview[-2:], ["membership", OTHER])
+        self.assertEqual(applied[2:], preview[1:])
+
     def test_a_running_service_offers_stop_save_then_continue(self):
         self.save_changes(*changes(missing=["n2"]))
         (self.root / "service-inventory.json").write_text(json.dumps({**OTHER_RUNNING, "generated_at": utc(NOW)}))
@@ -500,6 +535,57 @@ class Switch(Harness):
         self.fixture("image-plan", envelope(image_plan((0, "ok"), (1, "ok"), (2, "ok"))))
         self.fixture("start-plan", start_blocked("port_in_use"), rc=1)
         (self.fixtures / "stop.inventory").write_text(json.dumps(NOTHING_RUNNING))
+
+    def test_the_plan_does_not_authorize_a_stop_or_start_after_a_declined_stop(self):
+        log = self.reviewed_stops()
+        result = self.run_menu(["enter", "Go ahead", "esc", "Back"], PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ran(), [])
+        self.assertEqual(json.loads(log.read_text())[-2:], ["blocker", OTHER])
+        self.assertIn("Stop cancelled.", result.stdout)
+        self.assertNotIn("Still serving", result.stdout)
+
+    def test_switch_applies_the_group_once_and_only_then_starts(self):
+        log = self.reviewed_stops()
+        self.inventory(inventory((SPEC, "stale", ["head", "w1", "w2"]), (OTHER, "running", ["head", "w1", "w2"])))
+        self.fixture("start-plan", start_blocked("service_exists", "port_in_use"), rc=1)
+        result = self.run_menu(["enter", "Go ahead", "yes", "Back"], "--switch-from", OTHER,
+                               PULSAR_MENU_PARENT="Home › Running services › org/other")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        preview, applied = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(preview[:2], ["preview", "--reference"])
+        self.assertEqual(preview[-3:], ["switch", SPEC, OTHER])
+        self.assertEqual(applied, ["apply", "0" * 64, *preview[1:]])
+        self.assertEqual(self.ran(), [f"start {SPEC}"])
+
+    def test_changed_identity_requires_a_new_plan_and_does_not_offer_restoration(self):
+        log = self.reviewed_stops(apply=(3,))
+        result = self.run_menu(["Go ahead", "yes", "enter"], "--restart", OTHER, PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        preview, applied = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(preview[-2:], ["restart", OTHER])
+        self.assertEqual(applied[2:], preview[1:])
+        self.assertEqual(self.ran(), [])
+        self.assertEqual(self.menus()[-1][1:], ["Plan again from the state as it is now", "Back"])
+        self.assertIn("Start did not run.", result.stdout)
+        self.assertNotIn("Still serving", result.stdout)
+
+    def test_a_partial_stop_cannot_continue_or_offer_an_automatic_retry(self):
+        log = self.reviewed_stops(apply=(1,))
+        result = self.run_menu(["enter", "Go ahead", "yes", "Back"], PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(log.read_text().splitlines()), 2)
+        self.assertEqual(self.ran(), [])
+        self.assertEqual(self.menus()[-1][1:], ["Back"])
+        self.assertIn("Check Running services", result.stdout)
+
+    def test_interrupting_stop_review_leaves_the_enclosing_plan(self):
+        log = self.reviewed_stops()
+        result = self.run_menu(["enter", "Go ahead", "ctrl-c"], PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(self.ran(), [])
+        self.assertEqual(json.loads(log.read_text())[-2:], ["blocker", OTHER])
+        self.assertEqual(len(self.menus()), 2)
 
     def test_the_plan_starts_on_cancel_and_go_ahead_stops_then_starts(self):
         result = self.run_menu(["0", "Go ahead", "Back"])
@@ -869,6 +955,14 @@ class NeedsEverything(Harness):
         result = self.run_menu(["0", "Cancel", "Back"], "--ready")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.ran(), [])
+
+    def test_preparation_from_home_never_requests_stop_approval(self):
+        log = self.reviewed_stops()
+        result = self.run_menu(["enter", "Get it ready, but do not start", "Back"], PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(log.exists())
+        self.assertEqual(self.ran(), [f"model acquire {SPEC} --node spark-1 --yes",
+                                      f"model prepare {SPEC} --yes", f"image stage {SPEC} --pull --yes"])
 
     def test_get_it_ready_drops_the_stop_and_the_start(self):
         result = self.run_menu(["0", "Get it ready, but do not start", "Back"])

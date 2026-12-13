@@ -134,6 +134,27 @@ def scope(inventory, topology_id, node_ids, records, action, specs):
                 services=[targets[key] for key in sorted(targets)])
 
 
+def planned_scope(inventory, original, topology_id, node_ids, records, action, specs):
+    """A serving plan cannot inherit approval for a replacement or new conflict."""
+    def observe(document):
+        result = scope(document, topology_id, node_ids, records, action, specs)
+        # Keep the sequence on screen. Switch stops the previous service last.
+        by_conf = {service["conf"]: service for service in result["services"]}
+        require(specs and set(by_conf) == set(specs), "the plan has no explicit service selection")
+        result["services"] = [by_conf[conf] for conf in specs]
+        # The plan used the other services to decide which steps and
+        # placements were possible. Never silently add one to this stop.
+        result["managed"] = sorted((member["index"], checked_id(row["id"]))
+                                   for member in result["machines"]
+                                   for row in document["nodes"][member["key"]]["containers"]
+                                   if row.get("managed"))
+        return result
+
+    current = observe(inventory)
+    require(current == observe(original), "services or machines changed since the plan was built")
+    return current
+
+
 def fingerprint(review):
     return hashlib.sha256(json.dumps(review, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -168,12 +189,19 @@ def main():
     parser.add_argument("--topology")
     parser.add_argument("--node", action="append", default=[])
     parser.add_argument("--approved")
+    parser.add_argument("--reference", help="the inventory used to build the serving plan")
     parser.add_argument("action", choices=("stop", "stop-all", "restart", "switch", "blocker", "membership"))
     parser.add_argument("spec", nargs="*")
     args = parser.parse_args()
     store = Store(args.state_root)
     try:
-        review = scope(json.load(sys.stdin), args.topology, args.node, recorded_bindings(store), args.action, args.spec)
+        inventory = json.load(sys.stdin)
+        inputs = args.topology, args.node, recorded_bindings(store), args.action, args.spec
+        if args.reference:
+            with open(args.reference, encoding="utf-8") as stream:
+                review = planned_scope(inventory, json.load(stream), *inputs)
+        else:
+            review = scope(inventory, *inputs)
         if args.approved is None:
             print(fingerprint(review))
             print(question(review))

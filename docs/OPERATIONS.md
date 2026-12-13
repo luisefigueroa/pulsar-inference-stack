@@ -1815,7 +1815,7 @@ Returning from a destination selects that choice again if it is still available.
 
 | Choice | Opens | Same as |
 | --- | --- | --- |
-| **Serve a model…** | A model's plan: the steps it still needs, approved once; see [Serve a model…](#serve-a-model). The full catalog controls remain under **Help and troubleshooting… → Advanced: single operations…**. | The commands each plan lists; its outcome names those that ran |
+| **Serve a model…** | The steps the model still needs. Review each required stop separately. see [Serve a model…](#serve-a-model). The full catalog controls remain under **Help and troubleshooting… → Advanced: single operations…**. | The commands each plan lists; its outcome names those that ran |
 | **Running services…** | What runs, how to connect, and Restart, Switch and Stop; see [Running services…](#running-services). **Detailed inventory…** opens the inventory menu. | `./pulsar inventory`, then the commands each choice names |
 | **Models…** | [Browse catalog](#models) from saved records, or choose **Models on this cluster…** to check files and disk space. | `./pulsar models list`, or `./pulsar model files` and `./pulsar model budget` |
 | **Storage…** | [Storage overview and management](#models-and-disk-space). Press `m` for **Check and manage**. | `./pulsar model files` and `./pulsar model budget`, then the commands each plan lists |
@@ -1871,10 +1871,11 @@ needs, which the operator approves once.
    opens [Review what changed…](#cluster) with two more choices: **Serve on
    the cluster as saved**, and, while a Pulsar service runs and refuses the
    save, **Stop the running service, save the change, then continue**. The
-   second lists its steps (Stop, save the cluster, record the SSH
-   identities), starts on **Cancel**, says that nothing serves from the Stop
-   until the chosen model starts, and then opens the list; that model's plan
-   copies its files again where needed, taking over copies that still verify.
+   second lists the steps and starts on **Cancel**. Stop, saving membership
+   and recording SSH identities each require their own approval.
+   If the stop is declined, refused or incomplete, the menu skips the save
+   and enrollment. After a successful stop, those services stay down until
+   you start a model. The next plan reuses each file copy that still verifies.
    A plan whose serving nodes include one that did not answer the last
    discovery says so and does not run.
 2. **The list.** Each recipe of each model, told apart by what differs
@@ -1977,6 +1978,14 @@ needs, which the operator approves once.
    terminal to approve. **Details** and any available **Change…** stay
    accessible. The stop before saving a cluster change uses the same
    review and keeps the affected services visible with **Cancel**.
+
+   In the Home menus, approving a plan does not approve a stop. Before
+   Stop, a fresh inventory must agree with the plan. Review the named
+   services and machines together. **No** is selected. The operation
+   rechecks the group under one lifecycle lock before removing any
+   container. Switch keeps the previous service until the last stop.
+   If a service changed, make a new plan. After a partial stop, inspect
+   **Running services…** before you retry. Start does not run in either case.
 5. **The run.** Each step runs its own preview when its turn comes, then its
    command. A step that is blocked, or would do what the plan did not say,
    stops the run before it changes anything and offers **Plan again from the

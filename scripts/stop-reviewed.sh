@@ -29,6 +29,11 @@ load_cluster_topology || die "Stop requires a saved cluster."
 topology=$CLUSTER_TOPOLOGY_ID
 members=("${CLUSTER_NODE_IDS[@]}")
 args=(--state-root "$PULSAR_MODEL_LIBRARY_DIR" --topology "$topology")
+if [ "$1" = --reference ]; then
+  [ -s "$2" ] || die "The planned inventory is unavailable. Review the plan again." 3
+  args+=(--reference "$2")
+  shift 2
+fi
 for node in "${members[@]}"; do args+=(--node "$node"); done
 
 # No saved menu inventory here. A failed command with some output must
