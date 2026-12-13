@@ -1247,6 +1247,30 @@ class LookForFiles(unittest.TestCase):
         proposals.pop()
         self.assertEqual(mp.assess(step, combined, names=NAMES)[0], "differs")
 
+    def test_shared_original_on_another_recipes_machine_has_a_registration_route(self):
+        other = SPEC[:8] + "f" * 56
+        original = found_home("n2")
+        shared = entry(MODEL, "org/model", [original, lost_copy("n1")], specs=[SPEC, other])
+        unrelated = entry(OTHER_FILES, "org/else", [found_home("n0")], specs=[THIRD])
+        rows = [recipe(SPEC, nodes=2, home_node=None, snapshot_revision="c" * 40),
+                recipe(other, home_node=None, snapshot_revision="c" * 40),
+                recipe(THIRD, "org/else", OTHER_FILES, home_node=None, snapshot_revision="c" * 40)]
+        observed = cluster(rows, files([shared, unrelated]))
+        choices = dict(mp.registration_options(observed))
+        self.assertIn(other[:9], choices[other])
+        blocked = mp.compose(observed, f"find:{SPEC}")
+        self.assertEqual(mp.plan_choices(blocked), [("cancel", "Cancel")])
+        self.assertEqual(blocked["steps"], [])
+        text = flat(mp.render(blocked, width=160))
+        for expected in ("spark-2", "spark-3", original["hub_path"], choices[other], "registered first"):
+            self.assertIn(expected, text)
+        for absent in ("org/else", "no home on the cluster", "restores or downloads", "Nothing was found"):
+            self.assertNotIn(absent, text)
+        available = mp.compose(observed, f"find:{other}")
+        step, = available["steps"]
+        self.assertEqual(step["kind"], "register")
+        self.assertEqual(step["facts"]["folders"], [[MODEL, "n2", original["hub_path"]]])
+
     def test_registration_requires_both_catalog_and_scanned_identity(self):
         folder = found_home("n0")
         collection = files([entry(MODEL, "org/model", [folder], specs=[SPEC, OTHER])])

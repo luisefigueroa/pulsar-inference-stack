@@ -854,6 +854,19 @@ class LookForFiles(Menu):
         self.assertIn("original folder changed", self.text(result))
         self.assertNotIn("Registration complete", [menu[0] for menu in self.menus()])
 
+    def test_registration_explains_existing_originals_outside_the_chosen_machines_without_switching_recipes(self):
+        self.entries(recipe(SPEC, nodes=2, home_node=None, snapshot_revision="c" * 40),
+                     recipe(OTHER, home_node=None, snapshot_revision="c" * 40))
+        original = entry(MODEL, "org/model", [found_home("n2"), lost_copy("n1")], specs=[SPEC, OTHER])
+        self.fixture("files", envelope(files([original])))
+        result = self.register("0", "enter")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("original files of org/model on spark-3", self.text(result))
+        self.assertIn(self.menus()[0][2], self.text(result))
+        self.assertNotIn("restores or downloads", self.text(result))
+        self.assertEqual(self.menus()[-1], ["Register existing model files", "Cancel"])
+        self.assertEqual(self.commands(), SCAN)
+
     def test_registration_withholds_a_copy_before_approval(self):
         self.entries(recipe(snapshot_revision="c" * 40))
         self.fixture("files", envelope(files([entry(MODEL, "org/model", [home("n0"), lost_copy("n1")], specs=[SPEC])])))

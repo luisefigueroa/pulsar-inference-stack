@@ -1412,7 +1412,9 @@ hashing every file, and never changes a folder that does not match (see
 Choose **Models… → Register existing model files…** or **Storage… → Review unregistered files…**.
 Choose a recipe if several match. Review its expected files and machines.
 Pulsar lists the folders it cannot register and explains why.
-It checks original files before offering registration.
+If the originals are on another recipe’s serving machine, choose the suggested recipe to register them.
+Then review the serving copies for the first recipe again.
+Pulsar checks original files before offering registration.
 It checks serving copies after any required originals are registered.
 Registration stops if a step would copy, download, replace or delete files.
 Completed registrations remain if a later step fails.
