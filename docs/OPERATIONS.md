@@ -1952,6 +1952,14 @@ needs, which the operator approves once.
    (recipe details, published results, and **Compare with another recipe**,
    which lists the other recipes as the list does and shows `./pulsar spec
    compare` of the two in the pager).
+
+   If the full plan and its choices cannot fit together, the pager opens
+   first. Close it to review the changes with **Cancel** selected.
+   **Show full plan** reopens the same preview. Resizing also resets the
+   choice to **Cancel**. If the changes still cannot fit, enlarge the
+   terminal to approve. **Details** and any available **Change…** stay
+   accessible. The stop before saving a cluster change uses the same
+   review and keeps the affected services visible with **Cancel**.
 5. **The run.** Each step runs its own preview when its turn comes, then its
    command. A step that is blocked, or would do what the plan did not say,
    stops the run before it changes anything and offers **Plan again from the

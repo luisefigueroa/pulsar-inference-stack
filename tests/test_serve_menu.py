@@ -84,13 +84,21 @@ choose_index() {
       echo "UNEXPECTED MENU ANSWER: $answer" >> "$CHOOSE_LOG"; return 1 ;;
   esac
 }
-# Show the whole plan as on a roomy terminal. The bundled Gum tests also
-# exercise paging, the short summary and withheld approval.
+# Log the viewer request when a row limit is given. Bundled Gum tests
+# exercise the real layout, short summary and withheld approval.
 review_plan() {
   local title="$1" count="$2"
   local -a labels=("${@:3:count}")
   shift $((count + 2))
-  "$@" || return "$?"
+  while [ "$1" = --browse ]; do shift 2; done
+  local screen lines
+  screen=$("$@") || return "$?"
+  lines=$(printf '%s\n' "$screen" | wc -l)
+  if [ -n "${ROWS:-}" ] && ((lines + count + 6 > ROWS)); then
+    page_output "" "$@" || return "$?"
+  else
+    printf '\n%s\n' "$screen"
+  fi
   PLAN_CHOICE=$(PULSAR_CHOOSE_DEFAULT=0 choose_index "$title" "${labels[@]}")
 }
 # The next answer is what the operator typed; esc or nothing typed returns 1.

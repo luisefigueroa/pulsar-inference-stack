@@ -1205,6 +1205,92 @@ class BundledGumServe(BundledGum):
         # Only the inventory ran; nothing was approved.
         self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
 
+    def test_a_short_switch_keeps_both_services_after_each_review_and_enter_cancels(self):
+        root, script = self.fixture()
+        code, output = self.drive(script, b"\r", ready=b"running on spark-1", rows=12, then=[
+            (b"Pulsar will:", b"q"), (b"> Cancel", b"\x1b[A\r"),
+            (b"Pulsar will:", b"q"), (b"> Cancel", b"\r"), (b"running on spark-1", b"\x03")])
+        self.assertEqual(code, 130, output)
+        decisions = output.split("\x1b[?1049l")[1:]
+        self.assertEqual(len(decisions), 2)
+        for decision in decisions:
+            screen = " ".join("\n".join(views(decision, 12, 80)[0]).split())
+            for label in ("Serve org/model on spark-1, spark-2 and spark-3",
+                          "Stop org/other on spark-1, spark-2 and spark-3", "model files are kept",
+                          "Start the service", "without a key", "stopped services stay down",
+                          "Step 2 is an estimate", "> Cancel", "Go ahead", "Show full plan"):
+                self.assertIn(label, screen)
+        commands = (root / "pulsar.log").read_text().splitlines()
+        self.assertTrue(all("--json" in line for line in commands), commands)
+        self.assertEqual(sum(line.startswith("start ") for line in commands), 1)
+
+    def test_shrinking_on_go_ahead_keeps_details_instead_of_approving_a_switch(self):
+        root, script = self.fixture()
+        code, output = self.drive(script, b"\r", ready=b"running on spark-1", rows=12, then=[
+            (b"Pulsar will:", b"q"), (b"> Cancel", b"\x1b[B"), (b"> Go ahead", (12, 44)),
+            (b"Approval unavailable", b""), (b"> Cancel", b"\x1b[B\r"),
+            (b"Recipe details", b"\x1b"), (b"Pulsar will:", b"q"),
+            (b"Approval unavailable", b""), (b"> Cancel", b"\x03")])
+        self.assertEqual(code, 130, output)
+        self.assertIn("Recipe details", output)
+        screen = "\n".join(views(output.rsplit("\x1b[?1049l", 1)[1], 12, 44)[0])
+        for label in ("Approval unavailable", "> Cancel", "Details", "Show full plan"):
+            self.assertIn(label, screen)
+        self.assertNotIn("Go ahead", screen)
+        commands = (root / "pulsar.log").read_text().splitlines()
+        self.assertTrue(all("--json" in line for line in commands), commands)
+        self.assertEqual(sum(line.startswith("start ") for line in commands), 1)
+
+    def test_a_short_blocked_plan_preserves_the_reason_and_details(self):
+        from tests.test_serve_plan import start_blocked
+        root, script = self.fixture()
+        (root / "fixtures" / "start-plan.json").write_text(json.dumps(start_blocked("prerequisite_failed")))
+        code, output = self.drive(script, b"\r", ready=b"running on spark-1", rows=12, then=[
+            (b"Pulsar will:", b"q"), (b"> Cancel", b"\x1b[B\r"), (b"Recipe details", b"\x03")])
+        self.assertEqual(code, 130, output)
+        screen = "\n".join(views(output.rsplit("\x1b[?1049l", 1)[1], 12, 80)[0])
+        for label in ("Serve org/model", "Blocked: prerequisite_failed found.", "> Cancel", "Details", "Show full plan"):
+            self.assertIn(label, screen)
+        self.assertNotIn("Go ahead", screen)
+        commands = (root / "pulsar.log").read_text().splitlines()
+        self.assertTrue(all("--json" in line for line in commands), commands)
+
+    def test_a_long_plan_keeps_change_and_details_and_withholds_both_ways_to_run(self):
+        from tests.test_serve_menu import NeedsEverything, root_environment
+        harness = NeedsEverything()
+        self.addCleanup(harness.doCleanups)
+        harness.setUp()
+        root = harness.root
+        (root / "scripts" / "ui.sh").write_text((ROOT / "scripts" / "ui.sh").read_text())
+        exports = "".join(f"export {key}={shlex.quote(value)}\n" for key, value in root_environment(root).items())
+        script = exports + f'exec bash {shlex.quote(str(root / "scripts/serve-menu.sh"))}\n'
+        code, output = self.drive(script, b"\r", ready=b"running on spark-1", rows=12, then=[
+            (b"Pulsar will:", b"q"), (b"> Cancel", b"\x1b[B\r"), (b"Change the plan", b"\x03")])
+        self.assertEqual(code, 130, output)
+        screen = "\n".join(views(output.rsplit("\x1b[?1049l", 1)[1], 12, 80)[0])
+        for label in ("Approval unavailable", "> Cancel", "Change…", "Details", "Show full plan"):
+            self.assertIn(label, screen)
+        self.assertNotIn("Go ahead", screen)
+        self.assertNotIn("Get it ready", screen)
+        self.assertEqual(harness.ran(), [])
+
+    def test_the_stop_before_a_cluster_change_keeps_the_service_visible_at_cancel(self):
+        from scripts import saved_observations as saved
+        from tests.test_serve_menu import OTHER_RUNNING, changes, NOW, utc
+        root, script = self.fixture()
+        saved.save_changes(changes(missing=["n2"])[0], root / "cluster-changes.json", clock=lambda: utc(NOW))
+        (root / "service-inventory.json").write_text(json.dumps({**OTHER_RUNNING, "generated_at": utc(NOW)}))
+        code, output = self.drive(script, b"q", ready=b"navigate", rows=12, then=[
+            (b"Stop the running", b"\x1b[A\r"), (b"Pulsar will:", b"q"), (b"> Cancel", b"\r")])
+        self.assertEqual(code, 0, output)
+        screen = "\n".join(views(output.rsplit("\x1b[?1049l", 1)[1], 12, 80)[0])
+        for label in ("Stop org/other on spark-1, spark-2, spark-3", "model files are kept",
+                      "without the missing nodes", "SSH fingerprints", "Stopped services stay down",
+                      "> Cancel", "Show full plan"):
+            self.assertIn(label, screen)
+        commands = (root / "pulsar.log").read_text().splitlines()
+        self.assertTrue(all("--json" in line for line in commands), commands)
+
     def test_a_plan_prints_above_its_choices_with_the_cursor_on_cancel_at_80_by_24(self):
         root, script = self.fixture()
         code, output = self.drive(script, b"\r", ready=b"running on spark-1",

@@ -789,7 +789,9 @@ wait_continue() {
   return 0
 }
 
-# review_plan TITLE COUNT LABEL... RENDERER...
+# review_plan TITLE COUNT LABEL... [--browse INDEX]... RENDERER...
+# Only choices named by --browse may accompany Cancel and the full viewer
+# when the decision cannot fit. These indices must never run a plan.
 # The caller pairs the labels with actions, with Cancel first. Set PLAN_CHOICE
 # to the selected index. RENDERER reads the same plan on each visit. It also
 # accepts --brief for the summary under a closed pager. Never rerun a check
@@ -798,6 +800,13 @@ review_plan() {
   local title="$1" count="$2" size columns screen rc shown=0
   local -a labels=("${@:3:count}")
   shift $((count + 2))
+  local -a safe=("${labels[0]}") indices=(0)
+  while [ "${1:-}" = --browse ]; do
+    [[ "$2" =~ ^[1-9][0-9]*$ ]] && (( $2 < count )) || return 1
+    safe+=("${labels[$2]}"); indices+=("$2")
+    shift 2
+  done
+  safe+=("Show full plan"); indices+=("$count")
   while true; do
     size=$(_ui_decision_size) || return "$?"
     columns=$(_ui_terminal_columns) || columns=80
@@ -822,13 +831,12 @@ review_plan() {
           choose_index "$title" "${labels[@]}" "Show full plan") || rc=$?
       fi
       if [ "$rc" = 76 ]; then
-        # Even the essential scope would scroll off. Only inspection or
-        # leaving the plan is possible, regardless of the original indices.
-        [ "$count" = 1 ] || _ui_no_room
+        # Never map a visible index back to a hidden action.
+        (( ${#safe[@]} == count + 1 )) || _ui_no_room
         rc=0
         PLAN_CHOICE=$(_UI_DECISION_SIZE="$size" PULSAR_CHOOSE_DEFAULT=0 \
-          choose_index "$title" "${labels[0]}" "Show full plan") || rc=$?
-        if [ "$rc" = 0 ] && [ "$PLAN_CHOICE" = 1 ]; then PLAN_CHOICE=$count; fi
+          choose_index "$title" "${safe[@]}") || rc=$?
+        if [ "$rc" = 0 ]; then PLAN_CHOICE=${indices[$PLAN_CHOICE]}; fi
       fi
       [ "$rc" != 75 ] || continue
       [ "$rc" = 0 ] || return "$rc"
