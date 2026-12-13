@@ -421,6 +421,24 @@ class Help(MenuHarness):
         self.assertEqual([menu[0] for menu in self.menus()][-3:],
                          ["Advanced: single operations", "Help and troubleshooting", "Pulsar Inference Stack"])
 
+    def test_help_and_advanced_restore_the_choice_when_a_child_returns(self):
+        self.enroll()
+        result = self.run_home(["Help and troubleshooting…", "Advanced: single operations…", "Cluster topology",
+                                "enter", "Back", "enter", "Back", "Back", "Exit"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.commands(), ["topology menu", "topology menu"])
+        self.assertEqual(self.menus(), [HOME, HELP_AFTER_SETUP, ADVANCED, ADVANCED, ADVANCED,
+                                        HELP_AFTER_SETUP, ADVANCED, HELP_AFTER_SETUP, HOME])
+
+    def test_home_from_an_advanced_catalog_skips_both_parents_without_an_error(self):
+        self.enroll()
+        result = self.run_home(["Help and troubleshooting…", "Advanced: single operations…",
+                                "Catalog and storage", "Exit"], PULSAR_RC="90")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus(), [HOME, HELP_AFTER_SETUP, ADVANCED, HOME])
+        self.assertEqual(self.commands(), ["models menu"])
+        self.assertNotIn("could not be displayed", result.stdout)
+
     def test_a_catalog_error_under_advanced_waits_before_the_menu_returns(self):
         self.enroll()
         result = self.run_home(["Help and troubleshooting…", "Advanced: single operations…",

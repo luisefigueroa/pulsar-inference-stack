@@ -397,6 +397,25 @@ if index=$(choose_index "$TITLE" "$@"); then printf '\\nPICKED=%s\\n' "$index"; 
         end = next(index for index, line in enumerate(screen) if line.startswith("↑/↓ move"))
         return screen[start:end], screen[end]
 
+    def test_only_deep_paths_offer_home_and_keep_the_selected_model(self):
+        for path, result in (("", 0), ("Home › Models › Browse catalog", 0),
+                             (f"Home › Models › Browse catalog › {self.MODEL}", 90),
+                             (f"Home › Models › Browse catalog › {self.MODEL} › Compare catalog specs", 90)):
+            with self.subTest(path=path):
+                script = (f'export TITLE=Catalog _UI_MENU_PATH={shlex.quote(path)} _UI_KEEP_PARENT=1\n'
+                          + self.SCRIPT)
+                code, output = self.drive(script, b"\x1b[A\r", ready=b"esc back",
+                                          args=("Show details", "Back"), columns=32)
+                self.assertEqual(code, result, output)
+                first = views(output, 24, 32)[0]
+                if result == 90:
+                    self.assertIn("  Home", first)
+                    self.assertIn(self.MODEL, "".join(line.strip() for line in first))
+                    self.assertNotIn("PICKED=", output)
+                else:
+                    self.assertNotIn("  Home", first)
+                    self.assertIn("PICKED=1", output)
+
     def test_raw_gum_cuts_a_header_wider_than_the_terminal(self):
         # The cause, with Gum alone: the header's end is lost at the terminal's edge.
         script = f'printf "One\\nTwo\\n" | "$GUM_BIN" choose --header {shlex.quote(self.TITLE)}\n'
@@ -1053,7 +1072,7 @@ class BundledGumIntentHome(BundledGum):
                   'exec "$REPO_DIR/scripts/home.sh"\n')
         code, output = self.drive(script, b"\x1b[B\x1b[B\r", ready=b"esc exit",
                                   then=[(b"Checks files and disk space", b"\r"),
-                                        (b"Select a catalog spec (read-only)", b"\x1b"),
+                                        ("Home › Models › Browse catalog (read-only)".encode(), b"\x1b"),
                                         (b"Checks files and disk space", b"\x1b"),
                                         (b"esc exit", b"\x1b")])
         self.assertEqual(code, 0, output)
@@ -1066,6 +1085,58 @@ class BundledGumIntentHome(BundledGum):
             self.assertIn("> Browse catalog…\n  Models on this cluster…\n  Checks files and disk space", screen)
         self.assertIn("> Models…", screens[-2])
         self.assertFalse((session / "storage-request").exists())
+
+    def test_home_from_a_recipe_skips_the_catalog_and_models_even_on_a_narrow_screen(self):
+        for columns in (80, 32):
+            with self.subTest(columns=columns):
+                script = self.fixture() + 'exec "$REPO_DIR/scripts/home.sh"\n'
+                code, output = self.drive(script, b"\x1b[B" * 2 + b"\r", ready=b"esc exit",
+                                          columns=columns, rows=32, then=[
+                    (b"Checks files", b"\r"), (b"Browse catalog (read-only)", b"\x1b[B\r"),
+                    (b"Compare catalog specs", b"\x1b[A\r"), (b"esc exit", b"\x1b")])
+                self.assertEqual(code, 0, output)
+                screens = ["\n".join(screen) for screen in views(output, 32, columns)]
+                recipe = next(view for view in screens if "> Show details" in view)
+                self.assertIn("  Back\n  Home", recipe)
+                self.assertIn("Home › Models › Browse catalog › " if columns == 80 else "… › ", recipe)
+                self.assertIn("(read-only)", recipe)
+                self.assertEqual(output.count("Checks files"), 1)
+                self.assertEqual(output.count("Browse catalog (read-only)"), 1)
+                self.assertIn("> Models…", screens[-2])
+
+    def test_a_narrow_comparison_keeps_the_model_and_returns_to_its_recipe(self):
+        script = self.fixture() + 'exec "$REPO_DIR/scripts/home.sh"\n'
+        code, output = self.drive(script, b"\x1b[B" * 2 + b"\r", ready=b"esc exit", columns=32, rows=32, then=[
+            (b"Checks files", b"\r"), (b"Browse catalog", b"\r"),
+            (b"Compare catalog specs", b"\x1b[B" * 2 + b"\r"),
+            (b"Compare catalog", b"\x1b"), (b"> Compare catalog specs", b"\x1b"),
+            (b"Browse catalog", b"\x1b"), (b"Checks files", b"\x1b"), (b"esc exit", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        screens = [" ".join("\n".join(screen).split()) for screen in views(output, 32, 32)]
+        recipe = next(view for view in screens if "> Show details" in view)
+        model = recipe.split("… › ")[-1].split(" (read-only)")[0]
+        self.assertIn("/", model)
+        self.assertTrue(any(f"{model} (read-only) › Compare catalog specs" in view for view in screens), screens)
+        self.assertTrue(any("> Compare catalog specs" in view for view in screens))
+
+    def test_home_from_the_full_catalog_returns_directly_to_help_on_home(self):
+        script = self.fixture() + 'exec "$REPO_DIR/scripts/home.sh"\n'
+        code, output = self.drive(script, b"\x1b[A" * 2 + b"\r", ready=b"esc exit", rows=32, then=[
+            (b"Advanced: single operations", b"\x1b[A" * 2 + b"\r"),
+            (b"Archive storage configuration", b"\r"), (b"Browse catalog", b"\x1b[A\r"),
+            (b"esc exit", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        self.assertIn("Home › Help and troubleshooting › Advanced › Browse catalog", output)
+        self.assertEqual(output.count("Archive storage configuration"), 1)
+        self.assertIn("> Help and troubleshooting…", views(output, 32, 80)[-2])
+
+    def test_ctrl_c_in_a_nested_catalog_exits_the_session(self):
+        script = self.fixture() + 'exec "$REPO_DIR/scripts/home.sh"\n'
+        code, output = self.drive(script, b"\x1b[B" * 2 + b"\r", ready=b"esc exit", then=[
+            (b"Checks files", b"\r"), (b"Browse catalog (read-only)", b"\r"),
+            (b"Compare catalog specs", b"\x03")])
+        self.assertEqual(code, 130, output)
+        self.assertEqual(output.count("esc exit"), 1)
 
     def test_long_setup_action_wraps_above_the_catalog_at_32_columns(self):
         code, output = self.drive(self.before_setup({}), b"\x1b", ready=b"esc exit", columns=32)

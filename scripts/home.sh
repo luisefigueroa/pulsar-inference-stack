@@ -32,27 +32,28 @@ review_catalog_error() {
 catalog_menu() {
   local rc=0
   "$REPO_DIR/pulsar" models menu "$@" || rc=$?
-  [ "$rc" -ne 130 ] || return 130
+  [[ $rc != 90 && $rc != 130 ]] || return "$rc"
   [ "$rc" -eq 0 ] || review_catalog_error "$rc" || return $?
 }
 
 # Advanced holds the configured menus under Help after setup.
 advanced_menu() {
-  local choice rc
+  local choice rc selected=0 path="Home › Help and troubleshooting › Advanced"
   while true; do
     rc=0
-    choice=$(choose_index "Advanced: single operations" "Catalog and storage" \
+    choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$selected" choose_index "Advanced: single operations" "Catalog and storage" \
       "Model files and disk space (checks nodes now)" "Live service inventory" "Cluster topology" \
-      "Archive storage configuration" "Back") || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+      "Archive storage configuration" "Back") || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    selected=$choice
     case "$choice" in
-      0) catalog_menu || rc=$? ;;
+      0) PULSAR_MENU_PARENT="$path" catalog_menu || rc=$? ;;
       1) "$REPO_DIR/pulsar" models files || rc=$? ;;
       2) "$REPO_DIR/pulsar" inventory menu || rc=$? ;;
       3) "$REPO_DIR/scripts/topology.sh" menu || rc=$? ;;
       4) "$REPO_DIR/pulsar" configure archive-root menu || rc=$? ;;
       *) return 0 ;;
     esac
-    [ "$rc" -ne 130 ] || return 130
+    [[ $rc != 90 && $rc != 130 ]] || return "$rc"
   done
 }
 
@@ -61,7 +62,7 @@ advanced_menu() {
 # reference, each opening in the pager and returning here. Advanced is
 # available after setup. Back or Esc returns home.
 help_menu() {
-  local choice rc
+  local choice rc selected=0 path="Home › Help and troubleshooting"
   local -a labels=() actions=()
   if [ "$complete" = 1 ]; then labels+=("Why will a model not start?"); actions+=(why); fi
   labels+=("Run diagnostics (checks nodes now)" "What the words mean" "What the labels mean" "How serving works"
@@ -71,8 +72,9 @@ help_menu() {
   labels+=("Back")
   actions+=(back)
   while true; do
-    choice=$(choose_index "Help and troubleshooting" "${labels[@]}") \
-      || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+    choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$selected" choose_index "Help and troubleshooting" "${labels[@]}") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    selected=$choice
     rc=0
     case "${actions[$choice]}" in
       why) "$REPO_DIR/scripts/why-not-start.sh" || rc=$? ;;
@@ -85,7 +87,7 @@ help_menu() {
       advanced) advanced_menu || rc=$? ;;
       *) return 0 ;;
     esac
-    [ "$rc" -ne 130 ] || return 130
+    [[ $rc != 90 && $rc != 130 ]] || return "$rc"
   done
 }
 
@@ -97,15 +99,15 @@ models_menu() {
   local -a labels=("Browse catalog…" $'Models on this cluster…\n  Checks files and disk space\n' "Back")
   while true; do
     choice=$(PULSAR_CHOOSE_DEFAULT=$selected choose_index "Home › Models" "${labels[@]}") \
-      || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
     selected=$choice
     rc=0
     case "${actions[$choice]}" in
-      browse) catalog_menu --read-only || rc=$? ;;
+      browse) PULSAR_MENU_PARENT="Home › Models" catalog_menu --read-only || rc=$? ;;
       local_models) "$REPO_DIR/scripts/models-menu.sh" || rc=$? ;;
       *) return 0 ;;
     esac
-    [ "$rc" -ne 130 ] || return 130
+    [[ $rc != 90 && $rc != 130 ]] || return "$rc"
   done
 }
 
@@ -282,7 +284,7 @@ case "$action" in
   cluster) "$REPO_DIR/scripts/cluster-menu.sh" || rc=$? ;;
   forget) "$REPO_DIR/pulsar" topology forget || rc=$? ;;
   setup) "$REPO_DIR/pulsar" topology setup || rc=$? ;;
-  browse) catalog_menu --read-only || rc=$? ;;
+  browse) PULSAR_MENU_PARENT=Home catalog_menu --read-only || rc=$? ;;
   saved_cluster)
     # Even one machine can scroll out of view above Home on a short terminal.
     _UI_PAGER_LINES=0 page_output "" "$REPO_DIR/pulsar" topology show || rc=$? ;;

@@ -342,14 +342,17 @@ class TopologyCommands(unittest.TestCase):
         # Cluster… and Back; then Help and troubleshooting… → Advanced (after Why will a
         # model not start?, which setup adds first) → Cluster
         # topology, Back three times to the home menu, then Exit.
+        # An unexpected return to an unrecognised menu must fail the
+        # route assertion instead of selecting its sixth item forever.
         self.use_gum(TOPOLOGY_GUM_HOME='4,5,6', TOPOLOGY_GUM_CLUSTER='3', TOPOLOGY_GUM_HELP='6,7',
-                     TOPOLOGY_GUM_ADVANCED='3,5', TOPOLOGY_GUM_CHOICE='5', PULSAR_COLD_ROOT=str(f.root))
+                     TOPOLOGY_GUM_ADVANCED='3,5', TOPOLOGY_GUM_CHOICE='5,esc', PULSAR_COLD_ROOT=str(f.root))
         result, output = self.interactive(['gum'], '', '')
         self.assertEqual(result, 0, output)
+        help_menu = 'Home › Help and troubleshooting'
+        advanced = f'{help_menu} › Advanced'
         self.assertEqual(self.gum_prompts('choose'),
-                         ['Pulsar Inference Stack', 'Cluster', 'Pulsar Inference Stack', 'Help and troubleshooting',
-                          'Advanced: single operations', 'Cluster topology', 'Advanced: single operations',
-                          'Help and troubleshooting', 'Pulsar Inference Stack'])
+                         ['Pulsar Inference Stack', 'Cluster', 'Pulsar Inference Stack', help_menu,
+                          advanced, 'Cluster topology', advanced, help_menu, 'Pulsar Inference Stack'])
         # The Cluster menu's frame comes from saved membership; opening it probes nothing.
         self.assertIn('fixture-rank-0, fixture-rank-1', output)
         self.assertEqual(self.probes(), [])
