@@ -2054,6 +2054,13 @@ operations… → Catalog and storage**.
 It checks files and disk space when fresh observations are unavailable.
 Back or Esc from either choice returns to Models. Back or Esc there returns to Home.
 
+When you enter the catalog from Home, the title shows your route. A
+narrow terminal shortens the beginning of the route. From the third
+submenu, **Home** follows **Back**. It returns directly to Home and
+selects the destination you opened. Confirmation screens do not offer
+this shortcut. Returning to the catalog selects the same recipe if it
+is still listed, even when another recipe now occupies its old row.
+
 ### Models and disk space…
 
 **Storage…** shows the latest file scan and storage budget with their ages.

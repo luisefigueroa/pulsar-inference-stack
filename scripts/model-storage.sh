@@ -735,15 +735,16 @@ compare_catalog_spec() {
     printf 'No other catalog spec supports comparison. Show details remains available.\n'
     return 0
   fi
-  index=$(choose_index "Compare the selected spec with another catalog spec" "${labels[@]}" "Back") \
-    || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+  index=$(_UI_MENU_PATH="${2:+$2 › Compare catalog specs}" _UI_KEEP_PARENT=1 \
+    choose_index "Compare the selected spec with another catalog spec" "${labels[@]}" "Back") \
+    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
   [ "$index" -lt "${#ids[@]}" ] || return 0
   page_output "" bash -c 'printf "Selected spec: %s\nCompared with: %s\n\n" "$1" "$2"; shift 2; exec "$@"' _ \
     "$spec" "${ids[$index]}" "$REPO_DIR/pulsar" spec compare --before "$REPO_DIR/releases/$spec.json" \
     --after "$REPO_DIR/releases/${ids[$index]}.json" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
 }
 
-# recipe_menu SPEC [READ_ONLY] — loops over one selected spec until Back.
+# recipe_menu SPEC [READ_ONLY [PARENT]] — loops over one selected spec until Back.
 # operation_label CHOICE — the operation's name in a recipe choice, without
 # the effect after " — " or the "(suggested)" mark.
 operation_label() {
@@ -753,7 +754,8 @@ operation_label() {
 
 recipe_menu() {
   local spec="$1" read_only="${2:-0}" kind a b c index rc default group title="Choose one operation"
-  local -a view_args=()
+  local parent="${3:-}" path="" focus="" group_default home_rows=0
+  local -a view_args=() keys=()
   if [ "$read_only" = 1 ]; then view_args+=(--read-only); title="Catalog spec (read-only)"; fi
   local -a header=() next=() frame=() main=() main_labels=() launch=() launch_labels=() storage=() storage_labels=()
   local -a labels=()
@@ -779,55 +781,74 @@ recipe_menu() {
       esac
     done <<<"$VIEW"
     labels=("${main_labels[@]}")
-    [ "${#launch[@]}" -eq 0 ] || labels+=("Launch options…")
-    [ "${#storage[@]}" -eq 0 ] || labels+=("Storage and archive…")
+    keys=("${main[@]}")
+    if [ "${#launch[@]}" -gt 0 ]; then labels+=("Launch options…"); keys+=(launch_group); fi
+    if [ "${#storage[@]}" -gt 0 ]; then labels+=("Storage and archive…"); keys+=(storage_group); fi
     labels+=("Show details" "Published results" "Compare catalog specs" "Back")
+    keys+=(details results compare back)
+    if [ -n "$parent" ]; then
+      path="$parent › $RECIPE_MODEL"
+      [[ $parent != "Home › "*" › "* ]] || home_rows=1
+      [ "$read_only" = 0 ] || path+=" (read-only)"
+      for index in "${!keys[@]}"; do
+        if [ "${keys[$index]}" = "$focus" ]; then default=$index; break; fi
+      done
+    fi
     # Next is the frame's last line. When the frame (with its border and the
     # blank line above) and every choice (with Gum's 5 rows) don't fit the
     # terminal, the frame keeps only its first line and Next.
     frame=("${header[@]}" "${next[@]}")
     if rows=$(_ui_terminal_rows) \
-        && [ $(( ${#frame[@]} + 3 + ${#labels[@]} + 5 )) -gt "$rows" ]; then
+        && [ $(( ${#frame[@]} + 3 + ${#labels[@]} + home_rows + 5 )) -gt "$rows" ]; then
       frame=("${header[0]}" "${next[@]}")
     fi
     echo
     printf '%s\n' "${frame[@]}" | emit_frame
-    index=$(PULSAR_CHOOSE_DEFAULT="$default" choose_index "$title" "${labels[@]}") \
-      || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+    index=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$default" choose_index "$title" "${labels[@]}") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
     if [ "$index" -lt "${#main[@]}" ]; then
-      perform "${main[$index]}" "$(operation_label "${main_labels[$index]}")" "$spec" \
-        || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
+      # An operation can change the suggested next step. A cancelled
+      # choice returns to the operation which opened it.
+      rc=0 focus=""
+      perform "${main[$index]}" "$(operation_label "${main_labels[$index]}")" "$spec" || rc=$?
+      [ "$rc" -ne 130 ] || return 130
+      if [[ -n $path && $rc = 1 ]]; then focus=${keys[$index]}; fi
       continue
     fi
-    group="${labels[$index]}"
+    group="${keys[$index]}"
+    focus=$group group_default=""
     case "$group" in
-      "Launch options…")
+      launch_group)
         while true; do
-          index=$(choose_index "Launch options for the selected catalog spec" "${launch_labels[@]}" "Back") \
-            || { rc=$?; [ "$rc" -ne 130 ] || return 130; break; }
+          index=$(_UI_MENU_PATH="${path:+$path › Launch options}" _UI_KEEP_PARENT=1 PULSAR_CHOOSE_DEFAULT="$group_default" \
+            choose_index "Launch options for the selected catalog spec" "${launch_labels[@]}" "Back") \
+            || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; break; }
           [ "$index" -lt "${#launch[@]}" ] || break
+          [ -z "$path" ] || group_default=$index
           if perform "${launch[$index]}" "$(operation_label "${launch_labels[$index]}")" "$spec"; then break
           else
             rc=$?; [ "$rc" -ne 130 ] || return 130
             [ "$rc" -eq 1 ] || break
           fi
         done ;;
-      "Storage and archive…")
+      storage_group)
         while true; do
-          index=$(choose_index "Storage and archive" "${storage_labels[@]}" "Back") \
-            || { rc=$?; [ "$rc" -ne 130 ] || return 130; break; }
+          index=$(_UI_MENU_PATH="${path:+$path › Storage and archive}" _UI_KEEP_PARENT=1 PULSAR_CHOOSE_DEFAULT="$group_default" \
+            choose_index "Storage and archive" "${storage_labels[@]}" "Back") \
+            || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; break; }
           [ "$index" -lt "${#storage[@]}" ] || break
+          [ -z "$path" ] || group_default=$index
           if perform "${storage[$index]}" "$(operation_label "${storage_labels[$index]}")" "$spec"; then break
           else
             rc=$?; [ "$rc" -ne 130 ] || return 130
             [ "$rc" -eq 1 ] || break
           fi
         done ;;
-      "Show details")
+      details)
         page_output "" python3 -m model_library.catalog show "$spec" || { rc=$?; [ "$rc" -ne 130 ] || return 130; } ;;
-      "Published results")
+      results)
         page_output "" python3 -m model_library.catalog results "$spec" || { rc=$?; [ "$rc" -ne 130 ] || return 130; } ;;
-      "Compare catalog specs") compare_catalog_spec "$spec" || { rc=$?; [ "$rc" -ne 130 ] || return 130; } ;;
+      compare) compare_catalog_spec "$spec" "$path" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; } ;;
       *) return 0 ;;
     esac
   done
@@ -841,7 +862,12 @@ browse() {
   ui_keep_styles
   local read_only="${1:-0}" result index rc observed title="Select a catalog spec"
   [ "$read_only" = 0 ] || title+=" (read-only)"
-  local -a ids=() labels=()
+  local path="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Browse catalog}" location="" focus="" default
+  if [ -n "$path" ]; then
+    location=$path
+    [ "$read_only" = 0 ] || location+=" (read-only)"
+  fi
+  local -a ids=() labels=() keys=()
   while true; do
     result=$(catalog list --json) || return $?
     # A card per spec, grouped by model: the same saved state as models list,
@@ -855,23 +881,36 @@ browse() {
       [ "$read_only" = 0 ] || return 0
     fi
     # Before setup the catalog stays saved records only: nothing probes nodes.
-    [ "$read_only" = 1 ] || labels+=("Check running services (service inventory)" "Model files and disk space (checks nodes now)")
+    keys=("${ids[@]}")
+    if [ "$read_only" = 0 ]; then
+      labels+=("Check running services (service inventory)" "Model files and disk space (checks nodes now)")
+      keys+=(services files)
+    fi
     # The legend reads only the docs, so read-only browsing offers it too.
-    labels+=("What the labels mean")
+    labels+=("What the labels mean" "Back")
+    keys+=(legend back)
+    # The list may change between visits. Find the same spec, never the
+    # item which happened to take its row.
+    default=""
+    [ -n "$path" ] || default=${PULSAR_CHOOSE_DEFAULT:-}
+    for index in "${!keys[@]}"; do
+      if [ "${keys[$index]}" = "$focus" ]; then default=$index; break; fi
+    done
     [ -z "$observed" ] || printf '\n%s\n' "$observed" | python3 -m scripts.terminal_format
-    index=$(choose_index "$title" "${labels[@]}" "Back") \
-      || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+    index=$(_UI_MENU_PATH="$location" PULSAR_CHOOSE_DEFAULT="$default" choose_index "$title" "${labels[@]}") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    if [ -n "$path" ]; then focus=${keys[$index]}; fi
     if [ "$index" -lt "${#ids[@]}" ]; then
-      recipe_menu "${ids[$index]}" "$read_only" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
+      recipe_menu "${ids[$index]}" "$read_only" "$path" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
       continue
     fi
-    case "${labels[$index]:-Back}" in
-      "Check running services (service inventory)")
+    case "${keys[$index]:-back}" in
+      services)
         check_running_services "$result" || return $?
         hold_screen || return $? ;;
-      "Model files and disk space (checks nodes now)")
+      files)
         free_disk_space || { rc=$?; [ "$rc" -ne 130 ] || return 130; } ;;
-      "What the labels mean")
+      legend)
         page_output "" "$REPO_DIR/pulsar" help labels || { rc=$?; [ "$rc" -ne 130 ] || return 130; } ;;
       *) return 0 ;;
     esac

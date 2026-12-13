@@ -440,10 +440,14 @@ _ui_wrap() {
 # where it can (see _ui_card_page). Long plain labels become cards too.
 # PULSAR_CHOOSE_DEFAULT=N starts the cursor on option N.
 # _UI_CHOOSE_ABOVE reserves rows for a summary above this menu.
+# Ordinary submenus can pass their path in _UI_MENU_PATH. From the third
+# submenu on, Home follows Back and returns 90 through each caller. A
+# standalone command, confirmation, input or report has no menu path.
+# Set _UI_KEEP_PARENT when the preceding title names the selected object.
 # Returns 1 on Esc or cancel and 130 on Ctrl-C, so a nested menu can
 # step back on Esc and leave entirely on Ctrl-C.
 choose_index() {
-  local header="$1"
+  local header="$1" home="" path="${_UI_MENU_PATH:-}"
   shift
   if [ "$#" -eq 0 ]; then
     return 1
@@ -456,6 +460,21 @@ choose_index() {
   local columns formatted=0 limit=0
   local -a parts=()
   columns=$(_ui_terminal_columns) || columns=""
+  if [[ $path == "Home › "* && ! -v _UI_DECISION_SIZE ]]; then
+    if [[ $path == "Home › "*" › "*" › "* ]]; then
+      set -- "$@" "Home"
+      home=$#
+      height=$#
+    fi
+    header=$path
+    # Drop ancestors first. Keep the last title, including its object,
+    # intact even if the title itself must wrap.
+    while ((columns > 0 && ${#header} > columns)) && [[ $path == *" › "* ]]; do
+      if [[ ${_UI_KEEP_PARENT:-} = 1 && $path != *" › "*" › "* ]]; then break; fi
+      path=${path#*" › "}
+      header="… › $path"
+    done
+  fi
   # Gum's own key hint names neither Esc nor what it does, so it is replaced by
   # Pulsar's under the title. PULSAR_CHOOSE_ESC says what Esc does (default back).
   local hint="↑/↓ move · enter choose · esc ${PULSAR_CHOOSE_ESC:-back}" title=$header extra=0
@@ -464,7 +483,11 @@ choose_index() {
   # row from the list. The hint stays one line.
   if [ -n "$columns" ]; then
     if ((${#hint} > columns)); then hint="↑↓ move · enter · esc ${PULSAR_CHOOSE_ESC:-back}"; fi
-    title=$(_ui_wrap "$columns" "$header")
+    if [ -n "$path" ]; then
+      title=$(_ui_wrap "$columns" "$header" choice)
+    else
+      title=$(_ui_wrap "$columns" "$header")
+    fi
     extra=$(($(printf '%s\n' "$title" | wc -l) - 1))
   fi
   if rows=$(_ui_terminal_rows); then
@@ -580,6 +603,7 @@ choose_index() {
       || [ "$selected" -lt 1 ] || [ "$selected" -gt "$#" ]; then
     return 1
   fi
+  [ "$selected" != "$home" ] || return 90
   printf '%s\n' "$((selected - 1))"
 }
 

@@ -820,6 +820,32 @@ raise SystemExit(rc)
         confirm_log = files["confirm.log"]
         return spec["spec_id"], result, actions, choices, confirm_log.read_text() if confirm_log.exists() else ""
 
+    def test_return_from_a_recipe_selects_its_id_after_an_earlier_entry_arrives(self):
+        from release_spec.tests.test_serving_guard import FIXTURES, guarded
+        plain = json.loads((FIXTURES / "spec.json").read_text())
+        first, chosen = sorted((plain, guarded(plain)), key=lambda spec: spec["spec_id"])
+        # Add another recipe for the same model while reading the selected recipe.
+        addition = self.root / f"{first['spec_id']}.json"
+        addition.write_bytes(pretty_json_bytes(first))
+        self.UI += '''
+emit_frame() {
+  cat
+  if [ ! -e "$REPO_DIR/releases/${ADDITION##*/}" ]; then cp "$ADDITION" "$REPO_DIR/releases/"; fi
+}
+'''
+        spec, result, actions, choices, questions = self.run_menu(
+            ["#0", "Published results", "<esc>", "<enter>", "Show details", "Back", "Back"],
+            menu_args=("--read-only",), guarded=chosen["spec_id"] != plain["spec_id"],
+            env_extra=lambda _: {"PULSAR_MENU_PARENT": "Home › Models", "ADDITION": str(addition)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(spec, chosen["spec_id"])
+        self.assertIn(f"model_library.catalog show {spec}", choices)
+        self.assertNotIn(f"model_library.catalog show {first['spec_id']}", choices)
+        defaults = (self.root / "choices.log.defaults").read_text().splitlines()
+        self.assertIn("Select a catalog spec (read-only)\t1", defaults)
+        self.assertIn("Catalog spec (read-only)\t1", defaults)
+        self.assertEqual((actions, questions), ([], ""))
+
     def test_read_only_catalog_opens_saved_details_without_operations(self):
         spec, result, actions, choices, questions = self.run_menu(
             ["#0", "Show details", "Published results", "Back", "Back"], archive_root=None, menu_args=("--read-only",))
@@ -1778,6 +1804,17 @@ raise SystemExit(rc)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(actions, [])
         self.assertEqual(choices.count("Choose one operation\n"), 2)
+
+    def test_cancel_restores_the_operation_that_opened_the_machine_question(self):
+        _, result, actions, _, questions = self.run_menu(
+            ["#0", "Published results", "Check now (suggested)", "<esc>",
+             "Storage and archive…", "Move home", "<esc>", "Back", "Back", "Back"],
+            with_home=True, env_extra=lambda _: {"PULSAR_MENU_PARENT": "Home › Help and troubleshooting › Advanced"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Check now is first. Do not return to Published results after the machine question.
+        self.assertEqual(self.cursor("Choose one operation")[2], "0")
+        self.assertEqual(self.cursor("Storage and archive"), ["", "1"])
+        self.assertEqual((actions, questions), ([], ""))
 
     def test_escape_from_a_storage_action_returns_to_its_submenu(self):
         _, result, actions, choices, _ = self.run_menu(
