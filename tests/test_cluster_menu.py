@@ -429,6 +429,7 @@ MENUS = {
     ("serve-menu.sh", '"Which node should keep the files?"'): ["tests.test_serve_menu"],
     ("serve-menu.sh", '"Compare with another recipe"'): ["tests.test_serve_menu"],
     ("serve-menu.sh", '"Details"'): ["tests.test_serve_menu"],
+    ("serve-menu.sh", '"Started"'): ["tests.test_serve_menu", "tests.test_services_menu.FromHome"],
     ("services-menu.sh", '"Running services"'): ["tests.test_services_menu"],
     ("models-menu.sh", '"Archives"'): ["tests.test_cluster_menu.EveryMenu"],
     ("models-menu.sh", '"Set archive location"'): ["tests.test_models_menu.LocalModels"],

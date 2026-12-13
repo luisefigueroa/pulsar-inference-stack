@@ -201,6 +201,17 @@ file="$FIXTURES/$key.$n.json"; [ -e "$file" ] || file="$FIXTURES/$key.json"
 rcfile="$FIXTURES/$key.$n.rc"; [ -e "$rcfile" ] || rcfile="$FIXTURES/$key.rc"
 rc=0; [ ! -e "$rcfile" ] || rc=$(cat "$rcfile")
 if [ "$rc" = 0 ] && [ -e "$FIXTURES/$key.inventory" ]; then cp "$FIXTURES/$key.inventory" "$FIXTURES/inventory.json"; fi
+# A successful Start can leave its checked launch plan for the result page.
+if [[ $rc = 0 && $key = start && -n ${PULSAR_LAUNCH_PLAN_OUT:-} && -f $FIXTURES/launch.json ]]; then
+  cp "$FIXTURES/launch.json" "$PULSAR_LAUNCH_PLAN_OUT"
+  if [ -n "${_PULSAR_START_IDS_OUT:-}" ]; then
+    if [ -f "$FIXTURES/launch-ids" ]; then
+      cat "$FIXTURES/launch-ids" >"$_PULSAR_START_IDS_OUT"
+    else
+      printf '%064d\n' 1 >"$_PULSAR_START_IDS_OUT"
+    fi
+  fi
+fi
 # Start and status write their result where PULSAR_SERVICE_RESULT_FILE says, when they succeed.
 if [ "$rc" = 0 ] && [ -n "${PULSAR_SERVICE_RESULT_FILE:-}" ] && [ -e "$FIXTURES/$key.result" ]; then
   cp "$FIXTURES/$key.result" "$PULSAR_SERVICE_RESULT_FILE"
@@ -729,6 +740,75 @@ class Switch(Harness):
                 self.assertEqual(result.returncode, rc, result.stderr)
                 self.assertEqual(self.commands(), [])
 
+    def test_start_from_home_with_no_service_returns_on_back_without_another_command(self):
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text((ROOT / "scripts/ui.sh").read_text() + ui.read_text())
+        self.inventory(NOTHING_RUNNING)
+        self.fixture("start-plan", envelope({"checks": []}), rc=0)
+        self.fixture("launch", {"selected_spec_id": SPEC, "plan_id": "d" * 64})
+        result = self.run_menu(["enter", "Start model", "enter"], PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        listing, review, started = self.menus()
+        self.assertEqual(listing[0], "Serve a model")
+        self.assertEqual(review[:3], ["Serve a model", "Cancel", "Start model"])
+        self.assertEqual(started, ["Started", "How to connect", "View logs", "Open running service…", "Back"])
+        self.assertIn("Started\t3", self.default_log.read_text().splitlines())
+        self.assertEqual(self.ran(), [f"start {SPEC}"])
+        self.assert_no_unapproved_authority()
+
+    def test_started_returns_to_its_choices_without_repeating_the_launch(self):
+        self.reviewed_stops()
+        self.fixture("launch", {"selected_spec_id": SPEC, "plan_id": "d" * 64})
+        called = self.root / "called"
+        script = self.root / "scripts/services-menu.sh"
+        script.write_text('#!/bin/bash\nprintf "%s\\n" "$PULSAR_MENU_PARENT" "$*" >> called\n')
+        script.chmod(0o755)
+        result = self.run_menu(["Switch model", "yes", "How to connect", "View logs", "Open running service…", "enter"],
+                               "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertEqual(self.menus()[-4:], [["Started", "How to connect", "View logs", "Open running service…", "Back"]] * 4)
+        self.assertEqual(self.default_log.read_text().splitlines()[-1], "Started\t3")
+        self.assertEqual(called.read_text().splitlines(),
+                         [line for action in ("request", "logs", "open")
+                          for line in ("Home › Models › Serve model › Started", f"--started {SPEC} {'d' * 64} {action} {1:064d}")])
+        self.assertEqual(self.ran(), [f"start {SPEC}"])
+
+    def test_start_with_a_different_recipe_in_the_launch_record_offers_only_back(self):
+        self.reviewed_stops()
+        self.fixture("launch", {"selected_spec_id": OTHER, "plan_id": "d" * 64})
+        result = self.run_menu(["Switch model", "yes", "Back"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home")
+        self.assertIn("Launch record unavailable", result.stdout)
+        self.assertEqual(self.menus()[-1], ["Started", "Back"])
+        self.assertEqual(self.ran(), [f"start {SPEC}"])
+
+    def test_a_launch_without_container_ids_cannot_offer_shortcuts(self):
+        self.reviewed_stops()
+        self.fixture("launch", {"selected_spec_id": SPEC, "plan_id": "d" * 64})
+        (self.fixtures / "launch-ids").write_text("")
+        result = self.run_menu(["Switch model", "yes", "Back"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home")
+        self.assertIn("Launch record unavailable", result.stdout)
+        self.assertEqual(self.menus()[-1], ["Started", "Back"])
+        self.assertEqual(self.ran(), [f"start {SPEC}"])
+
+    def test_interrupted_container_id_read_leaves_start_without_another_prompt(self):
+        self.reviewed_stops()
+        self.fixture("launch", {"selected_spec_id": SPEC, "plan_id": "d" * 64})
+        reader = self.root / "bin/paste"
+        reader.write_text("#!/bin/bash\nexit 130\n")
+        reader.chmod(0o755)
+        result = self.run_menu(["Switch model", "yes"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertNotIn("Launch record unavailable", result.stdout)
+        self.assertNotIn("Started", [menu[0] for menu in self.menus()])
+        self.assertEqual(self.ran(), [f"start {SPEC}"])
+
+    def test_start_without_a_launch_record_offers_only_back(self):
+        self.reviewed_stops()
+        result = self.run_menu(["Switch model", "yes", "Back"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home")
+        self.assertIn("Launch record unavailable", result.stdout)
+        self.assertEqual(self.menus()[-1], ["Started", "Back"])
+        self.assertEqual(self.ran(), [f"start {SPEC}"])
+
     def test_a_selected_run_tells_the_catalog_to_discard_prior_captures(self):
         self.reviewed_stops()
         result = self.run_menu(["Switch model", "yes", "Back"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
@@ -1163,11 +1243,13 @@ else:"""))
         self.recovery_inventory(2)
         self.recovery_inventory(3)
         label = "Start org/model with less free memory than recommended"
-        result = self.run_menu(["Switch model", "yes", label, "Continue"], "--selected-spec", SPEC,
+        self.fixture("launch", {"selected_spec_id": SPEC, "plan_id": "d" * 64})
+        result = self.run_menu(["Switch model", "yes", label, "Back"], "--selected-spec", SPEC,
                                PULSAR_MENU_PARENT="Home › Models")
         self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
         self.assertEqual(self.commands().count("inventory --json"), 3)
         self.assertEqual(self.ran(), [f"start {SPEC}", f"start {SPEC} --accept-memory-warn"])
+        self.assertEqual(self.menus()[-1], ["Started", "How to connect", "View logs", "Open running service…", "Back"])
 
     def test_incomplete_inventory_while_the_override_is_visible_refuses_the_retry(self):
         self.inventory(NOTHING_RUNNING)

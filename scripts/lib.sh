@@ -2408,6 +2408,22 @@ parse_docker_run_container_id() {
   printf '%s' "$id"
 }
 
+# A menu Start needs the exact containers Docker created, in role order.
+# This private receipt never replaces a file or changes the launch outcome.
+record_started_containers() {
+  local raw id
+  local -a receipt_ids=()
+  for raw in "$@"; do
+    if ! id=$(parse_docker_run_container_id "$raw"); then
+      warn "Could not confirm the container IDs. Open Running services after Start."
+      return 0
+    fi
+    receipt_ids+=("$id")
+  done
+  (set -C; printf '%s\n' "${receipt_ids[@]}" >"$_PULSAR_START_IDS_OUT") \
+    || warn "Could not save the container IDs. Open Running services after Start."
+}
+
 # Merge lifecycle remove exit codes. Severity: 1 (operational) > 2 (refuse) > 0.
 # Used so a later refusal never masks an earlier operational error.
 lifecycle_merge_rc() {

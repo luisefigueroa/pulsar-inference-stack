@@ -58,6 +58,7 @@ SERVICES_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Running services}"
 
 LIST_FOCUS=""
 HOME_ARGS=()
+STARTED_LAUNCH=()
 [ -z "$SERVICES_PATH" ] || HOME_ARGS=(--from-home)
 
 COMMAND=()
@@ -282,6 +283,7 @@ service_page() {
   while true; do
     # Reading the catalog can outlast the cache. Only an operation invalidates the return to this card.
     if [[ $focus != catalog || $INVENTORY_AT = 0 ]]; then capture_inventory || return $?; fi
+    check_started_launch || return $?
     [ -z "$INVENTORY_ERROR" ] || return "$CHANGED"
     observed=$(view services "${HOME_ARGS[@]}" | awk -F'\t' -v conf="$conf" 'index($0, conf "\t") == 1 {print $2}') || return 1
     if [ -z "$observed" ]; then
@@ -388,6 +390,39 @@ none_page() {
     *) return 0 ;;
   esac
 }
+
+# Check the same capture the service page will show, including after a refresh
+# or a return from a plan. A replacement can share both the spec and plan ID.
+check_started_launch() {
+  [ "${#STARTED_LAUNCH[@]}" -gt 0 ] || return 0
+  local rc=0
+  if [ -n "$INVENTORY_ERROR" ]; then
+    printf '\nThe running service could not be checked. Open Running services to refresh it.\n' | text
+    rc=1
+  else
+    python3 -m scripts.service_verification --repo-root "$REPO_DIR" started \
+      --input "$INVENTORY" "${STARTED_LAUNCH[@]}" || rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
+    [ "$rc" -ne 130 ] || return 130
+    wait_continue "Service unavailable" || return $?
+    return "$CHANGED"
+  fi
+}
+
+# The service page takes its own capture. Direct actions need one here.
+if [ "${1:-}" = --started ]; then
+  [[ $# = 5 && -n $SERVICES_PATH && $2 =~ ^[0-9a-f]{64}$ && $3 =~ ^[0-9a-f]{64}$ ]] || exit 2
+  SERVICES_PATH=$PULSAR_MENU_PARENT
+  STARTED_LAUNCH=(--conf "$2" --plan "$3" --containers "$5")
+  case "$4" in
+    open) service_page "$2"; exit $? ;;
+    request|logs) capture_inventory || exit $?; check_started_launch || exit $? ;;
+    *) exit 2 ;;
+  esac
+  if [ "$4" = request ]; then service_access "$2" request; else logs "$2"; fi
+  exit 0
+fi
 
 while true; do
   rc=0

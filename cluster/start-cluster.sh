@@ -521,6 +521,12 @@ for ((rank = 1; rank < NODES; rank++)); do
   launch_role "$rank"
 done
 launch_role 0
+if [ -n "${_PULSAR_START_IDS_OUT:-}" ]; then
+  # TRACKED_CIDS is associative. Its iteration order is not the placement.
+  ordered_ids=()
+  for ((rank=0; rank<NODES; rank++)); do ordered_ids+=("${TRACKED_CIDS[$rank]}"); done
+  record_started_containers "${ordered_ids[@]}"
+fi
 CLUSTER_PHASE=loading
 # Every rank's container exists; its references protect its files from here.
 release_model_library_locks

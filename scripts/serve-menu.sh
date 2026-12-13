@@ -643,13 +643,68 @@ reviewed_membership() {
   printf '%s\n' "$digest"
 }
 
+# A retry can build the same launch plan. Keep its container IDs separate
+# from every earlier attempt, including a failed launch of the same recipe.
+STARTED_IDS="" START_ATTEMPT=0
+STARTED_SPEC="" STARTED_PLAN="${PULSAR_LAUNCH_PLAN_OUT:-$WORK/started.json}"
+start_command() {
+  if [ -n "$SERVE_PATH" ]; then
+    STARTED_SPEC=${COMMAND[2]}
+    START_ATTEMPT=$((START_ATTEMPT + 1))
+    STARTED_IDS="$WORK/started-$START_ATTEMPT.ids"
+    COMMAND=(env "PULSAR_LAUNCH_PLAN_OUT=$STARTED_PLAN" "_PULSAR_START_IDS_OUT=$STARTED_IDS" \
+      "PULSAR_SERVICE_RESULT_FILE=$WORK/result.json" "${COMMAND[@]}")
+  else
+    COMMAND=("$REPO_DIR/scripts/with-connect-card.sh" "${COMMAND[@]}")
+  fi
+}
+
+started_page() {
+  local plan action choice rc launch_ids="" path="$SERVE_PATH › Started"
+  local -a actions=(request logs open back)
+  plan=$(python3 -c 'import json, sys
+with open(sys.argv[1]) as saved:
+    plan = json.load(saved)
+if plan["selected_spec_id"] == sys.argv[2]:
+    print(plan["plan_id"])' "$STARTED_PLAN" "$STARTED_SPEC" 2>/dev/null) || {
+    [ "$?" != 130 ] || return 130
+    plan=""
+  }
+  if [ -s "$STARTED_IDS" ]; then
+    launch_ids=$(paste -sd, -- "$STARTED_IDS") || {
+      [ "$?" != 130 ] || return 130
+      launch_ids=""
+    }
+  fi
+  if [[ ! $STARTED_SPEC =~ ^[0-9a-f]{64}$ || ! $plan =~ ^[0-9a-f]{64}$ \
+        || ! $launch_ids =~ ^[0-9a-f]{64}(,[0-9a-f]{64})*$ ]]; then
+    printf '\nLaunch record unavailable. Open Running services to check the service.\n' | text
+    _UI_MENU_PATH="$path" choose_index "Started" "Back" >/dev/null \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
+    return "$RAN"
+  fi
+  while true; do
+    choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT=3 \
+      choose_index "Started" "How to connect" "View logs" "Open running service…" "Back") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return "$RAN"; }
+    action=${actions[$choice]}
+    [ "$action" != back ] || return "$RAN"
+    rc=0
+    PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/services-menu.sh" \
+      --started "$STARTED_SPEC" "$plan" "$action" "$launch_ids" || rc=$?
+    [[ $rc != 90 && $rc != 130 ]] || return "$rc"
+    [ "$rc" = 0 ] || return "$RAN"
+  done
+}
+
 run_recovery_start() {
   local membership
+  start_command
   if [ -n "$SERVE_PATH" ]; then
     membership=$(reviewed_membership) || return $?
-    _PULSAR_SERVE_TOPOLOGY="$membership" "$REPO_DIR/scripts/with-connect-card.sh" "${COMMAND[@]}"
+    _PULSAR_SERVE_TOPOLOGY="$membership" "${COMMAND[@]}"
   else
-    "$REPO_DIR/scripts/with-connect-card.sh" "${COMMAND[@]}"
+    "${COMMAND[@]}"
   fi
 }
 
@@ -842,8 +897,8 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
       # Start records why it refused; only a refusal for nothing but its
       # memory warning offers starting anyway, on the outcome screen.
       : >"$WORK/blockers.jsonl"
-      COMMAND=(env PULSAR_START_BLOCKERS_FILE="$WORK/blockers.jsonl" "$REPO_DIR/scripts/with-connect-card.sh"
-        "${COMMAND[@]}")
+      start_command
+      COMMAND=(env PULSAR_START_BLOCKERS_FILE="$WORK/blockers.jsonl" "${COMMAND[@]}")
     fi
     [ -z "$SERVE_PATH" ] || COMMAND=(env "_PULSAR_SERVE_TOPOLOGY=$membership" "${COMMAND[@]}")
     printf '\n→ Step %s of %s: %s Ctrl-C requests interruption; this menu returns when the command exits.\n' \
@@ -889,6 +944,10 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
     wait_continue "$TITLE" || return $?
     return "$RAN"
   }
+  if [[ -n $SERVE_PATH && -z $failed && -z $stop_result && $done -gt 0 && ${kinds[done-1]} = start ]]; then
+    started_page
+    return $?
+  fi
   if [ "$rc" = 130 ] && { [ -n "$stop_result" ] || [ -n "$halted" ]; }; then return 130; fi
   # Return to the caller on Enter, even when a refusal offers a memory
   # override or a restart of a service the plan stopped.
@@ -929,6 +988,7 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
       [ "$rc" -ne 130 ] || return 130
       echo
       same_as "$(serve_plan command --plan "$PLAN" --restart "${actions[$choice]#restart:}" --shown)"
+      if [[ -n $SERVE_PATH && $rc = 0 ]]; then started_page; return $?; fi
       wait_continue "Start again" || return $? ;;
     memory)
       # Start's own acknowledgement of its memory warning, chosen here by name;
@@ -940,6 +1000,7 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
       [ "$rc" -ne 130 ] || return 130
       echo
       same_as "$(serve_plan command --plan "$PLAN" --accept-memory-warning --shown)"
+      if [[ -n $SERVE_PATH && $rc = 0 ]]; then started_page; return $?; fi
       wait_continue "Start" || return $? ;;
     inspect)
       "$REPO_DIR/pulsar" models check "${SPEC:0:12}" || rc=$?
