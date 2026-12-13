@@ -70,6 +70,26 @@ class Scope(Scenario):
         with self.assertRaises(review.Refusal):
             self.scope()
 
+    def test_every_saved_machine_must_be_confirmed_for_both_stop_actions(self):
+        for action in ("stop", "stop-all"):
+            for name in ("head", self.ranks[0]["node"]):
+                for flag in (False, 1, None):
+                    with self.subTest(action=action, name=name, confirmed=flag):
+                        self.doc = deepcopy(self.inventory)
+                        node = self.doc["nodes"][name]
+                        if flag is None:
+                            del node["confirmed"]
+                        else:
+                            node["confirmed"] = flag
+                        with self.assertRaises(review.Refusal):
+                            self.scope(action)
+            for version in (True, 1.0):
+                with self.subTest(action=action, version=version):
+                    self.doc = deepcopy(self.inventory)
+                    self.doc["schema_version"] = version
+                    with self.assertRaises(review.Refusal):
+                        self.scope(action)
+
     def test_degraded_needs_mixed_states_and_complete_evidence_or_proof_of_absence(self):
         self.service.update(state="degraded", observability="degraded")
         with self.assertRaises(review.Refusal):
@@ -208,6 +228,46 @@ class ReviewedStop(Scenario):
         path = self.cluster.root / "planned.json"
         path.write_text(result.stdout)
         return str(path)
+
+    def test_a_failed_ownership_read_must_not_remove_a_container_even_with_complete_fields(self):
+        c = self.cluster
+        spec, plan, _ = self.service(1, [0])
+        receipt = self.preview("stop", spec["spec_id"])
+        for phase, status, expected in (("check", 2, 3), ("check", 130, 130), ("remove", 130, 130)):
+            with self.subTest(phase=phase, status=status):
+                result = c.bash(r"""
+python3() {
+  command python3 "$@" || return $?
+  if [[ $1 = -c && ${3:-} = "$PULSAR_MANAGED_LABEL" && ${5:-} = "$PULSAR_RANK_LABEL" ]]; then
+    local phase=check
+    if [[ " ${FUNCNAME[*]} " = *" remove_safe_managed_id_on_node "* ]]; then phase=remove; fi
+    if [[ $phase = "$FAIL_PHASE" ]]; then
+      echo "ownership read failed" >&2
+      return "$FAIL_RC"
+    fi
+  fi
+}
+. "$REPO_DIR/scripts/stop-reviewed.sh" apply "$RECEIPT" stop "$SPEC"
+""", RECEIPT=receipt, SPEC=spec["spec_id"], FAIL_PHASE=phase, FAIL_RC=str(status))
+                self.assertIn("ownership read failed", result.stderr)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(c.removed(), [])
+                self.assertTrue(c.recorded(plan))
+
+    def test_an_interrupted_inventory_takes_precedence_over_an_empty_report(self):
+        c = self.cluster
+        spec, _, _ = self.service(1, [0])
+        stub = c.root / "pulsar"
+        stub.write_text("#!/bin/bash\n[[ $* = 'inventory --json' ]] || exit 2\nexit 130\n")
+        stub.chmod(0o755)
+        result = c.bash(r"""
+runner="$REPO_DIR/scripts/stop-reviewed.sh"
+REPO_DIR="$SERVICE_FIXTURE"
+. "$runner" preview stop "$SPEC"
+""", SPEC=spec["spec_id"])
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(c.removed(), [])
 
     def test_mixed_running_and_exited_service_requires_the_reviewed_states_and_ids(self):
         c = self.cluster
@@ -364,6 +424,46 @@ class ReviewedStop(Scenario):
         self.service(1, [1], variant=1)
         self.refuse(receipt, *args)
         self.assertTrue(c.recorded(plan))
+
+    def test_file_blocker_requires_the_selected_containers_on_the_same_machines(self):
+        c = self.cluster
+        spec, plan, (first, second) = self.service(2, [2, 3])
+        path = c.root / "blocked.json"
+        args = ("--blocked-plan", str(path), "blocker", spec["spec_id"])
+
+        def detail(row):
+            return {"code": "container-reference", "node_id": row["node"],
+                    "container": {"spec_id": spec["spec_id"], "id": row["id"]}}
+
+        initial = [detail(first), detail(second)]
+        for changed in ([], [detail(first), dict(detail(second), node_id=c.node_id(0))],
+                        [detail(first), detail(dict(second, id="d" * 64))],
+                        [detail(dict(first, id=first["id"][:12]))]):
+            with self.subTest(details=changed):
+                path.write_text(json.dumps({"eligible": False, "blocker_details": changed}))
+                result = c.script(COMMAND, "preview", *args)
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertFalse(c.removed())
+
+        def blocked(rows):
+            path.write_text(json.dumps({"plan": {"eligible": False, "blocker_details": rows}}))
+
+        blocked(initial)
+        receipt = self.preview(*args)
+        blocked(initial[:1])
+        self.refuse(receipt, *args)
+        blocked(initial)
+        original = second["id"]
+        second["id"] = "f" * 64
+        c.write()
+        self.refuse(receipt, *args)
+        self.assertTrue(c.recorded(plan))
+        second["id"] = original
+        c.write()
+        result = c.script(COMMAND, "apply", receipt, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(c.removed(), [(c.node_id(3), original), (c.node_id(2), first["id"])])
 
     def test_selected_stop_refuses_a_replacement_even_before_the_question(self):
         c = self.cluster

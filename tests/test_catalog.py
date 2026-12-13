@@ -39,6 +39,8 @@ index = log.read_text().count('"apply"') if log.exists() else 0
 with log.open("a") as stream:
     print(json.dumps(sys.argv[1:]), file=stream)
 if sys.argv[1] == "preview":
+    if sys.argv[2] in ("--reference", "--blocked-plan"):
+        (log.parent / "stop-selection.json").write_bytes(Path(sys.argv[3]).read_bytes())
     if PREVIEW:
         sys.exit(PREVIEW)
     print(format(index, "064x"))
@@ -1532,13 +1534,17 @@ emit_frame() {
             with self.subTest(running=running):
                 if not running:
                     self.setUp()
-                _, result, actions, choices, _ = self.run_menu(
+                spec, result, actions, choices, _ = self.run_menu(
                     ["Check running services (service inventory)", "#0", "Stop", "Back", "Back"],
                     inventory=self.live_inventory() if running else self.blocking_inventory(),
                     confirms=["yes"], env_extra=lambda spec: self.reviewed(spec, apply=(1,)))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(actions, [["pulsar", "inventory", "--json"]])
-                self.assertEqual(self.reviews.read_text().count('"apply"'), 1)
+                reviews = [json.loads(line) for line in self.reviews.read_text().splitlines()]
+                args = ["--reference", reviews[0][2], "stop", spec]
+                self.assertEqual(reviews, [["preview", *args], ["apply", "0" * 64, *args]])
+                published = json.loads((self.reviews.parent / "stop-selection.json").read_text())
+                self.assertIn("services", published)
                 last = " ".join(result.stdout.split()).rpartition("Running?")[2]
                 self.assertTrue(last.startswith(" not observed since Stop"), last)
                 self.assertIn("service outcome unconfirmed", result.stdout)
@@ -1556,8 +1562,10 @@ emit_frame() {
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(actions, [["model-library.sh", "purge", spec, "--plan", "--json"]])
         self.assertIn("machine-0", questions)
-        self.assertEqual([json.loads(line) for line in self.reviews.read_text().splitlines()],
-                         [["preview", "blocker", spec], ["apply", "0" * 64, "blocker", spec]])
+        reviews = [json.loads(line) for line in self.reviews.read_text().splitlines()]
+        args = ["--blocked-plan", reviews[0][2], "blocker", spec]
+        self.assertEqual(reviews, [["preview", *args], ["apply", "0" * 64, *args]])
+        self.assertEqual(json.loads((self.reviews.parent / "stop-selection.json").read_text()), plan)
 
     # R6: a Stop whose fresh inventory saw the one-node service on one confirmed
     # node stops it there without the machine question; the Stop question stays.

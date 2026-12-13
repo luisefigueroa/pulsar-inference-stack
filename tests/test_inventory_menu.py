@@ -415,8 +415,10 @@ else: sys.exit(99)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("Stop every Pulsar service", choices)
         self.assertIn("machine-0", questions)
-        self.assertEqual([json.loads(line) for line in log.read_text().splitlines()],
-                         [["preview", "stop", spec], ["apply", "0" * 64, "stop", spec]])
+        reviews = [json.loads(line) for line in log.read_text().splitlines()]
+        args = ["--reference", reviews[0][2], "stop", spec]
+        self.assertEqual(reviews, [["preview", *args], ["apply", "0" * 64, *args]])
+        self.assertEqual(json.loads((self.root / "stop-selection.json").read_text()), snapshot(spec))
         self.assertEqual(calls, [["inventory", "--json"]] * 3)
 
     def test_stop_refreshes_scope_then_confirms_the_existing_command(self):

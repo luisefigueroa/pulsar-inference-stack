@@ -2253,8 +2253,9 @@ recorded_service_ownership() {
 # record instead of its saved position (recorded_service_ownership).
 container_all_candidate_is_safe() {
   local metadata="${1:?}" placement="${2:?}"
-  local id name managed conf rank
-  IFS=$'\t' read -r id name managed conf rank < <(container_ownership_fields "$metadata")
+  local id name managed conf rank fields
+  fields=$(container_ownership_fields "$metadata") || return $?
+  IFS=$'\t' read -r id name managed conf rank <<<"$fields"
   [ -n "$id" ] || return 1
   container_managed_label_is_true "$managed" || return 1
   [ -n "$conf" ] || return 1
@@ -2800,7 +2801,7 @@ list_managed_container_ids_on_node() {
 # Revalidate then remove one managed id on the node where it was observed.
 # Uses the same stoppability predicate as --all. With "required", a
 # reviewed stop refuses a missing or replaced container.
-# Exit: 0 removed or already gone; 2 refused; 1 operational error.
+# Exit: 0 removed or already gone; 2 refused; 1 operational error; 130 interrupted.
 remove_safe_managed_id_on_node() {
   local index="${1:?node index required}" id="${2:?container id required}"
   local placement meta probe=0 reason conf rank short host
@@ -2815,14 +2816,16 @@ remove_safe_managed_id_on_node() {
     warn "$(human_node_name "$index") is unobservable during revalidation"
     return 1
   fi
-  local observed
-  IFS=$'\t' read -r observed _ _ conf rank < <(container_ownership_fields "$meta")
+  local observed fields
+  fields=$(container_ownership_fields "$meta") || { [ "$?" != 130 ] || return 130; return 2; }
+  IFS=$'\t' read -r observed _ _ conf rank <<<"$fields"
   [[ ${3:-} != required || $observed = "$id" ]] || return 2
-  if ! container_all_candidate_is_safe "$meta" "$placement"; then
+  container_all_candidate_is_safe "$meta" "$placement" || {
+    [ "$?" != 130 ] || return 130
     reason=$(container_all_refuse_reason "$meta" "$placement")
     warn "refusing id=${id:0:12} on $(human_node_name "$index"): $reason"
     return 2
-  fi
+  }
   short="${id:0:12}"
   log "removing stack-managed id=$short $(conf_label_display "$conf") rank=$rank on $(human_node_name "$index")"
   if [ "$index" -eq 0 ]; then
