@@ -451,7 +451,7 @@ download_page() {
 # Keep fields in this call only. Each visit to step four takes a fresh preview.
 download_form() {
   local MODELS_PATH="$MODELS_PATH › Download a model without a recipe"
-  local model="" ref="" host="" value step=1 choice rc start=0
+  local model="" ref="" host="" model_text="" ref_text="" value step=1 choice rc start=0
   local -a hosts=()
   mapfile -t hosts < <(download nodes --files "$FILES")
   if (( ${#hosts[@]} == 0 )); then
@@ -463,23 +463,25 @@ download_form() {
     rc=0
     case "$step" in
       1)
-        value=$(prompt_input "Step 1 of 4 · Model identifier on Hugging Face" "organization/model" "$model") \
+        value=$(prompt_input "Step 1 of 4 · Model identifier on Hugging Face" "organization/model" "$model_text") \
           || { rc=$?; [ "$rc" != 130 ] || return 130; return 0; }
-        if ! [[ $value =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+        model_text=$value
+        if ! [[ $model_text =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
           printf '\nEnter the organization and model name, separated by a slash.\n' | text
           continue
         fi
-        if [ "$value" != "$model" ]; then ref="" host="" start=0; fi
-        model=$value step=2 ;;
+        if [ "$model_text" != "$model" ]; then ref="" ref_text="" host="" start=0; fi
+        model=$model_text step=2 ;;
       2)
-        value=$(PULSAR_INPUT_ESC=back prompt_input "Step 2 of 4 · Revision of $model (commit, branch or tag)" "main" "$ref") \
+        value=$(PULSAR_INPUT_ESC=back prompt_input "Step 2 of 4 · Revision of $model (commit, branch or tag)" "main" "$ref_text") \
           || { rc=$?; [ "$rc" != 130 ] || return 130; step=1; continue; }
-        if ! [[ $value =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+        ref_text=$value
+        if ! [[ $ref_text =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
           printf '\nEnter a commit, branch or tag. Start with a letter or number.\n' | text
           continue
         fi
-        if [ "$value" != "$ref" ]; then host="" start=0; fi
-        ref=$value step=3 ;;
+        if [ "$ref_text" != "$ref" ]; then host="" start=0; fi
+        ref=$ref_text step=3 ;;
       3)
         [ -z "$host" ] || start=$(menu_position "$host" "${hosts[@]}")
         choice=$(_UI_MENU_PATH="$MODELS_PATH › Step 3 of 4 · Destination machine for $model at $ref" \

@@ -105,6 +105,7 @@ review_plan() {
 prompt_input() {
   local n answer
   printf '%s\t%s\n' "$1" "${2:-}" >> "${INPUT_LOG:-/dev/null}"
+  if (( $# >= 3 )); then printf '%s\n' "$3" >> "${PREFILL_LOG:-/dev/null}"; fi
   n=$(cat "$ANSWERS.n" 2>/dev/null || echo 0); echo $((n + 1)) > "$ANSWERS.n"
   answer=$(sed -n "$((n + 1))p" "$ANSWERS")
   case "$answer" in

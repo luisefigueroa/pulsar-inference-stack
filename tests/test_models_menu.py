@@ -929,6 +929,15 @@ class DownloadWithoutARecipe(Menu):
         self.assertFalse(self.manifest().parent.exists())
         self.assert_plain_choices()
 
+    def test_form_preserves_rejected_text_but_drops_the_revision_for_a_different_model(self):
+        log = self.root / "prefill.log"
+        result = self.form("org", NEW, "bad ref", "main", "Back", "broken rev", "esc",
+                           "bad id", NEW, "esc", "other/model", "main", "Cancel", PREFILL_LOG=str(log))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.read_text().splitlines(),
+                         ["", "org", "", "bad ref", "main", "broken rev", NEW, "bad id", "broken rev", NEW, ""])
+        self.assertEqual(self.commands(), SCAN)
+
     def test_form_escape_steps_back_and_interrupt_never_confirms(self):
         self.fixture("acquire-plan", acquire_plan())
         for tail, status in ((["esc", "esc", "esc", "esc"], 0), (["ctrl-c"], 130),
