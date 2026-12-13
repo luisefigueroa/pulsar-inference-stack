@@ -321,8 +321,11 @@ class Harness(unittest.TestCase):
 if [[ $1 = -m && ( $2 = scripts.serve_plan || $2 = scripts.models_page ) ]]; then
     if [[ ( $FAIL_READ = recovery && $3 = outcome && " $* " = *" --choices "* ) ||
           ( $3 = "$FAIL_READ" && " $* " != *" --preview "* ) ]]; then
-        if [[ $FAIL_OUTPUT = partial ]]; then "$TEST_PYTHON" "$@"; fi
-        exit "${FAIL_READ_RC:-2}"
+        if [[ $FAIL_AFTER_PREPARE != 1 || -e $FIXTURES/prepare.count ]]; then
+            if [[ $FAIL_OUTPUT = partial ]]; then "$TEST_PYTHON" "$@"; fi
+            printf '%s %s\n' "$2" "$3" >> "$FIXTURES/failed-read"
+            exit "${FAIL_READ_RC:-2}"
+        fi
     fi
 fi
 ''' + body)
@@ -1631,12 +1634,74 @@ class NeedsEverything(Harness):
         self.assertIn("required files or their use changed", " ".join(result.stdout.split()))
         self.assertEqual(self.ran(), [])
 
+    def test_interrupted_recipe_check_after_preparation_exits_without_another_prompt(self):
+        log = self.reviewed_stops()
+        result = self.run_menu(["Prepare without starting", "yes", "Serve model…"],
+                               "--ready", "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models",
+                               FAIL_READ="selected", FAIL_AFTER_PREPARE="1", FAIL_READ_RC="130",
+                               **self.fail_plan_read())
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        # The command double records KEY.count for each call, including model prepare.
+        self.assertTrue(any(line.startswith("model prepare ") for line in self.ran()))
+        self.assertTrue((self.fixtures / "prepare.count").exists())
+        self.assertEqual((self.fixtures / "failed-read").read_text().splitlines(), ["scripts.serve_plan selected"])
+        self.assertEqual(len(self.menus()), 2)
+        self.assertEqual(self.commands().count("inventory --json"), 1)
+        self.assertFalse(log.exists())
+        self.assertFalse(any(line.startswith(("start ", "stop ")) for line in self.ran()))
+
+    def test_prepare_can_open_a_fresh_plan_for_the_selected_recipe_without_starting_it(self):
+        log = self.reviewed_stops()
+        result = self.run_menu(["Prepare without starting", "yes", "Serve model…", "Cancel"],
+                               "--ready", "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertEqual(self.menus()[-2][1:], ["Serve model…", "Inspect files", "Back"])
+        self.assertEqual(self.menus()[-1][:2], ["Serve model", "Cancel"])
+        self.assertEqual(self.commands().count(f"start {SPEC} --dry-run --json"), 1)
+        self.assertFalse(log.exists())
+        self.assertFalse(any(line.startswith(("start ", "stop ")) for line in self.ran()))
+
+    def test_prepared_files_show_the_exact_manifest_from_a_new_scan(self):
+        from tests.test_models_page import entry, files, home
+        log = self.reviewed_stops()
+        matching = entry("e" * 64, "org/model", [home("n0")])
+        matching["model_commit"] = row()["snapshot_revision"]
+        other = entry("a" * 64, "org/unrelated", [home("n2")])
+        self.fixture("files", envelope(files([matching, other])), nth=2)
+        result = self.run_menu(["Prepare without starting", "yes", "Inspect files", "Continue"],
+                               "--ready", "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn("org/model @ " + matching["model_commit"][:12], result.stdout)
+        self.assertNotIn("org/unrelated", result.stdout)
+        self.assertEqual(self.commands().count("model files --json"), 2)
+        self.assertFalse(log.exists())
+        self.assertFalse(any(line.startswith(("start ", "stop ")) for line in self.commands()))
+
+    def test_invalid_file_inventory_after_preparation_withholds_the_partial_report(self):
+        from tests.test_models_page import entry, files, home
+        log = self.reviewed_stops()
+        matching = entry("e" * 64, "org/model", [home("n0")])
+        matching["model_commit"] = row()["snapshot_revision"]
+        document = files([matching])
+        del document["snapshots"][0]["locations"]
+        self.fixture("files", envelope(document), nth=2)
+        result = self.run_menu(["Prepare without starting", "yes", "Inspect files", "Continue"],
+                               "--ready", "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn("could not confirm the prepared files", result.stderr)
+        self.assertNotIn("org/model @ ", result.stdout)
+        self.assertNotIn("Traceback", result.stdout + result.stderr)
+        self.assertFalse(log.exists())
+        self.assertFalse(any(line.startswith(("start ", "stop ")) for line in self.commands()))
+
     def test_preparation_from_home_never_requests_stop_approval(self):
         log = self.reviewed_stops()
         result = self.run_menu(["enter", "Prepare without starting", "yes", "Back"], PULSAR_MENU_PARENT="Home")
         confirmation = self.confirm_log.read_text()
         self.assertIn(IMAGE, confirmation)
         self.assertIn("Pull from the registry to spark-1, spark-3?", confirmation)
+        self.assertEqual(self.menus()[-1][1:], ["Serve model…", "Inspect files", "Back"])
+        self.assertEqual(self.default_log.read_text().splitlines()[-1], "Serve a model\t2")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(log.exists())
         self.assertEqual(self.ran(), [f"model acquire {SPEC} --node spark-1 --yes",

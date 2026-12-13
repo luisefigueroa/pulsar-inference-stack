@@ -917,6 +917,18 @@ class Outcome(unittest.TestCase):
                 "stopped": [{"conf": OTHER, "name": "org/other", "hosts": ["spark-1"], "in_catalog": True,
                              "node": None}], **fields}
 
+    def test_prepared_inspection_requires_each_exact_revision_and_one_match_per_manifest(self):
+        sets = {name: {"manifest": manifest, "model": "org/" + name, "revision": "a" * 40}
+                for name, manifest in (("target", "b" * 64), ("draft", "d" * 64))}
+        plan = self.plan(file_sets=sets, ready_only=True)
+        target, draft = [{"snapshot_manifest_id": item["manifest"], "model_id": item["model"],
+                          "model_commit": item["revision"]} for item in sets.values()]
+        self.assertEqual(serve.prepared_files(plan, {"snapshots": [draft, target]}), ["b" * 64, "d" * 64])
+        for changed in ([], [target], [target, draft, draft], [target, dict(draft, model_id="org/other")],
+                        [dict(target, model_commit="e" * 40), draft]):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                serve.prepared_files(plan, {"snapshots": changed})
+
     def test_a_finished_plan_names_the_commands_that_ran(self):
         text, choices = serve.outcome(self.plan(), done=3, ran=["./pulsar model prepare abababababab --yes",
                                                                 "./pulsar stop cdcdcdcdcdcd",
