@@ -1600,6 +1600,7 @@ def _compact_removal(cluster: Cluster, plan: dict, spec: str) -> list[str] | Non
     if len(purges) != 1 or not purges[0]["facts"]["copies"]:
         return None
     lines = []
+    deletes_copies = False
     for role, member in members(cluster.catalog[spec]).items():
         manifest = member.get("snapshot_manifest_id")
         originals = [step["facts"]["node"] for step in plan["steps"]
@@ -1618,10 +1619,14 @@ def _compact_removal(cluster: Cluster, plan: dict, spec: str) -> list[str] | Non
             return None
         where = f"original {cluster.host(originals[0])}"
         if deleted:
+            deletes_copies = True
             where += " · copies " + ", ".join(cluster.host(node) for node in cluster.ordered(deleted))
         size = _size(cluster.snapshot_size(spec, role))
         lines.append(f"{clean(role)} · {clean(member['model_id'])} · {size} each · {where}")
-    lines.append("Release references. Delete serving copies, then originals. Keep backups.")
+    if deletes_copies:
+        lines.append("Release references. Delete listed serving copies, then originals. Keep backups.")
+    else:
+        lines.append("Release references. Delete originals only. Keep backups.")
     if all(kind == "verified" for kind, _ in cluster.archives(spec).values()):
         lines.append(plan["footer"][0])
     else:
@@ -2409,7 +2414,7 @@ def decision(plan: dict, *, width: int | None = None) -> str:
     if plan.get("unknown"):
         out.emit(plan["unknown"])
     if plan.get("compact_sets") and any(step["kind"] == "archive" for step in plan["steps"]):
-        out.emit("Existing backups are verified, never replaced.")
+        out.emit("Create missing backups. Verify any existing backups without replacing them.")
     for step in ([] if plan.get("compact_sets") else plan["steps"]):
         # Remove records a shorter sentence with the same file set, machine
         # and size. Keep every effect of the other steps, including releases

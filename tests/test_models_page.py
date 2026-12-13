@@ -817,6 +817,7 @@ class Plans(unittest.TestCase):
             for text in ("Original files on spark-1", "Original files on spark-2", "c" * 40, "e" * 40, MODEL, DRAFT):
                 self.assertIn(text, full)
             if target == "cluster:":
+                self.assertIn("Delete listed serving copies, then originals.", flat(brief))
                 for columns, rows in ((80, 12), (32, 24)):
                     summary = mp.decision(plan, width=columns)
                     self.assertLessEqual(len(summary.splitlines()) + len(mp.plan_choices(plan)) + 3, rows)
@@ -828,6 +829,25 @@ class Plans(unittest.TestCase):
             for width in (32, 44, 80):
                 for renderer in (mp.render, mp.decision):
                     self.assertTrue(all(len(line) <= width for line in renderer(plan, width=width).splitlines()))
+
+    def test_multi_set_brief_distinguishes_originals_from_serving_copies_and_planned_backups(self):
+        row = recipe(snapshots={"target": {"snapshot_manifest_id": MODEL, "model_id": "org/model"},
+                                "draft": {"snapshot_manifest_id": DRAFT, "model_id": "org/draft"}})
+        model = entry(MODEL, "org/model", [home("n0", binding())], specs=[SPEC])
+        draft = entry(DRAFT, "org/draft", [home("n1", binding())], 4 * G, specs=[SPEC])
+        found = cluster([row], files([model, draft]))
+        remove = mp.compose(found, "cluster:" + SPEC)
+        self.assertEqual([step["kind"] for step in remove["steps"]], ["purge", "remove", "remove"])
+        brief = flat(mp.decision(remove, width=44))
+        self.assertIn("Release references. Delete originals only. Keep backups.", brief)
+        self.assertNotIn("serving copies", brief)
+        self.assertIn("No complete backup confirmed", brief)
+        for target in ("backup:", "cluster:"):
+            plan = mp.compose(found, target + SPEC, archive_first=target == "cluster:")
+            self.assertEqual([step["kind"] for step in plan["steps"][:2]], ["archive", "archive"])
+            brief = flat(mp.decision(plan, width=44))
+            self.assertIn("Create missing backups. Verify any existing backups without replacing them.", brief)
+            self.assertNotIn("Existing backups are verified", brief)
 
     def test_multi_set_review_keeps_conditional_deletion_of_a_missing_copy_or_stage_visible(self):
         from model_library.file_discovery import MISSING_STAGE
