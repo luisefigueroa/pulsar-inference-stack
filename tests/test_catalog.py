@@ -798,7 +798,7 @@ raise SystemExit(rc)
             (self.repo / "releases" / f"{extra['spec_id']}.json").write_bytes(pretty_json_bytes(extra))
         shell_root = self.root / "shell"; scripts = shell_root / "scripts"; scripts.mkdir(parents=True)
         shutil.copyfile(ROOT / "scripts/model-storage.sh", scripts / "model-storage.sh")
-        for name in ("with-connect-card.sh", "connect_card.py"):
+        for name in ("with-connect-card.sh", "connect_card.py", "service-check.sh"):
             shutil.copy(ROOT / "scripts" / name, scripts / name)
         (scripts / "lib.sh").write_text('PULSAR_MODEL_LIBRARY_DIR="'+str(self.store.root)+'"\nrequire_cluster_nodes() { CLUSTER_NODE_IDS=(fixture-node); CLUSTER_NODE_HOSTNAMES=(fixture-host); }\nhuman_node_name() { printf "%s\\n" "${CLUSTER_NODE_HOSTNAMES[$1]}"; }\n')
         (scripts / "ui.sh").write_text(self.UI)
@@ -870,6 +870,28 @@ raise SystemExit(rc)
             if block.split("\n")[0] in ("Selected recipe", "Verify files", "Advanced operations",
                                         "Launch options", "Storage and archive"):
                 self.assertIsNone(FORBIDDEN.search(block), block)
+
+    def test_verification_from_browse_uses_the_recorded_placement_and_refuses_incomplete_inventory(self):
+        _, result, actions, choices, questions = self.browse([
+            "<enter>", "Advanced operations…", "Verify running service", "<enter>", "Back", "Back", "Back"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(actions, [["pulsar", "inventory", "--json"]])
+        self.assertNotIn("Which machine runs the service?", choices)
+        self.assertIn("Verification incomplete", result.stdout)
+        self.assertEqual(questions, "")
+
+    def test_verification_keeps_another_recipes_live_status(self):
+        from release_spec.tests.test_serving_guard import FIXTURES, guarded
+        extra = guarded(json.loads((FIXTURES / "spec.json").read_text()))
+        spec, result, actions, _, _ = self.browse([
+            "#3", "Advanced operations…", "Live status", "<enter>", "Back",
+            "#4", "Advanced operations…", "Verify running service", "<enter>", "Back",
+            "#3", "Back", "Back"], additional_specs=(extra,))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(actions, [["status.sh", min(spec, extra["spec_id"])], ["pulsar", "inventory", "--json"]])
+        self.assertIn("Verification incomplete", result.stdout)
+        last = " ".join(result.stdout.split()).rpartition("Running?")[2]
+        self.assertTrue(last.startswith(" a service exists (Live status,"), last)
 
     def test_catalog_shortcuts_pass_the_full_spec_and_restore_the_action(self):
         spec, result, actions, _, questions = self.browse([

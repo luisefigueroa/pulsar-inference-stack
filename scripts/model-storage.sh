@@ -124,7 +124,7 @@ catalog_work() {
 # and LIVE_REFRESHED stays 0 so a Stop question does not present it as current.
 LIVE_REFRESHED=0
 check_running_services() {
-  local catalog_json="$1" captured rc=0
+  local catalog_json="$1" captured rc=0 spec
   CATALOG_RAN=1
   LIVE_REFRESHED=0
   catalog_work || return 0
@@ -134,6 +134,10 @@ check_running_services() {
   if [ "$rc" -eq 0 ] && printf '%s' "$catalog_json" | catalog_menu cards --live "$captured" >/dev/null; then
     mv -f -- "$captured" "$CATALOG_WORK/inventory.json"
     LIVE_FILE="$CATALOG_WORK/inventory.json" LIVE_REFRESHED=1
+    # A successful refresh replaces any inventory invalidated by verification.
+    for spec in "${!SERVICE_OUTCOME[@]}"; do
+      if [[ ${SERVICE_OUTCOME[$spec]} = verify:* ]]; then unset 'SERVICE_OUTCOME[$spec]'; fi
+    done
     return 0
   fi
   rm -f -- "$captured"
@@ -675,6 +679,17 @@ perform_action() {
   local action="$1" label="$2" spec="$3" rc question choice MENU_STORAGE_REVIEW=""
   local -a args=() snapshots=() choices=()
   MENU_SNAPSHOT="" MENU_NODE=""
+  if [[ $BROWSE_PAGE = 1 && $action = observe ]]; then
+    # Observe the recorded placement. A machine picker cannot identify a launch.
+    CATALOG_RAN=1 rc=0
+    page_output "Verifying the recorded launch on every serving machine…" \
+      "$REPO_DIR/scripts/service-check.sh" verify "$spec" "${LIVE_FILE:-}" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
+    HOLD_SCREEN=${PAGE_OUTPUT_IN_PLACE:-1}
+    # Verification checks one launch. Suppress its old status without
+    # losing other recipes' inventory or their individual Start and Stop results.
+    SERVICE_OUTCOME[$spec]="verify:$rc:$(date +%s)"
+    return 0
+  fi
   # Each snapshot line names the snapshot the operation takes, then its choice label.
   mapfile -t snapshots < <(printf '%s' "$VIEW" | awk -F'\t' -v a="$action" '$1 == "snapshot" && $2 == a {print $3}')
   mapfile -t choices < <(printf '%s' "$VIEW" | awk -F'\t' -v a="$action" '$1 == "snapshot" && $2 == a {print $4}')
