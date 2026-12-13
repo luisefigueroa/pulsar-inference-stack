@@ -580,6 +580,28 @@ serve_recipe() {
 # 5. The run
 # ---------------------------------------------------------------------------
 
+# Process substitution can pass on a partial command even when the planner
+# failed. Check its exit status before accepting any arguments.
+read_plan_command() {
+  local args
+  COMMAND=()
+  args=$(serve_plan command --plan "$PLAN" "$@") || return $?
+  mapfile -t COMMAND <<<"$args"
+  [[ ${COMMAND[0]:-} = ./pulsar && ${#COMMAND[@]} -ge 3 ]]
+}
+
+recovery_command() {
+  local rc=0
+  read_plan_command "$@" || rc=$?
+  if [ "$rc" != 0 ]; then
+    [ "$rc" != 130 ] || return 130
+    printf '\nThe recovery command could not be read. No further action ran.\n' | text
+    wait_continue "$TITLE" || return $?
+    return "$RAN"
+  fi
+  resolve "${COMMAND[@]}"
+}
+
 # run_plan: each step's own preview, then its command, in order. Returns RAN
 # when it ran (the outcome was shown), 5 to plan again, 130 on Ctrl-C.
 run_plan() {
@@ -590,10 +612,19 @@ run_plan() {
   local STOP_APPLY_STARTED=0
   local -a targets=()
   local -a indexes=() kinds=() previews=() snapshots=() sentences=() ran=() actions=() labels=()
+  local steps checked
+  rc=0
+  steps=$(serve_plan steps --plan "$PLAN") || rc=$?
+  if [[ $rc != 0 || -z $steps ]]; then
+    [ "$rc" != 130 ] || return 130
+    printf '\nThe plan could not be read. No step ran.\n' | text
+    wait_continue "$TITLE" || return $?
+    return "$RAN"
+  fi
   while IFS=$'\t' read -r index kind _ preview snapshot sentence; do
     indexes+=("$index"); kinds+=("$kind"); previews+=("$preview"); snapshots+=("$snapshot")
     sentences+=("$sentence")
-  done < <(serve_plan steps --plan "$PLAN")
+  done <<<"$steps"
   total=${#indexes[@]}
   for index in "${indexes[@]}"; do
     kind=${kinds[$index]} rc=0 verdict=same reason=""
@@ -641,17 +672,28 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
       if [ -n "$INVENTORY_ERROR" ]; then
         verdict=blocked reason="running services could not be checked"
       else
-        IFS=$'\t' read -r verdict reason < <(serve_plan check-step --plan "$PLAN" --step "$index" \
-          --preview-file "$INVENTORY")
+        checked=$(serve_plan check-step --plan "$PLAN" --step "$index" \
+          --preview-file "$INVENTORY") || {
+          rc=$? failed=$index halted="the plan check did not finish"
+          break
+        }
+        IFS=$'\t' read -r verdict reason <<<"$checked"
       fi
     elif [ "${previews[$index]}" = 1 ]; then
-      mapfile -t COMMAND < <(serve_plan command --plan "$PLAN" --step "$index" --preview)
+      read_plan_command --step "$index" --preview || {
+        rc=$? failed=$index halted="the preview command could not be read"
+        break
+      }
       resolve "${COMMAND[@]}"
       spin "Checking step $((index + 1)) of $total before it runs…" bash -c '"$@" 2>"$0"' "$WORK/step.err" \
         "${COMMAND[@]}" >"$WORK/step.json" || rc=$?
       [ "$rc" -ne 130 ] || { failed=$index; rc=130; break; }
-      IFS=$'\t' read -r verdict reason < <(serve_plan check-step --plan "$PLAN" --step "$index" \
-        --preview-file "$WORK/step.json" --preview-rc "$rc")
+      checked=$(serve_plan check-step --plan "$PLAN" --step "$index" \
+        --preview-file "$WORK/step.json" --preview-rc "$rc") || {
+        rc=$? failed=$index halted="the plan check did not finish"
+        break
+      }
+      IFS=$'\t' read -r verdict reason <<<"$checked"
     fi
     case "$verdict" in
       same) ;;
@@ -665,7 +707,10 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
         failed=$index halted=${reason:-its own check did not confirm the plan}
         break ;;
     esac
-    mapfile -t COMMAND < <(serve_plan command --plan "$PLAN" --step "$index")
+    read_plan_command --step "$index" || {
+      rc=$? failed=$index halted="the reviewed command could not be read"
+      break
+    }
     resolve "${COMMAND[@]}"
     if [ "$kind" = start ]; then
       # Start records why it refused; only a refusal for nothing but its
@@ -699,15 +744,25 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
     [ "${kinds[$failed]}" != start ] || [ -n "$halted" ] || result+=(--blockers "$WORK/blockers.jsonl")
   fi
   echo
-  serve_plan outcome "${result[@]}"
-  [[ -z $stop_result || $rc != 130 ]] || return 130
+  serve_plan outcome "${result[@]}" || {
+    [ "$?" != 130 ] || return 130
+    printf '\nThe outcome could not be displayed. Check services and model files before retrying.\n' | text
+    wait_continue "$TITLE" || return $?
+    return "$RAN"
+  }
+  if [ "$rc" = 130 ] && { [ -n "$stop_result" ] || [ -n "$halted" ]; }; then return 130; fi
   # Return to the caller on Enter, even when a refusal offers a memory
   # override or a restart of a service the plan stopped.
+  local recovery
+  recovery=$(serve_plan outcome "${result[@]}" --choices) || {
+    [ "$?" != 130 ] || return 130
+    recovery=""
+  }
   while IFS=$'\t' read -r action label; do
     if [ "$action" = back ]; then back=${#actions[@]}; fi
     actions+=("$action")
     labels+=("$label")
-  done < <(serve_plan outcome "${result[@]}" --choices)
+  done <<<"$recovery"
   if [ -z "$back" ]; then
     printf 'Recovery choices unavailable. No further action taken.\n' >&2
     return "$RAN"
@@ -718,8 +773,7 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
   case "${actions[$choice]}" in
     again) return 5 ;;
     restart:*)
-      mapfile -t COMMAND < <(serve_plan command --plan "$PLAN" --restart "${actions[$choice]#restart:}")
-      resolve "${COMMAND[@]}"
+      recovery_command --restart "${actions[$choice]#restart:}" || return $?
       # The label is "Start MODEL again": the sentence names the model once, with one "again".
       name=${labels[$choice]#Start } name=${name% again}
       printf '\n→ Starting %s again.\n' "$name" | text
@@ -732,8 +786,7 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
     memory)
       # Start's own acknowledgement of its memory warning, chosen here by name;
       # it is never part of a plan approved beforehand.
-      mapfile -t COMMAND < <(serve_plan command --plan "$PLAN" --accept-memory-warning)
-      resolve "${COMMAND[@]}"
+      recovery_command --accept-memory-warning || return $?
       printf '\n→ %s.\n' "${labels[$choice]}" | text
       "$REPO_DIR/scripts/with-connect-card.sh" "${COMMAND[@]}" || rc=$?
       forget_inventory
