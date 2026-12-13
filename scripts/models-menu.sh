@@ -262,7 +262,7 @@ run_plan() {
     case "${kinds[$index]}:$verdict" in
       register:same)
         [[ $review =~ ^reuse:[0-9a-f]{64}$ ]] || { failed=$index halted="the files could not be identified"; break; } ;;
-      pin:same|unpin:same|purge:same|remove:same|archive:same|move:same|adopt:same)
+      pin:same|unpin:same|purge:same|remove:same|archive:same|restore:same|move:same|adopt:same)
         [[ $review =~ ^[0-9a-f]{64}$ ]] || { failed=$index halted="its review could not be checked"; break; } ;;
       *) review="" ;;
     esac
@@ -299,12 +299,74 @@ run_plan() {
   forget
   echo
   models outcome "${result[@]}"
-  if [[ ${2:-} = find:* && -z $failed && ${#ran[@]} -gt 0 ]]; then
-    review_registered || return $?
+  if [[ -n $failed && ${#ran[@]} -gt 0 && ${2:-} = restore:* && $MODELS_PATH = "Home › "* ]]; then
+    inspect_restore || return $?
+  elif [[ -z $failed && ${#ran[@]} -gt 0 && $MODELS_PATH = "Home › "* ]]; then
+    case "${2:-}" in
+      find:*) review_registered || return $? ;;
+      restore:*) completed_storage "Restore complete" || return $? ;;
+      backup:*|backup-files:*) completed_storage "Backup complete" || return $? ;;
+      move:*|move-files:*) completed_storage "Move complete" || return $? ;;
+      *) wait_continue "$title" || return $? ;;
+    esac
   else
     wait_continue "$title" || return $?
   fi
   return "$CHANGED"
+}
+
+# A partial restore does not authorize preparation or another restore.
+inspect_restore() {
+  local choice rc=0
+  choice=$(_UI_MENU_PATH="$MODELS_PATH › Restore inspection" PULSAR_CHOOSE_DEFAULT=1 \
+    choose_index "Restore inspection" "Inspect files" "Back") \
+    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+  [ "$choice" = 0 ] || return 0
+  capture || return $?
+  if [ -n "$FILES_ERROR" ]; then
+    printf '\nThe file scan failed. Refresh storage information before retrying.\n' | text
+    wait_continue "Inspect files" || return $?
+    return 0
+  fi
+  page_output "" python3 -m scripts.models_page completed --inspect-restore --plan "$PLAN" \
+    "${READ[@]}" --repo-root "$REPO_DIR" || rc=$?
+  [ "$rc" -ne 130 ] || return 130
+  if [[ $rc != 0 || ${PAGE_OUTPUT_IN_PLACE:-1} = 1 ]]; then wait_continue "Inspect files" || return $?; fi
+}
+
+# Refresh the completed operation before offering any new task.
+completed_storage() {
+  local title="$1" rc=0 menu action key label choice position
+  local -a actions=() keys=() labels=()
+  local MODELS_PATH="$MODELS_PATH › $title"
+  capture || return $?
+  if [ -z "$FILES_ERROR" ] && menu=$(view completed --plan "$PLAN"); then
+    while IFS=$'\t' read -r action key label; do
+      [ -n "$action" ] || continue
+      actions+=("$action"); keys+=("$key"); labels+=("$label")
+    done <<<"$menu"
+  fi
+  if (( ${#actions[@]} == 0 )); then
+    printf '\nThe refreshed scan could not confirm the files. Check model information before continuing.\n' | text
+    wait_continue "$title" || return $?
+    return 0
+  fi
+  position=${#actions[@]}
+  choice=$(_UI_MENU_PATH="$MODELS_PATH" PULSAR_CHOOSE_DEFAULT="$position" \
+    choose_index "$title" "${labels[@]}" "Back") \
+    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+  (( choice < position )) || return 0
+  key=${keys[$choice]}
+  case "${actions[$choice]}" in
+    info) show_model_files "$key" "${labels[$choice]%…}" || rc=$? ;;
+    manage) selected_model "$key" || rc=$? ;;
+    ready)
+      PULSAR_MENU_PARENT="$MODELS_PATH" "$REPO_DIR/scripts/serve-menu.sh" --ready --selected-spec "$key" || rc=$?
+      [ "$rc" -ne "$CHANGED" ] || forget ;;
+    check) plan_page "Verify backup" "$key" || rc=$? ;;
+  esac
+  [[ $rc != 90 && $rc != 130 ]] || return "$rc"
+  return 0
 }
 
 # plan_page TITLE TARGET: the plan, Cancel first, until Cancel or a run.
@@ -622,6 +684,14 @@ download_result() {
 
 # Storage shares the models page's plans and the session's collection lock.
 # A returned action names its intent, independently of its row or label.
+show_model_files() {
+  local rc=0
+  page_output "" python3 -m scripts.models_page local --selected "$1" --info \
+    "${READ[@]}" --repo-root "$REPO_DIR" || rc=$?
+  [ "$rc" -ne 130 ] || return 130
+  if [[ $rc != 0 || -n ${PAGE_OUTPUT_IN_PLACE:-} ]]; then wait_continue "$2" || return $?; fi
+}
+
 # Choose among recipes or ways to free space without changing the selected files.
 # TARGET is a complete plan key, a manifest, or a catalog spec ID. Labels never select it.
 model_operation() {
@@ -642,11 +712,7 @@ model_operation() {
   fi
   target=${targets[$choice]}
   case "$action" in
-    info)
-      page_output "" python3 -m scripts.models_page local --selected "$selected" --info \
-        "${READ[@]}" --repo-root "$REPO_DIR" || rc=$?
-      [ "$rc" -ne 130 ] || return 130
-      if [[ $rc != 0 || -n ${PAGE_OUTPUT_IN_PLACE:-} ]]; then wait_continue "$title" || return $?; fi ;;
+    info) show_model_files "$selected" "$title" || return $? ;;
     catalog)
       PULSAR_MENU_PARENT="$path" PULSAR_CATALOG_BROWSE=1 PULSAR_CATALOG_OPEN_SPEC="$target" \
         "$REPO_DIR/pulsar" models menu || rc=$?
@@ -841,10 +907,63 @@ archive_ready() {
   done
 }
 
+# Choose a recipe, one or more matching archives and a confirmed destination.
+# Return to the previous selector on Back. Reread manifests on every visit.
+restore_page() {
+  local MODELS_PATH="$MODELS_PATH › Restore a model" rc choice menu kind key label title path start
+  local step=0 spec="" selection="" model=""
+  local -a keys=() labels=() selections=("" "" "") selectors=()
+  while true; do
+    capture || return $?
+    [ -z "$FILES_ERROR" ] || return "$CHANGED"
+    selectors=()
+    path=$MODELS_PATH
+    if (( step > 0 )); then selectors+=(--spec "$spec"); path+=" › $model"; fi
+    if (( step > 1 )); then selectors+=(--selection "$selection"); fi
+    case "$step" in
+      0) title="Select a catalog recipe" ;;
+      1) title="Select archived files" ;;
+      2) title="Select a destination machine" ;;
+    esac
+    menu=$(view restore-options "${selectors[@]}") || { rc=$?; [ "$rc" != 130 ] || return 130; return 0; }
+    keys=() labels=()
+    while IFS=$'\t' read -r kind key label; do
+      case "$kind" in
+        note) printf '%s\n' "$label" | text ;;
+        option) keys+=("$key"); labels+=("$label") ;;
+      esac
+    done <<<"$menu"
+    start=0
+    [ -z "${selections[$step]}" ] || start=$(menu_position "${selections[$step]}" "${keys[@]}")
+    rc=0
+    choice=$(_UI_MENU_PATH="$path › $title" PULSAR_CHOOSE_DEFAULT="$start" \
+      choose_index "$title" "${labels[@]}" "Back") || rc=$?
+    [[ $rc != 90 && $rc != 130 ]] || return "$rc"
+    if [[ $rc != 0 ]] || (( choice >= ${#keys[@]} )); then
+      (( step > 0 )) || return 0
+      step=$((step - 1))
+      continue
+    fi
+    key=${keys[$choice]}
+    if [ "$key" != "${selections[$step]}" ] && (( step < 2 )); then
+      selections[2]=""
+      [ "$step" != 0 ] || selections[1]=""
+    fi
+    selections[$step]=$key
+    case "$step" in
+      0) spec=$key model=${labels[$choice]} step=1 ;;
+      1) selection=$key step=2 ;;
+      2)
+        plan_page "Review restore" "restore:$spec:$selection:$key" || rc=$?
+        [ "$rc" = 0 ] || return "$rc" ;;
+    esac
+  done
+}
+
 storage_archives() {
   local MODELS_PATH="$MODELS_PATH › Archives" choice rc start=0 focus=""
-  local -a actions=(backup check location back)
-  local -a labels=("Back up a model…" "Verify backups…" "Archive location…" "Back")
+  local -a actions=(backup restore check location back)
+  local -a labels=("Back up a model…" "Restore a model…" "Verify backups…" "Archive location…" "Back")
   while true; do
     archive_ready "$MODELS_PATH" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
     [ -z "$focus" ] || start=$(menu_position "$focus" "${actions[@]}")
@@ -854,6 +973,7 @@ storage_archives() {
     focus=${actions[$choice]} rc=0
     case "$focus" in
       backup) intent_page backup "Back up a model" || rc=$? ;;
+      restore) restore_page || rc=$? ;;
       check) intent_page check "Verify backups" || rc=$? ;;
       location) archive_editor "$MODELS_PATH" || rc=$? ;;
       back) return 0 ;;

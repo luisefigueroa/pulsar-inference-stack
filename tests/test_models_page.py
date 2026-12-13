@@ -485,6 +485,180 @@ class FreeUpSpace(unittest.TestCase):
                 self.assertIsNone(FORBIDDEN.search(label), label)
 
 
+def write_backup(root, model="org/model", size=3):
+    """Only a manifest exists. The picker must never claim it checked the payload."""
+    from tests.test_archive_search import manifest
+    data = manifest(model, commit="c" * 40, size=size)
+    key = data["manifest_id"]
+    directory = root / "pulsar-snapshots" / key
+    directory.mkdir(parents=True)
+    (directory / "manifest.json").write_text(json.dumps(data))
+    return key
+
+
+def restore_preview(root, key, size=3, **changes):
+    document = dict(kind="pulsar-restore-plan", selected_node="n1", snapshot_manifest_id=key,
+                    total_bytes=size, file_count=1, archive_root=str(root),
+                    destination_root="/fixture/destination", destination_space={"available": 8})
+    return {"ok": True, "result": {**document, **changes}}
+
+
+class ArchiveRestore(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.archive = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.key = write_backup(self.archive)
+        self.row = recipe(manifest=self.key, home_node=None, snapshot_revision="c" * 40)
+        self.target = f"restore:{SPEC}:{self.key}:n1"
+
+    def source(self, row=None, inventory=None):
+        source = cluster([row or self.row], inventory or files([]))
+        source.archive_root = str(self.archive)
+        return source
+
+    def options(self, source, *args):
+        rows = list(mp.archive_restore.choices(source, SPEC, *args))
+        return [(value, label) for kind, value, label in rows if kind == "option"]
+
+    def test_restore_without_local_files_registration_or_receipt_checks_exact_manifest(self):
+        other = write_backup(self.archive, size=5)
+        source = self.source()
+        [(key, label)] = self.options(source)
+        self.assertEqual(key, self.key)
+        self.assertNotIn(other, label)
+        self.assertIn("org/model", label)
+        self.assertIsNone(FORBIDDEN.search(label))
+        plan = mp.compose(source, self.target, previews={"0": (restore_preview(self.archive, key), 0)})
+        self.assertEqual(plan["blocked"], [])
+        step, = plan["steps"]
+        command = ["./pulsar", "model", "restore", SPEC, "--node", "spark-2"]
+        self.assertEqual(step["command"], command + ["--yes"])
+        self.assertEqual(step["preview"], command + ["--plan", "--json"])
+        self.assertRegex(step["review"], r"^[a-f0-9]{64}$")
+        rendered = flat(mp.render(plan, width=100))
+        for detail in (str(self.archive), "spark-2", "/fixture/destination", "Available space", "every file hash",
+                       "No service starts", "No archive is deleted"):
+            self.assertIn(detail, rendered)
+        self.assertNotIn("Remove originals", rendered)
+        self.assertEqual(self.options(self.source(dict(self.row, snapshot_revision="d" * 40))), [])
+        self.assertEqual(self.options(self.source(dict(self.row, model_id="org/other"))), [])
+
+    def test_originals_on_any_machine_unread_machine_and_wrong_geometry(self):
+        source = self.source(inventory=files([entry(self.key, "org/model", [home("n2")])]))
+        self.assertEqual(self.options(source), [])
+        with self.assertRaisesRegex(ValueError, "archives changed"):
+            mp.compose(source, self.target)
+        for nodes in ([node("n0", "spark-1"), node("n1", "spark-2")],
+                      [node("n0", "spark-1"), node("n1", "spark-2"), node("n2", "spark-3", unread=True)]):
+            source = self.source(inventory=files([], nodes=nodes))
+            self.assertEqual(self.options(source, self.key), [])
+            with self.assertRaisesRegex(ValueError, "destination"):
+                mp.compose(source, self.target)
+        for count, hosts in ((1, ["n0", "n1", "n2"]), (2, ["n0", "n1"]), (4, ["n0", "n1", "n2"])):
+            source = self.source(dict(self.row, geometry={"nodes": count, "tp": count, "pp": 1}))
+            self.assertEqual([node_id for node_id, _ in self.options(source, self.key)], hosts)
+
+    def test_restore_requires_the_saved_name_and_id_at_selection_and_after_a_scan(self):
+        plan = mp.compose(self.source(), self.target)
+        seen = entry(self.key, "org/model", [home("n1")], specs=[SPEC])
+        for names in ({"n0": "spark-2", "n1": "spark-1", "n2": "spark-3"},
+                      {"n0": "spark-1", "n1": "renamed", "n2": "spark-3"},
+                      {"n0": "spark-1", "n2": "spark-3"}):
+            with self.subTest(names=names):
+                source = self.source()
+                source.names = NodeNames(names, list(names))
+                self.assertEqual(self.options(source, self.key), [])
+                with self.assertRaisesRegex(ValueError, "destination"):
+                    mp.compose(source, self.target)
+                fresh = self.source(inventory=files([seen]))
+                fresh.names = source.names
+                self.assertNotIn("Registered originals", mp.restore_inspection(fresh, plan, width=90))
+                self.assertEqual(mp.completed_options(fresh, plan), [])
+        # A new check can agree with a rename. The earlier review still names the old host.
+        fresh = self.source(inventory=files([seen]))
+        fresh.names = NodeNames({**NAMES.hostnames, "n1": "renamed"}, NAMES.order)
+        fresh.nodes[1]["hostname"] = "renamed"
+        self.assertNotIn("Registered originals", mp.restore_inspection(fresh, plan, width=90))
+        self.assertEqual(mp.completed_options(fresh, plan), [])
+
+    def test_inspection_reports_only_the_sets_confirmed_at_the_selected_destination(self):
+        draft = write_backup(self.archive, "org/draft", 4)
+        member = dict(model_id="org/model", model_commit="c" * 40, snapshot_manifest_id=self.key, home=None)
+        row = recipe(snapshots={"target": member, "draft": dict(member, model_id="org/draft",
+                                                               snapshot_manifest_id=draft)})
+        plan = mp.compose(self.source(row), f"restore:{SPEC}:{self.key},{draft}:n1", previews={
+            "0": (restore_preview(self.archive, self.key), 0), "1": (restore_preview(self.archive, draft, 4), 0)})
+        seen = entry(self.key, "org/model", [home("n1")], specs=[SPEC])
+        current = self.source(row, files([seen]))
+        text = flat(mp.restore_inspection(current, plan, width=90))
+        self.assertEqual(text.count("Registered originals"), 1)
+        self.assertIn("Restore draft", text)
+        self.assertEqual(text.count("Original files not confirmed"), 1)
+        self.assertIn("remaining file sets", text)
+        changed = self.source(row, files([entry(self.key, "org/model", [home("n0")], specs=[SPEC])]))
+        self.assertNotIn("Registered originals", mp.restore_inspection(changed, plan, width=90))
+
+    def test_retired_machine_records_neither_hide_nor_supply_restore_destinations(self):
+        from model_library.file_inventory import OUTSIDE_MEMBERSHIP
+        retired = dict(node("n9", "retired", unread=True), error=OUTSIDE_MEMBERSHIP)
+        inventory = files([entry(NEW, "other/model", [home("n9", state="unknown")])])
+        inventory["nodes"].append(retired)
+        source = self.source(inventory=inventory)
+        self.assertEqual([key for key, _ in self.options(source, self.key)], ["n0", "n1", "n2"])
+        with self.assertRaisesRegex(ValueError, "destination"):
+            mp.compose(source, f"restore:{SPEC}:{self.key}:n9")
+        for changed in ([], [node("n2", "spark-3", unread=True)], [node("n1", "spark-2")]):
+            with self.subTest(current=[item["node_id"] for item in changed]):
+                inventory["nodes"] = [node("n0", "spark-1"), node("n1", "spark-2"), *changed, retired]
+                self.assertEqual(self.options(self.source(inventory=inventory), self.key), [])
+
+    def test_the_restore_picker_extends_a_shared_recipe_prefix(self):
+        other = SPEC[:8] + "f" * 56
+        source = cluster([self.row, dict(self.row, spec_id=other)], files([]))
+        options = {key: label for kind, key, label in mp.archive_restore.choices(source) if kind == "option"}
+        for key in (SPEC, other):
+            self.assertIn(key[:9], options[key])
+
+    def test_different_or_short_restore_preview_is_blocked_and_unknown_space_stays_unknown(self):
+        for changes in (dict(archive_root="/other"), dict(selected_node="n2"), dict(total_bytes=0),
+                        dict(file_count=2), dict(file_count=True), dict(snapshot_manifest_id=DRAFT), dict(eligible=False),
+                        dict(destination_space={"available": 2})):
+            with self.subTest(changes=changes):
+                preview = restore_preview(self.archive, self.key, **changes)
+                plan = mp.compose(self.source(), self.target, previews={"0": (preview, 0)})
+                self.assertTrue(plan["blocked"])
+        preview = restore_preview(self.archive, self.key, destination_space=None)
+        plan = mp.compose(self.source(), self.target, previews={"0": (preview, 0)})
+        self.assertIn("Available space unknown", flat(mp.render(plan, width=80)))
+
+    def test_multiple_file_sets_use_remaining_capacity_and_report_a_partial_result(self):
+        draft = write_backup(self.archive, "org/draft", 4)
+        member = dict(model_id="org/model", model_commit="c" * 40, snapshot_manifest_id=self.key, home=None)
+        row = recipe(snapshots={"target": member, "draft": dict(member, model_id="org/draft",
+                                                               snapshot_manifest_id=draft)})
+        source = self.source(row)
+        keys = [key for key, _ in self.options(source)]
+        self.assertEqual(keys, [f"{self.key},{draft}", self.key, draft])
+        target = f"restore:{SPEC}:{keys[0]}:n1"
+        previews = {"0": (restore_preview(self.archive, self.key), 0),
+                    "1": (restore_preview(self.archive, draft, 4), 0)}
+        plan = mp.compose(source, target, previews=previews)
+        self.assertEqual(plan["blocked"], [])
+        self.assertEqual([step["command"] for step in plan["steps"]], [
+            ["./pulsar", "model", "restore", SPEC, "--snapshot", role, "--node", "spark-2", "--yes"]
+            for role in ("target", "draft")])
+        self.assertEqual([step["facts"]["remaining"] for step in plan["steps"]], [7, 4])
+        text = flat(mp.outcome(plan, done=1, failed=1, rc=1, ran=[plan["steps"][0]["shown"]], width=100))
+        self.assertIn("Completed restore step", text)
+        self.assertIn("org/draft", text)
+        previews["0"][0]["result"]["destination_space"]["available"] = 6
+        self.assertTrue(mp.compose(source, target, previews=previews)["blocked"])
+        row["snapshots"]["draft"] = dict(member)
+        self.assertEqual([key for key, _ in self.options(self.source(row))], [self.key])
+        with self.assertRaisesRegex(ValueError, "archives changed"):
+            mp.compose(self.source(row), target)
+
+
 class Plans(unittest.TestCase):
     def test_remove_from_serving_nodes_is_one_purge_step_with_its_preview_now(self):
         plan = mp.compose(cluster([recipe()], files([ready_model()])), f"purge:{SPEC}")
@@ -1444,6 +1618,73 @@ NEW_FILE = "/checkout/.pulsar/manifests/new/model@cccccccccccc.json"
 def new_model(*locations, archive=None):
     """new/model, downloaded before it has a recipe: a home on spark-2 unless LOCATIONS are given."""
     return entry(NEW, "new/model", list(locations) or [home("n1")], 100 * G, archive=archive)
+
+
+class CompletedStorage(unittest.TestCase):
+    def test_review_move_checks_node_revision_registration_and_manifest(self):
+        source = cluster([], files([new_model()]), saved={NEW: NEW_FILE})
+        plan = mp.compose(source, f"move-files:{NEW}:n0")
+        self.assertEqual(mp.completed_options(source, plan), [])
+        moved = new_model(home("n0"))
+        fresh = cluster([], files([moved]), saved={NEW: NEW_FILE})
+        self.assertEqual(mp.completed_options(fresh, plan), [("info", mp.model_key(moved), "Review new location…")])
+        for other in (dict(moved, model_commit="d" * 40), dict(moved, snapshot_manifest_id=MODEL),
+                      new_model(home("n0"), home("n1")), new_model(location("n0"))):
+            with self.subTest(other=other):
+                self.assertEqual(mp.completed_options(cluster([], files([other])), plan), [])
+
+    def test_backup_result_needs_the_reviewed_receipt_and_root(self):
+        source = cluster([], files([new_model()]), saved={NEW: NEW_FILE})
+        plan = mp.compose(source, f"backup-files:{NEW}")
+        plan["steps"][0]["facts"]["archive_root"] = "/fixture/archive"
+        receipt = dict(archived(), snapshot_manifest_id=NEW)
+        item = new_model(archive=receipt)
+        fresh = cluster([], files([item]), saved={NEW: NEW_FILE})
+        fresh.archive_root = receipt["root"]
+        self.assertEqual(mp.completed_options(fresh, plan), [
+            ("check", f"check-files:{NEW}", "Verify backup…"),
+            ("manage", mp.model_key(item), "Manage model…")])
+        fresh.archive_root = "/fixture/other"
+        self.assertEqual(mp.completed_options(fresh, plan), [])
+        receipt["root"] = fresh.archive_root
+        self.assertEqual(mp.completed_options(fresh, plan), [])
+
+    def test_inspection_distinguishes_same_revision_file_sets_with_shared_prefixes(self):
+        other = MODEL[:8] + "2" * 56
+        member = dict(model_id="org/model", model_commit="c" * 40, snapshot_manifest_id=MODEL)
+        row = recipe(snapshots={"target": member, "draft": dict(member, snapshot_manifest_id=other)})
+        plan = dict(intent="restore", blocked=[], steps=[
+            dict(kind="restore", facts=dict(spec=SPEC, snapshot=role, manifest=manifest,
+                                            node="n1", hostname="spark-2"))
+            for role, manifest in (("target", MODEL), ("draft", other))])
+        target = entry(MODEL, "org/model", [home("n1")], specs=[SPEC])
+        draft = entry(other, "org/model", [home("n1")], specs=[SPEC])
+        draft["catalog_specs"][0]["snapshot"] = "draft"
+        options = mp.completed_options(cluster([row], files([draft, target])), plan)
+        labels = {key: label for action, key, label in options if action == "info"}
+        self.assertIn(MODEL[:9], labels[mp.model_key(target)])
+        self.assertIn(other[:9], labels[mp.model_key(draft)])
+        self.assertEqual(len(set(labels.values())), 2)
+
+    def test_incomplete_rescan_after_restoring_multiple_sets_cannot_start_preparation(self):
+        member = dict(model_id="org/model", model_commit="c" * 40, snapshot_manifest_id=MODEL)
+        row = recipe(snapshots={"target": member, "draft": dict(member, model_id="org/draft",
+                                                               snapshot_manifest_id=DRAFT)})
+        plan = dict(intent="restore", blocked=[], steps=[
+            dict(kind="restore", facts=dict(spec=SPEC, snapshot=role, manifest=manifest,
+                                            node="n1", hostname="spark-2"))
+            for role, manifest in (("target", MODEL), ("draft", DRAFT))])
+        target = entry(MODEL, "org/model", [home("n1")], specs=[SPEC])
+        draft = entry(DRAFT, "org/draft", [home("n1")], specs=[SPEC])
+        draft["catalog_specs"][0]["snapshot"] = "draft"
+        self.assertEqual(mp.completed_options(cluster([row], files([target])), plan), [])
+        fresh = cluster([row], files([draft, target]))
+        options = mp.completed_options(fresh, plan)
+        self.assertEqual([(action, value) for action, value, _ in options],
+                         [("ready", SPEC), ("info", mp.model_key(target)), ("info", mp.model_key(draft))])
+        self.assertIn("org/draft", options[-1][2])
+        draft["catalog_specs"] = []
+        self.assertEqual(mp.completed_options(fresh, plan), [])
 
 
 class LocalModels(unittest.TestCase):

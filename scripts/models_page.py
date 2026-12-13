@@ -74,6 +74,7 @@ from model_library import menu_review  # noqa: E402
 from model_library.file_inventory import id_width  # noqa: E402
 from model_library.node_names import NodeNames  # noqa: E402
 from model_library.render import can_still_copy, short_size  # noqa: E402
+from scripts import archive_restore  # noqa: E402
 from scripts.serve_plan import _facts, _list, envelope_result, load_json, shown  # noqa: E402
 from scripts.terminal_format import MAX_WIDTH, MIN_WIDTH, TerminalWriter, terminal_width  # noqa: E402
 
@@ -244,6 +245,15 @@ class Cluster:
             if node.get("node_id") == node_id and node.get("hostname"):
                 return clean(node["hostname"])
         return self.names(node_id) if node_id else "an unknown node"
+
+    def current_machine(self, node_id: str) -> bool:
+        """A cached scan can predate a rename, a reassigned name or a membership change."""
+        from model_library.file_inventory import OUTSIDE_MEMBERSHIP
+        hostname = (self.names.hostnames or {}).get(node_id)
+        seen = [item for item in self.nodes if item.get("node_id") == node_id]
+        return bool(hostname and self.names.order.count(node_id) == 1 and len(seen) == 1
+                    and seen[0].get("error") != OUTSIDE_MEMBERSHIP and node_id not in self.unread
+                    and seen[0].get("hostname") == hostname)
 
     def hosts(self, node_ids) -> str:
         return _list([self.host(node) for node in self.ordered(node_ids)])
@@ -1694,7 +1704,7 @@ def compose(cluster: Cluster, target: str, *, previews: dict | None = None, arch
                                "to answer. Choose Look again once it does.")
     builder = {"purge": _purge_plan, "clear": _purge_plan, "cluster": _cluster_plan, "move": _move_plan,
                "keep": _pin_plan, "unkeep": _pin_plan, "backup": _backup_plan, "check": _check_plan,
-               "find": _find_plan, "files": _files_plan, "move-files": _files_move_plan,
+               "find": _find_plan, "restore": _restore_plan, "files": _files_plan, "move-files": _files_move_plan,
                "backup-files": _files_backup_plan, "check-files": _files_check_plan}.get(kind)
     if builder is None:
         raise ValueError(f"no plan for {target}")
@@ -1771,7 +1781,7 @@ def _serving_changes(cluster: Cluster, spec: str, entry: dict, manifest: str, ki
 
 def describe_files(cluster: Cluster, plan: dict) -> None:
     """Identify the files and dependencies of each command, in execution order."""
-    labels = {"archive": "Back up", "verify": "Verify backup", "remove": "Remove originals",
+    labels = {"archive": "Back up", "restore": "Restore originals", "verify": "Verify backup", "remove": "Remove originals",
               "move": "Move originals", "pin": "Protect", "unpin": "Remove protection", "purge": "Release"}
     details, brief, released = [], [], set()
     specs = list(dict.fromkeys(step["facts"]["spec"] for step in plan["steps"] if "spec" in step["facts"]))
@@ -1808,6 +1818,8 @@ def describe_files(cluster: Cluster, plan: dict) -> None:
         else:
             manifest = facts["manifest"]
             selected = {None: cluster.entry(manifest) or {"snapshot_manifest_id": manifest}}
+            if kind in ("archive", "move"):
+                facts["model_key"] = model_key(selected[None])
             heading = f"Step {number} · Files without a recipe"
         details.append(heading)
         if facts.get("archive_root"):
@@ -1829,12 +1841,14 @@ def describe_files(cluster: Cluster, plan: dict) -> None:
                                     "No files are copied or replaced.")
                 step["summary"] = f"Verify the existing backup of {label}"
                 facts["changes"] = "records the verified backup"
-            elif not whole and role:
+            elif not whole and role and kind != "restore":
                 step["summary"] = f"{label} · {step['summary']}"
             if (spec, role) in named:
                 details.append(label)
             else:
                 named.add((spec, role))
+                if kind == "restore":
+                    original = None  # A saved location is not evidence that files still exist.
                 details.extend([f"{label} · Original files on {where}" if original else f"{label} · Original files unknown",
                                 f"Revision {clean(revision) if revision else 'unknown'}",
                                 f"Manifest {clean(manifest) if manifest else 'unknown'}"])
@@ -1853,6 +1867,8 @@ def describe_files(cluster: Cluster, plan: dict) -> None:
                     brief.append(f"{label} · Move originals from {where} to {cluster.host(facts['to'])} ({size})")
                     brief.append("Verify and reuse destination files." if facts.get("reuse") else "Copy and verify.")
                     brief.append("Delete originals only after verification.")
+                elif kind == "restore":
+                    brief.append(step["sentence"])
                 elif kind == "verify":
                     brief.append(f"{label} · Verify backup ({size})")
                 elif kind == "archive":
@@ -2374,6 +2390,32 @@ def _pin_plan(cluster: Cluster, plan: dict, spec: str) -> None:
     plan["done"] = f"{name} is kept on the cluster" if pin else f"{name} is no longer kept"
 
 
+def _restore_plan(cluster: Cluster, plan: dict, target: str) -> None:
+    """Each file set has its own read-only preview and locked restore."""
+    spec, node, files = archive_restore.selected(cluster, target)
+    row = cluster.catalog[spec]
+    host = cluster.host(node)
+    plan["title"] = f"Restore {cluster.name(spec)}"
+    remaining = sum(item["total_bytes"] for item in files)
+    for item in files:
+        roles = " and ".join(role or "target" for role in item["roles"])
+        what = f"{clean(roles)} · {clean(item['model_id'])}"
+        role = item["roles"][0]
+        command = ["./pulsar", "model", "restore", spec, *_snapshot_args(row, role), "--node", host]
+        size = item["total_bytes"]
+        facts = {"spec": spec, "snapshot": role, "manifest": item["snapshot_manifest_id"], "node": node,
+                 "hostname": host, "size": size, "count": item["file_count"], "remaining": remaining,
+                 "archive_root": cluster.archive_root, "changes": f"restores original files on {host}"}
+        plan["steps"].append(_step(
+            "restore", f"Restore {what} to {host} ({_size(size)}).",
+            [*command, "--yes"], [*command, "--plan", "--json"], facts,
+            authority=False, entries=cluster.entries, summary=f"Restore {what} to {host}"))
+        remaining -= size
+    plan["footer"] = ["Pulsar found matching archive manifests. Each restore checks every file hash before copying.",
+                      "Completed restores stay on disk if a later step fails. No service starts. No archive is deleted."]
+    plan["done"] = f"restored the selected files of {cluster.name(spec)} to {host}"
+
+
 def _backup_plan(cluster: Cluster, plan: dict, spec: str) -> None:
     row = _spec(cluster, spec)
     name = cluster.name(spec)
@@ -2439,6 +2481,93 @@ def _check_plan(cluster: Cluster, plan: dict, spec: str) -> None:
 def registration_label(cluster: Cluster, spec: str) -> str:
     length = id_width(cluster.catalog, minimum=8)
     return f"{cluster.name(spec)} · {spec[:length]}"
+
+
+def confirmed_files(cluster: Cluster, step: dict) -> dict | None:
+    """Match the reviewed set, catalog role and registered location against a fresh scan."""
+    facts = step["facts"]
+    manifest, spec = facts["manifest"], facts.get("spec")
+    matches = [entry for entry in cluster.snapshots if entry["snapshot_manifest_id"] == manifest]
+    if len(matches) != 1:
+        return None
+    entry = matches[0]
+    recipes = model_recipes(cluster, entry)
+    if recipes is None or (spec and (facts.get("snapshot") or "target") not in recipes.get(spec, [])):
+        return None
+    if not spec and (recipes or model_key(entry) != facts.get("model_key")):
+        return None
+    node = facts["to"] if step["kind"] == "move" else facts["node"]
+    locations = [loc for loc in entry.get("locations") or []
+                 if loc.get("registered_home") and loc.get("state") == "present"]
+    if (not cluster.current_machine(node) or len(locations) != 1 or locations[0].get("node_id") != node
+            or not locations[0].get("hub_path")):
+        return None
+    if step["kind"] == "restore" and facts.get("hostname") != cluster.host(node):
+        return None
+    if step["kind"] == "archive":
+        if (not cluster.archive_root or facts.get("archive_root") != cluster.archive_root
+                or cluster.backup_age(entry.get("archive"), manifest) is None):
+            return None
+    return entry
+
+
+def restore_inspection(cluster: Cluster, plan: dict, *, width: int) -> str:
+    """Report observed originals independently, even after a partially completed restore."""
+    if plan["intent"] != "restore" or not plan["steps"] or any(step["kind"] != "restore" for step in plan["steps"]):
+        raise ValueError("no reviewed restore is available")
+    output = io.StringIO()
+    out = TerminalWriter(width=width, stream=output)
+    out.emit("Files after the restore attempt", role="heading")
+    for step in plan["steps"]:
+        out.blank()
+        out.emit(step["summary"])
+        out.field("Manifest", step["facts"]["manifest"])
+        entry = confirmed_files(cluster, step)
+        if entry is None:
+            out.emit("Original files not confirmed at the reviewed destination. Check File inventory before retrying.")
+        else:
+            home = next(loc for loc in entry["locations"] if loc.get("registered_home") and loc.get("state") == "present")
+            out.field("Registered originals", clean(home["hub_path"]))
+    out.blank()
+    out.emit("This scan checks locations and records. It does not verify hashes or retry the restore.")
+    out.emit("Open Restore a model again to review any remaining file sets.")
+    return output.getvalue().replace(KEEP, " ")
+
+
+def completed_options(cluster: Cluster, plan: dict) -> list[tuple[str, str, str]]:
+    """Offer a new task only for the reviewed files confirmed by the new scan."""
+    from model_library.catalog_menu import guided_recipe
+    intent = plan["intent"]
+    if not plan["steps"] or plan["blocked"] or intent not in (
+            "restore", "backup", "backup-files", "move", "move-files"):
+        return []
+    entries = {}
+    for step in plan["steps"]:
+        entry = confirmed_files(cluster, step)
+        if entry is None:
+            return []
+        entries[model_key(entry)] = entry
+
+    options = []
+    verb = "Inspect files"
+    if intent == "restore":
+        spec = plan["steps"][0]["facts"]["spec"]
+        row = cluster.catalog[spec]
+        if (guided_recipe(row) and archive_restore.destinations(cluster, row)
+                and row["geometry"]["nodes"] <= len(cluster.names.order)):
+            options.append(("ready", spec, "Prepare model…"))
+    elif intent.startswith("backup"):
+        target = plan["target"].replace("backup", "check", 1)
+        if target in dict(check_options(cluster)[0]):
+            options.append(("check", target, "Verify backup…"))
+        verb = "Manage model"
+    else:
+        verb = "Review new location"
+    length = id_width(cluster.by_manifest, minimum=8)
+    for key, entry in entries.items():
+        suffix = f" · {local_title(entry, length)}" if len(entries) > 1 else ""
+        options.append(("manage" if intent.startswith("backup") else "info", key, f"{verb}{suffix}…"))
+    return options
 
 
 def registration_options(cluster: Cluster) -> list[tuple[str, str]]:
@@ -2641,6 +2770,8 @@ def assess(step: dict, preview: Any, rc: int = 0, names: NodeNames | None = None
         if (document.get("home") or {}).get("node_id") != facts.get("node"):
             return "differs", f"it would copy from {names((document.get('home') or {}).get('node_id'))}"
         return "same", ""
+    if kind == "restore":
+        return archive_restore.assess(facts, document)
     if kind == "register":
         # The step holds only if Download's own plan reuses the files found: it never downloads.
         if document.get("kind") != "pulsar-acquisition-plan":
@@ -2735,6 +2866,14 @@ def refine(step: dict, preview: Any, cluster: Cluster) -> None:
                 step["sentence"] += " " + " ".join(routes)
     if step["kind"] == "archive":
         step["facts"]["archive_root"] = document["archive_root"]
+    if step["kind"] == "restore":
+        space = document.get("destination_space") or {}
+        available = space.get("available") if isinstance(space, dict) else None
+        destination = clean(document.get("destination_root") or "folder unknown")
+        capacity = _size(available) if type(available) is int and available >= 0 else "unknown"
+        step["sentence"] += f" Destination {destination}. Available space {capacity}."
+        for line in copy_route_sentences(document, cluster.names):
+            step["sentence"] += " " + line
     if step["kind"] == "purge" and isinstance(document, dict):
         size = plan_effect("purge", document).get("removed_bytes")
         if type(size) is int and STATUS_WORDS["size-unknown"] in step["sentence"]:
@@ -2887,6 +3026,8 @@ def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ra
         for step in steps[:done]:
             if step["kind"] == "archive":
                 out.emit(f"Completed backup step: {step['summary']}.")
+            elif step["kind"] == "restore":
+                out.emit(f"Completed restore step: {step['summary']}.")
         if plan.get("archive_first") and all(step["kind"] == "archive" for step in steps[:done]) and (
                 halted is not None or steps[failed]["kind"] == "archive"):
             out.emit("No removal ran. Check the backups and the files again.")
@@ -2956,6 +3097,14 @@ def main(argv: list[str] | None = None) -> int:
     destinations = sub.add_parser("destinations")
     destinations.add_argument("--manifest", required=True)
     readers.append(destinations)
+    restore = sub.add_parser("restore-options")
+    restore.add_argument("--spec", default="")
+    restore.add_argument("--selection", default="")
+    readers.append(restore)
+    completed = sub.add_parser("completed")
+    completed.add_argument("--plan", required=True)
+    completed.add_argument("--inspect-restore", action="store_true")
+    readers.append(completed)
     registration = sub.add_parser("registration")
     registration.add_argument("--plan", help="Review successfully registered files after a rescan")
     readers.append(registration)
@@ -3016,7 +3165,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 4
             return 0
         if args.command in ("page", "choices", "screen", "options", "previews", "compose", "destinations",
-                            "move-recipes", "after-backup", "local", "registration"):
+                            "move-recipes", "after-backup", "local", "registration", "restore-options", "completed"):
             if args.catalog:
                 with open(args.catalog, encoding="utf-8") as stream:
                     entries = _entries(stream)
@@ -3039,6 +3188,14 @@ def main(argv: list[str] | None = None) -> int:
                 for action, label, card in page_cards(cluster, width,
                                                       lambda line: writer.paint(line, ["choice"] * len(line))):
                     print(f"{action}\t{label}\t{card}")
+            elif args.command == "restore-options":
+                for kind, key, label in archive_restore.choices(cluster, args.spec, args.selection):
+                    print(f"{kind}\t{key}\t{label}")
+            elif args.command == "completed" and args.inspect_restore:
+                sys.stdout.write(restore_inspection(cluster, load_json(args.plan), width=width))
+            elif args.command == "completed":
+                for action, key, label in completed_options(cluster, load_json(args.plan)):
+                    print(f"{action}\t{key}\t{label}")
             elif args.command == "registration":
                 options = (registered_models(cluster, load_json(args.plan)) if args.plan else registration_options(cluster))
                 for key, label in options:
@@ -3067,13 +3224,15 @@ def main(argv: list[str] | None = None) -> int:
                 plan = compose(cluster, args.target, previews=loaded, archive_first=args.archive_first)
                 if args.command == "previews":
                     # INDEX, a tab, then the preview's arguments, each after a tab.
-                    for index, step in enumerate(compose(cluster, args.target,
-                                                         archive_first=args.archive_first)["steps"]):
+                    for index, step in enumerate(plan["steps"]):
                         if step["preview_now"]:
                             print("\t".join([str(index), *step["preview"]]))
                     return 0
                 if not args.out:
                     raise ValueError("compose needs --out")
+                if (plan["intent"] == "restore" and not plan["blocked"]
+                        and any("review" not in step for step in plan["steps"])):
+                    plan["blocked"].append("A restore preview is missing. Review the available backups again.")
                 Path(args.out).write_text(json.dumps(plan, sort_keys=True), encoding="utf-8")
             return 0
         plan = load_json(args.plan)

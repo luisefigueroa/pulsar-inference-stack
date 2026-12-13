@@ -432,6 +432,7 @@ MENUS = {
     ("services-menu.sh", '"Running services"'): ["tests.test_services_menu"],
     ("models-menu.sh", '"Archives"'): ["tests.test_cluster_menu.EveryMenu"],
     ("models-menu.sh", '"Set archive location"'): ["tests.test_models_menu.LocalModels"],
+    ("models-menu.sh", '"Restore inspection"'): ["tests.test_models_menu.Restore"],
     ("models-menu.sh", '"Storage"'): ["tests.test_cluster_menu.EveryMenu"],
     ("models-menu.sh", '"Models on this cluster"'): ["tests.test_models_menu.LocalModels"],
     ("models-menu.sh", '"Manage model"'): ["tests.test_models_menu.LocalModels"],
@@ -522,6 +523,7 @@ class EveryMenu(unittest.TestCase):
         labels = re.findall(r'"([^"]+)"', choices)
         self.assertIn("Back up a model…", labels)
         self.assertIn("Verify backups…", labels)
+        self.assertIn("Restore a model…", labels)
         for label in labels:
             self.assertIsNone(FORBIDDEN.search(label), label)
 

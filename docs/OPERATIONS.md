@@ -1371,6 +1371,25 @@ Use **Storage… → Move model files…** to move files between eligible machin
 
 ### Restore after controller loss
 
+Choose **Storage… → Archives… → Restore a model…**.
+Select a catalog recipe. Pulsar searches the active archive location for its exact manifests.
+A previous receipt on the controller is optional.
+Select the file sets and a destination machine.
+Review the revision, archive location, size and destination of each set.
+The plan starts on **Cancel**.
+
+A matching manifest identifies the files. Restore verifies their hashes before copying.
+If a step fails, earlier restores remain. Select **Inspect files** to check each reviewed destination.
+The scan reports registered originals and unconfirmed sets. It does not verify hashes or retry the restore.
+Open **Restore a model…** again for a new review of the remaining sets.
+Restore never starts a service.
+
+After a successful restore, Pulsar checks the files again. Choose **Inspect files…** to see their locations.
+**Prepare model…** opens a separate plan when the recipe and machines permit it.
+After a backup, choose **Verify backup…** or **Manage model…**.
+After a move, choose **Review new location…**.
+These choices require a matching file scan. **Back** is selected first.
+
 After controller loss, use a fresh public stack checkout, configure the
 archive location and confirmed topology, select the catalog spec and restore.
 The restored bytes must match the spec manifest before local records are
@@ -2214,7 +2233,7 @@ to return to Home. Pressing `q` also leaves the overview.
   sizes in the serving-copy folder. Several folders can share the same disk.
 - **File inventory…** checks the machines and shows the detailed file list.
 - **Free up space…** and **Move model files…** open the existing plan choices.
-- **Archives…** offers backup, verification and archive configuration.
+- **Archives…** offers backup, restoration, verification and archive configuration.
 - **Review unregistered files…** appears when the scan finds files to review.
 - **Refresh storage information** requests a new file scan and budget check.
 
