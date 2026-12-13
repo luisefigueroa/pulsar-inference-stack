@@ -23,7 +23,8 @@ absent. Nothing here contacts a node; the menu (scripts/services-menu.sh)
 runs every command.
 
 `services` prints `CONF<TAB>KIND` lines (KIND `catalog` or `outside`), in the
-order the page lists them: services with a running container first. `choices`
+order the page lists them: services with a running container first. Home uses
+an observed launch key in place of KIND. `choices`
 prints `ACTION<TAB>LABEL` lines; `command` prints a command one argument per
 line, or how the outcome names it with --shown; `question` prints a Stop
 question.
@@ -31,6 +32,7 @@ question.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -48,8 +50,8 @@ from model_library.catalog_menu import OUTSIDE_CATALOG, start_unsupported, stop_
 from model_library.node_names import NodeNames  # noqa: E402
 from model_library.render import short_size  # noqa: E402
 from scripts.cluster_status import ACTIVE_STATES, KEEP, service_name  # noqa: E402
-from scripts.inventory_menu import (SPEC_ID, gpu_process_parts, project, project_others, read_only_line,  # noqa: E402
-                                    stop_all_question, unobserved_hosts)
+from scripts.inventory_menu import (SPEC_ID, gpu_process_parts, project, project_others, rank_order,  # noqa: E402
+                                    read_only_line, stop_all_question, unobserved_hosts)
 from scripts.terminal_format import MAX_WIDTH, MIN_WIDTH, TerminalWriter, terminal_width  # noqa: E402
 
 LABEL_WIDTH = 10
@@ -172,6 +174,22 @@ class Page:
     def raw(self, conf: str) -> dict:
         return next((item for item in self.inventory["services"] if isinstance(item, dict)
                      and item.get("conf") == conf), {})
+
+    def selection(self, conf: str) -> str:
+        """Track the observed launch across refreshes. This key never authorizes an operation."""
+        service = self.raw(conf)
+        nodes = self.inventory.get("nodes") or {}
+        identity = [self.inventory.get("topology_id"), conf, service.get("service_id"),
+                    service.get("selected_spec_id"), service.get("spec_id"), service.get("served_name")]
+        # The inventory can reorder rows or change health, status and timestamps
+        # without changing the launch. Older containers may lack launch labels.
+        for rank in sorted(service.get("ranks") or [], key=rank_order):
+            node = rank.get("node")
+            machine = nodes.get(node) or {}
+            identity.append([rank.get("rank"), machine.get("node_id") or node, machine.get("control_ip"),
+                             rank.get("observed_api_port"),
+                             rank.get("container_id"), rank.get("container_name"), rank.get("labels") or {}])
+        return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
     def row(self, conf: str) -> dict | None:
         return next((row for row in self.entries if row["spec_id"] == conf), None)
@@ -391,7 +409,7 @@ class Page:
         field("Seen", f"{STATUS_WORDS['seen']} {self.age}")
         active = service["state"] in ACTIVE_STATES
         raw = self.raw(conf)
-        if self.from_home:
+        if self.from_home and not outside:
             selected = raw.get("selected_spec_id")
             effective = raw.get("spec_id")
             if selected and selected != conf:
@@ -403,8 +421,7 @@ class Page:
                 while selected[:length] == effective[:length]:
                     length += 1
                 field("Recipe", f"Modified recipe · selected [{selected[:length]}] · effective [{effective[:length]}]")
-                if not outside:
-                    field("Results", "Published results describe the selected spec and are for reference only.")
+                field("Results", "Published results describe the selected spec and are for reference only.")
             elif raw.get("matches_selected_spec") is False:
                 field("Recipe", "Modified recipe · exact IDs unavailable. Refresh service information.")
             elif selected == effective == conf:
@@ -595,7 +612,7 @@ def main(argv: list[str] | None = None) -> int:
                     status=status, topology=topology if isinstance(topology, dict) else None, from_home=args.from_home)
         if args.command == "services":
             for conf, kind in page.order():
-                print(f"{conf}\t{kind}")
+                print(f"{conf}\t{page.selection(conf) if args.from_home else kind}")
         elif args.command == "names":
             # CONF<TAB>LABEL: each service's one name as a list choice.
             for conf, _ in page.order():

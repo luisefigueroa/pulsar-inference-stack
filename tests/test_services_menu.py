@@ -276,6 +276,38 @@ date() {
         self.assertEqual([json.loads(row) for row in log.read_text().splitlines()],
                          [["preview", "stop", SPEC], ["apply", "0" * 64, "stop", SPEC], ["preview", "stop", SPEC]])
 
+    def test_outside_services_get_no_catalog_recipe_or_result_claim(self):
+        for fields in ({}, {"selected_spec_id": THIRD, "spec_id": OTHER, "matches_selected_spec": False}):
+            with self.subTest(fields=fields):
+                page = services_page.Page(inventory(dict(service(THIRD), **fields)), [], from_home=True)
+                text = " ".join(page.screen(THIRD, width=80).split())
+                self.assertIn("Started outside this catalog", text)
+                self.assertNotIn("Recipe", text)
+                self.assertNotIn("Published results", text)
+
+    def test_health_survives_an_aged_inventory_only_for_the_same_launch(self):
+        launch = service(SPEC, plan=PLAN_ID)
+        launch["ranks"][0]["container_id"] = "1" * 64
+        self.inventory(inventory(launch))
+        (self.fixtures / "status.result").write_text(json.dumps(STATUS_OK))
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text(ui.read_text() + """
+date() {
+  if [[ $* = +%s && -s "$WORK/status.json" ]]; then echo $(( $(command date +%s) + 90 )); else command date "$@"; fi
+}
+""")
+        self.fixture("inventory", inventory(launch), nth=2)
+        launch["ranks"][0]["container_id"] = "2" * 64
+        self.fixture("inventory", inventory(launch), nth=3)
+        result = self.run_menu(["enter", "Check it now", "How to connect (a first request to copy)", "Continue",
+                                "Refresh service information", "Back", "Back"], PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.commands(), ["inventory --json", f"status {SPEC}", "inventory --json", "inventory --json"])
+        text = self.text(result)
+        self.assertEqual(text.count("Health answered /health"), 2)
+        self.assertIn("From Check it now", text)
+        self.assertIn("Health not checked", text.rsplit("Health answered", 1)[-1])
+
     def test_an_outside_service_has_its_own_review_and_no_global_control(self):
         self.inventory(inventory(service(THIRD)))
         log = stop_runner(self.root)
