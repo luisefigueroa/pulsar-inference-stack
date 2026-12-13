@@ -100,7 +100,10 @@ review_plan() {
   else
     printf '\n%s\n' "$screen"
   fi
-  PLAN_CHOICE=$(PULSAR_CHOOSE_DEFAULT=0 choose_index "$title" "${labels[@]}")
+  PLAN_CHOICE=$(PULSAR_CHOOSE_DEFAULT=0 choose_index "$title" "${labels[@]}") || return $?
+  if [ -f "$FIXTURES/after-review.json" ]; then
+    cp "$FIXTURES/after-review.json" "$CLUSTER_TOPOLOGY_FILE"
+  fi
 }
 # The next answer is what the operator typed; esc or nothing typed returns 1.
 prompt_input() {
@@ -321,6 +324,11 @@ fi
         self.catalog.write_text(json.dumps({"entries": [{"image": {"digest": IMAGE}, **row} for row in rows]}))
 
     def fixture(self, key, document=None, rc=None, nth=None):
+        if key == "prepare-plan" and isinstance(document, dict) and document.get("ok"):
+            result = document["result"]
+            if result.get("kind") == "pulsar-preparation-plan":
+                topology_id = json.loads(self.topology.read_text())["topology_id"]
+                document = envelope({"spec_id": SPEC, "topology_id": topology_id, **result})
         name = f"{key}.{nth}" if nth else key
         if document is not None:
             (self.fixtures / f"{name}.json").write_text(json.dumps(document))
@@ -721,6 +729,79 @@ class Switch(Harness):
         result = self.run_menu(["Switch model", "yes", "Back"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
         self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
         self.assertEqual(self.ran(), [f"start {SPEC}"])
+
+    def test_compose_cannot_attach_a_new_cluster_to_an_earlier_inventory(self):
+        from unittest import mock
+        from scripts import serve_plan
+
+        result = self.root / "plan.json"
+        args = ["compose", "--from-home", "--spec-id", SPEC, "--repo-root", str(self.root),
+                "--inventory", str(self.fixtures / "inventory.json"), "--out", str(result)]
+        for key in ("prepare", "image", "start"):
+            args.extend(["--preview", f"{key}={self.fixtures / (key + '-plan.json')}"])
+
+        def change_network(*_):
+            self.topology.write_text(json.dumps(dict(topology(), topology_id="b" * 64)))
+            return {}
+
+        env = {"CLUSTER_TOPOLOGY_FILE": str(self.topology), "PULSAR_CLUSTER_CHANGES_FILE": str(self.changes)}
+        for current in (OTHER, SPEC):
+            with self.subTest(current=current), mock.patch.dict(os.environ, env), self.catalog.open() as entries, \
+                    mock.patch("sys.stdin", entries), \
+                    mock.patch.object(serve_plan, "snapshot_sizes", side_effect=change_network):
+                self.topology.write_text(json.dumps(topology()))
+                self.inventory(inventory((current, "running", ["head", "w1", "w2"])))
+                self.assertEqual(serve_plan.main(args), 0)
+                plan = json.loads(result.read_text())
+                self.assertIn("The saved machines could not be verified.", " ".join(serve_plan.render(plan).split()))
+                self.assertNotIn("already running", serve_plan.render(plan))
+                self.assertNotIn("go", dict(serve_plan.choices(plan)))
+
+    def test_a_failed_or_empty_membership_check_cannot_reach_stop_or_start(self):
+        log = self.reviewed_stops()
+        env = self.fail_plan_read()
+        for code, output in ((0, "empty"), (2, "partial"), (130, "partial")):
+            with self.subTest(code=code):
+                self.answers = self.root / f"membership-{code}"
+                self.choose_log = self.root / f"choices-{code}"
+                result = self.run_menu(["Switch model", "Back"], "--selected-spec", SPEC,
+                                       PULSAR_MENU_PARENT="Home › Models", FAIL_READ="checked-membership",
+                                       FAIL_OUTPUT=output, FAIL_READ_RC=str(code), **env)
+                self.assertEqual(result.returncode, 130 if code == 130 else 4, result.stdout + result.stderr)
+                if code == 130:
+                    self.assertEqual(len(self.menus()), 1)
+                self.assertFalse(self.confirm_log.exists())
+                self.assertFalse(log.exists())
+                self.assertEqual(self.ran(), [])
+
+    def test_changed_default_order_invalidates_the_decision_before_stop(self):
+        log = self.reviewed_stops()
+        changed = topology()
+        changed["nodes"].reverse()
+        for rank, node in enumerate(changed["nodes"]):
+            node["rank"] = rank
+        self.fixture("after-review", changed)
+        result = self.run_menu(["Switch model", "Back"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn("Review a new plan", " ".join(result.stdout.split()))
+        self.assertFalse(log.exists())
+        self.assertEqual(self.ran(), [])
+
+    def test_a_cluster_change_after_the_stop_blocks_start(self):
+        log = self.reviewed_stops()
+        stop = self.root / "scripts/stop-reviewed.sh"
+        stop.write_text(stop.read_text().replace('if sys.argv[1] == "preview":', """import os
+assert os.environ["_PULSAR_SERVE_TOPOLOGY"] == "a" * 64
+if sys.argv[1] == "apply":
+    path = Path(os.environ["CLUSTER_TOPOLOGY_FILE"])
+    path.write_text(json.dumps(dict(json.loads(path.read_text()), topology_id="b" * 64)))
+else:"""))
+        result = self.run_menu(["Switch model", "yes", "Back"], "--selected-spec", SPEC,
+                               PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn("Review a new plan", " ".join(result.stdout.split()))
+        self.assertEqual([json.loads(line)[0] for line in log.read_text().splitlines()], ["preview", "apply"])
+        self.assertEqual(self.ran(), [])
 
     def test_the_plan_does_not_authorize_a_stop_or_start_after_a_declined_stop(self):
         log = self.reviewed_stops()
@@ -1143,7 +1224,8 @@ class NeedsEverything(Harness):
 
     def setUp(self):
         super().setUp()
-        self.entries(row(), checked(spec_id=OTHER, model_id="org/other", home=HOME, local_state="ready"))
+        self.entries(row(snapshot_manifest_id="e" * 64),
+                     checked(spec_id=OTHER, model_id="org/other", home=HOME, local_state="ready"))
         self.fixture("files", {"schema_version": 1, "ok": True, "result": {
             "schema_version": 1, "kind": "pulsar-model-file-inventory", "observed_at": utc(NOW), "nodes": [],
             "snapshots": [], "issues": []}})
@@ -1152,9 +1234,29 @@ class NeedsEverything(Harness):
         self.fixture("image-plan", envelope(image_plan((0, "missing"), (1, "ok"), (2, "missing"),
                                                        mode="pull-exact-digest")), nth=2)
         self.fixture("start-plan", start_blocked("model_files_not_ready", "image_missing", "port_in_use"), rc=1)
-        self.fixture("acquire-plan", envelope({"kind": "pulsar-acquisition-plan", "selected_node": "n0"}))
+        source = {"schema_version": 1, "kind": "pulsar-download-source", "model_id": "org/model",
+                  "snapshot_revision": row()["snapshot_revision"],
+                  "files": [{"path": "weights", "size": 8, "sha256": "e" * 64}]}
+        self.fixture("acquire-plan", envelope({"kind": "pulsar-acquisition-plan", "selected_node": "n0",
+                                               "model_id": "org/model", "snapshot_revision": row()["snapshot_revision"],
+                                               "action": "download", "source": source}))
         self.fixture("prepare-plan", envelope(prepare_plan(("n0", "home-view"), ("n1", "copy"), ("n2", "copy"))))
         (self.fixtures / "stop.inventory").write_text(json.dumps(NOTHING_RUNNING))
+
+    def test_failed_discovery_does_not_claim_reusable_files_or_verified_prerequisites(self):
+        from tests.test_catalog_menu import scan, scan_location
+
+        self.fixture("files", scan(scan_location("n1")), rc=2)
+        probe = self.root / "scripts/node-prerequisites.sh"
+        probe.write_text(probe.read_text() + "\nexit 2\n")
+        result = self.run_menu(["Cancel"], "--ready", "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = " ".join(result.stdout.split())
+        self.assertNotIn("Check and record", text)
+        self.assertIn("could not check for reusable originals", text)
+        self.assertIn("Download the model files from Hugging Face", text)
+        self.assertIn("hf on spark-1 was not checked", text)
+        self.assertEqual(self.ran(), [])
 
     def test_each_step_checks_first_then_runs_in_order(self):
         result = self.run_menu(["0", "Go ahead", "Back"])
@@ -1271,6 +1373,30 @@ class NeedsEverything(Harness):
     def test_get_a_model_ready_that_is_cancelled_exits_0(self):
         result = self.run_menu(["0", "Cancel", "Back"], "--ready")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ran(), [])
+
+    def test_home_declines_an_unreviewed_takeover_even_when_it_would_copy_less(self):
+        self.entries(checked(home=HOME, local_state="missing", snapshot_manifest_id="e" * 64))
+        proposed = prepare_plan(("n0", "home-view"), ("n1", "copy"), ("n2", "copy"))
+        self.fixture("prepare-plan", envelope(proposed))
+        proposed["actions"][1].update(action="rebind", previous={"rank": 0, "topology_id": "f" * 64})
+        self.fixture("prepare-plan", envelope(proposed), nth=2)
+        self.fixture("image-plan", envelope(image_plan((0, "ok"), (1, "ok"), (2, "ok"))))
+        result = self.run_menu(["Prepare without starting", "Back"], "--selected-spec", SPEC, "--ready",
+                               PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn("file plan changed after review", " ".join(result.stdout.split()))
+        self.assertEqual(self.ran(), [])
+
+    def test_projected_download_cannot_choose_another_commit(self):
+        path = self.fixtures / "acquire-plan.json"
+        proposal = json.loads(path.read_text())
+        proposal["result"]["source"]["snapshot_revision"] = "a" * 40
+        self.fixture("acquire-plan", proposal)
+        result = self.run_menu(["Prepare without starting", "Back"], "--ready", "--selected-spec", SPEC,
+                               PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn("required files or their use changed", " ".join(result.stdout.split()))
         self.assertEqual(self.ran(), [])
 
     def test_preparation_from_home_never_requests_stop_approval(self):

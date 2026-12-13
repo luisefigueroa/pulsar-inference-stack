@@ -60,7 +60,7 @@ from model_library.catalog import archive_facts, recipe_text  # noqa: E402
 from model_library.catalog_menu import (ARCHIVE_LOCATION, SERVICE_STATES, CARD_NAME_COLUMN,  # noqa: E402
                                         CARD_SPEC_COLUMN, CARD_WRAP_COLUMN, _fit_name, _plan_actions,
                                         _plan_document, clean, copy_route_sentences, distinguishing_facts,
-                                        add_filter_arguments, filter_cards, found_files, guided_recipe, members,
+                                        add_filter_arguments, discovered_files, filter_cards, guided_recipe, members,
                                         node_count, plan_blocked, plan_effect, plan_summary, recorded_node,
                                         services_in_the_way, short_model_names, start_unsupported,
                                         taken_over_reason)
@@ -832,7 +832,7 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
             sources: list[dict] | None = None, previews: dict | None = None,
             hf: Any = None, unanswered: list[str] = (), ready_only: bool = False,
             api_key: str | None = None, image_source: str | None = None, stop: str | None = None,
-            restart: bool = False) -> dict:
+            restart: bool = False, from_home: bool = False) -> dict:
     """The plan for serving ROW, from saved records and the previews given.
 
     PREVIEWS maps "restore:NAME", "prepare", "image" and "start" to their
@@ -1080,8 +1080,8 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
             targets = without_every_snapshot(serving)
             step["facts"] = {"copy_to": targets}
             if targets:
-                step["sentence"] = copy_sentence(targets, "; a copy there that still verifies is taken over, not "
-                                                          "copied again.")
+                tail = ("." if from_home else "; a copy there that still verifies is taken over, not copied again.")
+                step["sentence"] = copy_sentence(targets, tail)
                 step["changes"] = f"writes a prepared copy on {_list([names(item) for item in targets])}"
             else:
                 step["sentence"] = f"Check the files on {_list(hosts)} and record them for this recipe."
@@ -1337,6 +1337,118 @@ def save_plan(services: list[list[str]], *, remove_missing: bool, brief: bool, w
     return output.getvalue()
 
 
+def review_membership(names: NodeNames, repo: Path) -> dict:
+    """Describe the saved cluster behind the machine names and default role order."""
+    topology = _saved_topology(repo) or {}
+    nodes = topology.get("nodes")
+    identifier = topology.get("topology_id")
+    if (not isinstance(identifier, str) or not re.fullmatch("[0-9a-f]{64}", identifier)
+            or not isinstance(nodes, list) or not names.order or len(set(names.order)) != len(names.order)
+            or len(nodes) != len(names.order) or not names.hostnames
+            or any(not isinstance(node, dict) or node.get("rank") != rank
+                   or node.get("node_id") != names.order[rank] or not node.get("hostname")
+                   or node["hostname"] != names.hostnames.get(names.order[rank]) for rank, node in enumerate(nodes))):
+        raise ValueError("the saved cluster or its machine order could not be checked")
+    return {"id": identifier, "members": [[node["node_id"], node["hostname"]] for node in nodes]}
+
+
+def checked_membership(plan: dict, names: NodeNames, repo: Path) -> str:
+    """A default placement must still mean the same ordered machines as at review."""
+    current = review_membership(names, repo)
+    serving = plan["serving"]
+    if (not plan.get("review") or current != plan.get("membership") or not serving
+            or len(set(serving)) != len(serving) or not set(serving) <= set(names.order)
+            or [names(item) for item in serving] != plan["hosts"]):
+        raise ValueError("the saved cluster or serving machines changed. Review a new plan")
+    return current["id"]
+
+
+def storage_review(plan: dict, step: dict, document: dict) -> str:
+    """Check the exact files, ordered actions and source before passing a review to storage."""
+    from model_library.menu_review import fingerprint
+    from model_library.source import validate_source
+    from model_library.state import validate_home
+    kind = step["kind"]
+    expected = plan["file_sets"]
+    spec = plan["spec_id"]
+    if kind == "prepare":
+        parts = document.get("snapshots") if document.get("kind") == "pulsar-preparation-set-plan" else [document]
+        if (document.get("spec_id") != spec or document.get("eligible") is not True
+                or len(parts) != len(expected)
+                or {part.get("snapshot") or "target" for part in parts} != set(expected)):
+            raise ValueError("the preparation no longer covers the selected recipe")
+        for part in parts:
+            selected = expected[part.get("snapshot") or "target"]
+            actions = part["actions"]
+            if (part.get("kind") != "pulsar-preparation-plan" or part.get("eligible") is not True
+                    or part.get("spec_id") != spec or part.get("snapshot_manifest_id") != selected["manifest"]
+                    or part.get("topology_id") != plan["membership"]["id"]
+                    or [a["node_id"] for a in actions] != plan["serving"]
+                    or any(type(a.get("rank")) is not int or a["rank"] != rank
+                           or a.get("action") not in ("copy", "reuse", "bind", "rebind", "home-view")
+                           for rank, a in enumerate(actions))):
+                raise ValueError("the files or serving machines changed")
+            # After a download, the plan can only project original files and ordinary copies.
+            # Taking over or sharing an existing copy needs an explicit new review.
+            if step["projected"] and any(a["action"] in ("bind", "rebind") for a in actions):
+                raise ValueError("the existing copies need another review")
+    else:
+        selected = expected[step.get("snapshot") or "target"]
+        node = step["facts"]["node"]
+        if kind == "restore":
+            if (document.get("kind") != "pulsar-restore-plan" or document.get("selected_node") != node
+                    or document.get("eligible") is False or not document.get("archive_root")
+                    or document.get("snapshot_manifest_id") != selected["manifest"]):
+                raise ValueError("the archive or destination changed")
+        elif document.get("kind") != "pulsar-acquisition-plan":
+            raise ValueError("missing file plan")
+        elif kind == "register":
+            home = validate_home(document["home"])
+            if (document.get("action") != "reuse" or home["node_id"] != node
+                    or home["snapshot_manifest_id"] != selected["manifest"]
+                    or document["manifest"]["manifest_id"] != selected["manifest"]):
+                raise ValueError("the discovered files changed")
+        elif kind == "download":
+            source = validate_source(document["source"])
+            if (document.get("action") != "download" or document.get("selected_node") != node
+                    or document.get("snapshot_revision") != selected["revision"]
+                    or document.get("model_id") != selected["model"]
+                    or source["snapshot_revision"] != selected["revision"] or source["model_id"] != selected["model"]):
+                raise ValueError("the download source or destination changed")
+        else:
+            raise ValueError("unrecognized file operation")
+    return fingerprint("acquire" if kind == "download" else kind, spec, document)
+
+
+def review_files(plan: dict, row: dict, previews: dict) -> None:
+    """Retain exact identities for projected steps and the full scope of concrete proposals."""
+    from model_library.state import checked_id
+    steps = [step for step in plan["steps"] if step["kind"] in FILE_STEPS + ("prepare",)]
+    if not steps or plan["blocked"]:
+        return
+    try:
+        plan["file_sets"] = {name or "target": {"manifest": checked_id(item["snapshot_manifest_id"]),
+                                               "model": item["model_id"], "revision": item["model_commit"]}
+                             for name, item in members(row).items()}
+        for step in steps:
+            if step["kind"] in FILE_STEPS:
+                selected = plan["file_sets"][step.get("snapshot") or "target"]
+                step["sentence"] += f" {clean(selected['model'])} at {clean(selected['revision'])}."
+            if step["kind"] == "prepare" and step["projected"]:
+                step["sentence"] += " Sharing or taking over an existing copy needs another review."
+                continue
+            if step["kind"] not in ("prepare", "restore"):
+                continue
+            key = "prepare" if step["kind"] == "prepare" else f"restore:{step['snapshot']}"
+            document, _ = envelope_result(previews[key])
+            step["storage_review"] = storage_review(plan, step, document)
+            if step["kind"] == "restore":
+                step["sentence"] += f" Archive location {clean(document['archive_root'])}."
+    except (AttributeError, KeyError, TypeError, ValueError):
+        plan["blocked"].append("The required files, source or serving machines could not be verified. "
+                               "Check model files again.")
+
+
 def placement_error(inventory: dict, serving: list[str], names: NodeNames, topology_id: str | None) -> str | None:
     """Require one observation of each selected machine at its saved position."""
     if not topology_id or inventory.get("topology_id") != topology_id:
@@ -1360,7 +1472,7 @@ def placement_error(inventory: dict, serving: list[str], names: NodeNames, topol
 def review_image(plan: dict, row: dict, preview: Any, names: NodeNames, repo: Path) -> None:
     """Bind a Home stage to the image, ordered node IDs and source shown at review."""
     from scripts.image_review import checked_preview, fingerprint, question
-    if plan["blocked"] or plan.get("restart") or plan.get("already") or not plan["serving"]:
+    if plan["blocked"] or plan.get("restart") or plan.get("already") or not plan["serving"] or not plan.get("membership"):
         return
     try:
         # The first inspection asks about a copy, without authorizing a transfer.
@@ -1368,7 +1480,7 @@ def review_image(plan: dict, row: dict, preview: Any, names: NodeNames, repo: Pa
         step = next((item for item in plan["steps"] if item["kind"] == "image"), None)
         mode = ("pull-exact-digest" if step and step["facts"]["mode"] == "pull"
                 else "stream-from-controller")
-        stamp = fingerprint(proposal, plan["spec_id"], proposal["image"], mode, _topology_id(repo),
+        stamp = fingerprint(proposal, plan["spec_id"], proposal["image"], mode, plan["membership"]["id"],
                             names.order, plan["serving"])
         if step:
             step["facts"].update(review=stamp, reference=proposal["image"],
@@ -2012,7 +2124,7 @@ def main(argv: list[str] | None = None) -> int:
     compose_.add_argument("--out", required=True)
     for command in (listing, previews, compose_):
         command.add_argument("--archive-location", choices=sorted(ARCHIVE_LOCATION))
-    for name in ("render", "steps", "choices", "facts", "model", "stop-request", "prepare-only", "stage-review"):
+    for name in ("render", "steps", "choices", "facts", "model", "stop-request", "prepare-only", "stage-review", "checked-membership"):
         sub.add_parser(name).add_argument("--plan", required=True)
     sub.choices["render"].add_argument("--brief", action="store_true")
     compose_.add_argument("--from-home", action="store_true")
@@ -2128,8 +2240,9 @@ def main(argv: list[str] | None = None) -> int:
             entries = _entries(sys.stdin)
             row = _row(entries, args.spec_id)
             serving = serving_nodes(row, names.order, args.node)
+            discovered = discovered_files(args.files)
             found = file_sources(row, serving=serving, order=names.order, archive_location=location,
-                                 files=found_files(args.files), source=args.source, files_node=args.files_node,
+                                 files=discovered, source=args.source, files_node=args.files_node,
                                  not_found=frozenset(None if item == "-" else item for item in args.not_found))
             if args.command == "previews":
                 # NAME, a tab, then the command's arguments, each after a tab;
@@ -2150,19 +2263,35 @@ def main(argv: list[str] | None = None) -> int:
                     document = reviewed_preview(key, document, key in args.failed_preview)
                 loaded["restore:None" if key == "restore:-" else key] = document
             inventory = load_json(args.inventory)
+            topology_id = _topology_id(args.repo_root)
             error = args.inventory_error
             if args.from_home and serving and isinstance(inventory, dict) and not error:
-                error = placement_error(inventory, serving, names, _topology_id(args.repo_root))
+                error = placement_error(inventory, serving, names, topology_id)
             plan = compose(row, entries, names=names, node=args.node, archive_location=location,
                            sizes=snapshot_sizes(args.repo_root, row["spec_id"]),
                            inventory=inventory if isinstance(inventory, dict) else None,
                            inventory_error=error, sources=found, previews=loaded,
                            hf=load_json(args.hf) if args.hf else None,
-                           unanswered=_unanswered(args.repo_root, _topology_id(args.repo_root)),
+                           unanswered=_unanswered(args.repo_root, topology_id),
                            ready_only=args.ready_only, api_key=_api_key(args.repo_root),
-                           image_source=args.image_source, stop=args.stop, restart=args.restart)
+                           image_source=args.image_source, stop=args.stop, restart=args.restart,
+                           from_home=args.from_home)
             if args.from_home:
                 plan["review"] = review_identity(row, entries, names)
+                if discovered is None and found:
+                    plan["warnings"].append("The file scan failed. Pulsar could not check for reusable originals. "
+                                            "Review the source and destination before continuing.")
+                try:
+                    plan["membership"] = review_membership(names, args.repo_root)
+                    if plan["membership"]["id"] != topology_id:
+                        raise ValueError("the cluster changed while building the plan")
+                    if plan["serving"]:
+                        checked_membership(plan, names, args.repo_root)
+                except ValueError:
+                    plan.pop("membership", None)
+                    plan["already"] = None
+                    plan["blocked"].append("The saved machines could not be verified. Review the cluster again.")
+                review_files(plan, row, loaded)
                 review_image(plan, row, loaded.get("image"), names, args.repo_root)
             Path(args.out).write_text(json.dumps(plan, sort_keys=True), encoding="utf-8")
             return 0
@@ -2173,6 +2302,8 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write((decision if args.brief else render)(plan, width=width))
         elif args.command == "prepare-only":
             print(json.dumps(prepare_only(plan), sort_keys=True))
+        elif args.command == "checked-membership":
+            print(checked_membership(plan, names, args.repo_root))
         elif args.command == "stage-review":
             stages = [step["facts"] for step in plan["steps"] if step["kind"] == "image"]
             if len(stages) != 1 or not stages[0].get("review") or not stages[0].get("question"):
@@ -2245,9 +2376,20 @@ def main(argv: list[str] | None = None) -> int:
                             "geometry": {"nodes": item["nodes"]}} for item in list_releases(args.repo_root)]
             except (OSError, ValueError, KeyError, TypeError):
                 entries = []
-            verdict, reason = check_step(plan, args.step, load_json(args.preview_file), args.preview_rc,
+            preview = load_json(args.preview_file)
+            step = plan["steps"][args.step]
+            verdict, reason = check_step(plan, args.step, preview, args.preview_rc,
                                          names=names, entries=entries, repo=args.repo_root)
-            print(f"{verdict}\t{clean(reason)}")
+            stamp = "-"
+            if plan.get("review") and verdict == "same" and step["kind"] in FILE_STEPS + ("prepare",):
+                try:
+                    document, _ = envelope_result(preview)
+                    stamp = storage_review(plan, step, document)
+                    if step.get("storage_review", stamp if step["projected"] else None) != stamp:
+                        verdict, reason = "differs", "the file plan changed after review. Check model files again"
+                except (AttributeError, KeyError, ValueError, TypeError):
+                    verdict, reason = "blocked", "the required files or their use changed. Check model files again"
+            print(f"{verdict}\t{stamp}\t{clean(reason)}")
         elif args.command == "outcome":
             ran = [plan["steps"][index].get("shown") or " ".join(plan["steps"][index]["command"])
                    for index in args.ran_step]

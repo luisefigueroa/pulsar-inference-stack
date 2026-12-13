@@ -66,6 +66,10 @@ load_cluster_topology() {
   _cluster_topology_reset
 
   if [ ! -f "$CLUSTER_TOPOLOGY_FILE" ]; then
+    if [ -n "${_PULSAR_SERVE_TOPOLOGY:-}" ]; then
+      echo "topology: the reviewed cluster is unavailable. Review a new plan." >&2
+      return 1
+    fi
     # No confirmed membership. Standalone single-node operation only;
     # legacy HEAD_IP/WORKER_IP environment variables never construct topology.
     CLUSTER_TOPOLOGY_LOADED=1
@@ -111,6 +115,14 @@ load_cluster_topology() {
 
   if [ "${#CLUSTER_NODE_IDS[@]}" -ne "$CLUSTER_TOPOLOGY_COUNT" ]; then
     echo "topology: row count does not match manifest node count" >&2
+    return 1
+  fi
+
+  # The manifest loader validates this digest over all ordered nodes and links.
+  # Compare the actual rows this command will use, including after a lock wait.
+  if [[ -n ${_PULSAR_SERVE_TOPOLOGY:-} && $CLUSTER_TOPOLOGY_ID != "$_PULSAR_SERVE_TOPOLOGY" ]]; then
+    _cluster_topology_reset
+    echo "topology: the reviewed cluster changed. Review a new plan." >&2
     return 1
   fi
 
