@@ -534,7 +534,8 @@ class FilesWithNoRecipe(Menu):
         self.assertIn("Back up org/model", self.menus()[1])
         self.assertEqual(self.ran(), [f"model archive create --manifest {self.manifest} --yes"])
         self.assertIn("✓ Done: new/model @ cccccccc is backed up.", self.text(result))
-        self.scan(archive={"verified": True, "verified_at": "2020-01-01T00:00:00Z", "root": "/fixture/archive"})
+        self.scan(archive={"verified": True, "verified_at": "2020-01-01T00:00:00Z", "root": str(self.archive),
+                           "snapshot_manifest_id": self.files_id})
         self.again()
         result = self.run_menu([CHECK, "Check the archive of new/model @ cccccccc", "Go ahead", "Continue", "Back",
                                 "Back"], **self.with_archive())
@@ -646,7 +647,7 @@ class Intents(Menu):
         self.assert_plain_choices()
 
     def test_check_the_archives_runs_verify_with_nothing_to_preview(self):
-        self.entries(recipe(archive=archived()))
+        self.entries(recipe(archive=dict(archived(), root=str(self.archive))))
         result = self.run_menu(["Check the archive copies…", "Check the archives of org/model", "Go ahead", "Continue",
                                 "Back", "Back"], **self.with_archive())
         self.assertEqual(result.returncode, 0, result.stderr)

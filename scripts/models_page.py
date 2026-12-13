@@ -66,7 +66,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from model_library.catalog import age_seconds, age_text  # noqa: E402
+from model_library.catalog import age_seconds, age_text, record_age  # noqa: E402
 from model_library.catalog_menu import (ARCHIVE_LOCATION, _plan_actions, _plan_document, clean,  # noqa: E402
                                         members, plan_blocked, plan_effect, plan_summary)
 from model_library import menu_review  # noqa: E402
@@ -312,23 +312,37 @@ class Cluster:
             (pinned if any(binding.get("pinned") for binding in own) else loose).append(location["node_id"])
         return self.ordered(pinned), self.ordered(loose)
 
+    def backup_age(self, record, manifest: str) -> int | None:
+        """Only a dated receipt for these files can establish a verified backup."""
+        if (not manifest or not isinstance(record, dict) or record.get("verified") is not True
+                or record.get("snapshot_manifest_id") != manifest
+                or (self.archive_root is not None and (not self.archive_root or record.get("root") != self.archive_root))):
+            return None
+        return record_age(record, self.now)
+
     def archives(self, spec: str) -> dict:
-        """Each required snapshot's archive fact (kind, age), from the catalog's saved records."""
-        from model_library.catalog import archive_fact, archive_facts
+        """Keep a newer check that contradicts a receipt, as the catalog does."""
+        from model_library.catalog import archive_fact
         row = self.catalog[spec]
-        facts = archive_facts(row, self.now)
-        # The catalog can have been captured before the file scan read a new backup.
-        # Use the same rule as the catalog for a later check that contradicts a receipt.
-        for name, manifest in self.manifests(spec).items():
+        facts = {}
+        for name, member in members(row).items():
+            manifest = member.get("snapshot_manifest_id")
             record = (self.entry(manifest) or {}).get("archive")
-            if (not self.archive_root or not isinstance(record, dict) or record.get("verified") is not True
-                    or record.get("root") != self.archive_root or record.get("snapshot_manifest_id") != manifest):
-                continue
-            observation = row if name is None else members(row)[name].get("observation") or {}
-            facts[name] = archive_fact(observation.get("archive_state", "unknown"), row.get("observation_age_seconds"),
-                                       record, age_seconds(record.get("verified_at"), self.now),
-                                       checked=bool(row.get("checked_at") and observation))
-        return {name: (kind, age) for name, (kind, age, _) in facts.items()}
+            # A scan can see a different receipt from the earlier catalog read.
+            # A bad receipt must not fall back to an older claim of verification.
+            if record is None:
+                record = member.get("archive")
+            age = self.backup_age(record, manifest)
+            observation = row if name is None else member.get("observation") or {}
+            state = observation.get("archive_state", "unknown")
+            if age is None:
+                record = None
+                if state == "verified":
+                    state = "unknown"
+            kind, age, _ = archive_fact(state, row.get("observation_age_seconds"), record, age,
+                                        checked=bool(row.get("checked_at") and observation))
+            facts[name] = kind, age
+        return facts
 
     def archive_words(self, spec: str) -> str:
         facts = self.archives(spec)
@@ -376,7 +390,7 @@ class Cluster:
                  for name, manifest in self.manifests(spec).items()}
         ring = {"host": self.host, "pairs": self.pairs, "topology_id": self.topology_id} if self.names.ring else {}
         return readiness(self.catalog[spec], order=self.names.order, archive_location=self.archive_location,
-                         sizes=sizes, service=None, ring=self.names.ring, **ring)
+                         sizes=sizes, service=None, ring=self.names.ring, archives=self.archives(spec), **ring)
 
     # -- containers that use files --------------------------------------------
 
@@ -425,7 +439,7 @@ def loose_homes(cluster: Cluster) -> list[dict]:
         home = next((location for location in locations if location.get("registered_home")), None)
         if entry.get("catalog_specs") or home is None:
             continue
-        record = entry.get("archive") if isinstance(entry.get("archive"), dict) else None
+        age = cluster.backup_age(entry.get("archive"), entry["snapshot_manifest_id"])
         host = cluster.host(home["node_id"])
         users = cluster.users([home])
         if cluster.unread:
@@ -446,8 +460,7 @@ def loose_homes(cluster: Cluster) -> list[dict]:
         found.append({"id": entry["snapshot_manifest_id"], "entry": entry, "name": _model(entry), "home": home,
                       "node": home["node_id"], "size": entry.get("payload_bytes"),
                       "file": cluster.saved.get(entry["snapshot_manifest_id"]),
-                      "archived": record is not None,
-                      "age": age_seconds(record.get("verified_at"), cluster.now) if record else None,
+                      "archived": age is not None, "age": age,
                       "stays": stays})
     return found
 
@@ -1468,13 +1481,7 @@ def after_backup(cluster: Cluster, approved: dict) -> str:
     for manifest in sorted(required):
         entry = cluster.entry(manifest)
         record = (entry or {}).get("archive")
-        try:
-            verified_age = age_seconds(record.get("verified_at"), cluster.now) if isinstance(record, dict) else None
-        except ValueError:
-            verified_age = None
-        if (not isinstance(record, dict) or record.get("verified") is not True
-                or record.get("snapshot_manifest_id") != manifest or record.get("root") not in roots
-                or verified_age is None):
+        if cluster.backup_age(record, manifest) is None:
             return f"no verified backup was confirmed for file set [{manifest[:12]}]. Check the backup location"
     if approved["intent"] == "cluster":
         spec = approved["target"].partition(":")[2]
@@ -2311,8 +2318,9 @@ def observed_cluster(repo_root, entries, files, budget, location=None, *, budget
         try:
             setting = effective(repo_root)
             location = setting["status"]
-            if setting["health"]["directory_exists"] and setting["health"]["readable"]:
-                archive_root = setting["path"]
+            if location == "configured":
+                # Empty distinguishes an inaccessible location from disabled archives.
+                archive_root = setting["path"] if setting["health"]["directory_exists"] and setting["health"]["readable"] else ""
         except (StorageError, OSError):
             location = "not-configured"
     names = NodeNames.saved(repo_root)

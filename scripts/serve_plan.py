@@ -299,10 +299,10 @@ def without_home(row: dict) -> list:
             if not snapshots[name].get("home")]
 
 
-def archive_available(row: dict, name, archive_location: str) -> bool:
+def archive_available(row: dict, name, archive_location: str, *, archives: dict | None = None) -> bool:
     if archive_location != "configured":
         return False
-    kind = archive_facts(row)[name][0]
+    kind = (archives if archives is not None else archive_facts(row))[name][0]
     return kind in ("present", "verified")
 
 
@@ -344,7 +344,7 @@ def ring_pattern(row: dict) -> bool:
 
 def readiness(row: dict, *, order: list[str], archive_location: str, sizes: dict,
               service: dict | None, ring: bool = False, host=None, pairs: list[tuple[str, str]] = (),
-              topology_id: str | None = None) -> str:
+              topology_id: str | None = None, archives: dict | None = None) -> str:
     """One phrase for where the recipe stands, from saved records and the inventory.
 
     RING: the saved cluster is a ring. Its ranks 0 and 1 are neighbours, so a
@@ -374,7 +374,7 @@ def readiness(row: dict, *, order: list[str], archive_location: str, sizes: dict
         return READINESS["loop"].format(needed=node_count(nodes), have=node_count(len(order)))
     missing = without_home(row)
     if missing:
-        if all(archive_available(row, name, archive_location) for name in missing):
+        if all(archive_available(row, name, archive_location, archives=archives) for name in missing):
             return READINESS["restore"]
         size = [sizes.get(name) for name in missing]
         text = short_size(sum(size)) if size and all(value is not None for value in size) else READINESS["unknown"]

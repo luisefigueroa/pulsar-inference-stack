@@ -91,8 +91,8 @@ def recipe(spec=SPEC, model="org/model", manifest=MODEL, *, home_node="n0", node
     return row
 
 
-def archived(days=4):
-    return {"snapshot_manifest_id": MODEL, "verified": True, "verified_at": utc(NOW - timedelta(days=days)),
+def archived(days=4, *, manifest=MODEL):
+    return {"snapshot_manifest_id": manifest, "verified": True, "verified_at": utc(NOW - timedelta(days=days)),
             "root": "/fixture/archive"}
 
 
@@ -531,6 +531,46 @@ class Plans(unittest.TestCase):
                     else:
                         self.assertIn("no verified archive", text)
                         self.assertIn("downloading it again", text)
+
+    def test_a_receipt_elsewhere_never_hides_backup_or_promises_offline_recovery(self):
+        for changes in ({"root": "/fixture/old"}, {"verified": False}, {"verified_at": None},
+                        {"verified_at": "bad date"}, {"verified_at": utc(NOW + timedelta(days=1))},
+                        {"snapshot_manifest_id": DRAFT}):
+            with self.subTest(changes=changes):
+                record = {**archived(), **changes}
+                loose = {**archived(), "snapshot_manifest_id": NEW, **changes}
+                found = cluster([recipe(archive=record)], files([ready_model(archive=record),
+                                                                 new_model(archive=loose)]),
+                                saved={NEW: "/fixture/manifest.json"})
+                found.archive_root = "/fixture/archive"
+                self.assertNotEqual(found.archives(SPEC)[None][0], "verified")
+                self.assertEqual([key for key, _ in mp.backup_options(found)[0]],
+                                 ["backup:" + SPEC, "backup-files:" + NEW, "back"])
+                self.assertFalse(mp.loose_homes(found)[0]["archived"])
+                for target in ("cluster:" + SPEC, "files:" + NEW):
+                    plan = mp.compose(found, target)
+                    self.assertIn("archive-first", dict(mp.plan_choices(plan)))
+                    self.assertNotIn("without the internet", mp.render(plan))
+        found = cluster([recipe(archive=archived())], files([ready_model(archive=archived())]))
+        found.archive_root = ""
+        self.assertNotIn("without the internet", mp.archive_after(found, SPEC, plan=True))
+
+    def test_initial_removal_rejects_invalid_verification_times_from_scan_and_catalog(self):
+        for stamp in ("unknown", None, utc(NOW + timedelta(days=1)), 0, "2025-01-01"):
+            record = dict(archived(), verified_at=stamp)
+            for row, scan in ((recipe(), record), (recipe(archive=record), None),
+                              (recipe(archive=archived()), record),
+                              (recipe(snapshots={"target": {"snapshot_manifest_id": MODEL,
+                                                             "model_id": "org/model", "archive": record}}), None)):
+                with self.subTest(stamp=stamp, scan=scan, named="snapshots" in row):
+                    found = cluster([row], files([ready_model(archive=scan)]))
+                    found.archive_root = "/fixture/archive"
+                    page = mp.page(found)
+                    self.assertNotIn("archived, verified", page)
+                    self.assertNotIn("needs restoring", page)
+                    self.assertIn("archive-first", dict(mp.plan_choices(mp.compose(found, f"cluster:{SPEC}"))))
+                    plan = mp.compose(found, f"cluster:{SPEC}", archive_first=True)
+                    self.assertEqual([step["kind"] for step in plan["steps"]], ["archive", "purge", "remove"])
 
     def test_every_file_set_must_have_a_verified_backup_before_removal(self):
         row = recipe(snapshots={"target": {"snapshot_manifest_id": MODEL, "model_id": "org/model"},
@@ -1076,7 +1116,7 @@ class FilesWithNoRecipe(unittest.TestCase):
                          "archive, so getting it back means downloading it again (100 GiB). Its plan offers to back "
                          "it up first.")
         self.assertFalse([text for text, _ in blocked if "new/model" in text])
-        archived_ = mp.free_options(self.found(new_model(archive=archived())))[0]
+        archived_ = mp.free_options(self.found(new_model(archive=archived(manifest=NEW))))[0]
         self.assertIn("Its archive was verified 4 days ago, so it can be restored without the internet.",
                       flat(next(item for item in archived_ if item["target"] == f"files:{NEW}")["text"]))
 
@@ -1094,7 +1134,7 @@ class FilesWithNoRecipe(unittest.TestCase):
                                             "archive recorded. This page cannot back it up: their manifest")
                             and line.endswith("it keeps the files there and downloads nothing.")
                             for line in lines), lines)
-        archived_ = self.found(new_model(archive=archived()), saved=False)
+        archived_ = self.found(new_model(archive=archived(manifest=NEW)), saved=False)
         self.assertEqual(mp.check_options(archived_)[0][-1], ("back", "Back"))
         self.assertNotIn(f"check-files:{NEW}", [target for target, _ in mp.check_options(archived_)[0]])
         self.assertTrue(any("This page cannot check it: their manifest" in line
@@ -1148,7 +1188,7 @@ class FilesWithNoRecipe(unittest.TestCase):
         self.assertIn("Its archive is made first and stays", flat(mp.render(first)))
         self.assertEqual(mp.plan_choices(first), [("cancel", "Cancel"), ("go", "Go ahead")])
         # Archived already: no step makes an archive, and none is offered.
-        kept = mp.compose(self.found(new_model(archive=archived())), f"files:{NEW}", archive_first=True)
+        kept = mp.compose(self.found(new_model(archive=archived(manifest=NEW))), f"files:{NEW}", archive_first=True)
         self.assertEqual([step["kind"] for step in kept["steps"]], ["remove"])
         self.assertIn("Its archive stays, verified 4 days ago", flat(mp.render(kept)))
         # Without an archive location the plan says where it is set and offers no backup.
@@ -1186,7 +1226,7 @@ class FilesWithNoRecipe(unittest.TestCase):
                       flat(mp.render(plan)))
         # Not archived: nothing to check.
         self.assertNotIn(f"check-files:{NEW}", [target for target, _ in mp.check_options(self.found())[0]])
-        archived_ = self.found(new_model(archive=archived()))
+        archived_ = self.found(new_model(archive=archived(manifest=NEW)))
         self.assertNotIn(f"backup-files:{NEW}", [target for target, _ in mp.backup_options(archived_)[0]])
         self.assertIn((f"check-files:{NEW}", "Check the archive of new/model @ cccccccc"), mp.check_options(archived_)[0])
         check = mp.compose(archived_, f"check-files:{NEW}")
