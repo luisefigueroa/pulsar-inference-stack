@@ -933,6 +933,18 @@ class Outcome(unittest.TestCase):
         self.assertEqual(printed.getvalue().splitlines(), ["./pulsar", "start", SPEC, "--accept-memory-warn",
                                                            "./pulsar start abababababab --accept-memory-warn"])
 
+    def test_memory_acknowledgement_preserves_the_spec_and_order_of_named_machines(self):
+        plan = self.plan(hosts=["spark-3", "spark-1"], serving=["n2", "n0"])
+        command = ["./pulsar", "start", SPEC, "--placement-nodes", "spark-3,spark-1"]
+        plan["steps"][2]["command"] = command
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plan.json"
+            path.write_text(json.dumps(plan))
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as printed:
+                serve.main(["command", "--plan", str(path), "--accept-memory-warning"])
+                serve.main(["command", "--plan", str(path), "--step", "2"])
+        self.assertEqual(printed.getvalue().splitlines(), [*command, "--accept-memory-warn", *command])
+
 
 class Authority(unittest.TestCase):
     def test_no_code_path_passes_replace_or_pull_image_and_a_pull_is_its_own_step(self):

@@ -31,6 +31,10 @@ prompt_input() { [ "${INPUT_RC:-0}" = 0 ] || return "$INPUT_RC"; printf '%s\n' "
 emit_error() { cat >&2; }
 confirm() {
   printf '%s\n' "$1" >> "$CONFIRM_LOG"
+  if [ "$1" = "Try another path?" ]; then
+    printf 'Retry default=%s\n' "$2" >> "$CONFIRM_LOG"
+    return "${RETRY_RC:-$CONFIRM_RC}"
+  fi
   return "${CONFIRM_RC:-1}"
 }
 ''')
@@ -67,10 +71,20 @@ confirm() {
         self.assertIn("is not an existing directory", result.stderr)
         self.assertIn("does not create archive storage", result.stderr)
         self.assertIn("Try another path?", self.confirm_log.read_text())
+        self.assertIn("Retry default=no", self.confirm_log.read_text())
         self.assertNotIn("Save this archive location", self.confirm_log.read_text())
         self.assertFalse(missing.exists())
         self.assertFalse((self.root / ".env").exists())
         self.assertEqual(self.choose_log.read_text().splitlines(), ["Archive storage"] * 2)
+
+    def test_rejected_archive_location_also_defaults_to_no_retry(self):
+        # This directory exists, but the configuration check rejects parent traversal.
+        result = self.run_menu(self.root / "releases" / "..", confirm_rc=0, RETRY_RC="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("without parent traversal", result.stderr)
+        self.assertIn("Retry default=no", self.confirm_log.read_text())
+        self.assertEqual(self.choose_log.read_text().splitlines(), ["Archive storage"] * 2)
+        self.assertFalse((self.root / ".env").exists())
 
     def test_without_gum_the_menu_names_commands_and_changes_nothing(self):
         env = {key: value for key, value in os.environ.items() if not key.startswith(("PULSAR_", "GUM"))}

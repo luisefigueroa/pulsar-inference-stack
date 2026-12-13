@@ -65,6 +65,7 @@ choose_index() {
     "") echo "UNEXPECTED MENU" >> "$CHOOSE_LOG"; return 1 ;;
     esc) return 1 ;;
     ctrl-c) return 130 ;;
+    enter) printf '%s\n' "${PULSAR_CHOOSE_DEFAULT:-0}" ;;
     [0-9]*) printf '%s\n' "$answer" ;;
     *)
       local index=0 option first
@@ -372,6 +373,7 @@ class Entry(Harness):
         result = self.run_menu(["Back"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.menus(), [["Serve a model", "Serve on the cluster as saved", "Back"]])
+        self.assertEqual(self.default_log.read_text().splitlines(), ["Serve a model\t1"])
         self.assertIn("✗ The cluster check did not finish", result.stdout)
         self.assertEqual(self.ran(), [])
 
@@ -393,6 +395,25 @@ class Entry(Harness):
         self.assertNotIn("Go ahead", plan)
         self.assertIn("spark-3 did not answer the last cluster check", " ".join(result.stdout.split()))
         self.assert_plain_choices()
+
+    def test_enter_in_change_review_leaves_saved_answers_unchanged(self):
+        self.save_changes(*changes(missing=["n2"]))
+        self.inventory(NOTHING_RUNNING)
+        before = self.changes.read_bytes()
+        result = self.run_menu(["enter"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.changes.read_bytes(), before)
+        self.assertEqual(self.commands(), ["inventory --json"])
+        self.assertEqual(len(self.menus()), 1)
+
+    def test_an_inherited_cursor_cannot_approve_a_stop_to_save_membership(self):
+        self.save_changes(*changes(missing=["n2"]))
+        (self.root / "service-inventory.json").write_text(json.dumps({**OTHER_RUNNING, "generated_at": utc(NOW)}))
+        result = self.run_menu(["Stop the running service, save the change, then continue", "enter"],
+                               PULSAR_CHOOSE_DEFAULT="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus()[1], ["Stop, save, then continue", "Cancel", "Go ahead"])
+        self.assertEqual(self.ran(), [])
 
     def test_a_running_service_offers_stop_save_then_continue(self):
         self.save_changes(*changes(missing=["n2"]))
@@ -604,6 +625,28 @@ class Switch(Harness):
         self.assertEqual(self.ran(), [f"stop {OTHER}", f"start {SPEC}", f"start {SPEC} --accept-memory-warn"])
         self.assertIn("Same as: ./pulsar start abababababab --accept-memory-warn", text)
         self.assert_plain_choices()
+
+    def test_esc_from_recovery_does_not_restart_or_override(self):
+        self.fixture("start", rc=1, nth=1)
+        self.blockers("memory_warning")
+        result = self.run_menu(["0", "Go ahead", "esc"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ran(), [f"stop {OTHER}", f"start {SPEC}"])
+        self.assertEqual(self.default_log.read_text().splitlines()[-1], "Serve a model\t2")
+
+    def test_interrupted_recovery_exits_without_a_retry(self):
+        self.fixture("start", rc=1, nth=1)
+        self.blockers("memory_warning")
+        result = self.run_menu(["0", "Go ahead", "ctrl-c"])
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(self.ran(), [f"stop {OTHER}", f"start {SPEC}"])
+
+    def test_enter_does_not_restart_a_previous_service_after_an_ordinary_failure(self):
+        self.fixture("start", rc=1, nth=1)
+        result = self.run_menu(["0", "Go ahead", "enter"], PULSAR_CHOOSE_DEFAULT="0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus()[-1], ["Serve a model", "Start org/other again", "Back"])
+        self.assertEqual(self.ran(), [f"stop {OTHER}", f"start {SPEC}"])
 
     def test_starting_anyway_is_offered_for_no_other_blocker(self):
         for codes, rc in ((("memory_warning", "port_in_use"), 1), (("memory_insufficient",), 1),
@@ -875,8 +918,7 @@ class Sources(Harness):
         self.assertIn("1. Restore the model files from the archive to spark-1", " ".join(result.stdout.split()))
 
     def test_starting_anyway_is_offered_after_a_refused_start_with_nothing_stopped_too(self):
-        # Open question for the maintainer: 3.5.1 names the outcome after a Stop; the
-        # choice follows the refusal, so it is offered where nothing was stopped as well.
+        # The refusal determines eligibility, regardless of earlier steps.
         self.entries(checked(home=HOME, local_state="ready"))
         self.inventory(NOTHING_RUNNING)
         self.fixture("prepare-plan", envelope(prepare_plan(("n0", "reuse"), ("n1", "reuse"), ("n2", "reuse"))))

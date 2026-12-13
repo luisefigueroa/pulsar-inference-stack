@@ -52,7 +52,7 @@ set_archive_location() {
     path=$(prompt_input "Existing absolute directory:" "/existing/absolute/directory") || return $?
     if [ ! -d "$path" ]; then
       printf '%s\n' "$path is not an existing directory. Pulsar does not create archive storage." | emit_error
-      confirm "Try another path?" yes || return $?
+      confirm "Try another path?" no || return $?
       continue
     fi
     confirm "Save this archive location? $path" no || return $?
@@ -63,7 +63,7 @@ set_archive_location() {
       rc=$?
       printf '%s\n' "$output" | emit_error
       [ "$rc" -ne 130 ] || return 130
-      confirm "Try another path?" yes || return $?
+      confirm "Try another path?" no || return $?
     fi
   done
 }

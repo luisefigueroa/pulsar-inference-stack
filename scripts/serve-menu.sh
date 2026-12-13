@@ -152,7 +152,7 @@ entry_check() {
       not-checked)
         echo
         serve_plan entry --explain
-        choice=$(choose_index "$TITLE" "$AS_SAVED" "Back") \
+        choice=$(PULSAR_CHOOSE_DEFAULT=1 choose_index "$TITLE" "$AS_SAVED" "Back") \
           || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 1; }
         [ "$choice" = 0 ] || return 1
         return 0 ;;
@@ -204,7 +204,7 @@ stop_save_continue() {
     echo "Then choose the model to serve. Its plan copies the files again where needed, taking over copies that"
     echo "still verify, and starts it. Nothing serves from step 1 until that Start."
   } | text
-  choice=$(choose_index "Stop, save, then continue" "Cancel" "Go ahead") \
+  choice=$(PULSAR_CHOOSE_DEFAULT=0 choose_index "Stop, save, then continue" "Cancel" "Go ahead") \
     || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 1; }
   [ "$choice" = 1 ] || return 1
   for index in "${!confs[@]}"; do
@@ -553,7 +553,7 @@ serve_recipe() {
 # when it ran (the outcome was shown), 5 to plan again, 130 on Ctrl-C.
 run_plan() {
   local index kind preview snapshot sentence verdict reason rc interrupted done=0 total
-  local failed="" halted="" choice action label name
+  local failed="" halted="" choice action label name back=""
   local -a indexes=() kinds=() previews=() snapshots=() sentences=() ran=() actions=() labels=()
   while IFS=$'\t' read -r index kind _ preview snapshot sentence; do
     indexes+=("$index"); kinds+=("$kind"); previews+=("$preview"); snapshots+=("$snapshot")
@@ -638,10 +638,19 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
   fi
   echo
   serve_plan outcome "${result[@]}"
-  actions=() labels=()
-  while IFS=$'\t' read -r action label; do actions+=("$action"); labels+=("$label"); done \
-    < <(serve_plan outcome "${result[@]}" --choices)
-  choice=$(choose_index "$TITLE" "${labels[@]}") || { rc=$?; [ "$rc" -ne 130 ] || return 130; return "$RAN"; }
+  # Return to the caller on Enter, even when a refusal offers a memory
+  # override or a restart of a service the plan stopped.
+  while IFS=$'\t' read -r action label; do
+    if [ "$action" = back ]; then back=${#actions[@]}; fi
+    actions+=("$action")
+    labels+=("$label")
+  done < <(serve_plan outcome "${result[@]}" --choices)
+  if [ -z "$back" ]; then
+    printf 'Recovery choices unavailable. No further action taken.\n' >&2
+    return "$RAN"
+  fi
+  choice=$(PULSAR_CHOOSE_DEFAULT="$back" choose_index "$TITLE" "${labels[@]}") \
+    || { rc=$?; [ "$rc" -ne 130 ] || return 130; return "$RAN"; }
   rc=0
   case "${actions[$choice]}" in
     again) return 5 ;;

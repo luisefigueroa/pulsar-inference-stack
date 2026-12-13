@@ -373,7 +373,8 @@ start_choices() {
     [ "${#kinds[@]}" -gt 0 ] || return 0
     HOLD_SCREEN=0
     [ "${#notes[@]}" -eq 0 ] || { echo; printf '%s\n' "${notes[@]}"; } | python3 -m scripts.terminal_format --text
-    choice=$(choose_index "$title" "${labels[@]}" "Back") || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+    choice=$(PULSAR_CHOOSE_DEFAULT=${#labels[@]} choose_index "$title" "${labels[@]}" "Back") \
+      || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
     [ "$choice" -lt "${#kinds[@]}" ] || return 0
     rc=0
     case "${kinds[$choice]}" in
@@ -519,7 +520,7 @@ blocked_plan() {
     kinds+=("$kind"); specs+=("$spec"); models+=("$model"); labels+=("$label")
   done < <(catalog list --json | catalog_menu blocked-choices --plan-file "$plan" || true)
   while true; do
-    choice=$(choose_index "Blocked plan" "Show full preview" "${labels[@]}" "Back") \
+    choice=$(PULSAR_CHOOSE_DEFAULT=$((${#labels[@]} + 1)) choose_index "Blocked plan" "Show full preview" "${labels[@]}" "Back") \
       || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 1; }
     if [ "$choice" -eq 0 ]; then
       page_output "" "${FULL_PREVIEW[@]}" "$plan" "$@" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }

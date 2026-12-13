@@ -158,6 +158,15 @@ class LaunchMenu(unittest.TestCase):
         self.assertIn("Accept the reduced free-memory headroom", questions)
         self.assertIn("all other blockers still prevent start", questions)
 
+    def test_enter_declines_the_memory_warning_confirmation(self):
+        spec, result, actions, _, questions = self.run_menu(
+            ["#0", "Start", "fixture-host", "Back", "Back"], confirms=["yes", "<enter>"],
+            launch={"start_rc": 1, "blockers": ["memory_warning"]})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Accept the reduced free-memory headroom", questions)
+        self.assertIn("Start was not retried.", result.stdout)
+        self.assertEqual(actions, [["pulsar", "start", spec, "--node", "fixture-node"]])
+
     def test_declined_warning_is_not_remembered_as_permission(self):
         spec, result, actions, _, _ = self.run_menu(
             ["#0", "Start", "fixture-host", "Start", "fixture-host", "Back", "Back"],
@@ -181,6 +190,13 @@ class LaunchMenu(unittest.TestCase):
 
     def offered(self, choices, title):
         return choices.split(title + "\n", 1)[1].split("\n\n", 1)[0].splitlines()
+
+    def test_enter_after_a_refusal_skips_all_remedies(self):
+        spec, result, actions, choices, questions = self.refused(["image_missing"], "<enter>", "Back", "Back")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Stage serving image\nBack\n", choices)
+        self.assertEqual(actions, [["pulsar", "start", spec, "--node", "fixture-node"]])
+        self.assertEqual(len(questions.splitlines()), 1)
 
     def test_refused_start_offers_one_choice_per_operation_from_the_recorded_codes(self):
         _, result, actions, choices, _ = self.refused(
@@ -384,6 +400,16 @@ class LaunchMenu(unittest.TestCase):
         asked = questions.splitlines()[1]
         self.assertIn(f"experiment-model [{conf[:12]}] on fixture-host?", asked)
         self.assertTrue(asked.endswith(menu.OUTSIDE_CATALOG), asked)
+
+    def test_enter_after_a_fix_does_not_request_another_start(self):
+        stop = "Stop experiment-model on fixture-host (port 8000 · 89 GiB)"
+        _, result, actions, choices, questions = self.in_the_way(
+            ["#0", "Start", "fixture-host", stop, "<enter>", "Back", "Back"],
+            confirms=["yes", "yes"], conf="c" * 64, served="experiment-model")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lists(choices, self.REFUSED_LIST)[1][0], "Start again")
+        self.assertEqual([action[:2] for action in actions].count(["pulsar", "start"]), 1)
+        self.assertEqual(len(questions.splitlines()), 2)
 
     def test_declining_start_again_changes_nothing_more(self):
         conf = "c" * 64

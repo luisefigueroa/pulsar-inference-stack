@@ -66,6 +66,13 @@ class WhyNotStart(Harness):
         self.assertEqual(self.commands(), [f"start {SPEC} --dry-run --json", "serve menu "])
         self.assert_plain_choices()
 
+    def test_enter_on_a_diagnosis_returns_without_another_command(self):
+        self.blocked("node_unreachable", "image_missing")
+        result = self.run_menu(["0", "enter", "Back"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus()[1], [TITLE, "Check the cluster now", "Serve a model…", "Check again", "Back"])
+        self.assertEqual(self.commands(), [f"start {SPEC} --dry-run --json"])
+
     def test_blockers_with_different_fixes_offer_each_once_in_starts_order(self):
         self.blocked("node_unreachable", "port_in_use", "image_missing", "memory_insufficient")
         result = self.run_menu(["0", "Check the cluster now", "Back"])

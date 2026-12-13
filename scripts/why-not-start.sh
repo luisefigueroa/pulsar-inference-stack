@@ -76,7 +76,7 @@ choose_node() {
 
 # check SPEC HOST: the dry run, its answer above its fixes, until Back or a fix ran.
 check() {
-  local spec="$1" host="$2" rc choice action label screen rows
+  local spec="$1" host="$2" rc choice action label screen rows back
   local -a placement=() actions=() labels=()
   [ -z "$host" ] || placement=(--node "$host")
   while true; do
@@ -84,9 +84,12 @@ check() {
     spin "Running Start's checks without starting…" bash -c '"$@" 2>"$0"' "$WORK/start.err" \
       "$REPO_DIR/pulsar" start "$spec" "${placement[@]}" --dry-run --json >"$WORK/start.json" || rc=$?
     [ "$rc" -ne 130 ] || return 130
-    actions=() labels=()
-    while IFS=$'\t' read -r action label; do actions+=("$action"); labels+=("$label"); done \
-      < <(reasons choices --document "$WORK/start.json" --rc "$rc")
+    actions=() labels=() back=""
+    while IFS=$'\t' read -r action label; do
+      if [ "$action" = back ]; then back=${#actions[@]}; fi
+      actions+=("$action")
+      labels+=("$label")
+    done < <(reasons choices --document "$WORK/start.json" --rc "$rc")
     screen=$(printf '%s' "$CATALOG" | reasons screen --document "$WORK/start.json" --rc "$rc" --spec-id "$spec")
     screen+=$'\n\n'$(same_as "./pulsar start ${spec:0:12}${host:+ --node $host} --dry-run")
     # Above its choices when both fit the terminal's rows, as a plan is; else in the pager.
@@ -95,7 +98,12 @@ check() {
     else
       printf '\n%s\n' "$screen"
     fi
-    choice=$(choose_index "$TITLE" "${labels[@]}") || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+    if [ -z "$back" ]; then
+      printf 'Recovery choices unavailable. No further action taken.\n' >&2
+      return 0
+    fi
+    choice=$(PULSAR_CHOOSE_DEFAULT="$back" choose_index "$TITLE" "${labels[@]}") \
+      || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
     rc=0
     case "${actions[$choice]}" in
       serve) "$REPO_DIR/scripts/serve-menu.sh" || rc=$? ;;
