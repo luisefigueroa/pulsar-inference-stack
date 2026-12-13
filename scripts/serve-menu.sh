@@ -86,6 +86,7 @@ case "$MODE" in
   ready) TITLE="Get a model ready" ;;
   *) TITLE="Serve a model" ;;
 esac
+SERVE_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › $TITLE}"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/pulsar-serve.XXXXXX")
 # A shared capture tells Running services… whether it is still current.
@@ -256,7 +257,7 @@ read_cards() {
 # choose_node SPEC: a one-node recipe's machine, as its node_id; a two-node
 # recipe's pair of neighbours on a ring, as their node_ids in role order
 # (ID,ID); nothing for any other recipe, which serves on the saved node order.
-# A choice too wide continues on "line" rows. Returns 1 on Back, 130 on Ctrl-C.
+# A choice too wide continues on "line" rows. Back returns 1, Home 90, Ctrl-C 130.
 choose_node() {
   local spec="$1" kind first second title="" default="" start="" index
   local -a ids=() labels=() inventory=() eligibility=()
@@ -291,7 +292,8 @@ choose_node() {
   done <<<"$rows"
   [ "${#ids[@]}" -gt 0 ] || return 0
   for index in "${!ids[@]}"; do [ "${ids[$index]}" != "$default" ] || start=$index; done
-  index=$(PULSAR_CHOOSE_DEFAULT="$start" choose_index "$title" "${labels[@]}" "Back") || return $?
+  index=$(_UI_MENU_PATH="${SERVE_PATH:+$SERVE_PATH › $title}" PULSAR_CHOOSE_DEFAULT="$start" \
+    choose_index "$title" "${labels[@]}" "Back") || return $?
   [ "$index" -lt "${#ids[@]}" ] || return 1
   printf '%s\n' "${ids[$index]}"
 }
@@ -375,7 +377,7 @@ build_plan() {
 COMPOSE_ARGS=()
 
 change_menu() {
-  local key a b choice rc
+  local key a b choice rc path="${SERVE_PATH:+$SERVE_PATH › $1 › Change the plan}"
   local -a labels=() actions=() destinations=() names=()
   local nodes=0 files=0 archive=0 source=- image=- copy=0
   while IFS=$'\t' read -r key a b; do
@@ -411,20 +413,22 @@ change_menu() {
     printf '\nNothing in this plan can be changed: it serves on the saved node order.\n' | text
     return 0
   fi
-  choice=$(choose_index "Change the plan" "${labels[@]}" "Back") || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+  choice=$(_UI_MENU_PATH="$path" _UI_KEEP_PARENT=1 choose_index "Change the plan" "${labels[@]}" "Back") \
+    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
   [ "$choice" -lt "${#actions[@]}" ] || return 0
   case "${actions[$choice]}" in
     node)
       local picked
-      picked=$(choose_node "$SPEC") || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+      picked=$(choose_node "$SPEC") || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
       [ -z "$picked" ] || NODE=$picked ;;
     download) SOURCE=download ;;
     archive) SOURCE=archive ;;
     pull) IMAGE_SOURCE=pull ;;
     copy) IMAGE_SOURCE="" ;;
     destination)
-      choice=$(choose_index "Which node should keep the files?" "${names[@]}" "Back") \
-        || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+      choice=$(_UI_MENU_PATH="${path:+$path › Which node should keep the files?}" _UI_KEEP_PARENT=2 \
+        choose_index "Which node should keep the files?" "${names[@]}" "Back") \
+        || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
       [ "$choice" -lt "${#destinations[@]}" ] || return 0
       FILES_NODE=${destinations[$choice]} ;;
   esac
@@ -439,8 +443,9 @@ compare_menu() {
     printf '\nNo other recipe in the catalog can be compared with this one.\n' | text
     return 0
   fi
-  index=$(choose_index "Compare with another recipe" "${CARD_OPTIONS[@]}" "Back") \
-    || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+  index=$(_UI_MENU_PATH="${1:+$1 › Compare with another recipe}" _UI_KEEP_PARENT=2 \
+    choose_index "Compare with another recipe" "${CARD_OPTIONS[@]}" "Back") \
+    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
   [ "$index" -lt "${#CARD_IDS[@]}" ] || return 0
   page_output "" bash -c 'printf "Selected spec: %s\nCompared with: %s\n\n" "$1" "$2"; shift 2; exec "$@"' _ \
     "$SPEC" "${CARD_IDS[$index]}" "$REPO_DIR/pulsar" spec compare --before "$REPO_DIR/releases/$SPEC.json" \
@@ -448,23 +453,25 @@ compare_menu() {
 }
 
 details_menu() {
-  local choice rc
+  local choice rc start=0 path="${SERVE_PATH:+$SERVE_PATH › $1 › Details}"
   while true; do
-    choice=$(choose_index "Details" "Recipe details" "Published results" "Compare with another recipe" "Back") \
-      || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+    choice=$(_UI_MENU_PATH="$path" _UI_KEEP_PARENT=1 PULSAR_CHOOSE_DEFAULT="$start" \
+      choose_index "Details" "Recipe details" "Published results" "Compare with another recipe" "Back") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    [ -z "$path" ] || start=$choice
     rc=0
     case "$choice" in
       0) page_output "" "$REPO_DIR/pulsar" models show "$SPEC" || rc=$? ;;
       1) page_output "" "$REPO_DIR/pulsar" models results "$SPEC" || rc=$? ;;
-      2) compare_menu || rc=$? ;;
+      2) compare_menu "$path" || rc=$? ;;
       *) return 0 ;;
     esac
-    [ "$rc" -ne 130 ] || return 130
+    [[ $rc != 90 && $rc != 130 ]] || return "$rc"
   done
 }
 
 # serve_recipe SPEC: the machine question, then the plan until Cancel or a
-# run. Returns 0, or 4 after a run (home redraws), or 130.
+# run. Returns 0, 4 after a run (Home redraws), 90 for Home or 130.
 RAN=4
 # Plan again reads the saved records again: a step that ran, such as a download, changed them,
 # and a plan from the earlier records would list that step a second time.
@@ -481,13 +488,13 @@ reload_catalog() {
 
 serve_recipe() {
   SPEC="$1" NODE="" SOURCE="" FILES_NODE="" IMAGE_SOURCE="" NOT_FOUND=()
-  local rc=0 action label PLAN_CHOICE rebuild=1
+  local rc=0 action label PLAN_CHOICE rebuild=1 model=""
   local -a actions=() labels=() browse=()
   if [ "$MODE" = restart ]; then
     # The node it runs on, as Running services… saw it; Start uses the saved order otherwise.
     NODE=$RESTART_NODE
   else
-    NODE=$(choose_node "$SPEC") || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+    NODE=$(choose_node "$SPEC") || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
   fi
   while true; do
     # Details changes nothing, so the plan already made shows again without
@@ -519,8 +526,17 @@ serve_recipe() {
         printf '%s' "$CATALOG" | serve_plan compose "${COMPOSE_ARGS[@]}" --ready-only --out "$PLAN" || return 0
         run_plan || rc=$?; [ "$rc" -eq 5 ] || return "$rc"
         reload_catalog || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }; continue ;;
-      change) change_menu || { rc=$?; [ "$rc" -ne 130 ] || return 130; } ;;
-      details) details_menu || { rc=$?; [ "$rc" -ne 130 ] || return 130; }; rebuild=0 ;;
+      change|details)
+        if [[ -n $SERVE_PATH && -z $model ]]; then
+          model=$(serve_plan model --plan "$PLAN") || return $?
+        fi
+        if [ "${actions[$PLAN_CHOICE]}" = change ]; then
+          change_menu "$model" || rc=$?
+        else
+          details_menu "$model" || rc=$?
+          rebuild=0
+        fi
+        [[ $rc != 90 && $rc != 130 ]] || return "$rc" ;;
       *) return 0 ;;
     esac
   done
@@ -683,7 +699,7 @@ if [ "$MODE" = restart ]; then
     exit 0
   fi
   serve_recipe "$RESTART_SPEC" || rc=$?
-  [ "$rc" -ne 130 ] || exit 130
+  [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
   exit 0
 fi
 entry_check || rc=$?
@@ -704,11 +720,16 @@ while true; do
     wait_continue "Serve a model" || exit $?
     exit 0
   fi
-  index=$(choose_index "$TITLE" "${CARD_OPTIONS[@]}" "Back") || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
+  start=0 keep_service=0
+  [ "$MODE" != switch ] || keep_service=1
+  if [[ -n $SERVE_PATH && -n $SPEC ]]; then start=$(menu_position "$SPEC" "${CARD_IDS[@]}"); fi
+  index=$(_UI_MENU_PATH="$SERVE_PATH" _UI_KEEP_PARENT="$keep_service" PULSAR_CHOOSE_DEFAULT="$start" \
+    choose_index "$TITLE" "${CARD_OPTIONS[@]}" "Back") \
+    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; exit 0; }
   [ "$index" -lt "${#CARD_IDS[@]}" ] || exit 0
   rc=0
   serve_recipe "${CARD_IDS[$index]}" || rc=$?
-  [ "$rc" -ne 130 ] || exit 130
+  [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
   # After a run, home redraws with what changed; Models and disk space… looks again.
   if [ "$rc" -eq "$RAN" ]; then [ "$MODE" = ready ] && exit "$RAN"; exit 0; fi
 done

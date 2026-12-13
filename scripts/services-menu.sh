@@ -52,6 +52,7 @@ page() { python3 -m scripts.services_page "$@" --repo-root "$REPO_DIR" ${COLUMNS
 text() { python3 -m scripts.terminal_format --text; }
 same_as() { python3 -m scripts.terminal_format --same-as "$1"; }
 CHANGED=4
+SERVICES_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Running services}"
 
 COMMAND=()
 resolve() {
@@ -139,7 +140,7 @@ logs() {
   [ "$rc" -eq 0 ] || wait_continue "Logs" || return $?
 }
 
-# plan_from_here ACTION CONF: Restart… or Switch to another model…, through
+# plan_from_here ACTION CONF PATH: Restart… or Switch to another model…, through
 # Serve a model…'s plan and run, with this page's capture; with no ACTION,
 # Serve a model… itself.
 plan_from_here() {
@@ -147,13 +148,21 @@ plan_from_here() {
   local -a arguments=()
   [ -z "$action" ] || mapfile -t arguments < <(view command --conf "$conf" --action "$action")
   rm -f -- "$INVENTORY.at"
-  "$REPO_DIR/scripts/serve-menu.sh" "${arguments[@]}" --inventory "$INVENTORY" --inventory-at "$INVENTORY_AT" \
+  PULSAR_MENU_PARENT="$3" "$REPO_DIR/scripts/serve-menu.sh" "${arguments[@]}" \
+    --inventory "$INVENTORY" --inventory-at "$INVENTORY_AT" \
     || rc=$?
-  [ "$rc" -ne 130 ] || return 130
+  [[ $rc != 90 && $rc != 130 ]] || return "$rc"
   # 0 when a Stop or a Start ran there: what runs, and the last check, are stale.
   at=$(cat -- "$INVENTORY.at" 2>/dev/null) || at=0
   [[ "$at" =~ ^[0-9]+$ ]] || at=0
-  if [ "$at" -eq 0 ]; then forget; else INVENTORY_AT=$at; fi
+  if [ "$at" -eq 0 ]; then
+    forget
+  else
+    INVENTORY_AT=$at
+    # Back from an unexecuted plan returns to the service that opened it.
+    # service_page checks that it is still present before offering actions.
+    if [[ -n $3 && -n $conf && $rc = 0 ]]; then return 0; fi
+  fi
   return "$CHANGED"
 }
 
@@ -203,9 +212,9 @@ stop_every() {
 # ---------------------------------------------------------------------------
 
 # service_page CONF: one service's card and choices until Back (0), a change
-# that makes the page look again (CHANGED), or Ctrl-C (130).
+# that makes the page look again (CHANGED), Home (90) or Ctrl-C (130).
 service_page() {
-  local conf="$1" choice rc action label
+  local conf="$1" choice rc action label model path="" focus="" start=0
   local -a actions=() labels=() status=()
   while true; do
     capture_inventory || return $?
@@ -214,32 +223,40 @@ service_page() {
       printf '\nThat service was not seen just now.\n' | text
       return "$CHANGED"
     fi
+    if [ -n "$SERVICES_PATH" ]; then
+      model=$(view command --conf "$conf" --action model) || return $?
+      path="$SERVICES_PATH › $model"
+    fi
     mapfile -t status < <(status_args "$conf")
     echo
     view screen --conf "$conf" "${status[@]}"
     actions=() labels=()
     while IFS=$'\t' read -r action label; do actions+=("$action"); labels+=("$label"); done \
       < <(view choices --conf "$conf" "${status[@]}")
-    choice=$(choose_index "Running services" "${labels[@]}") || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+    [ -z "$focus" ] || start=$(menu_position "$focus" "${actions[@]}")
+    choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$start" \
+      choose_index "Running services" "${labels[@]}") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    [ -z "$path" ] || focus=${actions[$choice]}
     rc=0
     case "${actions[$choice]}" in
       check) check_now "$conf" || rc=$? ;;
       connect) connect "$conf" || rc=$? ;;
       logs) logs "$conf" || rc=$? ;;
-      restart) plan_from_here restart "$conf" || rc=$? ;;
-      switch) plan_from_here switch "$conf" || rc=$? ;;
+      restart) plan_from_here restart "$conf" "$path" || rc=$? ;;
+      switch) plan_from_here switch "$conf" "$path" || rc=$? ;;
       stop) stop_one "$conf" || rc=$? ;;
       stop-all) stop_every || rc=$? ;;
       *) return 0 ;;
     esac
-    [ "$rc" -ne 130 ] || return 130
+    [[ $rc != 90 && $rc != 130 ]] || return "$rc"
     [ "$rc" -ne "$CHANGED" ] || return "$CHANGED"
   done
 }
 
 # list_page: one choice per service by its name, then Stop every service… and Back.
 list_page() {
-  local choice rc action label conf body
+  local choice rc action label conf body focus="" start=0
   local -a confs=() options=() actions=()
   while true; do
     capture_inventory || return $?
@@ -252,9 +269,13 @@ list_page() {
     while IFS=$'\t' read -r action label; do actions+=("$action"); options+=("$label"); done < <(view choices)
     echo
     view screen
-    choice=$(choose_index "Running services" "${options[@]}") || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+    [ -z "$focus" ] || start=$(menu_position "$focus" "${confs[@]}")
+    choice=$(_UI_MENU_PATH="$SERVICES_PATH" PULSAR_CHOOSE_DEFAULT="$start" \
+      choose_index "Running services" "${options[@]}") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
     rc=0
     if [ "$choice" -lt "${#confs[@]}" ]; then
+      [ -z "$SERVICES_PATH" ] || focus=${confs[$choice]}
       service_page "${confs[$choice]}" || rc=$?
     else
       case "${actions[$((choice - ${#confs[@]}))]}" in
@@ -262,7 +283,7 @@ list_page() {
         *) return 0 ;;
       esac
     fi
-    [ "$rc" -ne 130 ] || return 130
+    [[ $rc != 90 && $rc != 130 ]] || return "$rc"
     [ "$rc" -ne "$CHANGED" ] || return "$CHANGED"
   done
 }
@@ -274,9 +295,10 @@ none_page() {
   echo
   view screen
   while IFS=$'\t' read -r action label; do actions+=("$action"); labels+=("$label"); done < <(view choices)
-  choice=$(choose_index "Running services" "${labels[@]}") || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+  choice=$(_UI_MENU_PATH="$SERVICES_PATH" choose_index "Running services" "${labels[@]}") \
+    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
   case "${actions[$choice]}" in
-    serve) plan_from_here "" "" ;;
+    serve) plan_from_here "" "" "$SERVICES_PATH" ;;
     again) forget; return "$CHANGED" ;;
     *) return 0 ;;
   esac
@@ -289,8 +311,8 @@ while true; do
   if [ -n "$INVENTORY_ERROR" ]; then
     printf '\n✗ Running services could not be checked: %s. What runs is unknown, not absent.\n' \
       "$INVENTORY_ERROR" | text
-    choice=$(PULSAR_CHOOSE_DEFAULT=1 choose_index "Running services" "Look again" "Back") \
-      || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
+    choice=$(_UI_MENU_PATH="$SERVICES_PATH" PULSAR_CHOOSE_DEFAULT=1 choose_index "Running services" "Look again" "Back") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; exit 0; }
     [ "$choice" = 0 ] || exit 0
     forget
     continue
@@ -301,6 +323,6 @@ while true; do
     1) service_page "${found[0]}" || rc=$? ;;
     *) list_page || rc=$? ;;
   esac
-  [ "$rc" -ne 130 ] || exit 130
+  [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
   [ "$rc" -eq "$CHANGED" ] || exit 0
 done
