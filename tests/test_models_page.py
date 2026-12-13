@@ -998,6 +998,25 @@ class Plans(unittest.TestCase):
         self.assertIsNone(plan["steps"][0]["preview"])
         self.assertIn("nothing is changed", flat(mp.render(plan, width=100)))
 
+    def test_backup_verification_names_the_checked_and_unchecked_file_sets(self):
+        for recorded in (("target",), ("draft",), ("target", "draft")):
+            with self.subTest(recorded=recorded):
+                members = {"target": ("org/model", MODEL), "draft": ("org/draft", DRAFT)}
+                row = recipe(snapshots={
+                    role: {"model_id": model, "model_commit": "c" * 40, "snapshot_manifest_id": manifest,
+                           "archive": archived(manifest=manifest) if role in recorded else None}
+                    for role, (model, manifest) in members.items()})
+                source = cluster([row], files([ready_model(), entry(DRAFT, "org/draft", [], specs=[SPEC])]))
+                plan = mp.compose(source, f"check:{SPEC}")
+                self.assertEqual([step["command"][-1] for step in plan["steps"]], list(recorded))
+                text = flat(mp.outcome(plan, done=len(recorded), width=44))
+                self.assertIn("verified backup files for org/model (" + " and ".join(recorded) + ")", text)
+                if len(recorded) == 1:
+                    other, = set(members) - set(recorded)
+                    self.assertIn("No backup was checked for " + other, text)
+                else:
+                    self.assertNotIn("No backup was checked", text)
+
     def test_the_outcome_names_the_commands_that_ran(self):
         plan = mp.compose(cluster([recipe()], files([ready_model()])), f"cluster:{SPEC}")
         text = flat(mp.outcome(plan, done=2, ran=[step["shown"] for step in plan["steps"]], width=100))
@@ -1944,6 +1963,24 @@ class MoveAModel(unittest.TestCase):
 
 
 class Widths(unittest.TestCase):
+    def test_archive_status_uses_the_menu_width_when_output_is_captured(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        import os
+        import tempfile
+        from unittest.mock import patch
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        location = root / ("storage-" * 8 + "archive")
+        location.mkdir()
+        setting = {"PULSAR_COLD_ROOT": str(location), "COLUMNS": "120", "NO_COLOR": "1"}
+        with patch.dict(os.environ, setting), redirect_stdout(StringIO()) as output:
+            rc = mp.main(["archive-status", "--repo-root", str(root), "--width", "32"])
+        self.assertEqual(rc, 0)
+        text = output.getvalue()
+        self.assertIn(str(location), "".join(text.split()))
+        self.assertIn("process environment overrides", flat(text))
+        self.assertTrue(all(len(line) <= 32 for line in text.splitlines()), text)
+
     def test_every_screen_fits_80_60_and_44_columns(self):
         rows = [recipe(archive=archived()), recipe(OTHER, "organization-with-a-long-name/model-family-instruct-fp8",
                                                    OTHER_FILES, home_node="n0", nodes=1)]

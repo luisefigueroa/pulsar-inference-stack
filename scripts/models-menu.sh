@@ -626,6 +626,7 @@ download_result() {
 # TARGET is a complete plan key, a manifest, or a catalog spec ID. Labels never select it.
 model_operation() {
   local action="$1" title="$2" path="$3" selected="$4" menu="$5" kind key target label choice=0 rc=0
+  local candidate
   local -a targets=() options=() planner_args=()
   while IFS=$'\t' read -r kind key target label; do
     [[ $kind = target && $key = "$action" ]] || continue
@@ -656,7 +657,22 @@ model_operation() {
       PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/serve-menu.sh" "${planner_args[@]}" --selected-spec "$target" || rc=$?
       [ "$rc" -ne "$CHANGED" ] || forget ;;
     move) move_page "$title" "$target" "$path" || rc=$? ;;
-    keep|unkeep|backup|check|free) plan_page "$title" "$target" || rc=$? ;;
+    backup|check)
+      archive_ready "$path" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+      # Configuration may have changed the available plans or the model itself.
+      capture || return $?
+      if [ -z "$FILES_ERROR" ]; then
+        while IFS=$'\t' read -r kind key candidate label; do
+          if [[ $kind = target && $key = "$action" && $candidate = "$target" ]]; then
+            plan_page "$title" "$target" || rc=$?
+            [[ $rc != 90 && $rc != 130 ]] || return "$rc"
+            return 0
+          fi
+        done < <(view local --selected "$selected")
+      fi
+      printf '\nThe model or backup choices changed. Refresh model information before continuing.\n' | text
+      wait_continue "$title" || return $? ;;
+    keep|unkeep|free) plan_page "$title" "$target" || rc=$? ;;
   esac
   [[ $rc != 90 && $rc != 130 ]] || return "$rc"
   return 0
@@ -792,19 +808,52 @@ model_task() {
   return 0
 }
 
-storage_archives() {
-  local MODELS_PATH="$MODELS_PATH › Archives" choice rc start=0
+# Use the same editor as Cluster settings. A return from it invalidates
+# the file scan and any choices based on the previous archive location.
+archive_editor() {
+  local rc=0
+  PULSAR_MENU_PARENT="$1" "$REPO_DIR/pulsar" configure archive-root menu || rc=$?
+  forget
+  return "$rc"
+}
+
+# Keep Back selected until the effective location is available. A process
+# override can keep the saved setting from taking effect.
+archive_ready() {
+  local path="$1" setting choice rc
   while true; do
+    rc=0
+    setting=$(models archive-status) || rc=$?
+    [ "$rc" != 130 ] || return 130
+    if [ "$rc" = 0 ]; then
+      printf '\n%s\n' "$setting"
+      return 0
+    fi
+    printf '\n%s\n' "$setting"
+    printf 'Archives need an existing, readable directory. Setting a location does not change model files.\n' | text
+    choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT=1 \
+      choose_index "Set archive location" "Set archive location…" "Back") || return $?
+    [ "$choice" = 0 ] || return 1
+    archive_editor "$path" || return $?
+  done
+}
+
+storage_archives() {
+  local MODELS_PATH="$MODELS_PATH › Archives" choice rc start=0 focus=""
+  local -a actions=(backup check location back)
+  local -a labels=("Back up a model…" "Verify backups…" "Archive location…" "Back")
+  while true; do
+    archive_ready "$MODELS_PATH" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    [ -z "$focus" ] || start=$(menu_position "$focus" "${actions[@]}")
     choice=$(_UI_MENU_PATH="$MODELS_PATH" PULSAR_CHOOSE_DEFAULT="$start" \
-      choose_index "Archives" "Back up a model…" "Verify backups…" "Archive location…" "Back") \
+      choose_index "Archives" "${labels[@]}") \
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
-    start=$choice rc=0
-    case "$choice" in
-      0) intent_page backup "Back up a model" || rc=$? ;;
-      1) intent_page check "Verify backups" || rc=$? ;;
-      2) PULSAR_MENU_PARENT="$MODELS_PATH" "$REPO_DIR/pulsar" configure archive-root menu || rc=$?
-         FILES_AT=0 ;;
-      *) return 0 ;;
+    focus=${actions[$choice]} rc=0
+    case "$focus" in
+      backup) intent_page backup "Back up a model" || rc=$? ;;
+      check) intent_page check "Verify backups" || rc=$? ;;
+      location) archive_editor "$MODELS_PATH" || rc=$? ;;
+      back) return 0 ;;
     esac
     [[ $rc != 90 && $rc != 130 ]] || return "$rc"
     if [ -n "$FILES_ERROR" ]; then return "$CHANGED"; fi

@@ -525,9 +525,10 @@ def local_targets(cluster: Cluster, entry: dict) -> dict[str, list[tuple[str, st
     available = []
     if not cluster.unread:
         available.extend(keep_options(cluster)[0])
-    if cluster.archive_location == "configured":
-        available.extend(backup_options(cluster)[0])
-        available.extend(check_options(cluster)[0])
+    # A receipt can outlive the setting. Offer the editor for either
+    # operation and rebuild these choices at the effective location.
+    available.extend(backup_options(cluster)[0])
+    available.extend(check_options(cluster)[0])
     for target, label in available:
         kind, _, identity = target.partition(":")
         if kind in ("backup-files", "check-files") and identity == manifest and not specs:
@@ -2427,6 +2428,12 @@ def _check_plan(cluster: Cluster, plan: dict, spec: str) -> None:
             {"spec": spec, "snapshot": snapshot, "changes": "nothing"}, authority=False, entries=cluster.entries))
     plan["footer"] = ["Nothing is changed. If an archive does not match, Pulsar says so and the plan stops there."]
     plan["done"] = f"every archive of {name} matched its expected file hashes"
+    if isinstance(row.get("snapshots"), dict) and plan["steps"]:
+        checked = [step["facts"]["snapshot"] for step in plan["steps"]]
+        skipped = [role for role in row["snapshots"] if role not in checked]
+        plan["done"] = f"verified backup files for {name} ({_list([clean(role) for role in checked])})"
+        if skipped:
+            plan["done"] += f". No backup was checked for {_list([clean(role) for role in skipped])}"
 
 
 def registration_label(cluster: Cluster, spec: str) -> str:
@@ -2934,6 +2941,7 @@ def observed_cluster(repo_root, entries, files, budget, location=None, *, budget
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("archive-status")
     readers = []
     for name in ("page", "choices"):
         readers.append(sub.add_parser(name))
@@ -2997,6 +3005,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     width = max(MIN_WIDTH, min(MAX_WIDTH, args.width or terminal_width()))
     try:
+        if args.command == "archive-status":
+            from model_library.configuration import display, effective
+            setting = effective(args.repo_root)
+            display(setting, width=width)
+            health = setting["health"]
+            if setting["source"] == "process" and setting["path"] == setting["persisted_path"]:
+                TerminalWriter(width=width).emit("The process value overrides any new setting in .env.")
+            if setting["status"] != "configured" or not health["directory_exists"] or not health["readable"]:
+                return 4
+            return 0
         if args.command in ("page", "choices", "screen", "options", "previews", "compose", "destinations",
                             "move-recipes", "after-backup", "local", "registration"):
             if args.catalog:

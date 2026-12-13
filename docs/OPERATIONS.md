@@ -599,9 +599,12 @@ Select an existing archive location with:
 ./pulsar configure archive-root set <existing-directory> --yes
 ```
 
-The same workflow is available through **Cluster… → Settings…** after cluster
-setup, and as **Archive storage configuration** under **Help and
-troubleshooting… → Advanced: single operations…**. `PULSAR_COLD_ROOT` is the explicit configuration
+**Storage… → Archives…** and **Cluster… → Settings…** use the same editor.
+Archives shows the effective path, source and current access.
+If the location is unavailable, **Back** is selected.
+Choose **Set archive location…** to correct the setting.
+A backup requested from a local model returns to a new review after setup.
+Saving the location never starts the backup. `PULSAR_COLD_ROOT` is the explicit configuration
 variable: process value first, then the repository's `.env`; empty disables
 archives. Pulsar does not create, mount or administer the selected directory.
 The operator owns its access controls and choice of independent storage.
@@ -1361,10 +1364,10 @@ Snapshots already archived are named and left alone, since an existing archive
 is never replaced, and a snapshot with no home blocks the plan. **Check the
 archive copies…** is one plan of `archive verify` steps, one per archived
 snapshot.
-Both need the archive location; without it the page says where it is set. A
-home moves from the menu only as **Free up space…**'s `Move the files of …`
-line, when a node is past its reserve and another has room; see
-[Models and disk space…](#models-and-disk-space).
+Both operations need an archive location.
+Changing the location leaves the previous archives on disk.
+A receipt from a different location cannot confirm that the current one holds a backup.
+Use **Storage… → Move model files…** to move files between eligible machines.
 
 ### Restore after controller loss
 
