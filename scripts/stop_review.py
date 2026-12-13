@@ -35,7 +35,7 @@ def members(inventory, topology_id, node_ids):
         if not node.get("confirmed") and not node.get("node_id"):
             continue  # The unused worker slot on a single machine.
         index = node.get("topology_index")
-        require(type(index) is int and 0 <= index < len(node_ids)
+        require(node.get("confirmed") is True and type(index) is int and 0 <= index < len(node_ids)
                 and node_ids[index] == node.get("node_id") and index not in found,
                 "the inventory and saved machine order differ")
         host = display(node.get("hostname") or name)
@@ -153,7 +153,8 @@ def service_scope(service, inventory, machines, records, action):
 
 def scope(inventory, topology_id, node_ids, records, action, specs):
     """Keep role order, ignore inventory order and exclude volatile measurements."""
-    require(isinstance(inventory, dict) and inventory.get("schema_version") == 1,
+    require(isinstance(inventory, dict) and type(inventory.get("schema_version")) is int
+            and inventory["schema_version"] == 1,
             "cannot read the inventory")
     check_inventory(inventory)
     machines = members(inventory, topology_id, node_ids)
@@ -207,6 +208,25 @@ def planned_scope(inventory, original, topology_id, node_ids, records, action, s
     return current
 
 
+def check_mounts(review, document):
+    """Bind the stop to the containers that blocked this file operation."""
+    require(review["action"] == "blocker" and len(review["services"]) == 1, "expected one blocking service")
+    plan = document.get("plan", document)
+    require(plan.get("eligible") is False, "the file operation is no longer blocked")
+    target = review["services"][0]
+    observed = {(review["machines"][c["position"]]["node_id"], c["id"]) for c in target["containers"]}
+    expected = set()
+    for item in plan["blocker_details"]:
+        container = item.get("container") or {}
+        if container.get("spec_id") != target["conf"]:
+            continue
+        require(item.get("code") == "container-reference" and not container.get("earlier_cluster"),
+                "the file plan cannot identify a current container")
+        expected.add((item["node_id"], checked_id(container["id"])))
+    require(expected and expected <= observed, "the containers blocking the file operation changed")
+    review["mounts"] = sorted(expected)
+
+
 def fingerprint(review):
     return hashlib.sha256(json.dumps(review, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -244,7 +264,9 @@ def main():
     parser.add_argument("--topology")
     parser.add_argument("--node", action="append", default=[])
     parser.add_argument("--approved")
-    parser.add_argument("--reference", help="the inventory used to select the service or build the plan")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--reference", help="the inventory used to select the service or build the plan")
+    source.add_argument("--blocked-plan", help="the file plan that identified a blocking service")
     parser.add_argument("action", choices=("stop", "stop-all", "restart", "switch", "blocker", "membership"))
     parser.add_argument("spec", nargs="*")
     args = parser.parse_args()
@@ -257,6 +279,9 @@ def main():
                 review = planned_scope(inventory, json.load(stream), *inputs)
         else:
             review = scope(inventory, *inputs)
+            if args.blocked_plan:
+                with open(args.blocked_plan, encoding="utf-8") as stream:
+                    check_mounts(review, json.load(stream))
         if args.approved is None:
             print(fingerprint(review))
             print(question(review))

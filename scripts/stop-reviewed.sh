@@ -29,18 +29,20 @@ load_cluster_topology || die "Stop requires a saved cluster."
 topology=$CLUSTER_TOPOLOGY_ID
 members=("${CLUSTER_NODE_IDS[@]}")
 args=(--state-root "$PULSAR_MODEL_LIBRARY_DIR" --topology "$topology")
-if [ "$1" = --reference ]; then
-  [ -s "$2" ] || die "The planned inventory is unavailable. Review the plan again." 3
-  args+=(--reference "$2")
+if [[ $1 = --reference || $1 = --blocked-plan ]]; then
+  [ -s "$2" ] || die "The original selection is unavailable. Review the plan again." 3
+  args+=("$1" "$2")
   shift 2
 fi
 for node in "${members[@]}"; do args+=(--node "$node"); done
 
 # No saved menu inventory here. A failed command with some output must
 # still prevent any use of that output.
-rc=0
-result=$("$REPO_DIR/pulsar" inventory --json \
-  | python3 -m scripts.stop_review "${args[@]}" "${approved[@]}" -- "$@") || rc=$?
+rc=0 result=""
+inventory=$("$REPO_DIR/pulsar" inventory --json) || rc=$?
+if [ "$rc" = 0 ]; then
+  result=$(python3 -m scripts.stop_review "${args[@]}" "${approved[@]}" -- "$@" <<<"$inventory") || rc=$?
+fi
 [ "$rc" -ne 130 ] || exit 130
 if [[ $rc != 0 || -z $result ]]; then
   die "Nothing was stopped. Refresh the service list and review the selection again." 3
@@ -58,8 +60,11 @@ while IFS=$'\t' read -r step index id spec; do
     && node_role=$(single_node_key_for_index "$index") \
     && meta=$(container_ownership_inspect_on_node "$index" "$id" </dev/null) \
     && container_all_candidate_is_safe "$meta" "$node_role" \
-    || die "Ownership changed for service [${spec:0:12}]. Nothing was stopped. Review again." 3
-  IFS=$'\t' read -r actual _ _ selected _ < <(container_ownership_fields "$meta")
+    && fields=$(container_ownership_fields "$meta") || {
+      [ "$?" != 130 ] || exit 130
+      die "Ownership changed for service [${spec:0:12}]. Nothing was stopped. Review again." 3
+    }
+  IFS=$'\t' read -r actual _ _ selected _ <<<"$fields"
   [[ $actual = "$id" && $selected = "$spec" ]] \
     || die "The service changed. Nothing was stopped. Review again." 3
 done <<<"$result"

@@ -1489,8 +1489,13 @@ class BundledGumServe(BundledGum):
                                           columns=80, rows=24, then=then)
                 self.assertEqual(code, 130, output)
                 self.assertIn("> org/model running on", output)
-                self.assertEqual(json.loads(log.read_text()),
-                                 ["preview", "stop-all"] if all_services else ["preview", "stop", SPEC])
+                preview = json.loads(log.read_text())
+                if all_services:
+                    self.assertEqual(preview, ["preview", "stop-all"])
+                else:
+                    self.assertEqual(preview, ["preview", "--reference", preview[2], "stop", SPEC])
+                    self.assertEqual(json.loads((root / "stop-selection.json").read_text()),
+                                     json.loads((root / "fixtures/inventory.json").read_text()))
                 self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
 
     def test_switch_returns_to_the_same_service_then_the_same_list_item(self):

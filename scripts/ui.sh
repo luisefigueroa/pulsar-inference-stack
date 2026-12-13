@@ -810,8 +810,8 @@ check_start_before_stop() {
   esac
 }
 
-# reviewed_stop [--before-start PLAN] [--reference INVENTORY] ACTION [SPEC...] — never run
-# the equivalent CLI command if the reviewed operation refuses the scope.
+# reviewed_stop [--before-start PLAN] [--reference INVENTORY | --blocked-plan FILE] ACTION [SPEC...]
+# Never run the equivalent CLI command if the reviewed operation refuses the scope.
 # 0 stopped, 1 declined, 2 inspect, 3 review a new plan, 130 interrupted.
 reviewed_stop() {
   local runner="$REPO_DIR/scripts/stop-reviewed.sh" preview approval question rc before=""
@@ -846,8 +846,9 @@ reviewed_stop() {
       0) return 0 ;;
       3)
         STOP_REVIEW_CHANGED=1
-        # An embedded stop cannot approve a change to the enclosing plan.
-        [ "$1" != --reference ] || return 3
+        # A service can be reviewed again only against its original
+        # selection. An enclosing plan must be rebuilt before retrying.
+        if [[ $1 = --blocked-plan || ( $1 = --reference && ${3:-} != stop ) ]]; then return 3; fi
         printf '\nReview the current services and machines again.\n' ;;
       130) printf '\nStop interrupted. Check the services before retrying.\n'; return 130 ;;
       *) return 2 ;;

@@ -490,7 +490,15 @@ start_choices() {
 # recipe's saved machine or a failed check as authority to stop it.
 stop_from_catalog() {
   local action="$1" spec="$2" rc=0
-  reviewed_stop "$action" "$spec" || rc=$?
+  local -a source=()
+  # A blocked file plan identifies its mounting containers. A service
+  # selected from an inventory must still match that observation.
+  if [ -n "${3:-}" ]; then
+    source=(--blocked-plan "$3")
+  elif [ -n "$LIVE_FILE" ]; then
+    source=(--reference "$LIVE_FILE")
+  fi
+  reviewed_stop "${source[@]}" "$action" "$spec" || rc=$?
   if [[ $rc != 1 || ${STOP_REVIEW_CHANGED:-0} = 1 ]]; then CATALOG_RAN=1; fi
   [[ $rc != 130 && $rc != 1 ]] || return "$rc"
   # reviewed_stop uses 2 for a possibly partial stop. Service outcomes
@@ -642,7 +650,7 @@ blocked_plan() {
       stop)
         if [ -n "${PULSAR_MENU_PARENT:-}" ]; then
           rc=0
-          stop_from_catalog blocker "${specs[$choice]}" || rc=$?
+          stop_from_catalog blocker "${specs[$choice]}" "$plan" || rc=$?
           [ "$rc" -ne 130 ] || return 130
           [ "$rc" -ne 1 ] || continue
           return 1

@@ -467,8 +467,11 @@ date() {
         self.fixture("inventory", inventory(service(SPEC)), nth=2)
         log = stop_runner(self.root)
         self.walk("1", "Stop service…", "yes", "Continue", "Back")
-        self.assertEqual([json.loads(row) for row in log.read_text().splitlines()],
-                         [["preview", "stop", OTHER], ["apply", "0" * 64, "stop", OTHER]])
+        reviews = [json.loads(row) for row in log.read_text().splitlines()]
+        args = ["--reference", reviews[0][2], "stop", OTHER]
+        self.assertEqual(reviews, [["preview", *args], ["apply", "0" * 64, *args]])
+        self.assertEqual(json.loads((self.root / "stop-selection.json").read_text()),
+                         json.loads((self.fixtures / "inventory.json").read_text()))
         self.assertEqual(self.inventories(), 2)
         self.assertNotIn("org/other", " ".join(self.menus()[-1]))
 
@@ -492,8 +495,9 @@ date() {
         self.assertIn("That service was not seen", text)
         self.assertEqual(self.inventories(), 2)
         self.assertIn("org/other running", self.menus()[-1][1])
-        self.assertEqual([json.loads(row) for row in log.read_text().splitlines()],
-                         [["preview", "stop", SPEC], ["apply", "0" * 64, "stop", SPEC], ["preview", "stop", SPEC]])
+        reviews = [json.loads(row) for row in log.read_text().splitlines()]
+        args = ["--reference", reviews[0][2], "stop", SPEC]
+        self.assertEqual(reviews, [["preview", *args], ["apply", "0" * 64, *args], ["preview", *args]])
 
     def test_outside_services_get_no_catalog_recipe_or_result_claim(self):
         for fields in ({}, {"selected_spec_id": THIRD, "spec_id": OTHER, "matches_selected_spec": False}):
@@ -528,7 +532,9 @@ date() {
         self.walk("0", "Stop service…", "esc", "Back", "Back")
         self.assertEqual(self.menus()[1], ["Running services", "View logs", "Refresh service information",
                                            "Stop service…", "Back"])
-        self.assertEqual(json.loads(log.read_text()), ["preview", "stop", THIRD])
+        preview = json.loads(log.read_text())
+        self.assertEqual(preview, ["preview", "--reference", preview[2], "stop", THIRD])
+        self.assertEqual(json.loads((self.root / "stop-selection.json").read_text())["services"][0]["conf"], THIRD)
         self.assertEqual(self.inventories(), 1)
 
     def test_a_partial_stop_requires_inspection_instead_of_a_retry(self):

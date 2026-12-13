@@ -167,7 +167,7 @@ while IFS= read -r trial_plan; do
   fi
   # Without --node, a container left there ends the stop (status 1), as any
   # other refusal of a recorded service does.
-  stop_recorded_service "$TARGET" "$trial_plan" || exit 1
+  stop_recorded_service "$TARGET" "$trial_plan" || { [ "$?" != 130 ] || exit 130; exit 1; }
 done <<<"$recorded_plans"
 # Any other container of the spec, judged by its labels.
 stop_named_service_by_labels "$TARGET" "$NODE_SELECTOR"

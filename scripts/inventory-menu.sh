@@ -89,7 +89,7 @@ service_actions() {
       stop)
         if [ -n "$INVENTORY_PATH" ]; then
           rc=0
-          reviewed_stop stop "$spec" || rc=$?
+          reviewed_stop --reference "$work/inventory.json" stop "$spec" || rc=$?
           [ "$rc" -ne 130 ] || return 130
           [ "$rc" -ne 1 ] || continue
           wait_continue || return $?
