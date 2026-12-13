@@ -43,11 +43,14 @@ select_node() {
   local action="$1" spec="$2" index rc kind first second title="Which machine?" seen="" default="" start=""
   shift 2
   local -a names=() args=() ids=() labels=()
-  require_cluster_nodes 1 >/dev/null || return 2
+  local rows
+  require_cluster_nodes 1 >/dev/null || { [ "$?" != 130 ] || return 130; return 2; }
   for index in "${!CLUSTER_NODE_IDS[@]}"; do
     names+=("$(human_node_name "$index")")
     args+=(--node-name "${CLUSTER_NODE_IDS[$index]}=${names[$index]}")
   done
+  rows=$(printf '%s' "$ROW_JSON" | catalog_menu node-choices --spec-id "$spec" --action "$action" \
+    ${MENU_SNAPSHOT:+--snapshot "$MENU_SNAPSHOT"} "${args[@]}" "$@") || return $?
   while IFS=$'\t' read -r kind first second; do
     case "$kind" in
       title) title="$first" ;;
@@ -55,11 +58,10 @@ select_node() {
       default) default="$first" ;;
       node) ids+=("$first"); labels+=("$second") ;;
     esac
-  done < <(printf '%s' "$ROW_JSON" | catalog_menu node-choices --spec-id "$spec" --action "$action" \
-    ${MENU_SNAPSHOT:+--snapshot "$MENU_SNAPSHOT"} "${args[@]}" "$@" 2>/dev/null || true)
-  # Without saved records the choices are the hostnames alone.
+  done <<<"$rows"
   if [ "${#ids[@]}" -ne "${#CLUSTER_NODE_IDS[@]}" ]; then
-    ids=("${CLUSTER_NODE_IDS[@]}") labels=("${names[@]}") seen="" default=""
+    printf 'The machine list is incomplete. Review the recipe again.\n' >&2
+    return 2
   fi
   for index in "${!ids[@]}"; do
     if [ -n "$seen" ] && [ "${ids[$index]}" = "$seen" ]; then
@@ -302,10 +304,16 @@ start_catalog_spec() {
     PULSAR_START_CHECKS_FILE="$checks" "$REPO_DIR/pulsar" start "$spec" "$@"
   [ "$OPERATION_INTERRUPTED" -ne 0 ] || print_start_checks "$checks"
   rm -f "$checks"
-  if [ "$OPERATION_RC" -eq 1 ] && [ "$OPERATION_INTERRUPTED" -eq 0 ] \
-      && catalog_menu memory-warning --blockers-file "$blockers"; then
-    allow=1
-  elif [ "$OPERATION_RC" -ne 0 ] && [ "$OPERATION_INTERRUPTED" -eq 0 ]; then
+  if [ "$OPERATION_RC" -eq 1 ] && [ "$OPERATION_INTERRUPTED" -eq 0 ]; then
+    rc=0
+    catalog_menu memory-warning --blockers-file "$blockers" || rc=$?
+    case "$rc" in
+      0) allow=1 ;;
+      1) ;;
+      *) rm -f "$blockers"; [ "$rc" != 130 ] || return 130; return 0 ;;
+    esac
+  fi
+  if [ "$allow" = 0 ] && [ "$OPERATION_RC" -ne 0 ] && [ "$OPERATION_INTERRUPTED" -eq 0 ]; then
     rc=0
     start_choices "$spec" "$blockers" "" "$@" || rc=$?
     rm -f "$blockers"
@@ -398,12 +406,19 @@ check_launch_prerequisites() {
 # START_AGAIN for it, 130 on Ctrl-C, else 0.
 start_choices() {
   local spec="$1" blockers="$2" dry_run="$3" title="" line kind label choice rc conf name
-  local refresh=1 wants_live=0 node="$MENU_NODE" snapshot="$MENU_SNAPSHOT"
+  local refresh=1 wants_live=0 node="$MENU_NODE" snapshot="$MENU_SNAPSHOT" rows
   shift 3
   local -a kinds=() labels=() confs=() names=() notes=() live=() again=()
   while true; do
     wants_live=0
-    if catalog_menu service-blockers --blockers-file "$blockers"; then wants_live=1; fi
+    rc=0
+    catalog_menu service-blockers --blockers-file "$blockers" || rc=$?
+    case "$rc" in
+      0) wants_live=1 ;;
+      1) ;;
+      130) return 130 ;;
+      *) return 0 ;;
+    esac
     # The first list, and one after a change, read what runs now. A failed
     # capture leaves today's choices; its line stays above them.
     if [ "$wants_live" = 1 ] && [ "$refresh" = 1 ]; then
@@ -413,6 +428,9 @@ start_choices() {
       [ "$LIVE_REFRESHED" = 0 ] || live+=(--live "$LIVE_FILE")
     fi
     title=""; kinds=(); labels=(); confs=(); names=(); notes=()
+    rows=$(printf '%s' "$ROW_JSON" | catalog_menu start-choices --spec-id "$spec" \
+      --archive-location "$(archive_location)" --blockers-file "$blockers" ${dry_run:+--dry-run} \
+      "${live[@]}" "${again[@]}") || { [ "$?" != 130 ] || return 130; return 0; }
     # Each line is KIND, a tab and a nonempty label; a stop-other line puts
     # the spec ID and the model, each followed by a tab, before its label.
     while IFS= read -r line; do
@@ -427,9 +445,7 @@ start_choices() {
           name=${label%%$'\t'*}; label=${label#*$'\t'} ;;
       esac
       kinds+=("$kind"); labels+=("$label"); confs+=("$conf"); names+=("$name")
-    done < <(printf '%s' "$ROW_JSON" | catalog_menu start-choices --spec-id "$spec" \
-      --archive-location "$(archive_location)" --blockers-file "$blockers" ${dry_run:+--dry-run} \
-      "${live[@]}" "${again[@]}" || true)
+    done <<<"$rows"
     [ "${#kinds[@]}" -gt 0 ] || return 0
     HOLD_SCREEN=0
     [ "${#notes[@]}" -eq 0 ] || { echo; printf '%s\n' "${notes[@]}"; } | python3 -m scripts.terminal_format --text
@@ -622,6 +638,12 @@ blocked_plan() {
   local plan="$1" choice rc kind spec model label question line field
   shift
   local -a kinds=() specs=() models=() labels=()
+  local rows
+  rows=$(catalog list --json | catalog_menu blocked-choices --plan-file "$plan") || {
+    [ "$?" != 130 ] || return 130
+    rows=""
+    printf '\nThe recovery choices could not be read. Review the plan again.\n' | python3 -m scripts.terminal_format --text
+  }
   # Each line is KIND, SPEC, MODEL and LABEL; the inventory line leaves SPEC
   # and MODEL empty. IFS=$'\t' read would merge those empty fields, so split on
   # each of the first three tabs; the label is the rest of the line.
@@ -636,7 +658,7 @@ blocked_plan() {
     label=$line
     [ -n "$kind" ] || continue
     kinds+=("$kind"); specs+=("$spec"); models+=("$model"); labels+=("$label")
-  done < <(catalog list --json | catalog_menu blocked-choices --plan-file "$plan" || true)
+  done <<<"$rows"
   while true; do
     choice=$(PULSAR_CHOOSE_DEFAULT=$((${#labels[@]} + 1)) choose_index "Blocked plan" "Show full preview" "${labels[@]}" "Back") \
       || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 1; }
@@ -678,7 +700,7 @@ blocked_plan() {
 # opens the whole rendered plan. Returns 0 only after an explicit yes; No is
 # selected first, and Esc also changes nothing.
 plan_and_confirm() {
-  local action="$1" label="$2" spec="$3" plan question rc scope=""
+  local action="$1" label="$2" spec="$3" plan question rc summary scope_text=""
   local -a FULL_PREVIEW=("${FULL_PREVIEW[@]}")
   shift 3
   local -a render_args=(--operation "$1") plan_args=()
@@ -691,6 +713,7 @@ plan_and_confirm() {
     rm -f "$plan"
     if [ "$rc" -eq 130 ]; then
       printf 'Preview interrupted; %s was not requested. Review command output for cleanup status.\n' "${label,,}"
+      return 130
     else
       report_outcome "$action" "$label" "$RECIPE_MODEL" "$rc" "" --preview \
         --command "$REPO_DIR/scripts/model-library.sh" "$@" --plan
@@ -700,25 +723,49 @@ plan_and_confirm() {
   fi
   plan_args=(--spec-id "$spec" --action "$action" --plan-file "$plan")
   if [ "$BROWSE_PAGE" = 1 ]; then
-    if ! scope=$(printf '%s' "$ROW_JSON" | catalog_menu scope "${plan_args[@]}" \
-        ${MENU_SNAPSHOT:+--snapshot "$MENU_SNAPSHOT"}); then
+    scope_text=$(printf '%s' "$ROW_JSON" | catalog_menu scope "${plan_args[@]}" \
+        ${MENU_SNAPSHOT:+--snapshot "$MENU_SNAPSHOT"}) || {
+      rc=$?
+      rm -f "$plan"
+      [ "$rc" != 130 ] || return 130
+      HOLD_SCREEN=1
+      return 1
+    }
+    if [[ ! $scope_text =~ [^[:space:]] ]]; then
+      printf 'The affected files could not be identified. Nothing changed.\n' >&2
       rm -f "$plan"
       HOLD_SCREEN=1
       return 1
     fi
     FULL_PREVIEW=(bash -c 'python3 -m scripts.terminal_format --question "${COLUMNS:-80}" <<<"$1" &&
-      python3 -m model_library.render "${@:3}" <"$2"' _ "$scope")
+      python3 -m model_library.render "${@:3}" <"$2"' _ "$scope_text")
   fi
   echo
-  set +e
-  printf '%s' "$ROW_JSON" | catalog_menu preview "${plan_args[@]}"
-  rc=$?
-  # A plan without a summary is shown whole.
-  [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || python3 -m model_library.render "${render_args[@]}" <"$plan"
+  rc=0
+  summary=$(printf '%s' "$ROW_JSON" | catalog_menu preview "${plan_args[@]}") || rc=$?
+  if [[ ( $rc != 0 && $rc != 3 ) || ! $summary =~ [^[:space:]] ]]; then
+    # A failed summary can still be inspected. It cannot open a confirmation.
+    if [ "$rc" != 130 ]; then
+      printf 'The summary is unavailable. Review the full plan below. Nothing changed.\n' >&2
+      python3 -m model_library.render "${render_args[@]}" <"$plan" || rc=$?
+    fi
+    rm -f "$plan"
+    [ "$rc" != 130 ] || return 130
+    HOLD_SCREEN=1
+    return 1
+  fi
+  local summary_rc=$rc
+  printf '%s\n' "$summary"
+  rc=0
   question=$(printf '%s' "$ROW_JSON" | catalog_menu confirm "${plan_args[@]}" \
-    ${MENU_SNAPSHOT:+--snapshot "$MENU_SNAPSHOT"} ${MENU_NODE:+--node "$MENU_NODE"})
-  rc=$?
-  set -e
+    ${MENU_SNAPSHOT:+--snapshot "$MENU_SNAPSHOT"} ${MENU_NODE:+--node "$MENU_NODE"}) || rc=$?
+  if [[ $rc != "$summary_rc" || ( $rc = 0 && ! $question =~ [^[:space:]] ) ]]; then
+    rm -f "$plan"
+    [ "$rc" != 130 ] || return 130
+    printf 'The confirmation is incomplete. Nothing changed.\n' >&2
+    HOLD_SCREEN=1
+    return 1
+  fi
   if [ "$rc" -eq 3 ]; then
     printf '✗ The plan is blocked; nothing changed.\n'
     rc=0
@@ -727,16 +774,15 @@ plan_and_confirm() {
     [[ $rc != 90 && $rc != 130 ]] || return "$rc"
     return 1
   fi
-  [ "$rc" -eq 0 ] || { rm -f "$plan"; HOLD_SCREEN=1; return 1; }
   # Gum Ctrl-C (130) at the question or in the pager leaves the menu, as at
   # any other prompt.
   rc=0
-  if [ -n "$scope" ]; then question="$scope"$'\n'"$question"; fi
+  if [ -n "$scope_text" ]; then question="$scope_text"$'\n'"$question"; fi
   confirm_or_review "$question" "$label" "${FULL_PREVIEW[@]}" "$plan" "${render_args[@]}" || rc=$?
   case "$action:$rc" in
     pin:0|unpin:0|purge:0|remove:0|archive:0|move:0|acquire:0|restore:0|prepare:0)
       MENU_STORAGE_REVIEW=$(python3 -m model_library.menu_review "$action" "$spec" <"$plan") || rc=$?
-      [[ $MENU_STORAGE_REVIEW =~ ^(reuse:)?[0-9a-f]{64}$ ]] || rc=1 ;;
+      [[ $rc != 0 || $MENU_STORAGE_REVIEW =~ ^(reuse:)?[0-9a-f]{64}$ ]] || rc=1 ;;
   esac
   rm -f "$plan"
   [ "$rc" -ne 0 ] || return 0

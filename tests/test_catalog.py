@@ -1550,6 +1550,87 @@ emit_frame() {
                 self.assertIn("service outcome unconfirmed", result.stdout)
                 self.assertIn("Live status (suggested)", choices.strip().split("\n\n")[-2])
 
+    def fail_catalog_read(self, command, code):
+        """Let the menu print valid choices before the command fails."""
+        self.UI = (ROOT / "scripts/ui.sh").read_text() + self.UI + f"""
+catalog_menu() {{
+    local rc=0
+    python3 -m model_library.catalog_menu "$@" || rc=$?
+    if [[ $1 = {command} ]]; then return {code}; fi
+    return "$rc"
+}}
+"""
+
+    def test_interrupted_machine_list_does_not_offer_start(self):
+        self.fail_catalog_read("node-choices", 130)
+        _, result, actions, choices, questions = self.run_menu(
+            ["#0", "Start"], env_extra=self.reviewed)
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual((actions, questions), ([], ""))
+        self.assertNotIn("fixture-host", choices)
+
+    def test_failed_recovery_list_after_refused_start_never_offers_stop(self):
+        self.fail_catalog_read("start-choices", 2)
+        _, result, actions, choices, questions = self.run_menu(
+            ["#0", "Start", "fixture-host", "Back", "Back"], confirms=["yes"],
+            launch={"start_rc": 1, "blockers": ["service_exists"]}, env_extra=self.reviewed)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([action[:2] for action in actions], [["pulsar", "start"]])
+        self.assertNotIn("Start was refused: 1 blocker", choices)
+        self.assertEqual(len(questions.splitlines()), 1)
+        self.assertFalse(self.reviews.exists())
+
+    def test_interrupted_blocker_list_cannot_offer_stop(self):
+        from release_spec.tests.test_serving_guard import FIXTURES
+        spec = json.loads((FIXTURES / "spec.json").read_text())["spec_id"]
+        plan = self.container_plan({"id": "c" * 64, "name": "managed", "state": "running", "spec_id": spec})
+        self.fail_catalog_read("blocked-choices", 130)
+        _, result, actions, choices, questions = self.run_menu(
+            ["#0", "Storage and archive…", "Purge prepared copies"], plan=plan, env_extra=self.reviewed)
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertNotIn("Blocked plan\n", choices)
+        self.assertEqual(questions, "")
+        self.assertFalse(self.reviews.exists())
+        self.assertEqual(actions, [["model-library.sh", "purge", spec, "--plan", "--json"]])
+
+    def check_empty_storage_review(self, command):
+        spec = self.add_spec()
+        plan = {"kind": "pulsar-home-removal-plan", "eligible": True, "blockers": [],
+                "home": {"node_id": "node-a", "snapshot_manifest_id": self.put_home(spec)}}
+        self.UI += '''
+catalog_menu() {
+    if [[ $1 = "$EMPTY" ]]; then echo "$1" >> "$CHOICES_LOG.failed"; return 0; fi
+    python3 -m model_library.catalog_menu "$@"
+}
+'''
+        _, result, actions, _, questions = self.browse(
+            ["<enter>", "Advanced operations…", "Storage and archive…", "Remove original files…",
+             "Back", "Back", "Back", "Back"], plan=plan, with_home=True, archive_root="", confirms=["yes"],
+            env_extra=lambda _spec: {"EMPTY": command})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "choices.log.failed").read_text().strip(), command)
+        self.assertEqual(questions, "")
+        self.assertEqual(actions, [["model-library.sh", "remove", spec["spec_id"], "--plan", "--json"]])
+
+    def test_an_empty_file_scope_cannot_authorize_removal(self):
+        self.check_empty_storage_review("scope")
+
+    def test_an_empty_storage_summary_cannot_authorize_removal(self):
+        self.check_empty_storage_review("preview")
+
+    def test_an_empty_confirmation_question_cannot_authorize_removal(self):
+        self.check_empty_storage_review("confirm")
+
+    def test_interrupted_storage_preview_does_not_reach_confirmation(self):
+        self.fail_catalog_read("preview", 130)
+        _, result, actions, _, questions = self.run_menu(
+            ["#0", "Storage and archive…", "Purge prepared copies"],
+            plan={"plan": {"kind": "pulsar-purge-plan", "eligible": True, "actions": [], "views": []}},
+            env_extra=self.reviewed)
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(questions, "")
+        self.assertEqual([action[-2:] for action in actions], [["--plan", "--json"]])
+
     def test_clearing_a_blocker_needs_its_own_review_and_does_not_resume_removal(self):
         from release_spec.tests.test_serving_guard import FIXTURES
         fixture = json.loads((FIXTURES / "spec.json").read_text())
