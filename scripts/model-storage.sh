@@ -928,7 +928,7 @@ browse() {
 # that order and only where the recipe offers them; each runs with its usual
 # preview and confirmation, so pins and container references still hold.
 reclaim_menu() {
-  local spec="$1" kind a b c index rc action path="" focus="" start=""
+  local spec="$1" kind a b c index rc action path="" focus="" start="" OPERATION_RC
   local -a header=() actions=() action_labels=()
   while true; do
     ROW_JSON=$(catalog show "$spec" --json) || return 0
@@ -957,9 +957,12 @@ reclaim_menu() {
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
     [ "$index" -lt "${#actions[@]}" ] || return 0
     focus=${actions[$index]}
-    FILES_REFRESH=1
+    # A cancelled picker or preview leaves the captured files valid.
+    # A command that ran may have changed them even if it failed.
+    OPERATION_RC=-1
     perform "$focus" "$(operation_label "${action_labels[$index]}")" "$spec" "$path" 2 \
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
+    [ "$OPERATION_RC" -lt 0 ] || FILES_REFRESH=1
   done
 }
 
