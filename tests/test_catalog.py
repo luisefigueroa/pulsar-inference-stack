@@ -646,7 +646,13 @@ choose_index() {
   # Where the cursor starts, kept apart so the menu blocks above stay exact.
   printf '%s\t%s\n' "$header" "${PULSAR_CHOOSE_DEFAULT:-}" >>"$CHOICES_LOG.defaults"
   answer=$(_pop "$MENU_ANSWERS")
-  case "$answer" in "") return 99 ;; "<esc>") return 1 ;; "<ctrl-c>") return 130 ;; "#"*) echo "${answer#\#}"; return 0 ;; esac
+  case "$answer" in
+    "") return 99 ;;
+    "<esc>") return 1 ;;
+    "<ctrl-c>") return 130 ;;
+    "<enter>") echo "${PULSAR_CHOOSE_DEFAULT:-0}"; return 0 ;;
+    "#"*) echo "${answer#\#}"; return 0 ;;
+  esac
   # An answer names a choice with or without the effect after " — ".
   for option in "$@"; do
     [ "$option" != "$answer" ] && [ "${option%% — *}" != "$answer" ] || { echo "$i"; return 0; }
@@ -656,7 +662,12 @@ choose_index() {
 }
 confirm() {
   printf '%s\n' "$1" >>"$CONFIRM_LOG"
-  case "$(_pop "$MENU_CONFIRMS")" in yes) return 0 ;; "<ctrl-c>") return 130 ;; *) return 1 ;; esac
+  case "$(_pop "$MENU_CONFIRMS")" in
+    yes) return 0 ;;
+    "<ctrl-c>") return 130 ;;
+    "<enter>") [ "${2:-no}" = yes ] ;;
+    *) return 1 ;;
+  esac
 }
 confirm_or_review() { confirm "$1"; }
 ''' + "".join(re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", (ROOT / "scripts/ui.sh").read_text(), re.S | re.M).group(0)
@@ -1663,6 +1674,7 @@ raise SystemExit(rc)
         self.assertEqual(questions, "")
         # The reason stays on screen at the blocked plan's own choices; Back
         # returns to the submenu.
+        self.assertIn("Blocked plan\t1", (self.root / "choices.log.defaults").read_text().splitlines())
         held = choices.index("Blocked plan\nShow full preview\nBack\n")
         self.assertLess(choices.index("Storage and archive\n"), held)
         self.assertLess(held, choices.rindex("Storage and archive\n"))
@@ -1703,6 +1715,8 @@ raise SystemExit(rc)
         # Show full preview pages the whole plan, then the choices return.
         self.assertIn("[page]  | bash -c", choices)
         self.assertIn("Prepared-copy removal preview", result.stdout)
+        defaults = (self.root / "choices.log.defaults").read_text().splitlines()
+        self.assertEqual([row for row in defaults if row.startswith("Blocked plan\t")], ["Blocked plan\t3"] * 2)
         # Stop asks first, then stops only the catalog spec's service; nothing
         # removes the other container.
         # TUI-43: Stop first refreshes the service inventory (unreadable here, so

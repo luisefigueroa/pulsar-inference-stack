@@ -76,9 +76,10 @@ SAVED
   wait_continue "Cluster saved" || return
 }
 
-labels=() actions=()
+labels=() actions=() back=""
 while IFS=$'\t' read -r action label; do
   [ -n "$action" ] || continue
+  if [ "$action" = back ]; then back=${#actions[@]}; fi
   actions+=("$action"); labels+=("$label")
 done < <(status review --choices "${SERVE[@]}")
 # The screen prints above its choices when both fit the terminal's rows, as
@@ -97,7 +98,11 @@ if rows=$(_ui_terminal_rows) && [ $((lines + 1 + ${#labels[@]} + 5)) -gt "$rows"
 else
   printf '\n%s\n' "$screen"
 fi
-choice=$(choose_index "Review what changed" "${labels[@]}") \
+if [ -z "$back" ]; then
+  printf 'Recovery choices unavailable. No further action taken.\n' >&2
+  exit 1
+fi
+choice=$(PULSAR_CHOOSE_DEFAULT="$back" choose_index "Review what changed" "${labels[@]}") \
   || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
 case "${actions[$choice]}" in
   save) save ;;

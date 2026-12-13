@@ -1957,7 +1957,16 @@ needs, which the operator approves once.
    part of a plan approved beforehand. An interrupted step is inspected before
    any retry: **Check its files now (read-only)** or **Check the service now
    (read-only)**. The outcome lists the commands that ran, in order, under
-   `Same as:`.
+   `Same as:`. The cursor starts on **Back**. Press Enter or Esc to leave
+   the outcome without another action. Select the memory warning override
+   or a previous service restart explicitly. The override applies to one
+   attempt with the same spec and machine order.
+
+Startup diagnostics, blocked catalog plans and cluster change reviews also
+start on **Back**. A plan to stop services before saving membership starts
+on **Cancel**. After a failed service or file check, select **Look again**
+to repeat it. **Try another path?** starts on **No** after an archive
+location error. Ctrl+C leaves a prompt with status 130.
 
 ### Running services…
 

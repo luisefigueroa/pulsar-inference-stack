@@ -174,6 +174,7 @@ class ThePage(Menu):
         self.assertIn("✗ Models and disk space could not be checked: the model files scan exited 3",
                       self.text(result))
         self.assertEqual(self.menus(), [["Models and disk space", "Look again", "Back"]])
+        self.assertEqual(self.default_log.read_text().splitlines(), ["Models and disk space\t1"])
 
 
 class SharedStorageMenu(Menu):

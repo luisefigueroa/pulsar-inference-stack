@@ -374,6 +374,7 @@ class SeveralOrNone(Page):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("✗ Running services could not be checked: the service inventory exited 3", self.text(result))
         self.assertEqual(self.menus(), [["Running services", "Look again", "Back"]])
+        self.assertEqual(self.default_log.read_text().splitlines(), ["Running services\t1"])
 
 
 class WithoutGum(unittest.TestCase):

@@ -984,7 +984,7 @@ class BundledGumIntentHome(BundledGum):
 class BundledGumServe(BundledGum):
     """Serve a model… with real Gum in a scratch checkout of doubles (tests/test_serve_menu.build_root):
     every command the menu runs is the ./pulsar double over fixture records. Enter opens a fixture
-    recipe's plan; Esc leaves every screen, so nothing is approved."""
+    recipe's plan. All service commands run against the double."""
 
     def fixture(self):
         import shlex
@@ -1009,6 +1009,35 @@ class BundledGumServe(BundledGum):
         (fixtures / "start-plan.rc").write_text("1")
         exports = "".join(f"export {key}={shlex.quote(value)}\n" for key, value in root_environment(root).items())
         return root, exports + f'exec bash {shlex.quote(str(root / "scripts/serve-menu.sh"))}\n'
+
+    def test_enter_from_a_refused_start_never_retries_or_restarts_a_previous_service(self):
+        from tests.test_serve_menu import NOTHING_RUNNING
+        from tests.test_serve_plan import OTHER, SPEC, envelope
+        for stopped in (False, True):
+            with self.subTest(stopped=stopped):
+                root, script = self.fixture()
+                fixtures = root / "fixtures"
+                if stopped:
+                    (fixtures / "stop.inventory").write_text(json.dumps(NOTHING_RUNNING))
+                else:
+                    (fixtures / "inventory.json").write_text(json.dumps(NOTHING_RUNNING))
+                    (fixtures / "start-plan.json").write_text(json.dumps(envelope({"checks": []})))
+                    (fixtures / "start-plan.rc").write_text("0")
+                (fixtures / "start.1.rc").write_text("1")
+                (fixtures / "start.1.blockers").write_text(json.dumps({
+                    "blocker": "memory_warning", "stage": "check", "message": "memory warning",
+                    "detail": "spark-2 has 9 GiB free"}) + "\n")
+                # The first two selections approve only the original plan in the fixture.
+                code, output = self.drive(script, b"\r", ready=b"org/other",
+                                          then=[(b"Go ahead", b"\x1b[B\r"), (b"with less free memory", b"\r")])
+                self.assertEqual(code, 0, output)
+                screen = views(output, 24, 80)[-2]
+                self.assertIn("> Back", screen)
+                self.assertIn("  Start org/model with less free memory than recommended", screen)
+                self.assertEqual("  Start org/other again" in screen, stopped)
+                commands = (root / "pulsar.log").read_text().splitlines()
+                expected = [f"stop {OTHER}"] if stopped else []
+                self.assertEqual([line for line in commands if "--json" not in line], [*expected, f"start {SPEC}"])
 
     def test_the_serve_list_draws_its_cards_at_80_by_24(self):
         root, script = self.fixture()

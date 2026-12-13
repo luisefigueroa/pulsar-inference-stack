@@ -289,7 +289,8 @@ while true; do
   if [ -n "$INVENTORY_ERROR" ]; then
     printf '\n✗ Running services could not be checked: %s. What runs is unknown, not absent.\n' \
       "$INVENTORY_ERROR" | text
-    choice=$(choose_index "Running services" "Look again" "Back") || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
+    choice=$(PULSAR_CHOOSE_DEFAULT=1 choose_index "Running services" "Look again" "Back") \
+      || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
     [ "$choice" = 0 ] || exit 0
     forget
     continue
