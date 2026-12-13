@@ -226,15 +226,34 @@ build_plan() {
   view compose --target "$target" "${extra[@]}" "${previews[@]}" --out "$PLAN"
 }
 
+# Process substitution can pass on a partial command even when the planner
+# failed. Check its exit status before accepting any arguments.
+read_plan_command() {
+  local args
+  COMMAND=()
+  args=$(models command --plan "$PLAN" "$@") || return $?
+  mapfile -t COMMAND <<<"$args"
+  [[ ${COMMAND[0]:-} = ./pulsar && ${#COMMAND[@]} -ge 3 ]]
+}
+
 # run_plan TITLE: each step's own preview, then its command, in order; the
 # outcome names the commands that ran. Returns CHANGED, REVIEW_REMOVAL or 130.
 run_plan() {
   local title="$1" index kind preview sentence verdict reason rc=0 interrupted done=0 total failed="" halted=""
   local review
   local -a indexes=() kinds=() previews=() sentences=() ran=()
+  local steps checked
+  rc=0
+  steps=$(models steps --plan "$PLAN") || rc=$?
+  if [[ $rc != 0 || -z $steps ]]; then
+    [ "$rc" != 130 ] || return 130
+    printf '\nThe plan could not be read. No step ran.\n' | text
+    wait_continue "$title" || return $?
+    return "$CHANGED"
+  fi
   while IFS=$'\t' read -r index kind preview sentence; do
     indexes+=("$index"); kinds+=("$kind"); previews+=("$preview"); sentences+=("$sentence")
-  done < <(models steps --plan "$PLAN")
+  done <<<"$steps"
   total=${#indexes[@]}
   for index in "${indexes[@]}"; do
     rc=0 verdict=same reason="" review=""
@@ -256,13 +275,20 @@ run_plan() {
       reason=""
     fi
     if [ "${previews[$index]}" = 1 ]; then
-      mapfile -t COMMAND < <(models command --plan "$PLAN" --step "$index" --preview)
+      read_plan_command --step "$index" --preview || {
+        rc=$? failed=$index halted="the preview command could not be read"
+        break
+      }
       resolve_preview "${kinds[$index]}" "${COMMAND[@]}"
       spin "Checking step $((index + 1)) of $total before it runs…" bash -c '"$@" 2>"$0"' "$WORK/step.err" \
         "${COMMAND[@]}" >"$WORK/step.json" || rc=$?
       [ "$rc" -ne 130 ] || { failed=$index; break; }
-      IFS=$'\t' read -r verdict review reason < <(models check-step --plan "$PLAN" --step "$index" \
-        --preview-file "$WORK/step.json" --preview-rc "$rc")
+      checked=$(models check-step --plan "$PLAN" --step "$index" \
+        --preview-file "$WORK/step.json" --preview-rc "$rc") || {
+        rc=$? failed=$index halted="the plan check did not finish"
+        break
+      }
+      IFS=$'\t' read -r verdict review reason <<<"$checked"
       rc=0
     fi
     case "${kinds[$index]}:$verdict" in
@@ -280,7 +306,10 @@ run_plan() {
         continue ;;
       *) failed=$index halted=${reason:-its own check did not confirm the plan}; break ;;
     esac
-    mapfile -t COMMAND < <(models command --plan "$PLAN" --step "$index")
+    read_plan_command --step "$index" || {
+      rc=$? failed=$index halted="the reviewed command could not be read"
+      break
+    }
     resolve "${COMMAND[@]}"
     printf '\n→ Step %s of %s: %s Ctrl-C requests interruption; this menu returns when the command exits.\n' \
       $((index + 1)) "$total" "${sentences[$index]}" | text
@@ -304,7 +333,13 @@ run_plan() {
   # Whatever ran, or whatever a step's own check saw, the page looks again.
   forget
   echo
-  models outcome "${result[@]}"
+  models outcome "${result[@]}" || {
+    [ "$?" != 130 ] || return 130
+    printf '\nThe outcome could not be displayed. Check model files before retrying.\n' | text
+    wait_continue "$title" || return $?
+    return "$CHANGED"
+  }
+  if [[ -n $halted && $rc = 130 ]]; then return 130; fi
   if [[ -n $failed && ${#ran[@]} -gt 0 && ${2:-} = restore:* && $MODELS_PATH = "Home › "* ]]; then
     inspect_restore || return $?
   elif [[ -z $failed && ${#ran[@]} -gt 0 && $MODELS_PATH = "Home › "* ]]; then

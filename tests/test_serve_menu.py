@@ -290,6 +290,21 @@ class Harness(unittest.TestCase):
         self.save_changes(*changes())
         self.inventory(OTHER_RUNNING)
 
+    def fail_plan_read(self):
+        """Let the planner print valid output, then report a failed read."""
+        wrapper = self.root / "bin/python3"
+        first, body = wrapper.read_text().split("\n", 1)
+        wrapper.write_text(first + "\n" + r'''
+if [[ $1 = -m && ( $2 = scripts.serve_plan || $2 = scripts.models_page ) ]]; then
+    if [[ ( $FAIL_READ = recovery && $3 = outcome && " $* " = *" --choices "* ) ||
+          ( $3 = "$FAIL_READ" && " $* " != *" --preview "* ) ]]; then
+        if [[ $FAIL_OUTPUT = partial ]]; then "$TEST_PYTHON" "$@"; fi
+        exit 2
+    fi
+fi
+''' + body)
+        return {"TEST_PYTHON": sys.executable}
+
     def reviewed_stops(self, **results):
         from tests.test_catalog import stop_runner
         ui = self.root / "scripts/ui.sh"
@@ -544,6 +559,21 @@ class Switch(Harness):
         self.assertEqual(self.menus(), [["Serve model", "Cancel", "Go ahead", "Details"]])
         self.assertIn(f"start {SPEC} --dry-run --json", self.commands())
         self.assertEqual(self.ran(), [])
+
+    def test_a_failed_plan_read_never_executes_an_image_step_or_a_following_stop(self):
+        log = self.reviewed_stops()
+        self.fixture("image-plan", envelope(image_plan((0, "ok"), (1, "missing"), (2, "ok"))))
+        env = self.fail_plan_read()
+        for read in ("steps", "check-step", "command"):
+            with self.subTest(read=read):
+                self.answers = self.root / read
+                result = self.run_menu(["1", "enter"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models",
+                                       FAIL_READ=read, FAIL_OUTPUT="partial", **env)
+                self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+                self.assertIn("could not be read" if read != "check-step" else "plan check did not finish",
+                              " ".join(result.stdout.split()))
+                self.assertEqual(self.ran(), [])
+                self.assertFalse(log.exists())
 
     def test_a_diagnosed_machine_no_longer_eligible_cannot_be_replaced_by_the_default(self):
         self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home=HOME, local_state="ready"))
@@ -817,6 +847,15 @@ class Switch(Harness):
         self.assertEqual(self.ran(), [f"stop {OTHER}", f"start {SPEC}", f"start {SPEC} --accept-memory-warn"])
         self.assertIn("Same as: ./pulsar start abababababab --accept-memory-warn", text)
         self.assert_plain_choices()
+
+    def test_recovery_choices_from_a_failed_reader_cannot_run_a_second_start(self):
+        self.fixture("start", rc=1, nth=1)
+        self.blockers("memory_warning")
+        result = self.run_menu(["0", "Go ahead", "Start org/other again", "Continue"],
+                               FAIL_READ="recovery", FAIL_OUTPUT="partial", **self.fail_plan_read())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Recovery choices unavailable", result.stderr)
+        self.assertEqual(self.ran(), [f"stop {OTHER}", f"start {SPEC}"])
 
     def test_esc_from_recovery_does_not_restart_or_override(self):
         self.fixture("start", rc=1, nth=1)

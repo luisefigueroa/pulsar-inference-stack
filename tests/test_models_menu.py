@@ -229,6 +229,30 @@ class Restore(Menu):
                 self.assertEqual(self.ran(), [self.command + " --yes"])
                 self.assertEqual(self.commands()[-1], "model files --json")
 
+    def test_an_unavailable_restore_outcome_withholds_further_actions(self):
+        self.refreshed()
+        result = self.run_menu([*self.path, "1", "Continue", "Back"], "--storage",
+                               PULSAR_MENU_PARENT="Home › Storage", FAIL_READ="outcome", FAIL_OUTPUT="empty",
+                               **self.with_archive(), **self.fail_plan_read())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("outcome could not be displayed", self.text(result))
+        self.assertFalse(any(menu[0] == "Restore complete" for menu in self.menus()))
+        self.assertEqual(self.ran(), [self.command + " --yes"])
+
+    def test_an_unreadable_restore_command_cannot_run_or_report_success(self):
+        env = self.fail_plan_read()
+        for output in ("empty", "partial"):
+            with self.subTest(output=output):
+                self.again()
+                self.refreshed()
+                result = self.run_menu([*self.path, "1", "Continue", "Back"], "--storage",
+                                       PULSAR_MENU_PARENT="Home › Storage", FAIL_READ="command", FAIL_OUTPUT=output,
+                                       **self.with_archive(), **env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("reviewed command could not be read", self.text(result))
+                self.assertFalse(any(menu[0] == "Restore complete" for menu in self.menus()))
+                self.assertEqual(self.ran(), [])
+
     def shared_storage(self):
         # Drive only the landing choice. Keep the real collector, lock and shared records.
         helper = (ROOT / "scripts/storage_overview.py").read_text()
