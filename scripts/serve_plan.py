@@ -60,7 +60,7 @@ from model_library.catalog import archive_facts  # noqa: E402
 from model_library.catalog_menu import (ARCHIVE_LOCATION, SERVICE_STATES, CARD_NAME_COLUMN,  # noqa: E402
                                         CARD_SPEC_COLUMN, CARD_WRAP_COLUMN, _fit_name, _plan_actions,
                                         _plan_document, clean, copy_route_sentences, distinguishing_facts,
-                                        add_filter_arguments, filter_cards, found_files, members,
+                                        add_filter_arguments, filter_cards, found_files, guided_recipe, members,
                                         node_count, plan_blocked, plan_effect, plan_summary, recorded_node,
                                         services_in_the_way, short_model_names, start_unsupported,
                                         taken_over_reason)
@@ -1852,6 +1852,8 @@ def main(argv: list[str] | None = None) -> int:
     save.add_argument("--service", nargs=2, action="append", required=True)
     save.add_argument("--remove-missing", action="store_true")
     save.add_argument("--brief", action="store_true")
+    selected = sub.add_parser("selected", help="validate an exact selection before guided checks")
+    selected.add_argument("--spec-id", required=True)
     listing = sub.add_parser("list")
     add_filter_arguments(listing)
     listing.add_argument("--inventory")
@@ -1945,6 +1947,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{stop['conf']}\t{stop['name']}\t{', '.join(stop['hosts'])}")
             for reason in refused:
                 print(f"refused\t{clean(reason)}")
+            return 0
+        if args.command == "selected":
+            from model_library.state import checked_id
+            row = _row(_entries(sys.stdin), checked_id(args.spec_id))
+            if not guided_recipe(row):
+                raise ValueError(start_unsupported(row) or "this historical recipe cannot be started")
             return 0
         if args.command == "list":
             entries = _entries(sys.stdin)

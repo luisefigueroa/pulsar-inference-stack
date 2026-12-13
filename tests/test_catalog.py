@@ -802,7 +802,7 @@ raise SystemExit(rc)
             shutil.copy(ROOT / "scripts" / name, scripts / name)
         (scripts / "lib.sh").write_text('PULSAR_MODEL_LIBRARY_DIR="'+str(self.store.root)+'"\nrequire_cluster_nodes() { CLUSTER_NODE_IDS=(fixture-node); CLUSTER_NODE_HOSTNAMES=(fixture-host); }\nhuman_node_name() { printf "%s\\n" "${CLUSTER_NODE_HOSTNAMES[$1]}"; }\n')
         (scripts / "ui.sh").write_text(self.UI)
-        for name in ("model-library.sh", "status.sh", "up.sh", "down.sh"):
+        for name in ("model-library.sh", "status.sh", "up.sh", "down.sh", "serve-menu.sh", "why-not-start.sh"):
             (scripts / name).write_text(self.ACTION); (scripts / name).chmod(0o700)
         (shell_root / "pulsar").write_text(self.ACTION)
         (shell_root / "pulsar").chmod(0o700)
@@ -862,13 +862,40 @@ raise SystemExit(rc)
         self.assertEqual(actions, [])
         self.assertEqual(questions, "")
         self.assertIn("Check running services\nCheck model files on machines\nStatus labels\nBack", choices)
-        self.assertIn("View recipe\nPublished results\nCompare recipes…\nVerify files…\nAdvanced operations…\nBack", choices)
+        self.assertIn("Serve model…\nPrepare without starting…\nView recipe\nPublished results\nCompare recipes…\n"
+                      "Verify files…\nDiagnose startup problems…\nAdvanced operations…\nBack", choices)
         for label in BROWSE_LABELS.values():
             self.assertIn("\n" + label + "\n", choices)
         for block in choices.split("\n\n"):
             if block.split("\n")[0] in ("Selected recipe", "Verify files", "Advanced operations",
                                         "Launch options", "Storage and archive"):
                 self.assertIsNone(FORBIDDEN.search(block), block)
+
+    def test_catalog_shortcuts_pass_the_full_spec_and_restore_the_action(self):
+        spec, result, actions, _, questions = self.browse([
+            "<enter>", "Serve model…", "Prepare without starting…", "Diagnose startup problems…", "Back", "Back"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(actions, [["serve-menu.sh", "--selected-spec", spec],
+                                   ["serve-menu.sh", "--ready", "--selected-spec", spec],
+                                   ["why-not-start.sh", "--selected-spec", spec]])
+        self.assertEqual(self.cursor("Selected recipe"), ["2", "0", "1", "6"])
+        self.assertEqual(self.cursor("Select a catalog spec"), ["3", "3"])
+        self.assertEqual(questions, "")
+
+    def test_an_interrupted_guide_leaves_both_recipe_and_catalog(self):
+        spec, result, actions, _, _ = self.browse(["<enter>", "Serve model…"], action_rc=130)
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(actions, [["serve-menu.sh", "--selected-spec", spec]])
+        self.assertEqual(self.cursor("Select a catalog spec"), ["3"])
+
+    def test_guarded_recipe_keeps_only_eligible_advanced_actions(self):
+        _, result, actions, choices, _ = self.browse(["<enter>", "Advanced operations…", "Back", "Back", "Back"],
+                                                    guarded=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for label in ("Serve model…", "Prepare without starting…", "Diagnose startup problems…"):
+            self.assertNotIn(label, choices)
+        self.assertIn("Download files", choices)
+        self.assertEqual(actions, [])
 
     def test_checking_services_and_files_is_explicit_and_browsing_does_not_repeat_it(self):
         _, result, actions, _, questions = self.browse(

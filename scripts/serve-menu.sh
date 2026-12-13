@@ -63,14 +63,17 @@ require_gum "Serve a model…" \
   "./pulsar spec compare --before releases/SPEC.json --after releases/OTHER.json" "compare two recipes"
 ui_keep_styles
 
-MODE=serve SWITCH_FROM="" RESTART_SPEC="" RESTART_NODE="" SHARED="" SHARED_AT=0
+MODE=serve SWITCH_FROM="" RESTART_SPEC="" REQUESTED_NODE="" SHARED="" SHARED_AT=0 SELECTED_SPEC=""
 usage() { printf 'error: %s\n' "$1" >&2; exit 2; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --switch-from) [ -n "${2:-}" ] || usage "--switch-from needs a spec ID"; MODE=switch SWITCH_FROM=$2; shift ;;
     --restart) [ -n "${2:-}" ] || usage "--restart needs a spec ID"; MODE=restart RESTART_SPEC=$2; shift ;;
     --ready) MODE=ready ;;
-    --node) [ -n "${2:-}" ] || usage "--node needs a node ID"; RESTART_NODE=$2; shift ;;
+    --selected-spec)
+      [[ -z $SELECTED_SPEC && ${2:-} =~ ^[a-f0-9]{64}$ ]] || usage "choose one exact catalog spec"
+      SELECTED_SPEC=$2; shift ;;
+    --node) [ -n "${2:-}" ] || usage "--node needs a node ID"; REQUESTED_NODE=$2; shift ;;
     --inventory) [ -n "${2:-}" ] || usage "--inventory needs a file"; SHARED=$2; shift ;;
     --inventory-at) [[ "${2:-}" =~ ^[0-9]+$ ]] || usage "--inventory-at needs a time"; SHARED_AT=$2; shift ;;
     *) usage "unknown argument: $1" ;;
@@ -86,6 +89,11 @@ case "$MODE" in
   ready) TITLE="Get a model ready" ;;
   *) TITLE="Serve a model" ;;
 esac
+if [ -n "$SELECTED_SPEC" ]; then
+  [[ -n ${PULSAR_MENU_PARENT:-} && ( $MODE = serve || $MODE = ready ) ]] || usage "invalid catalog route"
+  TITLE="Serve model"
+  [ "$MODE" != ready ] || TITLE="Prepare without starting"
+fi
 SERVE_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › $TITLE}"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/pulsar-serve.XXXXXX")
@@ -159,6 +167,8 @@ entry_check() {
         return 0 ;;
       *)
         rc=0
+        # Review can save different members, even when the operator goes Back later.
+        DISCARD_CAPTURE=1
         "$REPO_DIR/scripts/cluster-review.sh" "$REVIEW" || rc=$?
         case "$rc" in
           90|130) return "$rc" ;;
@@ -272,7 +282,7 @@ read_cards() {
 # (ID,ID); nothing for any other recipe, which serves on the saved node order.
 # A choice too wide continues on "line" rows. Back returns 1, Home 90, Ctrl-C 130.
 choose_node() {
-  local spec="$1" kind first second title="" default="" start="" index
+  local spec="$1" requested="${2:-}" kind first second title="" default="" start="" index
   local -a ids=() labels=() inventory=() eligibility=()
   # Serve, Switch and Get a model ready offer the same machines: those that pass the Docker and
   # cold-start memory checks, else those where a planned Stop could free memory. Switch also keeps
@@ -303,6 +313,14 @@ choose_node() {
       line) [ "${#labels[@]}" -eq 0 ] || labels[-1]+=$'\n'"$first" ;;
     esac
   done <<<"$rows"
+  if [ -n "$requested" ]; then
+    for node in "${ids[@]}"; do
+      if [ "$node" = "$requested" ]; then printf '%s\n' "$node"; return 0; fi
+    done
+    printf 'The diagnosed placement is no longer available. Check the recipe again.\n' >&2
+    wait_continue "Machine selection" >&2 || return $?
+    return 1
+  fi
   [ "${#ids[@]}" -gt 0 ] || return 0
   for index in "${!ids[@]}"; do [ "${ids[$index]}" != "$default" ] || start=$index; done
   index=$(_UI_MENU_PATH="${SERVE_PATH:+$SERVE_PATH › $title}" PULSAR_CHOOSE_DEFAULT="$start" \
@@ -391,6 +409,7 @@ COMPOSE_ARGS=()
 
 change_menu() {
   local key a b choice rc path="${SERVE_PATH:+$SERVE_PATH › $1 › Change the plan}"
+  [ -z "$SELECTED_SPEC" ] || path="$SERVE_PATH › Change the plan"
   local -a labels=() actions=() destinations=() names=()
   local nodes=0 files=0 archive=0 source=- image=- copy=0
   while IFS=$'\t' read -r key a b; do
@@ -467,6 +486,7 @@ compare_menu() {
 
 details_menu() {
   local choice rc start=0 path="${SERVE_PATH:+$SERVE_PATH › $1 › Details}"
+  [ -z "$SELECTED_SPEC" ] || path="$SERVE_PATH › Details"
   while true; do
     choice=$(_UI_MENU_PATH="$path" _UI_KEEP_PARENT=1 PULSAR_CHOOSE_DEFAULT="$start" \
       choose_index "Details" "Recipe details" "Published results" "Compare with another recipe" "Back") \
@@ -505,9 +525,10 @@ serve_recipe() {
   local -a actions=() labels=() browse=()
   if [ "$MODE" = restart ]; then
     # The node it runs on, as Running services… saw it; Start uses the saved order otherwise.
-    NODE=$RESTART_NODE
+    NODE=$REQUESTED_NODE
   else
-    NODE=$(choose_node "$SPEC") || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    # Only the first plan inherits the diagnosis. Change the plan can ask again.
+    NODE=$(choose_node "$SPEC" "${SELECTED_SPEC:+$REQUESTED_NODE}") || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
   fi
   while true; do
     # Details changes nothing, so the plan already made shows again without
@@ -562,6 +583,8 @@ serve_recipe() {
 # run_plan: each step's own preview, then its command, in order. Returns RAN
 # when it ran (the outcome was shown), 5 to plan again, 130 on Ctrl-C.
 run_plan() {
+  # Plan again can return through Cancel after a previous step already ran.
+  DISCARD_CAPTURE=1
   local index kind preview snapshot sentence verdict reason rc interrupted done=0 total
   local failed="" halted="" choice action label name back="" stopped=0 stop_result="" request
   local STOP_APPLY_STARTED=0
@@ -747,8 +770,25 @@ if [ "$MODE" = restart ]; then
   [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
   exit 0
 fi
+# A catalog shortcut must still be eligible before discovery or live checks.
+# Re-read after membership review because the catalog may have changed meanwhile.
+selected_recipe() {
+  reload_catalog || return $?
+  if ! printf '%s' "$CATALOG" | serve_plan selected --spec-id "$SELECTED_SPEC"; then
+    wait_continue "Recipe unavailable" || return $?
+    return 1
+  fi
+}
+DISCARD_CAPTURE=0
+if [ -n "$SELECTED_SPEC" ]; then selected_recipe || exit $?; fi
 entry_check || rc=$?
 [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
+if [ -n "$SELECTED_SPEC" ]; then
+  if [ "$rc" = 0 ]; then selected_recipe && serve_recipe "$SELECTED_SPEC" || rc=$?; fi
+  [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
+  [ "$DISCARD_CAPTURE" = 0 ] || exit "$RAN"
+  exit "$rc"
+fi
 [ "$rc" -eq 0 ] || exit 0
 FILTER_MODEL="" FILTER_MACHINES=0
 while true; do

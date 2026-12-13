@@ -33,6 +33,11 @@ reasons() { python3 -m scripts.start_reasons "$@" ${COLUMNS_SEEN:+--width "$COLU
 text() { python3 -m scripts.terminal_format --text; }
 same_as() { python3 -m scripts.terminal_format --same-as "$1"; }
 TITLE="Why will a model not start?"
+SELECTED_SPEC=""
+if [ "$#" != 0 ]; then
+  [[ $# = 2 && $1 = --selected-spec && ${2:-} =~ ^[a-f0-9]{64}$ && -n ${PULSAR_MENU_PARENT:-} ]] || exit 2
+  SELECTED_SPEC=$2 TITLE="Diagnose startup problems"
+fi
 WHY_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › $TITLE}"
 
 if ! CATALOG=$("$REPO_DIR/pulsar" models list --json); then
@@ -57,31 +62,40 @@ read_cards() {
   done
 }
 
-# choose_node SPEC: a one-node recipe's machine by hostname, as Start takes it; nothing for a multi-node one.
+# Selected recipes pass stable node IDs to both Start and the planner.
+# The standalone screen uses its existing one-machine hostname selector.
 choose_node() {
   local spec="$1" kind first second title="" default="" start="" index
-  local -a ids=() labels=() hosts=()
+  local -a ids=() labels=() hosts=() pairs=()
+  local rows
+  [ -z "$SELECTED_SPEC" ] || pairs=(--pairs)
+  rows=$(printf '%s' "$CATALOG" | serve_plan nodes --spec-id "$spec" "${pairs[@]}") || return $?
   while IFS=$'\t' read -r kind first second; do
     case "$kind" in
       title) title=$first ;;
       default) default=$first ;;
       node) ids+=("$first"); labels+=("$second"); hosts+=("${second%% — *}") ;;
+      line) [ "${#labels[@]}" -eq 0 ] || labels[-1]+=$'\n'"$first" ;;
     esac
-  done < <(printf '%s' "$CATALOG" | serve_plan nodes --spec-id "$spec")
+  done <<<"$rows"
   [ "${#ids[@]}" -gt 0 ] || return 0
   for index in "${!ids[@]}"; do [ "${ids[$index]}" != "$default" ] || start=$index; done
   index=$(_UI_MENU_PATH="${WHY_PATH:+$WHY_PATH › $title}" PULSAR_CHOOSE_DEFAULT="$start" \
     choose_index "$title" "${labels[@]}" "Back") || return $?
   [ "$index" -lt "${#ids[@]}" ] || return 1
-  printf '%s\n' "${hosts[$index]}"
+  if [ -n "$SELECTED_SPEC" ]; then printf '%s\n' "${ids[$index]}"; else printf '%s\n' "${hosts[$index]}"; fi
 }
 
 # check SPEC HOST: keep the dry run until Back or an explicit Check again.
 check() {
   local spec="$1" host="$2" rc choice action label screen rows back
   local path="" model="" check_rc=0 home_rows=0
-  local -a placement=() actions=() labels=() previous=()
-  [ -z "$host" ] || placement=(--node "$host")
+  local -a placement=() actions=() labels=() previous=() requested=()
+  [ -z "$host" ] || requested=(--node "$host")
+  case "$host" in
+    *,*) placement=(--placement-nodes "$host") ;;
+    ?*) placement=(--node "$host") ;;
+  esac
   while true; do
     if [ "${#previous[@]}" -eq 0 ]; then
       check_rc=0
@@ -100,7 +114,8 @@ check() {
     model=${screen%%$'\n'*}
     screen=${screen#*$'\n'}
     if [ -n "$WHY_PATH" ]; then path="$WHY_PATH › $model"; home_rows=1; fi
-    screen+=$'\n\n'$(same_as "./pulsar start ${spec:0:12}${host:+ --node $host} --dry-run")
+    [ -z "$SELECTED_SPEC" ] || path=$WHY_PATH
+    screen+=$'\n\n'$(same_as "./pulsar start ${spec:0:12}${host:+ ${placement[*]}} --dry-run")
     # Above its choices when both fit the terminal's rows, as a plan is; else in the pager.
     if rows=$(_ui_terminal_rows) && [ $(($(printf '%s\n' "$screen" | wc -l) + 1 + ${#labels[@]} + home_rows + 5)) -gt "$rows" ]; then
       page_output "" bash -c 'printf "%s\n" "$1"' _ "$screen" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
@@ -113,9 +128,14 @@ check() {
     fi
     choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$back" choose_index "$TITLE" "${labels[@]}") \
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
-    rc=0
-    case "${actions[$choice]}" in
-      serve) PULSAR_MENU_PARENT="$path" PULSAR_MENU_FOCUS_SPEC="$spec" "$REPO_DIR/scripts/serve-menu.sh" || rc=$? ;;
+    rc=0 action=${actions[$choice]}
+    case "$action" in
+      serve)
+        if [ -n "$SELECTED_SPEC" ]; then
+          PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/serve-menu.sh" --selected-spec "$spec" "${requested[@]}" || rc=$?
+        else
+          PULSAR_MENU_PARENT="$path" PULSAR_MENU_FOCUS_SPEC="$spec" "$REPO_DIR/scripts/serve-menu.sh" || rc=$?
+        fi ;;
       services) PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/services-menu.sh" || rc=$? ;;
       cluster) PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/cluster-overview.sh" || rc=$? ;;
       diagnostics) page_output "Running diagnostics…" "$REPO_DIR/pulsar" doctor || rc=$? ;;
@@ -124,9 +144,28 @@ check() {
     esac
     [[ $rc != 90 && $rc != 130 ]] || return "$rc"
     [ -n "$path" ] || return 0
+    if [[ $rc = 4 || $action = services || $action = cluster ]]; then DISCARD_CAPTURE=1; fi
     previous=(--previous)
   done
 }
+
+# A selected recipe returns directly to its caller. Never substitute another
+# catalog entry, including when the selected one was removed or restricted.
+if [ -n "$SELECTED_SPEC" ]; then
+  if ! printf '%s' "$CATALOG" | serve_plan selected --spec-id "$SELECTED_SPEC"; then
+    wait_continue "Recipe unavailable" || exit $?
+    exit 1
+  fi
+  rc=0
+  host=$(choose_node "$SELECTED_SPEC") || rc=$?
+  [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
+  [ "$rc" = 0 ] || exit 0
+  DISCARD_CAPTURE=0
+  check "$SELECTED_SPEC" "$host" || rc=$?
+  [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
+  [ "$DISCARD_CAPTURE" = 0 ] || exit 4
+  exit "$rc"
+fi
 
 focus="" start=0
 while true; do

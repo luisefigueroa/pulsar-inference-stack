@@ -117,6 +117,14 @@ class BrowseOperations(unittest.TestCase):
         self.assertEqual(lines[1], "header\tWithdrawn spec [abababababab]")
         self.assertIn("Reason: fixture reason", frame_text(lines))
 
+    def test_only_supported_recipes_in_an_active_catalog_offer_the_planner(self):
+        for selected, read_only, offered in ((row(), False, True), (row(), True, False),
+                                             (row(start_supported=False), False, False),
+                                             (row(historical=True), False, False)):
+            lines = menu.view_lines(selected, "configured", browse=True, read_only=read_only)
+            self.assertEqual("guided\tyes" in lines, offered)
+            self.assertNotIn("guided\tyes", menu.view_lines(selected, "configured", read_only=read_only))
+
     def test_browse_places_every_eligible_operation_without_changing_its_identity(self):
         groups = self.groups(row(home=HOME))
         self.assertEqual(groups, {
