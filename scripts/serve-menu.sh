@@ -663,6 +663,26 @@ read_plan_command() {
   [[ ${COMMAND[0]:-} = ./pulsar && ${#COMMAND[@]} -ge 3 ]]
 }
 
+# Reuse neither the original review nor a failed command's partial output.
+# The planner checks membership again after the inventory has returned.
+recovery_inspection() {
+  local title=$1 rc=0
+  local -a inputs=()
+  shift
+  reviewed_membership >/dev/null 2>&1 || rc=$?
+  if [ "$rc" = 0 ]; then
+    spin "$title" bash -c '"$@" </dev/null 2>/dev/null' _ \
+      "$REPO_DIR/pulsar" inventory --json >"$WORK/recovery-inventory.json" || rc=$?
+  fi
+  if [ "$rc" = 0 ]; then
+    inputs+=(--inventory "$WORK/recovery-inventory.json")
+    "$REPO_DIR/pulsar" models list --json </dev/null >"$WORK/recovery-catalog.json" 2>/dev/null || rc=$?
+    if [ "$rc" = 0 ]; then inputs+=(--catalog "$WORK/recovery-catalog.json"); fi
+  fi
+  [ "$rc" != 130 ] || return 130
+  serve_plan recovery --plan "$PLAN" "${inputs[@]}" "$@"
+}
+
 recovery_command() {
   local rc=0
   read_plan_command "$@" || rc=$?
@@ -682,7 +702,7 @@ run_plan() {
   DISCARD_CAPTURE=1
   local index kind preview snapshot sentence verdict reason rc interrupted done=0 total
   local failed="" halted="" choice action label name back="" stopped=0 stop_result="" request
-  local STOP_APPLY_STARTED=0 approval stamp question membership="" file_review
+  local STOP_APPLY_STARTED=0 approval stamp question membership="" file_review verify_rc
   local -a targets=()
   local -a indexes=() kinds=() previews=() snapshots=() sentences=() ran=() actions=() labels=()
   local steps checked
@@ -850,6 +870,18 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
     [ -z "$halted" ] || result+=(--halted "$halted")
     [ "${kinds[$failed]}" != start ] || [ -n "$halted" ] || result+=(--blockers "$WORK/blockers.jsonl")
   fi
+  # Capture once for both the report and its choices. A recovery selection
+  # will have to pass the same checks again after the operator responds.
+  if [[ -n $SERVE_PATH && ( $stop_result = inspect || ( -n $failed && ${kinds[$failed]} = start ) ) ]]; then
+    verify_rc=0
+    recovery_inspection "Checking services after this attempt…" >"$WORK/recovery.json" || verify_rc=$?
+    if [ "$verify_rc" = 0 ]; then
+      result+=(--recovery "$WORK/recovery.json")
+    else
+      printf '\nCurrent service state unknown. Check Running services before retrying.\n' | text
+      [ "$verify_rc" -ne 130 ] || return 130
+    fi
+  fi
   echo
   serve_plan outcome "${result[@]}" || {
     [ "$?" != 130 ] || return 130
@@ -877,13 +909,21 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
   choice=$(PULSAR_CHOOSE_DEFAULT="$back" choose_index "$TITLE" "${labels[@]}") \
     || { rc=$?; [ "$rc" -ne 130 ] || return 130; return "$RAN"; }
   rc=0
-  case "${actions[$choice]}" in
+  action=${actions[$choice]}
+  if [[ -n $SERVE_PATH && ( $action = memory || $action = restart:* ) ]]; then
+    recovery_inspection "Rechecking the machines and service state…" --require "$action" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      [ "$rc" -ne 130 ] || return 130
+      wait_continue "Review the service again" || return $?
+      return "$RAN"
+    fi
+  fi
+  case "$action" in
     again) return 5 ;;
     restart:*)
       recovery_command --restart "${actions[$choice]#restart:}" || return $?
-      # The label is "Start MODEL again": the sentence names the model once, with one "again".
-      name=${labels[$choice]#Start } name=${name% again}
-      printf '\n→ Starting %s again.\n' "$name" | text
+      name=${labels[$choice]#Start }
+      printf '\n→ Starting %s.\n' "$name" | text
       run_recovery_start || rc=$?
       forget_inventory
       [ "$rc" -ne 130 ] || return 130

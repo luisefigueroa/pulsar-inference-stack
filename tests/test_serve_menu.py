@@ -33,6 +33,11 @@ def topology():
                        "ssh_host": f"spark-{index + 1}"} for index in range(3)]}
 
 
+def catalog_document(*rows):
+    entries = [{"image": {"digest": IMAGE}, "historical": False, "start_supported": True, **row} for row in rows]
+    return {"kind": "pulsar-model-catalog", "schema_version": 1, "entries": entries}
+
+
 def changes(*, minutes=1, missing=(), kept=False):
     record = {"topology_id": TOPOLOGY_ID, "result": "changed" if missing else "unchanged", "issues": [],
               "found": [], "changed": [], "untrusted": [],
@@ -321,7 +326,7 @@ fi
             saved.keep_changes(self.changes)
 
     def entries(self, *rows):
-        self.catalog.write_text(json.dumps({"entries": [{"image": {"digest": IMAGE}, **row} for row in rows]}))
+        self.catalog.write_text(json.dumps(catalog_document(*rows)))
 
     def fixture(self, key, document=None, rc=None, nth=None):
         if key == "prepare-plan" and isinstance(document, dict) and document.get("ok"):
@@ -1104,6 +1109,80 @@ else:"""))
             json.dumps({"blocker": code, "stage": "check", "message": f"{code} found",
                         "detail": "spark-2 has 9 GiB free; 12 GiB recommended" if code == "memory_warning" else None})
             + "\n" for code in codes))
+
+    def recovery_inventory(self, nth, *, missing=False):
+        doc = dict(inventory(unobserved=["w2"] if missing else []), topology_id=TOPOLOGY_ID)
+        for index, node in enumerate(doc["nodes"].values()):
+            node.update(topology_index=index, containers=[])
+        self.fixture("inventory", doc, nth=nth)
+
+    def test_home_refreshes_both_services_and_never_guesses_that_the_previous_one_can_restart(self):
+        self.reviewed_stops()
+        self.fixture("start", rc=1)
+        self.recovery_inventory(2)
+        result = self.run_menu(["Switch model", "yes", "enter"], "--selected-spec", SPEC,
+                               PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertEqual(self.commands().count("inventory --json"), 2)
+        self.assertIn("Requested · org/model", result.stdout)
+        self.assertIn("Previous · org/other", result.stdout)
+        self.assertNotIn("Nothing is serving", result.stdout)
+        self.assertEqual(self.menus()[-1][1:], ["Back"])
+        self.assertEqual(self.ran(), [f"start {SPEC}"])
+
+    def test_home_incomplete_inventory_after_a_switch_withholds_all_retries(self):
+        self.reviewed_stops()
+        self.fixture("start", rc=1)
+        self.blockers("memory_warning")
+        self.recovery_inventory(2, missing=True)
+        result = self.run_menu(["Switch model", "yes", "enter"], "--selected-spec", SPEC,
+                               PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("current state unknown"), 2)
+        self.assertNotIn("Nothing is serving", result.stdout)
+        self.assertEqual(self.menus()[-1][1:], ["Back"])
+        self.assertEqual(self.ran(), [f"start {SPEC}"])
+
+    def test_a_failed_inventory_cannot_offer_recovery_even_if_it_printed_a_complete_document(self):
+        self.reviewed_stops()
+        self.fixture("start", rc=1)
+        self.blockers("memory_warning")
+        self.recovery_inventory(2)
+        self.fixture("inventory", rc=1, nth=2)
+        result = self.run_menu(["Switch model", "yes", "enter"], "--selected-spec", SPEC,
+                               PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("current state unknown"), 2)
+        self.assertEqual(self.menus()[-1][1:], ["Back"])
+        self.assertEqual(self.ran(), [f"start {SPEC}"])
+
+    def test_one_explicit_memory_retry_requires_another_complete_check(self):
+        self.reviewed_stops()
+        self.fixture("start", rc=1, nth=1)
+        self.blockers("memory_warning")
+        self.recovery_inventory(2)
+        self.recovery_inventory(3)
+        label = "Start org/model with less free memory than recommended"
+        result = self.run_menu(["Switch model", "yes", label, "Continue"], "--selected-spec", SPEC,
+                               PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertEqual(self.commands().count("inventory --json"), 3)
+        self.assertEqual(self.ran(), [f"start {SPEC}", f"start {SPEC} --accept-memory-warn"])
+
+    def test_incomplete_inventory_while_the_override_is_visible_refuses_the_retry(self):
+        self.inventory(NOTHING_RUNNING)
+        self.fixture("start-plan", envelope({"checks": []}), rc=0)
+        self.fixture("start", rc=1, nth=1)
+        self.blockers("memory_warning")
+        self.recovery_inventory(2)
+        self.recovery_inventory(3, missing=True)
+        label = "Start org/model with less free memory than recommended"
+        result = self.run_menu(["Start model", label, "Continue"], "--selected-spec", SPEC,
+                               PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertEqual(self.commands().count("inventory --json"), 3)
+        self.assertIn("Review the service again", self.menus()[-1])
+        self.assertEqual(self.ran(), [f"start {SPEC}"])
 
     def test_a_start_refused_only_for_a_memory_warning_offers_starting_anyway_by_name(self):
         self.fixture("start", rc=1, nth=1)

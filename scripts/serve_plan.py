@@ -1795,7 +1795,8 @@ def memory_warning(records: list[dict]) -> str | None:
 
 def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ran: list[str] = (),
             stopped_ran: bool = False, halted: str | None = None, memory: str | None = None,
-            stop_result: str | None = None, width: int | None = None) -> tuple[str, list[tuple[str, str]]]:
+            stop_result: str | None = None, recovery: dict | None = None,
+            width: int | None = None) -> tuple[str, list[tuple[str, str]]]:
     """What happened: the steps done, a failed step and what it leaves, then the
     commands that ran under Same as. HALTED is why step FAILED did not run:
     its own preview found it blocked, or doing what the plan did not say.
@@ -1807,6 +1808,8 @@ def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ra
     steps = plan["steps"]
     choices_: list[tuple[str, str]] = []
     interrupted = rc in (3, 130) or 128 < rc < 160
+    guided = bool(plan.get("review"))
+    eligible = (recovery or {}).get("eligible", [])
     if stop_result:
         if stop_result == "declined":
             out.emit("Stop cancelled. No service was stopped. Start did not run.")
@@ -1828,7 +1831,10 @@ def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ra
             else:
                 out.emit(f"Still serving: {_list([item['name'] for item in stopped])}.")
         elif stopped_ran:
-            out.emit("Nothing is serving now: the plan stopped what was in the way before this step.")
+            if guided:
+                out.emit("The planned stop completed before this step.")
+            else:
+                out.emit("Nothing is serving now: the plan stopped what was in the way before this step.")
         choices_.append(("again", "Plan again from the state as it is now"))
     elif failed is None:
         if plan.get("ready_only") or not any(step["kind"] == "start" for step in steps):
@@ -1843,7 +1849,7 @@ def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ra
         if interrupted:
             out.emit(f"Step {failed + 1} was interrupted: {what}. Its outcome is not confirmed; inspect before "
                      "retrying.", "✗ ", "  ", prefix_role="fail")
-        elif rc == 2:
+        elif rc == 2 and not guided:
             out.emit(f"Step {failed + 1} was refused before it changed anything: {what}.", "✗ ", "  ",
                      prefix_role="fail")
         else:
@@ -1853,7 +1859,12 @@ def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ra
         stopped = plan.get("stopped") or []
         names = _list([item["name"] for item in stopped])
         were = "was" if len(stopped) == 1 else "were"
-        if stopped_ran and step["kind"] == "start" and interrupted:
+        if guided:
+            if stopped_ran:
+                out.emit(f"{names} {were} stopped before Start.")
+            elif stopped:
+                out.emit("This plan did not stop any service.")
+        elif stopped_ran and step["kind"] == "start" and interrupted:
             # An interrupted Start may have launched its service: what serves is not known.
             out.emit(f"{names} {were} stopped before Start. Whether this model's service started is not "
                      "confirmed.")
@@ -1874,13 +1885,32 @@ def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ra
             out.emit("Start refused only because free memory is below the recommended headroom"
                      + (f": {memory}." if memory else ".")
                      + " Starting anyway can fail or slow other work on those nodes.")
-            choices_.append(("memory", f"Start {plan['model_id']} with less free memory than recommended"))
+            if not guided or "memory" in eligible:
+                choices_.append(("memory", f"Start {plan['model_id']} with less free memory than recommended"))
         if interrupted and step["kind"] in FILE_STEPS + ("prepare",):
             choices_.append(("inspect", "Check its files now (read-only)"))
         elif interrupted and step["kind"] in ("start", "stop"):
             choices_.append(("status", "Check the service now (read-only)"))
         elif not interrupted:
             out.emit("Choose Serve a model… again to plan from the state as it is now; finished steps drop out.")
+    if guided and recovery is not None:
+        out.blank()
+        out.emit("Service inventory after this attempt", role="heading")
+        for line in recovery["lines"]:
+            out.emit(clean(line))
+        if stopped_ran and not interrupted and failed is not None and steps[failed]["kind"] == "start":
+            from scripts.serve_recovery import reference_width, targets
+            prefix = reference_width(plan)
+            models = [model for _, _, model in targets(plan)]
+            for index, item in enumerate(plan["stopped"]):
+                if f"restart:{index}" in eligible:
+                    where = _list(item["hosts"])
+                    reference = f"{item['name']} [{item['conf'][:prefix]}]"
+                    label = reference if models.count(item["name"]) > 1 else item["name"]
+                    out.emit(f"Restore {reference} on {where} with a new Start.")
+                    choices_.append((f"restart:{index}", f"Start {label} again on {where}"))
+        if not eligible:
+            out.emit("Check Running services before you try again.")
     if ran:
         out.blank()
         out.emit("Same as:")
@@ -2142,7 +2172,13 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--step", type=int, required=True)
     check.add_argument("--preview-file")
     check.add_argument("--preview-rc", type=int, default=0)
+    inspect = sub.add_parser("recovery")
+    inspect.add_argument("--plan", required=True)
+    inspect.add_argument("--inventory")
+    inspect.add_argument("--catalog")
+    inspect.add_argument("--require", help="check a recovery choice against fresh service evidence")
     result = sub.add_parser("outcome")
+    result.add_argument("--recovery", help="captured service evidence after an unsuccessful start")
     result.add_argument("--plan", required=True)
     result.add_argument("--done", type=int, required=True)
     result.add_argument("--failed", type=int)
@@ -2291,6 +2327,9 @@ def main(argv: list[str] | None = None) -> int:
                     plan.pop("membership", None)
                     plan["already"] = None
                     plan["blocked"].append("The saved machines could not be verified. Review the cluster again.")
+                if plan["stopped"] and not plan["blocked"]:
+                    from scripts.serve_recovery import previous_launches
+                    previous_launches(args.repo_root, plan, inventory)
                 review_files(plan, row, loaded)
                 review_image(plan, row, loaded.get("image"), names, args.repo_root)
             Path(args.out).write_text(json.dumps(plan, sort_keys=True), encoding="utf-8")
@@ -2390,6 +2429,19 @@ def main(argv: list[str] | None = None) -> int:
                 except (AttributeError, KeyError, ValueError, TypeError):
                     verdict, reason = "blocked", "the required files or their use changed. Check model files again"
             print(f"{verdict}\t{stamp}\t{clean(reason)}")
+        elif args.command == "recovery":
+            from scripts.serve_recovery import refresh, unavailable
+            try:
+                checked_membership(plan, names, args.repo_root)
+            except ValueError:
+                inspection = unavailable(plan)
+            else:
+                inspection = refresh(plan, load_json(args.inventory), load_json(args.catalog))
+            if args.require:
+                if args.require not in inspection["eligible"]:
+                    raise ValueError("the machines, recipe or service state changed. Check Running services again")
+            else:
+                print(json.dumps(inspection))
         elif args.command == "outcome":
             ran = [plan["steps"][index].get("shown") or " ".join(plan["steps"][index]["command"])
                    for index in args.ran_step]
@@ -2407,7 +2459,7 @@ def main(argv: list[str] | None = None) -> int:
                     memory = None
             text, found = outcome(plan, done=args.done, failed=args.failed, rc=args.rc, ran=ran,
                                   stopped_ran=stopped, halted=args.halted, memory=memory,
-                                  stop_result=args.stop_result, width=width)
+                                  stop_result=args.stop_result, recovery=load_json(args.recovery), width=width)
             if args.choices:
                 for action, label in found:
                     print(f"{action}\t{label}")
