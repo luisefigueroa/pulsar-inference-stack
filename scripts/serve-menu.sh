@@ -179,12 +179,12 @@ entry_check() {
 # record the nodes' SSH identities, each with its own question where it has
 # one, then go on to the list, whose plan copies again where needed and starts.
 stop_save_continue() {
-  local conf name hosts choice rc=0 nodes
-  local -a confs=() names=() refused=() flags=() lines=()
+  local conf name hosts PLAN_CHOICE rc=0 nodes index
+  local -a confs=() names=() refused=() flags=() services=()
   while IFS=$'\t' read -r conf name hosts; do
     [ -n "$conf" ] || continue
     if [ "$conf" = refused ]; then refused+=("$name"); continue; fi
-    confs+=("$conf"); names+=("$name"); lines+=("Stop $name on $hosts. Its model files are kept.")
+    confs+=("$conf"); names+=("$name"); services+=(--service "$name" "$hosts")
   done < <("$REPO_DIR/pulsar" models list --json 2>/dev/null | serve_plan running --inventory "$INVENTORY")
   if [ "${#refused[@]}" -gt 0 ] || [ "${#confs[@]}" -eq 0 ]; then
     { echo; printf '✗ Pulsar cannot stop what runs from here: %s\n' "${refused[*]:-no running service was identified}"; } | text
@@ -192,21 +192,10 @@ stop_save_continue() {
     return 1
   fi
   mapfile -t flags < <(serve_plan entry --save-flags)
-  {
-    echo
-    echo "Stop, save the change, then continue"
-    echo
-    echo "Pulsar will:"
-    local index=1 line
-    for line in "${lines[@]}"; do printf '  %s. %s\n' "$index" "$line"; index=$((index + 1)); done
-    printf '  %s. Save the cluster as it is now; it asks once more before it saves.\n' "$index"
-    printf '  %s. Record the nodes'"'"' SSH identities; it shows the fingerprints and asks first.\n' $((index + 1))
-    echo "Then choose the model to serve. Its plan copies the files again where needed, taking over copies that"
-    echo "still verify, and starts it. Nothing serves from step 1 until that Start."
-  } | text
-  choice=$(PULSAR_CHOOSE_DEFAULT=0 choose_index "Stop, save, then continue" "Cancel" "Go ahead") \
+  review_plan "Stop, save, then continue" 2 "Cancel" "Go ahead" \
+    python3 -m scripts.serve_plan save-plan --repo-root "$REPO_DIR" "${services[@]}" "${flags[@]}" \
     || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 1; }
-  [ "$choice" = 1 ] || return 1
+  [ "$PLAN_CHOICE" = 1 ] || return 1
   for index in "${!confs[@]}"; do
     rc=0
     "$REPO_DIR/pulsar" stop "${confs[$index]}" || rc=$?
@@ -385,21 +374,6 @@ build_plan() {
 }
 COMPOSE_ARGS=()
 
-# show_plan CHOICES: the plan screen above its CHOICES when both fit the
-# terminal's rows (a blank line, the screen, then Gum's choices and its five
-# rows), else in the pager, as Review does. The pager runs an executable, not
-# a shell function, and renders at its own width.
-show_plan() {
-  local count="$1" screen lines rows rc=0
-  screen=$(serve_plan render --plan "$PLAN") || return 1
-  lines=$(printf '%s\n' "$screen" | wc -l)
-  if rows=$(_ui_terminal_rows) && [ $((lines + 1 + count + 5)) -gt "$rows" ]; then
-    page_output "" python3 -m scripts.serve_plan render --plan "$PLAN" --repo-root "$REPO_DIR" || rc=$?
-    return "$rc"
-  fi
-  printf '\n%s\n' "$screen"
-}
-
 change_menu() {
   local key a b choice rc
   local -a labels=() actions=() destinations=() names=()
@@ -507,8 +481,8 @@ reload_catalog() {
 
 serve_recipe() {
   SPEC="$1" NODE="" SOURCE="" FILES_NODE="" IMAGE_SOURCE="" NOT_FOUND=()
-  local rc=0 action label choice rebuild=1
-  local -a actions=() labels=()
+  local rc=0 action label PLAN_CHOICE rebuild=1
+  local -a actions=() labels=() browse=()
   if [ "$MODE" = restart ]; then
     # The node it runs on, as Running services… saw it; Start uses the saved order otherwise.
     NODE=$RESTART_NODE
@@ -522,15 +496,22 @@ serve_recipe() {
       build_plan "$SPEC" || { rc=$?; [ "$rc" -ne 130 ] || return 130; wait_continue "Plan not made" || return $?; return 0; }
     fi
     rebuild=1
-    actions=() labels=()
-    while IFS=$'\t' read -r action label; do actions+=("$action"); labels+=("$label"); done \
-      < <(serve_plan choices --plan "$PLAN")
-    show_plan "${#labels[@]}" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
-    # The cursor starts on Cancel (D1): approving a plan takes a deliberate move.
-    choice=$(PULSAR_CHOOSE_DEFAULT=0 choose_index "$TITLE" "${labels[@]}") \
+    actions=() labels=() browse=()
+    while IFS=$'\t' read -r action label; do
+      case "$action" in
+        change|details) browse+=(--browse "${#actions[@]}") ;;
+      esac
+      actions+=("$action"); labels+=("$label")
+    done < <(serve_plan choices --plan "$PLAN")
+    if [ "${actions[0]:-}" != cancel ]; then
+      printf 'Plan choices unavailable. Nothing changed.\n' >&2
+      return 0
+    fi
+    review_plan "$TITLE" "${#labels[@]}" "${labels[@]}" "${browse[@]}" \
+      python3 -m scripts.serve_plan render --plan "$PLAN" --repo-root "$REPO_DIR" \
       || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
     rc=0
-    case "${actions[$choice]}" in
+    case "${actions[$PLAN_CHOICE]}" in
       go) run_plan || rc=$?; [ "$rc" -eq 5 ] || return "$rc"
         reload_catalog || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }; continue ;;
       ready)

@@ -221,6 +221,12 @@ class Compose(unittest.TestCase):
         self.assertEqual(plan["blocked"], [])
         self.assertEqual([step["authority"] for step in plan["steps"]], [False, False, True, True, False])
         self.assert_no_unapproved_authority(plan)
+        decision = " ".join(serve.decision(plan, width=44).split())
+        for step in plan["steps"][:-1]:
+            self.assertIn(" ".join(step["sentence"].split()), decision)
+        self.assertIn("Start the service", decision)
+        self.assertIn("stopped services stay down", decision)
+        self.assertIn("are estimates", decision)
         download, prepare, image, stop, start = plan["steps"]
         self.assertEqual(download["command"], ["./pulsar", "model", "acquire", SPEC, "--node", "spark-1", "--yes"])
         self.assertIn("Download the model files from Hugging Face to spark-1 (212 GiB). They become its home",
@@ -436,6 +442,7 @@ class Compose(unittest.TestCase):
         self.assertEqual(plan["blocked"], [])
         self.assertIn("Start's dry run found free memory below the recommended headroom.", plan["warnings"][0])
         self.assertIn("Warning: Start's dry run found free memory", " ".join(serve.render(plan, width=80).split()))
+        self.assertIn("Warning: Start's dry run found free memory", " ".join(serve.decision(plan, width=32).split()))
         for step in plan["steps"]:
             self.assertNotIn("--accept-memory-warn", step["command"])
 
@@ -545,6 +552,10 @@ class Compose(unittest.TestCase):
         live = inventory((SPEC, "running", ["head", "w1", "w2"]), (OTHER, "running", ["w2"]))
         plan = self.plan(state, live=live, restart=True)
         self.assertEqual(plan["title"], "Restart org/model on spark-1, spark-2 and spark-3")
+        decision = " ".join(serve.decision(plan, width=32).split())
+        self.assertIn(plan["title"], decision)
+        self.assertIn("Stop org/model on spark-1, spark-2 and spark-3", decision)
+        self.assertIn("Step 2 is an estimate", decision)
         self.assertEqual(plan["blocked"], [])
         # Nothing else: no copies even though the saved records say files are missing.
         self.assertEqual([step["kind"] for step in plan["steps"]], ["stop", "start"])

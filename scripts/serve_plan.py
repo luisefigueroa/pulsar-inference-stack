@@ -10,7 +10,9 @@
             [--stop SPEC | --restart] < CATALOG_JSON
     python3 -m scripts.serve_plan compose --spec-id S --out FILE [same options, --inventory FILE,
             --preview NAME=FILE..., --hf FILE] < CATALOG_JSON
-    python3 -m scripts.serve_plan render|steps|choices|facts --plan FILE
+    python3 -m scripts.serve_plan render --plan FILE [--brief]
+    python3 -m scripts.serve_plan save-plan --service NAME HOSTS... [--remove-missing] [--brief]
+    python3 -m scripts.serve_plan steps|choices|facts --plan FILE
     python3 -m scripts.serve_plan command --plan FILE (--step I [--preview] | --restart I [--shown]
             | --accept-memory-warning [--shown])
     python3 -m scripts.serve_plan check-step --plan FILE --step I --preview-file FILE [--preview-rc N]
@@ -1297,6 +1299,63 @@ def service_node(inventory: dict, conf: str) -> str | None:
 # The plan screen
 # ---------------------------------------------------------------------------
 
+def save_plan(services: list[list[str]], *, remove_missing: bool, brief: bool, width: int) -> str:
+    """Describe the immediate stops and the separate questions that follow."""
+    output = io.StringIO()
+    out = TerminalWriter(width=width, stream=output)
+    if not brief:
+        out.emit("Stop, save the change, then continue", role="heading")
+        out.blank()
+        out.emit("Pulsar will:")
+    steps = [f"Stop {name} on {hosts}. Its model files are kept." for name, hosts in services]
+    change = "without the missing nodes" if remove_missing else "as it is now"
+    steps.append(f"Ask before saving the cluster {change}.")
+    steps.append("For multiple nodes, show the SSH fingerprints and ask before recording them.")
+    for index, sentence in enumerate(steps, 1):
+        number = "" if brief else f"  {index}. "
+        out.emit(sentence, number, " " * len(number))
+    if brief:
+        out.emit("Stopped services stay down until you start a model.")
+    else:
+        out.emit("Then choose the model to serve. Its plan copies the files again where needed, "
+                 "taking over copies that still verify, and starts it. Nothing serves from step 1 until that Start.")
+    return output.getvalue()
+
+
+def decision(plan: dict, *, width: int | None = None) -> str:
+    """Keep each effect, the ordered placement and the failure consequences at the choice."""
+    if not plan["blocked"] and (plan.get("already") or not plan["steps"]):
+        return render(plan, width=width)
+    output = io.StringIO()
+    out = TerminalWriter(width=width, stream=output)
+    out.emit(plan["title"], role="heading")
+    if plan["blocked"]:
+        for reason in plan["blocked"]:
+            out.emit(reason, "Blocked: ", "  ", prefix_role="fail")
+        return output.getvalue().replace(KEEP, " ")
+    for index, step in enumerate(plan["steps"], 1):
+        number = f"{index}. "
+        sentence = step["sentence"]
+        if step["kind"] == "start":
+            sentence = f"Start the service. {key_sentence(plan.get('api_key'))}"
+        out.emit(sentence, number, " " * len(number))
+    if plan["stopped"]:
+        out.emit("If Start fails, stopped services stay down. Model files are kept.")
+    else:
+        out.emit("No model files are deleted. Completed steps stay done.")
+    estimates = [str(index + 1) for index in plan["projected"]]
+    if estimates:
+        if len(estimates) == 1:
+            out.emit(f"Step {estimates[0]} is an estimate. Pulsar checks it again.")
+        else:
+            out.emit(f"Steps {_list(estimates)} are estimates. Pulsar checks each one again.")
+    for note in plan["warnings"]:
+        out.emit(note, "Warning: ", "  ", prefix_role="warn")
+    for note in plan["notes"]:
+        out.emit(note)
+    return output.getvalue().replace(KEEP, " ")
+
+
 def render(plan: dict, *, width: int | None = None) -> str:
     output = io.StringIO()
     out = TerminalWriter(width=width, stream=output)
@@ -1760,6 +1819,10 @@ def main(argv: list[str] | None = None) -> int:
     entry.add_argument("--save-flags", action="store_true", help="the topology configure flags that save it")
     running = sub.add_parser("running", help="running Pulsar services, to stop before a save")
     running.add_argument("--inventory")
+    save = sub.add_parser("save-plan")
+    save.add_argument("--service", nargs=2, action="append", required=True)
+    save.add_argument("--remove-missing", action="store_true")
+    save.add_argument("--brief", action="store_true")
     listing = sub.add_parser("list")
     listing.add_argument("--inventory")
     listing.add_argument("--leave-out", action="append", default=[], help="a recipe not to list")
@@ -1796,6 +1859,7 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--archive-location", choices=sorted(ARCHIVE_LOCATION))
     for name in ("render", "steps", "choices", "facts"):
         sub.add_parser(name).add_argument("--plan", required=True)
+    sub.choices["render"].add_argument("--brief", action="store_true")
     command_ = sub.add_parser("command")
     command_.add_argument("--plan", required=True)
     which = command_.add_mutually_exclusive_group(required=True)
@@ -1825,6 +1889,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     width = args.width or terminal_width()
     try:
+        if args.command == "save-plan":
+            sys.stdout.write(save_plan(args.service, remove_missing=args.remove_missing, brief=args.brief, width=width))
+            return 0
         names = NodeNames.saved(args.repo_root)
         location = getattr(args, "archive_location", None) or _archive_location(args.repo_root)
         if args.command == "entry":
@@ -1930,7 +1997,7 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(plan, dict) or plan.get("kind") != PLAN_KIND:
             raise ValueError("the plan could not be read")
         if args.command == "render":
-            sys.stdout.write(render(plan, width=width))
+            sys.stdout.write((decision if args.brief else render)(plan, width=width))
         elif args.command == "steps":
             # INDEX, KIND, whether it needs authority, whether it has a preview,
             # its snapshot (- when none or unnamed) and its sentence.

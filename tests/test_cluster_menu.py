@@ -396,7 +396,7 @@ class Vocabulary(Harness):
         self.assertEqual([label for label in words if FORBIDDEN.search(label)], [])
 
 
-# Every menu in scripts/, by its script and the title its choose_index call is
+# Every menu in scripts/, by its script and the title its menu or plan call is
 # given as written. ADVANCED: a menu kept unchanged under Help and
 # troubleshooting… → Advanced: single operations… (D11), where operation names
 # stay. Every other menu names the tests that check its labels against FORBIDDEN.
@@ -443,11 +443,11 @@ MENUS = {
         '"Storage and archive"', '"Free disk space from this spec"', '"Clean up through which spec?"',
         '"Model files and disk space"')},
 }
-CALL = re.compile(r'choose_index\s+("(?:[^"\\]|\\.)*"|\S+)((?:\\\n|[^\n])*)')
+CALL = re.compile(r'(?:choose_index|review_plan)\s+("(?:[^"\\]|\\.)*"|\S+)((?:\\\n|[^\n])*)')
 
 
 def menu_calls():
-    """(script, title as written, its literal labels) for every choose_index call."""
+    """(script, title as written, its literal labels) for every menu or plan selection."""
     found = []
     for path in sorted((ROOT / "scripts").glob("*.sh")):
         if path.name == "ui.sh":
@@ -494,7 +494,7 @@ class EveryMenu(unittest.TestCase):
                 self.assertIsNone(FORBIDDEN.search(label), f"{script}: {label}")
         # Settings and the archive location menu have only literal labels.
         for label in ("Archive location…", "API key", "Set archive location", "Disable archives",
-                      "Serve a model…", "Help and troubleshooting…", "Recipe details"):
+                      "Serve a model…", "Help and troubleshooting…", "Recipe details", "Go ahead"):
             self.assertIn(label, checked)
 
     def test_the_rule_catches_each_forbidden_term(self):
