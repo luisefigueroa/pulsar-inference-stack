@@ -825,11 +825,10 @@ recipe_menu() {
             || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; break; }
           [ "$index" -lt "${#launch[@]}" ] || break
           [ -z "$path" ] || group_default=$index
-          if perform "${launch[$index]}" "$(operation_label "${launch_labels[$index]}")" "$spec"; then break
-          else
-            rc=$?; [ "$rc" -ne 130 ] || return 130
-            [ "$rc" -eq 1 ] || break
-          fi
+          rc=0
+          perform "${launch[$index]}" "$(operation_label "${launch_labels[$index]}")" "$spec" || rc=$?
+          [ "$rc" -ne 130 ] || return 130
+          if [ "$rc" -ne 1 ]; then focus=""; break; fi
         done ;;
       storage_group)
         while true; do
@@ -838,11 +837,10 @@ recipe_menu() {
             || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; break; }
           [ "$index" -lt "${#storage[@]}" ] || break
           [ -z "$path" ] || group_default=$index
-          if perform "${storage[$index]}" "$(operation_label "${storage_labels[$index]}")" "$spec"; then break
-          else
-            rc=$?; [ "$rc" -ne 130 ] || return 130
-            [ "$rc" -eq 1 ] || break
-          fi
+          rc=0
+          perform "${storage[$index]}" "$(operation_label "${storage_labels[$index]}")" "$spec" || rc=$?
+          [ "$rc" -ne 130 ] || return 130
+          if [ "$rc" -ne 1 ]; then focus=""; break; fi
         done ;;
       details)
         page_output "" python3 -m model_library.catalog show "$spec" || { rc=$?; [ "$rc" -ne 130 ] || return 130; } ;;

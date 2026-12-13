@@ -1805,6 +1805,23 @@ emit_frame() {
         self.assertEqual(actions, [])
         self.assertEqual(choices.count("Choose one operation\n"), 2)
 
+    def test_finishing_a_submenu_action_returns_to_the_suggested_operation(self):
+        checks = (("Launch options…", "Check launch prerequisites"),
+                  ("Storage and archive…", "Full file audit (slow; hashes every file)"))
+        for index, (group, action) in enumerate(checks):
+            with self.subTest(group=group):
+                if index:
+                    self.setUp()
+                _, result, actions, choices, questions = self.run_menu(
+                    ["#0", group, action, "fixture-host", "Back", "Back"], with_home=True,
+                    env_extra=lambda _: {"PULSAR_MENU_PARENT": "Home › Help and troubleshooting › Advanced"})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(actions), 1)
+                self.assertEqual(questions, "")
+                options = choices.rsplit("Choose one operation\n", 1)[1].split("\n\n", 1)[0].splitlines()
+                selected = int(self.cursor("Choose one operation")[-1])
+                self.assertIn("Check now (suggested)", options[selected])
+
     def test_cancel_restores_the_operation_that_opened_the_machine_question(self):
         _, result, actions, _, questions = self.run_menu(
             ["#0", "Published results", "Check now (suggested)", "<esc>",
