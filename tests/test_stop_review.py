@@ -115,6 +115,22 @@ class Scope(Scenario):
         with self.assertRaises(review.Refusal):
             self.scope()
 
+    def test_partial_candidate_needs_consistent_names_and_matching_machine_rows(self):
+        self.service.update(container_name=None, complete=False, state="partial", observability="partial",
+                            observed_ranks=["1"])
+        missing = next(rank for rank in self.ranks if rank["rank"] == "0")
+        self.ranks.remove(missing)
+        self.doc["nodes"][missing["node"]]["containers"] = []
+        survivor, = self.ranks
+        self.scope()
+        row, = self.doc["nodes"][survivor["node"]]["containers"]
+        row["name"] = "unrelated"
+        with self.assertRaises(review.Refusal):
+            self.scope()
+        survivor["container_name"] = "unrelated"
+        with self.assertRaises(review.Refusal):
+            self.scope()
+
     def test_role_order_plan_and_both_recipe_identities_must_agree(self):
         for label in (PLAN_LABEL, SELECTED_SPEC_LABEL, SPEC_LABEL, PREFIX + "node-id", PREFIX + "rank"):
             with self.subTest(label=label):
@@ -261,6 +277,37 @@ class ReviewedStop(Scenario):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(c.removed(), [(c.node_id(3), survivor["id"])])
         self.assertFalse(c.recorded(plan))
+
+    def test_partial_candidate_uses_the_saved_name_when_the_catalog_has_no_profile(self):
+        c = self.cluster
+        spec, plan, (first, survivor) = self.service(2, [2, 3], catalog=False)
+        c.containers.remove(first)
+        c.write()
+        args = ("--reference", self.reference(), "switch", spec["spec_id"])
+        receipt = self.preview(*args)
+        result = c.script(COMMAND, "apply", receipt, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(c.removed(), [(c.node_id(3), survivor["id"])])
+        self.assertFalse(c.recorded(plan))
+
+    def test_partial_candidate_without_a_record_needs_one_observed_name(self):
+        c = self.cluster
+        spec, _, (first, second, missing) = self.service(3, [0, 1, 2], catalog=False, record=False)
+        c.containers.remove(missing)
+        c.write()
+        args = ("--reference", self.reference(), "blocker", spec["spec_id"])
+        receipt = self.preview(*args)
+        second["name"] = "different"
+        c.write()
+        self.refuse(receipt, *args)
+        other = c.script(COMMAND, "preview", "blocker", spec["spec_id"])
+        self.assertEqual(other.returncode, 3, other.stderr)
+        self.assertEqual(c.removed(), [])
+        second["name"] = first["name"]
+        c.write()
+        result = c.script(COMMAND, "apply", receipt, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(c.removed(), [(c.node_id(1), second["id"]), (c.node_id(0), first["id"])])
 
     def test_partial_service_without_a_record_uses_only_the_confirmed_default_order(self):
         c = self.cluster

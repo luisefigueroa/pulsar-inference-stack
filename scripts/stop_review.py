@@ -71,7 +71,11 @@ def partial_placement(service, ranks, inventory, machines, record):
             and all(row["node"] == row.get("expected_node") == keys[placement[int(row["rank"])]]
                     for row in ranks), "could not verify the remaining containers and missing roles")
     # A container omitted from the service summary is not evidence of absence.
+    # A spec outside the catalog has no profile name. Its saved launch
+    # or the unanimously observed names must still match the machine rows.
     name = service.get("container_name")
+    if name is None:
+        name = record["container_name"] if record else ranks[0]["container_name"]
     found = [(node, row["id"]) for node in machines for row in inventory["nodes"][node]["containers"]
              if row.get("name") == name]
     require(name and all(row["container_name"] == name for row in ranks)
