@@ -532,6 +532,40 @@ class Plans(unittest.TestCase):
                         self.assertIn("no verified archive", text)
                         self.assertIn("downloading it again", text)
 
+    def test_every_file_set_must_have_a_verified_backup_before_removal(self):
+        row = recipe(snapshots={"target": {"snapshot_manifest_id": MODEL, "model_id": "org/model"},
+                                "draft": {"snapshot_manifest_id": DRAFT, "model_id": "org/draft"}})
+        main = ready_model()
+        draft = entry(DRAFT, "org/draft", [home("n1")], 4 * G, specs=[SPEC])
+        found = cluster([row], files([main, draft]))
+        found.archive_root = "/fixture/archive"
+        approved = mp.compose(found, f"cluster:{SPEC}", archive_first=True)
+        for step in approved["steps"]:
+            if step["kind"] == "archive":
+                step["facts"]["archive_root"] = "/fixture/archive"
+        main["archive"] = archived()
+        self.assertIn("no verified backup", mp.after_backup(found, approved))
+        for invalid in ({"verified": False}, {"verified_at": None}, {"root": "/fixture/other"},
+                        {"verified_at": "unknown"}, {"verified_at": utc(NOW + timedelta(seconds=1))},
+                        {"snapshot_manifest_id": MODEL}):
+            draft["archive"] = {**archived(), "snapshot_manifest_id": DRAFT, **invalid}
+            self.assertIn("no verified backup", mp.after_backup(found, approved))
+        draft["archive"] = dict(archived(), snapshot_manifest_id=DRAFT)
+        self.assertEqual(mp.after_backup(found, approved), "same")
+        for change in ("missing", "reordered", "issue"):
+            doc = files([main, draft])
+            if change == "missing":
+                doc["nodes"].pop()
+            elif change == "reordered":
+                doc["nodes"].reverse()
+            else:
+                doc["issues"].append("Incomplete controller records")
+            partial = cluster([row], doc)
+            partial.archive_root = found.archive_root
+            self.assertIn("confirm every saved machine", mp.after_backup(partial, approved))
+        draft["locations"][0]["node_id"] = "n2"
+        self.assertEqual(mp.after_backup(found, approved), "changed")
+
     def test_remove_from_the_cluster_with_an_archive_says_it_can_be_restored(self):
         plan = mp.compose(cluster([recipe(archive=archived())], files([ready_model()])), f"cluster:{SPEC}")
         self.assertEqual(mp.plan_choices(plan), [("cancel", "Cancel"), ("go", "Go ahead")])

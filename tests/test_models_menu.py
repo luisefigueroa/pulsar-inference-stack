@@ -241,7 +241,54 @@ class FreeUpSpace(Menu):
                          + [f"model purge {SPEC} --yes"] + SCAN)
         self.assert_plain_choices()
 
+    def backup_before_removal(self, *, checked=True, extra=None, fail=False, answer=None, scan_rc=0):
+        self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": {"node_id": "n0"},
+                                               "archive_root": str(self.archive), "snapshot_manifest_id": MODEL}))
+        record = dict(archived(), root=str(self.archive)) if checked else None
+        updated = ready_model(archive=record)
+        if extra:
+            extra(updated)
+        self.fixture("files", envelope(files([updated])), nth=2, rc=scan_rc)
+        if fail:
+            self.fixture("archive", rc=1)
+        answers = ["Free up space…", "Remove org/model from the cluster: frees 636 GiB",
+                   "Back it up first, then remove it", "Go ahead", answer or "Continue", "Back", "Back"]
+        result = self.run_menu(answers, **self.with_archive())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ran(), [f"model archive create {SPEC} --yes"])
+        return self.text(result)
+
+    def test_removal_requires_a_verified_backup_on_the_new_scan(self):
+        text = self.backup_before_removal(checked=False)
+        self.assertIn("no verified backup was confirmed", text)
+        self.assertIn("No removal ran", text)
+        self.assertIn("Completed backup step", text)
+
+    def test_an_unsuccessful_scan_after_backup_cannot_authorize_removal_with_a_readable_document(self):
+        text = self.backup_before_removal(scan_rc=1)
+        self.assertIn("No removal ran", text)
+        self.assertIn("files could not be checked after backup", text)
+
+    def test_a_failed_backup_cannot_start_removal(self):
+        text = self.backup_before_removal(fail=True)
+        self.assertIn("No removal ran", text)
+        self.assertNotIn("Completed backup step", text)
+
+    def test_a_verified_backup_in_a_different_location_cannot_start_removal(self):
+        text = self.backup_before_removal(extra=lambda entry: entry["archive"].update(root="/fixture/other"))
+        self.assertIn("No removal ran", text)
+
+    def test_a_change_after_backup_returns_to_cancel_before_any_removal(self):
+        text = self.backup_before_removal(extra=lambda entry: entry.update(payload_bytes=200 * G), answer="Cancel")
+        self.assertIn("Review the new removal plan", text)
+        self.assertIn("400 GiB", text)
+        self.assertIn("Its archive stays, verified", text.split("Review the new removal plan.", 1)[1])
+        self.assertEqual(self.menus()[4], ["Free up space", "Cancel", "Go ahead"])
+        self.assertEqual(self.default_log.read_text().splitlines()[2:5], ["Free up space\t0"] * 3)
+
     def test_removing_from_the_cluster_without_an_archive_can_back_it_up_first(self):
+        record = dict(archived(), root=str(self.archive))
+        self.fixture("files", envelope(files([ready_model(archive=record)])), nth=2)
         self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": {"node_id": "n0"},
                                                "archive_root": str(self.archive), "snapshot_manifest_id": MODEL}))
         self.fixture("remove-plan", envelope({"kind": "pulsar-home-removal-plan", "eligible": True,
@@ -258,6 +305,10 @@ class FreeUpSpace(Menu):
                       "already there is verified, never replaced.", text)
         self.assertEqual(self.ran(), [f"model archive create {SPEC} --yes", f"model purge {SPEC} --yes",
                                       f"model remove {SPEC} --yes"])
+        commands = self.commands()
+        start = commands.index(f"model archive create {SPEC} --yes")
+        self.assertEqual(commands[start + 1:start + 3], SCAN)
+        self.assertLess(start + 2, commands.index(f"model purge {SPEC} --yes"))
         # Remove home's own preview runs only at its turn, after Purge.
         self.assertEqual(self.commands().count(f"model remove {SPEC} --plan --json"), 1)
         self.assertIn(f"Same as: ./pulsar model archive create {SPEC[:12]} --yes ./pulsar model purge {SPEC[:12]} "
@@ -416,6 +467,9 @@ class FilesWithNoRecipe(Menu):
     REMOVE = "Remove new/model @ cccccccc from the cluster: frees 100 GiB"
 
     def test_free_up_space_removes_it_through_its_manifest_after_backing_it_up_when_asked(self):
+        record = dict(archived(), snapshot_manifest_id=self.files_id, root=str(self.archive))
+        self.fixture("files", envelope(files([ready_model(), entry(self.files_id, "new/model", [home("n1")], 100 * G,
+                                                                   archive=record)])), nth=2)
         result = self.run_menu(["Free up space…", self.REMOVE, "Back it up first, then remove it", "Go ahead",
                                 "Continue", "Back", "Back"], **self.with_archive())
         self.assertEqual(result.returncode, 0, result.stderr)

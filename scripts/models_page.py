@@ -208,7 +208,8 @@ class Cluster:
     def __init__(self, entries: list[dict], files: dict, budget: list[dict] | None, *,
                  names: NodeNames | None = None, archive_location: str = "not-configured", now=None,
                  pairs: list[tuple[str, str]] = (), topology_id: str | None = None,
-                 saved: dict[str, str] | None = None, budget_checked_at: str | None = None):
+                 saved: dict[str, str] | None = None, budget_checked_at: str | None = None,
+                 archive_root: str | None = None):
         self.saved = dict(saved or {})
         from model_library.file_inventory import _unread
         # A saved ring's neighbouring pairs (serve_plan.ring_pairs) and the saved
@@ -224,6 +225,7 @@ class Cluster:
         self.budget = {item.get("node_id"): item for item in budget or []} if budget is not None else None
         self.names = names or NodeNames()
         self.archive_location = archive_location
+        self.archive_root = archive_root
         self.now = now
         self.unread = [node["node_id"] for node in self.nodes if _unread(node)]
         self.facts = _facts(self.entries)
@@ -312,8 +314,21 @@ class Cluster:
 
     def archives(self, spec: str) -> dict:
         """Each required snapshot's archive fact (kind, age), from the catalog's saved records."""
-        from model_library.catalog import archive_facts
-        return {name: (kind, age) for name, (kind, age, _) in archive_facts(self.catalog[spec], self.now).items()}
+        from model_library.catalog import archive_fact, archive_facts
+        row = self.catalog[spec]
+        facts = archive_facts(row, self.now)
+        # The catalog can have been captured before the file scan read a new backup.
+        # Use the same rule as the catalog for a later check that contradicts a receipt.
+        for name, manifest in self.manifests(spec).items():
+            record = (self.entry(manifest) or {}).get("archive")
+            if (not self.archive_root or not isinstance(record, dict) or record.get("verified") is not True
+                    or record.get("root") != self.archive_root or record.get("snapshot_manifest_id") != manifest):
+                continue
+            observation = row if name is None else members(row)[name].get("observation") or {}
+            facts[name] = archive_fact(observation.get("archive_state", "unknown"), row.get("observation_age_seconds"),
+                                       record, age_seconds(record.get("verified_at"), self.now),
+                                       checked=bool(row.get("checked_at") and observation))
+        return {name: (kind, age) for name, (kind, age, _) in facts.items()}
 
     def archive_words(self, spec: str) -> str:
         facts = self.archives(spec)
@@ -1433,6 +1448,50 @@ def compose(cluster: Cluster, target: str, *, previews: dict | None = None, arch
     return plan
 
 
+def after_backup(cluster: Cluster, approved: dict) -> str:
+    """Rebuild removal from the new scan. Successful backup commands alone cannot authorize it."""
+    if not approved.get("archive_first") or approved.get("intent") not in ("cluster", "files"):
+        return "the backup plan is missing"
+    from model_library.file_inventory import OUTSIDE_MEMBERSHIP
+    current = [node["node_id"] for node in cluster.nodes if node.get("error") != OUTSIDE_MEMBERSHIP]
+    if (not current or current != cluster.names.order or len(set(current)) != len(current)
+            or cluster.unread or cluster.files.get("issues") != []):
+        return "the new file scan could not confirm every saved machine and its records"
+    backups = [step["facts"] for step in approved["steps"] if step["kind"] == "archive"]
+    roots = {facts.get("archive_root") for facts in backups}
+    old = [step for step in approved["steps"] if step["kind"] != "archive"]
+    required = {step["facts"].get("manifest") for step in old if step["kind"] == "remove"}
+    if (cluster.archive_location != "configured" or not required or None in required or len(roots) != 1
+            or not cluster.archive_root or roots != {cluster.archive_root}
+            or not {row.get("manifest") for row in backups} <= required):
+        return "the backup location or the required file sets could not be confirmed"
+    for manifest in sorted(required):
+        entry = cluster.entry(manifest)
+        record = (entry or {}).get("archive")
+        try:
+            verified_age = age_seconds(record.get("verified_at"), cluster.now) if isinstance(record, dict) else None
+        except ValueError:
+            verified_age = None
+        if (not isinstance(record, dict) or record.get("verified") is not True
+                or record.get("snapshot_manifest_id") != manifest or record.get("root") not in roots
+                or verified_age is None):
+            return f"no verified backup was confirmed for file set [{manifest[:12]}]. Check the backup location"
+    if approved["intent"] == "cluster":
+        spec = approved["target"].partition(":")[2]
+        if spec not in cluster.catalog or any(kind != "verified" for kind, _ in cluster.archives(spec).values()):
+            return "the latest check does not confirm all backups"
+    fresh = compose(cluster, approved["target"])
+    if fresh["blocked"]:
+        return " ".join(fresh["blocked"]).rstrip(".")
+    if {step["facts"].get("manifest") for step in fresh["steps"] if step["kind"] == "remove"} != required:
+        return "the required file sets changed after backup"
+    # The archive itself changes the recovery text. Reevaluate the remaining
+    # commands, their affected copies, sizes, dependencies and locations.
+    def scope(steps):
+        return [(s["command"], s["facts"], s["sentence"]) for s in steps]
+    return "same" if scope(old) == scope(fresh["steps"]) else "changed"
+
+
 def _spec(cluster: Cluster, spec: str) -> dict:
     if spec not in cluster.catalog:
         raise ValueError("that recipe is not in the catalog")
@@ -2212,6 +2271,13 @@ def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ra
             out.emit(f"Step {failed + 1} did not finish: {what}. The reason is above.", "✗ ", "  ",
                      prefix_role="fail")
         out.emit(f"Done: {_count(done, 'step')} before it." if done else "No step before it ran.")
+    if failed is not None:
+        for step in steps[:done]:
+            if step["kind"] == "archive":
+                out.emit(f"Completed backup step: {step['summary']}.")
+        if plan.get("archive_first") and all(step["kind"] == "archive" for step in steps[:done]) and (
+                halted is not None or steps[failed]["kind"] == "archive"):
+            out.emit("No removal ran. Check the backups and the files again.")
     if ran:
         out.blank()
         out.emit("Same as:")
@@ -2238,15 +2304,23 @@ def _cluster(args, entries: list[dict]) -> Cluster:
 
 
 def observed_cluster(repo_root, entries, files, budget, location=None, *, budget_checked_at=None):
+    archive_root = None
     if location is None:
-        from scripts.serve_plan import _archive_location
-        location = _archive_location(repo_root)
+        from model_library.configuration import effective
+        from model_library.integrity import StorageError
+        try:
+            setting = effective(repo_root)
+            location = setting["status"]
+            if setting["health"]["directory_exists"] and setting["health"]["readable"]:
+                archive_root = setting["path"]
+        except (StorageError, OSError):
+            location = "not-configured"
     names = NodeNames.saved(repo_root)
     ring = {}
     if names.ring:
         from scripts.serve_plan import _saved_topology, _topology_id, ring_pairs
         ring = {"pairs": ring_pairs(_saved_topology(repo_root)), "topology_id": _topology_id(repo_root)}
-    return Cluster(entries, files, budget, names=names, archive_location=location,
+    return Cluster(entries, files, budget, names=names, archive_location=location, archive_root=archive_root,
                    saved=saved_manifests(repo_root), budget_checked_at=budget_checked_at, **ring)
 
 
@@ -2263,6 +2337,9 @@ def main(argv: list[str] | None = None) -> int:
     destinations = sub.add_parser("destinations")
     destinations.add_argument("--manifest", required=True)
     readers.append(destinations)
+    refresh = sub.add_parser("after-backup")
+    refresh.add_argument("--plan", required=True)
+    readers.append(refresh)
     for name in ("previews", "compose"):
         command = sub.add_parser(name)
         command.add_argument("--target", required=True)
@@ -2303,14 +2380,19 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     width = max(MIN_WIDTH, min(MAX_WIDTH, args.width or terminal_width()))
     try:
-        if args.command in ("page", "choices", "screen", "options", "previews", "compose", "destinations"):
+        if args.command in ("page", "choices", "screen", "options", "previews", "compose", "destinations", "after-backup"):
             if args.catalog:
                 with open(args.catalog, encoding="utf-8") as stream:
                     entries = _entries(stream)
             else:
                 entries = _entries(sys.stdin)
             cluster = _cluster(args, entries)
-            if args.command == "page":
+            if args.command == "after-backup":
+                approved = load_json(args.plan)
+                if not isinstance(approved, dict) or approved.get("kind") != PLAN_KIND:
+                    raise ValueError("the backup plan could not be read")
+                print(clean(after_backup(cluster, approved)))
+            elif args.command == "page":
                 sys.stdout.write(page(cluster, width=width))
             elif args.command == "choices":
                 # ACTION, the label alone, then its card. Only the card's label carries styles

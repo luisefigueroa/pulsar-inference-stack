@@ -93,6 +93,7 @@ COLUMNS_SEEN=$(_ui_terminal_columns) || COLUMNS_SEEN=""
 models() { python3 -m scripts.models_page "$@" --repo-root "$REPO_DIR" ${COLUMNS_SEEN:+--width "$COLUMNS_SEEN"}; }
 text() { python3 -m scripts.terminal_format --text; }
 CHANGED=4
+REVIEW_REMOVAL=5
 MODELS_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Models and disk space}"
 
 COMMAND=()
@@ -111,7 +112,8 @@ READ=(--files "$FILES" --budget "$BUDGET" --catalog "$CATALOG")
 capture() {
   local rc=0
   [ "$FILES_AT" -eq 0 ] || return 0
-  if [[ -n ${PULSAR_MENU_SESSION:-} ]]; then
+  # After backup the exit status of a new scan is required before removal.
+  if [[ -n ${PULSAR_MENU_SESSION:-} && ${1:-} != after-backup ]]; then
     python3 -u "$REPO_DIR/scripts/storage_overview.py" manage "$WORK" "${REFRESH[@]}" 2>"$WORK/files.err" || rc=$?
     case "$rc" in
       0) FILES_AT=$(date +%s) FILES_ERROR=""; return 0 ;;
@@ -127,6 +129,10 @@ capture() {
   spin "Checking model files on every node…" bash -c '"$@" 2>"$0"' "$WORK/files.err" \
     "$REPO_DIR/pulsar" model files --json >"$FILES" || rc=$?
   [ "$rc" -ne 130 ] || return 130
+  if [[ ${1:-} = after-backup && $rc != 0 ]]; then
+    FILES_ERROR="the file scan after backup exited $rc"
+    return 0
+  fi
   # A node that did not answer still gives a document; the page names that node.
   if ! python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d=d.get("result",d); assert d["kind"]=="pulsar-model-file-inventory"' \
       "$FILES" 2>/dev/null; then
@@ -198,7 +204,7 @@ build_plan() {
 }
 
 # run_plan TITLE: each step's own preview, then its command, in order; the
-# outcome names the commands that ran. Returns CHANGED, or 130.
+# outcome names the commands that ran. Returns CHANGED, REVIEW_REMOVAL or 130.
 run_plan() {
   local title="$1" index kind preview sentence verdict reason rc=0 interrupted done=0 total failed="" halted=""
   local review
@@ -209,6 +215,23 @@ run_plan() {
   total=${#indexes[@]}
   for index in "${indexes[@]}"; do
     rc=0 verdict=same reason="" review=""
+    if (( index > 0 )) && [[ ${kinds[$((index - 1))]} = archive && ${kinds[$index]} != archive ]]; then
+      forget
+      capture after-backup || rc=$?
+      if [ "$rc" -ne 0 ] || [ -n "$FILES_ERROR" ]; then
+        failed=$index halted="the files could not be checked after backup"
+        break
+      fi
+      reason=$(view after-backup --plan "$PLAN") || { failed=$index halted="the removal plan could not be rebuilt"; break; }
+      case "$reason" in
+        same) ;;
+        changed)
+          printf '\nBackups verified. No removal ran. The files or their use changed. Review the new removal plan.\n' | text
+          return "$REVIEW_REMOVAL" ;;
+        *) failed=$index halted=${reason:-the backups could not be confirmed}; break ;;
+      esac
+      reason=""
+    fi
     if [ "${previews[$index]}" = 1 ]; then
       mapfile -t COMMAND < <(models command --plan "$PLAN" --step "$index" --preview)
       resolve "${COMMAND[@]}"
@@ -263,25 +286,30 @@ run_plan() {
 
 # plan_page TITLE TARGET: the plan, Cancel first, until Cancel or a run.
 plan_page() {
-  local title="$1" target="$2" PLAN_CHOICE action label rc
+  local title="$1" target="$2" PLAN_CHOICE action label rc cancelled=0
   local -a extra=() actions=() labels=()
   while true; do
     build_plan "$target" "${extra[@]}" \
-      || { rc=$?; [ "$rc" -ne 130 ] || return 130; wait_continue "Plan not made" || return $?; return 0; }
+      || { rc=$?; [ "$rc" -ne 130 ] || return 130; wait_continue "Plan not made" || return $?; return "$cancelled"; }
     actions=() labels=()
     while IFS=$'\t' read -r action label; do actions+=("$action"); labels+=("$label"); done \
       < <(models choices-of --plan "$PLAN")
     if [ "${actions[0]:-}" != cancel ]; then
-      printf 'Plan choices unavailable. Nothing changed.\n' >&2
-      return 0
+      printf 'Plan choices unavailable. No further steps ran.\n' >&2
+      return "$cancelled"
     fi
     review_plan "$title" "${#labels[@]}" "${labels[@]}" \
       python3 -m scripts.models_page render --plan "$PLAN" --repo-root "$REPO_DIR" \
-      || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+      || { rc=$?; [ "$rc" -ne 130 ] || return 130; return "$cancelled"; }
     case "${actions[$PLAN_CHOICE]}" in
-      go) run_plan "$title"; return $? ;;
+      go)
+        rc=0
+        run_plan "$title" || rc=$?
+        [ "$rc" = "$REVIEW_REMOVAL" ] || return "$rc"
+        extra=()
+        cancelled=$CHANGED ;;
       archive-first) extra=(--archive-first) ;;
-      *) return 0 ;;
+      *) return "$cancelled" ;;
     esac
   done
 }
