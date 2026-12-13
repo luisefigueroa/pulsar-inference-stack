@@ -70,6 +70,25 @@ class Scope(Scenario):
         with self.assertRaises(review.Refusal):
             self.scope()
 
+    def test_degraded_needs_mixed_states_and_complete_evidence_or_proof_of_absence(self):
+        self.service.update(state="degraded", observability="degraded")
+        with self.assertRaises(review.Refusal):
+            self.scope()
+        self.ranks[0].update(running=False, stale=True, status="exited")
+        self.scope()
+        self.ranks[0]["stale"] = False
+        with self.assertRaises(review.Refusal):
+            self.scope()
+        self.ranks[0]["stale"] = True
+        for field, value in (("complete", False), ("observability", "worker_unreachable"),
+                             ("observability", "partial"), ("safe_to_stop", False)):
+            with self.subTest(field=field):
+                old = self.service[field]
+                self.service[field] = value
+                with self.assertRaises(review.Refusal):
+                    self.scope()
+                self.service[field] = old
+
     def test_partial_service_requires_matching_evidence_for_every_missing_role(self):
         self.service.update(complete=False, state="partial", observability="partial", observed_ranks=["1"])
         missing = next(rank for rank in self.ranks if rank["rank"] == "0")
@@ -173,6 +192,50 @@ class ReviewedStop(Scenario):
         path = self.cluster.root / "planned.json"
         path.write_text(result.stdout)
         return str(path)
+
+    def test_mixed_running_and_exited_service_requires_the_reviewed_states_and_ids(self):
+        c = self.cluster
+        spec, plan, (first, second) = self.service(2, [2, 3])
+        first["state"] = "exited"
+        c.write()
+        args = ("--reference", self.reference(), "blocker", spec["spec_id"])
+        receipt = self.preview(*args)
+        self.assertNotIn("containers left", self.question)
+        first["state"] = "running"
+        c.write()
+        self.refuse(receipt, *args)
+        first["state"] = "exited"
+        original = second["id"]
+        second["id"] = "d" * 64
+        c.write()
+        self.refuse(receipt, *args)
+        self.assertTrue(c.recorded(plan))
+        second["id"] = original
+        c.write()
+        result = c.script(COMMAND, "apply", receipt, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(c.removed(), [(c.node_id(3), original), (c.node_id(2), first["id"])])
+        self.assertFalse(c.recorded(plan))
+
+    def test_mixed_survivors_still_require_proof_of_the_missing_role(self):
+        c = self.cluster
+        spec, plan, (first, second, missing) = self.service(3, [0, 1, 2])
+        second["state"] = "exited"
+        c.containers.remove(missing)
+        c.write()
+        args = ("--reference", self.reference(), "blocker", spec["spec_id"])
+        receipt = self.preview(*args)
+        self.assertIn("2 of 3 containers left", self.question)
+        c.containers.append(missing)
+        c.write()
+        self.refuse(receipt, *args)
+        self.assertTrue(c.recorded(plan))
+        c.containers.remove(missing)
+        c.write()
+        result = c.script(COMMAND, "apply", receipt, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(c.removed(), [(c.node_id(1), second["id"]), (c.node_id(0), first["id"])])
+        self.assertFalse(c.recorded(plan))
 
     def test_partial_service_removes_only_the_reviewed_survivor_after_every_machine_answers(self):
         c = self.cluster

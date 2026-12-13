@@ -52,7 +52,7 @@ def partial_placement(service, ranks, inventory, machines, record):
     expected = service.get("expected_ranks")
     observed = [row["rank"] for row in ranks]
     size = service.get("expected_nodes")
-    require(service.get("complete") is False and service.get("state") == "partial"
+    require(service.get("complete") is False and service.get("state") in ("partial", "degraded")
             and service.get("observability") == "partial" and type(size) is int
             and 0 < len(ranks) < size <= len(machines) and expected == [str(i) for i in range(size)]
             and observed == service.get("observed_ranks") and len(set(observed)) == len(observed)
@@ -85,10 +85,18 @@ def service_scope(service, inventory, machines, records, action):
     require(service.get("ownership") == "managed" and service.get("safe_to_stop") is True,
             f"could not prove ownership of service [{conf[:12]}]")
     ranks = sorted(service["ranks"], key=rank_order)
-    partial = service.get("state") == "partial"
+    # Inventory calls mixed running and exited containers degraded even
+    # when every role is present. Missing roles still need proof of absence.
+    degraded = service.get("state") == "degraded"
+    if degraded:
+        require(all(type(r.get("running")) is bool and r.get("stale") is (not r["running"]) for r in ranks)
+                and {r["running"] for r in ranks} == {True, False},
+                "the degraded service has inconsistent container states")
+    partial = service.get("state") == "partial" or (degraded and service.get("observability") == "partial")
     if not partial:
         roles = ["single"] if len(ranks) == 1 else [str(i) for i in range(len(ranks))]
-        require(ranks and service.get("complete") is True and service.get("observability") == "complete"
+        require(ranks and service.get("complete") is True
+                and service.get("observability") == ("degraded" if degraded else "complete")
                 and [row.get("rank") for row in ranks] == roles == service.get("expected_ranks"),
                 f"service [{conf[:12]}] has missing or ambiguous roles")
     containers = []
