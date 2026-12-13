@@ -506,6 +506,13 @@ class EveryMenu(unittest.TestCase):
                       "Serve a model…", "Help and troubleshooting…", "Recipe details", "Go ahead"):
             self.assertIn(label, checked)
 
+    def test_shared_recipe_filters_use_plain_words(self):
+        source = (ROOT / "scripts/ui.sh").read_text().split("\nchoose_recipe_index() {", 1)[1].split("\n}", 1)[0]
+        for label in ("Search by model name…", "Filter by machine count…", "Clear filters", "Any machine count"):
+            self.assertIn(label, source)
+        for label in re.findall(r'"([^"\n]+)"', source):
+            self.assertIsNone(FORBIDDEN.search(label), label)
+
     def test_the_rule_catches_each_forbidden_term(self):
         for label in ("Enroll SSH trust", "Remove home", "Purge prepared copies", "Pin prepared copies",
                       "rank 1", "Select a required snapshot", "Show 5e5e5e5e5e5e"):
