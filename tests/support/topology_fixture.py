@@ -243,13 +243,16 @@ def double_main():
             def title(logged):
                 return ' '.join(logged[logged.index('--header')+1].rsplit('\n', 1)[0].split())
             header = title(args)
+            # Route by the current menu. Keep the full path for the visit log
+            # and the assertions that check each step.
+            menu = header.rsplit(' › ', 1)[-1]
             # A comma-separated choice list answers successive visits to one menu.
             choice_env = {'Pulsar Inference Stack': 'TOPOLOGY_GUM_HOME',
                           'Cluster': 'TOPOLOGY_GUM_CLUSTER',
                           'Help and troubleshooting': 'TOPOLOGY_GUM_HELP',
-                          'Advanced: single operations': 'TOPOLOGY_GUM_ADVANCED',
+                          'Advanced': 'TOPOLOGY_GUM_ADVANCED',
                           'Review discovered machines': 'TOPOLOGY_GUM_REVIEW',
-                          'Change membership': 'TOPOLOGY_GUM_CHANGE'}.get(header, 'TOPOLOGY_GUM_CHOICE')
+                          'Change membership': 'TOPOLOGY_GUM_CHANGE'}.get(menu, 'TOPOLOGY_GUM_CHOICE')
             choices = os.environ.get(choice_env, '0').split(',')
             with (root/'menus.jsonl').open('a') as stream:
                 stream.write(json.dumps([header, lines])+'\n')
