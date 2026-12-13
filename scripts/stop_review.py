@@ -47,15 +47,50 @@ def members(inventory, topology_id, node_ids):
     return [found[i] for i in range(len(node_ids))]
 
 
+def partial_placement(service, ranks, inventory, machines, record):
+    """Prove absence on the missing roles only after every saved machine answered."""
+    expected = service.get("expected_ranks")
+    observed = [row["rank"] for row in ranks]
+    size = service.get("expected_nodes")
+    require(service.get("complete") is False and service.get("state") == "partial"
+            and service.get("observability") == "partial" and type(size) is int
+            and 0 < len(ranks) < size <= len(machines) and expected == [str(i) for i in range(size)]
+            and observed == service.get("observed_ranks") and len(set(observed)) == len(observed)
+            and set(observed) < set(expected), "the remaining service roles are ambiguous")
+    # Inventory uses the recorded placement when available, otherwise saved order.
+    order = [m["node_id"] for m in sorted(machines.values(), key=lambda m: m["index"])]
+    placement = record["node_ids"] if record else order[:size]
+    require(len(placement) == len(set(placement)) == size and set(placement) <= set(order),
+            "the service placement is unknown")
+    keys = {m["node_id"]: m["key"] for m in machines.values()}
+    remote = {str(i): keys[node] for i, node in enumerate(placement) if keys[node] != "head"}
+    probes = service.get("required_remote_probes")
+    require(isinstance(probes, list) and len(probes) == len(remote)
+            and all(probe.get("status") == "ok" for probe in probes)
+            and {probe["rank"]: probe["node"] for probe in probes} == remote
+            and all(row["node"] == row.get("expected_node") == keys[placement[int(row["rank"])]]
+                    for row in ranks), "could not verify the remaining containers and missing roles")
+    # A container omitted from the service summary is not evidence of absence.
+    name = service.get("container_name")
+    found = [(node, row["id"]) for node in machines for row in inventory["nodes"][node]["containers"]
+             if row.get("name") == name]
+    require(name and all(row["container_name"] == name for row in ranks)
+            and sorted(found) == sorted((row["node"], row["container_id"]) for row in ranks),
+            "the remaining service containers do not match the machine inventory")
+    return placement
+
+
 def service_scope(service, inventory, machines, records, action):
     conf = checked_id(service["conf"])
     require(service.get("ownership") == "managed" and service.get("safe_to_stop") is True,
             f"could not prove ownership of service [{conf[:12]}]")
     ranks = sorted(service["ranks"], key=rank_order)
-    roles = ["single"] if len(ranks) == 1 else [str(i) for i in range(len(ranks))]
-    require(ranks and service.get("complete") is True and service.get("observability") == "complete"
-            and [row.get("rank") for row in ranks] == roles == service.get("expected_ranks"),
-            f"service [{conf[:12]}] has missing or ambiguous roles")
+    partial = service.get("state") == "partial"
+    if not partial:
+        roles = ["single"] if len(ranks) == 1 else [str(i) for i in range(len(ranks))]
+        require(ranks and service.get("complete") is True and service.get("observability") == "complete"
+                and [row.get("rank") for row in ranks] == roles == service.get("expected_ranks"),
+                f"service [{conf[:12]}] has missing or ambiguous roles")
     containers = []
     for rank in ranks:
         machine = machines.get(rank.get("node"))
@@ -91,6 +126,8 @@ def service_scope(service, inventory, machines, records, action):
     # A recipe can have other records on some of these machines. Only the
     # observed launch label identifies a record that this stop may retire.
     active = [row for row in records if plan and row["plan_id"] == plan]
+    if partial:
+        placement = partial_placement(service, ranks, inventory, machines, active[0] if active else None)
     if active:
         record = active[0]
         require(len(active) == 1 and record["selected_spec_id"] == selected
@@ -99,7 +136,7 @@ def service_scope(service, inventory, machines, records, action):
                 and all(c["name"] == record["container_name"] for c in containers),
                 "the saved launch record and observed service differ")
     return dict(conf=conf, effective=effective, served=display(service.get("served_name") or "service"),
-                record=active[0] if active else None, containers=containers)
+                record=active[0] if active else None, containers=containers, placement=placement)
 
 
 def scope(inventory, topology_id, node_ids, records, action, specs):
@@ -166,6 +203,9 @@ def question(review):
         name = f"{target['served']} [{target['conf'][:12]}]"
         if target["effective"] and target["effective"] != target["conf"]:
             name += f" (modified recipe [{target['effective'][:12]}])"
+        remaining, expected = len(target["containers"]), len(target["placement"])
+        if remaining < expected:
+            name += f" ({remaining} of {expected} containers left)"
         names.append(f"{name} on {where}")
     scope_text = "all Pulsar services" if review["action"] == "stop-all" else (
         "the selected service" if len(names) == 1 else "the selected services")

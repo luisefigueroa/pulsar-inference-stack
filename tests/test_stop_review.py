@@ -70,6 +70,32 @@ class Scope(Scenario):
         with self.assertRaises(review.Refusal):
             self.scope()
 
+    def test_partial_service_requires_matching_evidence_for_every_missing_role(self):
+        self.service.update(complete=False, state="partial", observability="partial", observed_ranks=["1"])
+        missing = next(rank for rank in self.ranks if rank["rank"] == "0")
+        self.ranks.remove(missing)
+        # Dropping a container from only the summary cannot authorize a stop.
+        with self.assertRaises(review.Refusal):
+            self.scope()
+        self.doc["nodes"][missing["node"]]["containers"] = []
+        partial = self.scope()
+        self.assertIn("1 of 2 containers left", review.question(partial))
+        self.assertEqual(partial["services"][0]["placement"], self.ids[2:])
+        with self.assertRaises(review.Refusal):
+            self.scope(records=[])
+        for field, value in (("complete", True), ("observed_ranks", ["0"]), ("expected_nodes", 1),
+                             ("expected_ranks", ["single"]), ("observability", "worker_unreachable"),
+                             ("required_remote_probes", []), ("safe_to_stop", False)):
+            with self.subTest(field=field):
+                old = self.service[field]
+                self.service[field] = value
+                with self.assertRaises(review.Refusal):
+                    self.scope()
+                self.service[field] = old
+        self.doc["nodes"][missing["node"]]["probe_status"] = "failed"
+        with self.assertRaises(review.Refusal):
+            self.scope()
+
     def test_role_order_plan_and_both_recipe_identities_must_agree(self):
         for label in (PLAN_LABEL, SELECTED_SPEC_LABEL, SPEC_LABEL, PREFIX + "node-id", PREFIX + "rank"):
             with self.subTest(label=label):
@@ -147,6 +173,43 @@ class ReviewedStop(Scenario):
         path = self.cluster.root / "planned.json"
         path.write_text(result.stdout)
         return str(path)
+
+    def test_partial_service_removes_only_the_reviewed_survivor_after_every_machine_answers(self):
+        c = self.cluster
+        spec, plan, (first, survivor) = self.service(2, [2, 3])
+        c.containers.remove(first)
+        c.write()
+        args = ("--reference", self.reference(), "blocker", spec["spec_id"])
+        receipt = self.preview(*args)
+        self.assertIn("1 of 2 containers left", self.question)
+        self.assertIn(c.hostname(3), self.question)
+        self.assertNotIn(c.hostname(2), self.question)
+        # Reappearing roles and replacement containers need a new plan.
+        c.containers.append(first)
+        c.write()
+        self.refuse(receipt, *args)
+        c.containers[:] = [{**survivor, "id": "d" * 64}]
+        c.write()
+        self.refuse(receipt, *args)
+        self.assertTrue(c.recorded(plan))
+        c.containers[:] = [survivor]
+        c.write()
+        result = c.script(COMMAND, "apply", receipt, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(c.removed(), [(c.node_id(3), survivor["id"])])
+        self.assertFalse(c.recorded(plan))
+
+    def test_partial_service_without_a_record_uses_only_the_confirmed_default_order(self):
+        c = self.cluster
+        spec, _, (survivor, second) = self.service(2, [0, 1], record=False)
+        c.containers.remove(second)
+        c.write()
+        args = ("--reference", self.reference(), "restart", spec["spec_id"])
+        receipt = self.preview(*args)
+        self.assertIn("1 of 2 containers left", self.question)
+        result = c.script(COMMAND, "apply", receipt, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(c.removed(), [(c.node_id(0), survivor["id"])])
 
     def test_a_replacement_since_planning_is_refused_before_the_stop_question(self):
         c = self.cluster

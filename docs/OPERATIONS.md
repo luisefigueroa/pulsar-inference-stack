@@ -1435,6 +1435,9 @@ should also be recorded in local catalog state.
 A menu that uses a reviewed stop names the affected services and machines.
 After approval, the stop operation checks the saved membership, launch
 records and exact container identities under the lifecycle lock.
+A partial service can have fewer containers than expected.
+The review lists the remaining containers by machine.
+Every saved machine must answer. A changed or ambiguous placement blocks the stop.
 If a target changed, refresh the service list and review the new selection.
 After a partial failure, inspect the services before retrying.
 The direct commands below select their targets at execution time.

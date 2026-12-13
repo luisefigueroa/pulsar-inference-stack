@@ -564,6 +564,7 @@ serve_recipe() {
 run_plan() {
   local index kind preview snapshot sentence verdict reason rc interrupted done=0 total
   local failed="" halted="" choice action label name back="" stopped=0 stop_result="" request
+  local STOP_APPLY_STARTED=0
   local -a targets=()
   local -a indexes=() kinds=() previews=() snapshots=() sentences=() ran=() actions=() labels=()
   while IFS=$'\t' read -r index kind _ preview snapshot sentence; do
@@ -601,6 +602,9 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
           0) stopped=1 ;;
           1) stop_result=declined; break ;;
           3) stop_result=review; break ;;
+          130)
+            if [ "$STOP_APPLY_STARTED" = 0 ]; then stop_result=declined; else stop_result=inspect; fi
+            break ;;
           *) stop_result=inspect; break ;;
         esac
       fi

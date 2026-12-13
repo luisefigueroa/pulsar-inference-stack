@@ -586,6 +586,26 @@ class Switch(Harness):
         self.assertEqual(self.ran(), [])
         self.assertEqual(json.loads(log.read_text())[-2:], ["blocker", OTHER])
         self.assertEqual(len(self.menus()), 2)
+        self.assertIn("Stop cancelled. No service was stopped. Start did not run.", result.stdout)
+        self.assertNotIn("Stop did not finish", result.stdout)
+
+    def test_an_interrupted_stop_preview_reports_no_removal_and_leaves_the_menu(self):
+        log = self.reviewed_stops(preview=130)
+        result = self.run_menu(["enter", "Go ahead"], PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(json.loads(log.read_text())[0], "preview")
+        self.assertIn("No service was stopped. Start did not run.", result.stdout)
+        self.assertNotIn("Stop did not finish", result.stdout)
+        self.assertEqual(self.ran(), [])
+
+    def test_an_interrupted_stop_after_dispatch_requires_inspection(self):
+        log = self.reviewed_stops(apply=(130,))
+        result = self.run_menu(["enter", "Go ahead", "yes"], PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual([json.loads(line)[0] for line in log.read_text().splitlines()], ["preview", "apply"])
+        self.assertIn("Stop did not finish. Check Running services before retrying. Start did not run.", result.stdout)
+        self.assertNotIn("No service was stopped", result.stdout)
+        self.assertEqual(self.ran(), [])
 
     def test_the_plan_starts_on_cancel_and_go_ahead_stops_then_starts(self):
         result = self.run_menu(["0", "Go ahead", "Back"])

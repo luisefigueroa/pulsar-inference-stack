@@ -779,6 +779,8 @@ reviewed_stop() {
   # A declined second review also invalidates the caller's service list.
   STOP_REVIEW_CHANGED=0
   while true; do
+    # An interrupted preview or question has not dispatched any removal.
+    STOP_APPLY_STARTED=0
     rc=0
     preview=$(spin "Checking the services and machines…" "$runner" preview "$@") || rc=$?
     [ "$rc" -ne 130 ] || return 130
@@ -789,6 +791,7 @@ reviewed_stop() {
       return 3
     fi
     confirm "$question" no || { rc=$?; echo 'Nothing was stopped.'; [ "$rc" -ne 130 ] || return 130; return 1; }
+    STOP_APPLY_STARTED=1
     "$runner" apply "$approval" "$@" || rc=$?
     case "$rc" in
       0) return 0 ;;
