@@ -13,8 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from model_library.state import now  # noqa: E402
 from tests.test_models_page import (DRAFT, G, MODEL, OTHER, OTHER_FILES, SPEC, archived, binding, budget,  # noqa: E402
-                                    copy_record, entry, files, found_home, home, location, lost_copy, node, prepare_preview,
-                                    purge_preview, ready_model, recipe)
+                                    copy_record, entry, files, found_home, home, location, lost_copy, mixed_originals,
+                                    node, prepare_preview, purge_preview, ready_model, recipe)
 from tests.test_serve_menu import Harness, build_root, root_environment  # noqa: E402
 from tests.test_serve_plan import envelope  # noqa: E402
 
@@ -864,6 +864,18 @@ class LookForFiles(Menu):
         self.assertIn("original files of org/model on spark-3", self.text(result))
         self.assertIn(self.menus()[0][2], self.text(result))
         self.assertNotIn("restores or downloads", self.text(result))
+        self.assertEqual(self.menus()[-1], ["Register existing model files", "Cancel"])
+        self.assertEqual(self.commands(), SCAN)
+
+    def test_registration_keeps_a_recipe_with_partially_recoverable_originals_in_the_picker(self):
+        rows, scan = mixed_originals()
+        self.entries(*rows)
+        self.fixture("files", envelope(scan))
+        result = self.register("0", "enter")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("target · org/model registered first", self.text(result))
+        self.assertIn("needs draft · org/draft", self.text(result))
+        self.assertIn("restores or downloads", self.text(result))
         self.assertEqual(self.menus()[-1], ["Register existing model files", "Cancel"])
         self.assertEqual(self.commands(), SCAN)
 

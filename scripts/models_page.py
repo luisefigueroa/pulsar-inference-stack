@@ -1470,12 +1470,14 @@ def find_items(cluster: Cluster, selected: str = "") -> dict:
 
     register  one item per found home folder Download can record (its own reuse)
     adopt     one item per recipe whose prepared copies no record names, with their nodes
+    waiting   recipe and node pairs with serving copies that still need original files
     cannot    (text) for each found folder neither can record, with why and what gets it back
     unknown   nodes that did not answer, whose files are unknown, not absent
     """
     register, adopt, cannot = [], {}, []
     required = set(cluster.manifests(selected).values()) if selected in cluster.catalog else set()
     other_originals = set()
+    waiting = set()
     order = cluster.names.order
     for entry in cluster.snapshots:
         manifest = entry.get("snapshot_manifest_id")
@@ -1562,12 +1564,25 @@ def find_items(cluster: Cluster, selected: str = "") -> dict:
                               "so Prepare never looks there (read-only).")
                 continue
             homes = cluster.homes(spec)
-            missing = [snapshot for snapshot, home in homes.items() if not home
-                       and cluster.manifests(spec).get(snapshot) not in registered]
+            manifests = cluster.manifests(spec)
+            missing = [role for role, home in homes.items() if not home and manifests[role] not in registered]
             if missing:
-                if any(cluster.manifests(spec).get(snapshot) in other_originals for snapshot in missing):
-                    cannot.append(f"The serving copy of {recipe} on {cluster.host(node)} needs the original files "
-                                  "registered first. Then review registration for this recipe again.")
+                # Prepare adopts all sets together. Explain each prerequisite once per machine.
+                if (spec, node) in waiting:
+                    continue
+                waiting.add((spec, node))
+                if selected:
+                    required_files = members(row)
+                    for role in missing:
+                        model = clean(required_files[role].get("model_id") or recipe)
+                        label = f"{role or 'target'} · {model}"
+                        if manifests[role] in other_originals:
+                            cannot.append(f"The serving copy on {cluster.host(node)} needs the original files for "
+                                          f"{label} registered first. Then review this recipe again.")
+                        else:
+                            cannot.append(f"The serving copy on {cluster.host(node)} needs {label}. No registered "
+                                          "original was confirmed. Prepare without starting restores or downloads "
+                                          "these files. Review the plan before proceeding.")
                     continue
                 cannot.append(f"A copy of {recipe} on {cluster.host(node)}: the model has no home on the cluster, "
                               f"the copy Pulsar keeps, to record it against. {READY_LABEL} "
@@ -1588,7 +1603,8 @@ def find_items(cluster: Cluster, selected: str = "") -> dict:
             cannot.append(f"{_count(len(loose), 'download or copy', 'downloads or copies')} on "
                           f"{cluster.host(node['node_id'])} never finished, so there is nothing complete to record. "
                           "Pulsar never deletes files it has no record of.")
-    return {"register": register, "adopt": list(adopt.values()), "cannot": cannot, "unknown": list(cluster.unread)}
+    return {"register": register, "adopt": list(adopt.values()), "waiting": sorted(waiting),
+            "cannot": cannot, "unknown": list(cluster.unread)}
 
 
 def intent_choices(cluster: Cluster, intent: str) -> list[tuple[str, str]]:
@@ -2383,6 +2399,7 @@ def registration_options(cluster: Cluster) -> list[tuple[str, str]]:
     """Offer every applicable recipe, including those sharing original files."""
     found = find_items(cluster)
     specs = {item["spec"] for item in found["adopt"]}
+    specs.update(spec for spec, _ in found["waiting"])
     for item in found["register"]:
         entry = cluster.entry(item["manifest"])
         specs.update(spec for spec, _ in move_specs(cluster, entry, item["node"]))

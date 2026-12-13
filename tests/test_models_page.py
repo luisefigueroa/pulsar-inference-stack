@@ -1019,6 +1019,27 @@ def lost_copy(node, spec=SPEC, **fields):
                     **fields)
 
 
+def mixed_originals(shared="target"):
+    """One set has unregistered originals on another recipe's node. The other has only serving copies."""
+    from model_library.state import view_key
+    sets = {"target": {"model_id": "org/model", "snapshot_manifest_id": MODEL, "model_commit": "c" * 40},
+            "draft": {"model_id": "org/draft", "snapshot_manifest_id": DRAFT, "model_commit": "c" * 40}}
+    rows = [recipe(SPEC, nodes=2, home_node=None, snapshots=sets),
+            recipe(OTHER, sets[shared]["model_id"], sets[shared]["snapshot_manifest_id"],
+                   home_node=None, snapshot_revision="c" * 40)]
+    entries = []
+    for role, item in sets.items():
+        manifest = item["snapshot_manifest_id"]
+        copy = location("n1", hub_path=f"/fixture/views/{view_key(SPEC, 'n1', manifest)}")
+        current = entry(manifest, item["model_id"], [copy], specs=[SPEC])
+        current["catalog_specs"][0]["snapshot"] = role
+        if role == shared:
+            current["locations"].append(location("n2", "home", hub_path=f"/fixture/homes/{manifest}"))
+            current["catalog_specs"].append({"spec_id": OTHER, "snapshot": "target", "model_id": item["model_id"]})
+        entries.append(current)
+    return rows, files(entries)
+
+
 def prepare_preview(*actions):
     return {"ok": True, "result": {"kind": "pulsar-preparation-plan", "eligible": True, "blockers": [],
                                    "blocker_details": [], "total_bytes": 212 * G, "budgets": {},
@@ -1270,6 +1291,22 @@ class LookForFiles(unittest.TestCase):
         step, = available["steps"]
         self.assertEqual(step["kind"], "register")
         self.assertEqual(step["facts"]["folders"], [[MODEL, "n2", original["hub_path"]]])
+
+    def test_mixed_originals_explain_registration_and_recovery_for_the_correct_sets(self):
+        for shared, absent in (("target", "draft"), ("draft", "target")):
+            with self.subTest(shared=shared):
+                scanned = cluster(*mixed_originals(shared))
+                self.assertEqual([spec for spec, _ in mp.registration_options(scanned)], [SPEC, OTHER])
+                plan = mp.compose(scanned, f"find:{SPEC}")
+                self.assertEqual(mp.plan_choices(plan), [("cancel", "Cancel")])
+                self.assertEqual(plan["steps"], [])
+                register, = [line for line in plan["cannot"] if "registered first" in line]
+                recover, = [line for line in plan["cannot"] if "restores or downloads" in line]
+                for message, role in ((register, shared), (recover, absent)):
+                    self.assertIn(f"{role} · {scanned.catalog[SPEC]['snapshots'][role]['model_id']}", message)
+                    self.assertIn("spark-2", message)
+                step, = mp.compose(scanned, f"find:{OTHER}")["steps"]
+                self.assertEqual(step["kind"], "register")
 
     def test_registration_requires_both_catalog_and_scanned_identity(self):
         folder = found_home("n0")
