@@ -1346,6 +1346,35 @@ class LookForFiles(unittest.TestCase):
                     self.assertNotIn("download", text.lower())
                     self.assertNotIn("restore", text.lower())
 
+    def test_registration_checks_unidentified_folders_in_current_home_directories(self):
+        from model_library.file_inventory import OUTSIDE_MEMBERSHIP
+        row = recipe(home_node=None, snapshot_revision="c" * 40)
+        for case in ("retired", "omitted", "pending home", "pending copy", "second home", "unknown path"):
+            with self.subTest(case=case):
+                nodes = [node("n0", "spark-1"), node("n1", "spark-2"), node("n2", "spark-3")]
+                if case == "omitted":
+                    nodes.pop()
+                elif case != "retired":
+                    directory = "/fixture/views" if case == "pending copy" else "/fixture/homes"
+                    if case == "second home":
+                        directory = "/fixture/other"
+                        nodes[-1]["scopes"].append({"kind": "home", "path": directory, "status": "observed"})
+                    item = {"kind": "incomplete"}
+                    if case != "unknown path":
+                        item["path"] = directory + "/.pending-" + "1" * 32
+                    nodes[-1]["unidentified"].append(item)
+                nodes.append(dict(node("n9", "retired", unread=True), error=OUTSIDE_MEMBERSHIP))
+                snapshot = entry(MODEL, "org/model", [lost_copy("n1")], specs=[SPEC])
+                source = cluster([row], files([snapshot], nodes=nodes))
+                plan = mp.compose(source, f"find:{SPEC}")
+                self.assertFalse(plan["steps"])
+                guidance, = [line for line in plan["cannot"] if "serving copy on" in line]
+                if case in ("retired", "pending copy"):
+                    self.assertIn("restores or downloads", guidance)
+                else:
+                    self.assertIn("File inventory", guidance)
+                    self.assertNotIn("restores or downloads", guidance)
+
     def test_registration_requires_both_catalog_and_scanned_identity(self):
         folder = found_home("n0")
         collection = files([entry(MODEL, "org/model", [folder], specs=[SPEC, OTHER])])

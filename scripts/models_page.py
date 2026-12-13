@@ -1464,20 +1464,30 @@ def _folder_recipe(cluster: Cluster, entry: dict, location: dict) -> tuple[str, 
     return None
 
 
-
 def _originals_absent(cluster: Cluster, manifest: str | None) -> bool:
     """Only a complete search can distinguish missing originals from folders we cannot register."""
+    from model_library.file_inventory import OUTSIDE_MEMBERSHIP
     order = cluster.names.order
     if not manifest or not order or cluster.unread or cluster.files.get("issues"):
         return False
-    seen = [item["node_id"] for item in cluster.nodes]
+    current = [node for node in cluster.nodes if node.get("error") != OUTSIDE_MEMBERSHIP]
+    seen = [item["node_id"] for item in current]
     if len(seen) != len(order) or set(seen) != set(order):
         return False
-    for node in cluster.nodes:
+    for node in current:
         scopes = [item for item in node.get("scopes") or [] if item.get("kind") == "home"]
         if (node.get("status") != "observed" or node.get("issues") or not scopes
                 or any(item.get("status") not in ("observed", "not-found") for item in scopes)):
             return False
+        # An interrupted download has no manifest yet. Its directory is
+        # reported separately even when the home scan itself succeeded.
+        homes = {Path(scope["path"]) for scope in scopes if scope.get("path")}
+        if len(homes) != len(scopes):
+            return False
+        for item in node.get("unidentified") or []:
+            path = item.get("path")
+            if item.get("kind") == "home" or not isinstance(path, str) or not path or Path(path).parent in homes:
+                return False
     return not any(loc.get("kind") == "home" and loc.get("state") != "missing"
                    for item in cluster.snapshots if item.get("snapshot_manifest_id") == manifest
                    for loc in item.get("locations") or [])
