@@ -48,7 +48,7 @@ from model_library.catalog_menu import OUTSIDE_CATALOG, start_unsupported, stop_
 from model_library.node_names import NodeNames  # noqa: E402
 from model_library.render import short_size  # noqa: E402
 from scripts.cluster_status import ACTIVE_STATES, KEEP, service_name  # noqa: E402
-from scripts.inventory_menu import (gpu_process_parts, project, project_others, read_only_line,  # noqa: E402
+from scripts.inventory_menu import (SPEC_ID, gpu_process_parts, project, project_others, read_only_line,  # noqa: E402
                                     stop_all_question, unobserved_hosts)
 from scripts.terminal_format import MAX_WIDTH, MIN_WIDTH, TerminalWriter, terminal_width  # noqa: E402
 
@@ -210,6 +210,8 @@ class Page:
             return "Pulsar cannot stop it"
         if service.get("modified"):
             return "it was started from a modified recipe"
+        if self.from_home and self.raw(conf).get("selected_spec_id") not in (None, conf):
+            return "the selected spec conflicts with the inventory"
         if start_unsupported(row):
             return "this Stack cannot start its recipe"
         nodes = row["geometry"]["nodes"]
@@ -270,8 +272,10 @@ class Page:
             found.append(("check", "Check it now"))
             if service["state"] == "running":
                 found.append(("connect", "How to connect (a first request to copy)"))
-        found.append(("logs", "Logs"))
+        found.append(("logs", "View logs" if from_home else "Logs"))
         if from_home:
+            if not outside and self.raw(conf).get("selected_spec_id") in (None, conf):
+                found.append(("catalog", "Open in catalog…"))
             found.append(("again", "Refresh service information"))
         if not (from_home and partial):
             if not outside and self.restart_blocker(conf) is None:
@@ -387,6 +391,26 @@ class Page:
         field("Seen", f"{STATUS_WORDS['seen']} {self.age}")
         active = service["state"] in ACTIVE_STATES
         raw = self.raw(conf)
+        if self.from_home:
+            selected = raw.get("selected_spec_id")
+            effective = raw.get("spec_id")
+            if selected and selected != conf:
+                field("Recipe", "The selected spec conflicts with the inventory. Refresh service information.")
+            elif (selected == conf and isinstance(effective, str) and SPEC_ID.fullmatch(effective)
+                  and effective != selected):
+                # Lengthen both prefixes until they distinguish the two specs.
+                length = 12
+                while selected[:length] == effective[:length]:
+                    length += 1
+                field("Recipe", f"Modified recipe · selected [{selected[:length]}] · effective [{effective[:length]}]")
+                if not outside:
+                    field("Results", "Published results describe the selected spec and are for reference only.")
+            elif raw.get("matches_selected_spec") is False:
+                field("Recipe", "Modified recipe · exact IDs unavailable. Refresh service information.")
+            elif selected == effective == conf:
+                field("Recipe", f"Selected and effective spec [{conf[:12]}]")
+            else:
+                field("Recipe", "Effective spec unknown. The inventory lacks launch identity.")
         result, rc, at = self.status.get("result"), self.status.get("rc"), self.status.get("at")
         checked = rc is not None and at is not None
         when = age_text(max(0, int(self.now - at))) if checked else None

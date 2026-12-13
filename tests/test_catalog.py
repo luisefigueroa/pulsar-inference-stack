@@ -1682,6 +1682,65 @@ emit_frame() {
         self.assertIn("Running? stopped on fixture-node; other nodes not observed since (Stop,", text)
         self.assertNotIn("not running on any node", text)
 
+    def test_open_from_services_keeps_results_on_the_selected_catalog_spec(self):
+        captured = self.root / "captured-inventory.json"
+
+        def opened(spec_id):
+            data = json.loads(self.live_inventory()(spec_id))
+            data["services"][0].update(selected_spec_id=spec_id, spec_id="a" * 64)
+            captured.write_text(json.dumps(data))
+            return {"COLUMNS": "80", "PULSAR_CATALOG_OPEN_SPEC": spec_id, "PULSAR_CATALOG_INVENTORY": str(captured)}
+
+        spec, result, actions, choices, _ = self.browse(["Published results", "Back"], env_extra=opened)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(actions, [])
+        self.assertIn("Modified recipe. Published results are for the selected catalog spec only.", result.stdout)
+        self.assertIn(spec, choices)
+        self.assertNotIn("a" * 64, choices)
+
+    def test_return_from_preparation_keeps_the_warning_without_reusing_service_data(self):
+        def opened(spec_id):
+            captured = self.root / "captured-inventory.json"
+            data = json.loads(self.live_inventory()(spec_id))
+            data["services"][0].update(selected_spec_id=spec_id, spec_id="a" * 64)
+            captured.write_text(json.dumps(data))
+            return {"COLUMNS": "28", "PULSAR_CATALOG_OPEN_SPEC": spec_id, "PULSAR_CATALOG_INVENTORY": str(captured)}
+
+        spec, result, actions, choices, _ = self.browse(
+            ["Published results", "Prepare without starting…", "Published results", "Back"],
+            env_extra=opened, action_rc=4)
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertEqual(actions, [["serve-menu.sh", "--ready", "--selected-spec", spec]])
+        warning = "Modified recipe. Published\nresults are for the selected\ncatalog spec only."
+        self.assertEqual(result.stdout.count(warning), 2)
+        after = " ".join(result.stdout.rsplit(warning, 1)[1].split())
+        self.assertIn("Running? not checked here", after)
+        self.assertIn("Selected spec only", after)
+        self.assertNotIn("running on fixture-remote", after)
+        self.assertNotIn("a" * 64, choices)
+
+    def test_return_from_a_catalog_operation_requests_a_service_refresh(self):
+        def opened(spec_id):
+            captured = self.root / "captured-inventory.json"
+            captured.write_text(self.live_inventory()(spec_id))
+            return {"PULSAR_CATALOG_OPEN_SPEC": spec_id, "PULSAR_CATALOG_INVENTORY": str(captured)}
+
+        spec, result, actions, _, _ = self.browse(
+            ["Verify files…", "Check model files", "fixture-host", "Back"], env_extra=opened)
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertEqual(actions, [["model-library.sh", "check", spec, "--node", "fixture-node", "--json"]])
+
+    def test_cancelled_machine_prompt_keeps_the_callers_service_capture(self):
+        def opened(spec_id):
+            captured = self.root / "captured-inventory.json"
+            captured.write_text(self.live_inventory()(spec_id))
+            return {"PULSAR_CATALOG_OPEN_SPEC": spec_id, "PULSAR_CATALOG_INVENTORY": str(captured)}
+
+        _, cancelled, actions, _, _ = self.browse(
+            ["Verify files…", "Check model files", "Back", "Back", "Back"], env_extra=opened)
+        self.assertEqual(cancelled.returncode, 0, cancelled.stderr)
+        self.assertEqual(actions, [])
+
     def test_open_in_catalog_opens_one_recipe_with_the_captured_inventory(self):
         captured = self.root / "captured-inventory.json"
         def opened(spec_id):

@@ -88,6 +88,7 @@ capture_inventory() {
   if [[ -z $SERVICES_PATH || $rc = 0 ]] && page services --inventory "$INVENTORY.next" <<<"$CATALOG" >/dev/null 2>"$WORK/inventory-read.err"; then
     mv -f -- "$INVENTORY.next" "$INVENTORY"
     INVENTORY_AT=$now INVENTORY_ERROR=""
+    [ -z "$SERVICES_PATH" ] || STATUS_CONF=""
   else
     rm -f -- "$INVENTORY.next" "$INVENTORY"
     INVENTORY_AT=0 INVENTORY_ERROR="the service inventory exited $rc without a readable result"
@@ -247,7 +248,8 @@ service_page() {
   local conf="$1" choice rc action label model path="" focus="" start=0
   local -a actions=() labels=() status=()
   while true; do
-    capture_inventory || return $?
+    # Reading the catalog can outlast the cache. Only an operation invalidates the return to this card.
+    if [[ $focus != catalog || $INVENTORY_AT = 0 ]]; then capture_inventory || return $?; fi
     [ -z "$INVENTORY_ERROR" ] || return "$CHANGED"
     if ! view services | cut -f1 | grep -x -- "$conf" >/dev/null; then
       printf '\nThat service was not seen just now.\n' | text
@@ -273,6 +275,10 @@ service_page() {
       check) check_now "$conf" || rc=$? ;;
       connect) connect "$conf" || rc=$? ;;
       logs) logs "$conf" || rc=$? ;;
+      catalog)
+        PULSAR_MENU_PARENT="$path" PULSAR_CATALOG_BROWSE=1 PULSAR_CATALOG_OPEN_SPEC="$conf" \
+          PULSAR_CATALOG_INVENTORY="$INVENTORY" "$REPO_DIR/pulsar" models menu || rc=$?
+        if [ "$rc" = "$CHANGED" ]; then forget; rc=0; fi ;;
       again) forget ;;
       restart) plan_from_here restart "$conf" "$path" || rc=$? ;;
       switch) plan_from_here switch "$conf" "$path" || rc=$? ;;

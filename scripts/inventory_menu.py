@@ -155,7 +155,8 @@ def project(inventory, catalog):
             "ownership": clean(service.get("ownership") or "unknown"),
             "where": ", ".join(where) or "unknown", "hosts": where, "node_id": node_id,
             "port": api_port(service, ranks),
-            "stop_reason": reason, "modified": service.get("matches_selected_spec") is False,
+            "stop_reason": reason,
+            "modified": service.get("matches_selected_spec") is False or service.get("spec_id") not in (None, spec_id),
         }
     return result
 

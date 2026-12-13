@@ -80,6 +80,7 @@ select_node() {
 # LAST_AT holds when a successful operation set it, as a Unix time.
 declare -A LAST_RESULT=() LAST_AT=()
 OPERATION_RC=0 OPERATION_INTERRUPTED=0
+CATALOG_RAN=0
 
 # Output to read before the menu redraws: an operation's outcome, or a preview
 # that ended without a question. The action that produced it releases it with
@@ -124,6 +125,7 @@ catalog_work() {
 LIVE_REFRESHED=0
 check_running_services() {
   local catalog_json="$1" captured rc=0
+  CATALOG_RAN=1
   LIVE_REFRESHED=0
   catalog_work || return 0
   captured="$CATALOG_WORK/inventory.next.json"
@@ -155,6 +157,7 @@ check_running_services() {
 run_operation() {
   local action="$1" label="$2" spec="$3" model="$4" started=$SECONDS rc interrupted=0 result="" outcome
   shift 4
+  CATALOG_RAN=1
   # The outcome names the ./pulsar command equivalent to what ran.
   local -a command=("$@")
   [ "$action" != check ] || result=$(mktemp)
@@ -439,6 +442,7 @@ start_choices() {
 stop_from_catalog() {
   local action="$1" spec="$2" rc=0
   reviewed_stop "$action" "$spec" || rc=$?
+  if [[ $rc != 1 || ${STOP_REVIEW_CHANGED:-0} = 1 ]]; then CATALOG_RAN=1; fi
   [[ $rc != 130 && $rc != 1 ]] || return "$rc"
   # reviewed_stop uses 2 for a possibly partial stop. Service outcomes
   # use the CLI codes, where 2 means rejection before any changes.
@@ -865,7 +869,7 @@ recipe_menu() {
   local spec="$1" read_only="${2:-0}" kind a b c index rc default group title="Choose one operation"
   local parent="${3:-}" path="" focus="" has_launch has_storage home_rows=0 columns above
   local -a view_args=() keys=() guide=()
-  local guided
+  local guided reference=0
   if [ "$read_only" = 1 ]; then view_args+=(--read-only); title="Catalog spec (read-only)"; fi
   if [ "$BROWSE_PAGE" = 1 ]; then view_args+=(--browse); title="Selected recipe"; fi
   local -a header=() next=() frame=() main=() main_labels=()
@@ -882,6 +886,10 @@ recipe_menu() {
       case "$kind" in
         recipe) RECIPE_NODES="$a"; RECIPE_MODEL="$b" ;;
         guided) guided=1 ;;
+        reference)
+          # A guided action discards stale service data. Keep the warning
+          # about the recipe we came from until we leave this catalog entry.
+          if [ "$reference" = 0 ]; then view_args+=(--reference-results); reference=1; fi ;;
         header) header+=("$a") ;;
         next) next+=("$a") ;;
         option)
@@ -964,6 +972,7 @@ recipe_menu() {
         PULSAR_MENU_PARENT="$path" "${guide[@]}" --selected-spec "$spec" || rc=$?
         [[ $rc != 90 && $rc != 130 ]] || return "$rc"
         if [ "$rc" = 4 ]; then
+          CATALOG_RAN=1
           # A guided run can affect another service and more than one file set.
           LIVE_FILE="" LIVE_REFRESHED=0 SERVICE_OUTCOME=() LAST_RESULT=() LAST_AT=()
           [ -z "$CATALOG_WORK" ] || rm -f -- "$CATALOG_WORK/files.json"
@@ -976,7 +985,14 @@ recipe_menu() {
       details)
         page_output "" python3 -m model_library.catalog show "$spec" || { rc=$?; [ "$rc" -ne 130 ] || return 130; } ;;
       results)
-        page_output "" python3 -m model_library.catalog results "$spec" || { rc=$?; [ "$rc" -ne 130 ] || return 130; } ;;
+        if [ "$reference" = 1 ]; then
+          page_output "" bash -c '
+            printf "Modified recipe. Published results are for the selected catalog spec only.\n\n" \
+              | python3 -m scripts.terminal_format --text || exit $?
+            exec python3 -m model_library.catalog results "$1"' _ "$spec" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
+        else
+          page_output "" python3 -m model_library.catalog results "$spec" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
+        fi ;;
       compare) compare_catalog_spec "$spec" "$path" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; } ;;
       *) return 0 ;;
     esac
@@ -1213,7 +1229,11 @@ open_recipe() {
   if [ -n "$inventory" ] && [ -s "$inventory" ] && catalog_work; then
     cp -- "$inventory" "$CATALOG_WORK/inventory.json" && LIVE_FILE="$CATALOG_WORK/inventory.json"
   fi
-  recipe_menu "$spec" 0 "${PULSAR_MENU_PARENT:-}"
+  recipe_menu "$spec" 0 "${PULSAR_MENU_PARENT:-}" || return $?
+  # Only a service caller passed both the captured inventory and Browse.
+  # Returning from local inspection alone must not trigger a new probe.
+  if [[ $BROWSE_PAGE = 1 && -n $inventory && $CATALOG_RAN = 1 ]]; then return 4; fi
+  return 0
 }
 
 command="${1:-}"
