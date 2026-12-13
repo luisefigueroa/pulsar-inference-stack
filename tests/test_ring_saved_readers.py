@@ -176,7 +176,7 @@ class Pages(unittest.TestCase):
 
     def test_home(self):
         text = flat(cluster_status.home_block(self.records(), self.entries, width=80))
-        self.assertIn('4 nodes', text)
+        self.assertIn('4 machines', text)
         self.assertNotIn('full mesh', text)
 
     def test_cluster(self):

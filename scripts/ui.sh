@@ -427,6 +427,7 @@ _ui_wrap() {
 # screen and each page starts with a model's name or a single-line choice
 # where it can (see _ui_card_page). Single-line menus are drawn as before.
 # PULSAR_CHOOSE_DEFAULT=N starts the cursor on option N.
+# _UI_CHOOSE_ABOVE reserves rows for a summary above this menu.
 # Returns 1 on Esc or cancel and 130 on Ctrl-C, so a nested menu can
 # step back on Esc and leave entirely on Ctrl-C.
 choose_index() {
@@ -471,6 +472,7 @@ choose_index() {
   # wraps between words to the terminal's width; each row it adds takes one
   # row from the list. The hint stays one line.
   if columns=$(_ui_terminal_columns); then
+    if ((${#hint} > columns)); then hint="↑↓ move · enter · esc ${PULSAR_CHOOSE_ESC:-back}"; fi
     title=$(_ui_wrap "$columns" "$header")
     extra=$(($(printf '%s\n' "$title" | wc -l) - 1))
   fi
@@ -484,17 +486,15 @@ choose_index() {
     # rejects. Gum strips styles from options unless told not to.
     card_args=(--input-delimiter=$'\x1e' --no-strip-ansi)
     for option in "${entries[@]}"; do input+="${input:+$'\x1e'}$option"; done
-    if rows=$(_ui_terminal_rows); then
-      height=$(_ui_card_page "$((rows - extra))" "${labels[@]}")
-    fi
-  else
-    # Gum adds 5 rows around the list: padding and the two-line header, and
-    # one more for each row the title wrapped onto.
-    if rows=$(_ui_terminal_rows); then
-      rows=$((rows - extra))
-      if [ $((rows - 5)) -ge 3 ] && [ "$height" -gt $((rows - 5)) ]; then
-        height=$((rows - 5))
-      fi
+  fi
+  if rows=$(_ui_terminal_rows); then
+    rows=$((rows - extra))
+    if [[ ${_UI_CHOOSE_ABOVE:-} =~ ^[1-9][0-9]*$ ]]; then rows=$((rows - _UI_CHOOSE_ABOVE)); fi
+    if [[ $cards = 1 || -n ${_UI_CHOOSE_ABOVE:-} ]]; then
+      # Include page dots in the layout when a summary must stay visible.
+      height=$(_ui_card_page "$rows" "${labels[@]}")
+    elif [ $((rows - 5)) -ge 3 ] && [ "$height" -gt $((rows - 5)) ]; then
+      height=$((rows - 5))
     fi
   fi
   _ui_gum_choose_style_args

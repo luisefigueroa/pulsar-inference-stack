@@ -46,7 +46,8 @@ REFERENCE = [
                    "them. Read-only catalog details and **Help and troubleshooting…** are available. After setup, "
                    "Home offers **Serve a model…**, **Running services…**, **Models and disk space…**, **Cluster…** "
                    "and **Help and troubleshooting…**. Help then includes **Advanced: single operations…**. "
-                   "Archives are optional."),
+                   "Home rereads saved observations and updates their ages on each visit without contacting "
+                   "machines. Follow the menu names beside a warning to inspect it. Archives are optional."),
         ("pulsar topology setup", "First-use setup in five steps: this machine, finding the machines, each "
                                   "machine's prerequisites, then membership and SSH identities, each with its "
                                   "own confirmation. It installs nothing."),

@@ -70,6 +70,7 @@ class MenuHarness(unittest.TestCase):
         (scripts / "ui.sh").write_text(r'''
 emit_frame() { cat; }
 _ui_terminal_columns() { return 1; }
+_ui_terminal_rows() { [ -n "${LINES:-}" ] || return 1; printf '%s\n' "$LINES"; }
 require_gum() { :; }
 ui_keep_styles() { :; }
 choose_index() {
@@ -199,7 +200,8 @@ wait_continue() {
             "PULSAR_CLUSTER_CHANGES_FILE": str(self.saved_changes),
         }
         for name in ("PULSAR_COLD_ROOT", "CLUSTER_TOPOLOGY_FILE", "VLLM_API_KEY", "API_KEY", "PULSAR_COLOR",
-                     "PULSAR_MENU_SESSION", "PULSAR_HOME_FOCUS", "PULSAR_CHOOSE_DEFAULT"):
+                     "PULSAR_MENU_SESSION", "PULSAR_HOME_FOCUS", "PULSAR_CHOOSE_DEFAULT",
+                     "PULSAR_HOME_SETUP_FAILED", "LINES"):
             env.pop(name, None)
         env.update(extra)
         result = subprocess.run(
@@ -266,6 +268,7 @@ class FirstRun(MenuHarness):
         self.assertEqual(self.menus(), [SSH_PENDING, SSH_PENDING, HELP, SSH_PENDING])
         self.assertEqual(self.commands(), ["topology show"])
         self.assertEqual(pages.read_text(), "\n")
+        self.assertEqual(result.stdout.count("Next: Complete SSH setup…"), 3)
 
     def test_failed_saved_information_returns_home_and_ctrl_c_exits(self):
         self.enroll(schema1(1))
@@ -327,7 +330,8 @@ class FirstRun(MenuHarness):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.commands(), ["topology setup"])
         self.assertIn("✗ Setup step did not complete; details above", result.stdout)
-        # The unchanged status is not printed again, so the report stays above the menu.
+        # Show a compact summary after a failed step so its result stays in view.
+        self.assertLess(result.stdout.index("✗ Setup step"), result.stdout.index("No saved cluster membership"))
         self.assertEqual(result.stdout.count("Cluster membership is not configured."), 1)
         self.assertLess(result.stdout.index("Cluster membership is not configured."),
                         result.stdout.index("✗ Setup step"))
@@ -352,8 +356,8 @@ class FirstRun(MenuHarness):
         self.assertFalse((self.root / ".env").exists())
         # The changed status is printed again before the new home.
         self.assertEqual(result.stdout.count("Topology  not confirmed"), 1)
-        self.assertEqual(result.stdout.count("Cluster    2 nodes"), 1)
-        self.assertLess(result.stdout.index("Topology  not confirmed"), result.stdout.index("Cluster    2 nodes"))
+        self.assertEqual(result.stdout.count("Cluster    2 machines"), 1)
+        self.assertLess(result.stdout.index("Topology  not confirmed"), result.stdout.index("Cluster    2 machines"))
 
 
 class Help(MenuHarness):
@@ -493,11 +497,25 @@ class Home(MenuHarness):
         self.assertEqual(self.menus(), [HOME])
         self.assertNotIn("Attention", result.stdout)
 
-    def test_returning_home_does_not_reprint_an_unchanged_status(self):
+    def test_catalog_read_failure_and_interruption_while_loading_the_summary(self):
+        result = self.run_home(["Exit"], CATALOG_RC="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus(), [HOME])
+        self.assertNotIn("no model has files recorded", result.stdout)
+        self.again()
+        result = self.run_home([], CATALOG_RC="130")
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertFalse(self.choose_log.exists())
+        self.assertEqual(self.commands(), [])
+
+    def test_every_visit_shows_the_summary_even_when_no_record_changed(self):
         result = self.run_home(["Help and troubleshooting…", "Back", "Running services…", "Exit"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(self.menus()), 4)
-        self.assertEqual(result.stdout.count("Cluster    2 nodes"), 1)
+        self.assertEqual(result.stdout.count("Cluster    2 machines"), 3)
+        self.assertEqual(result.stdout.count("Services   "), 3)
+        self.assertEqual(result.stdout.count("Storage    "), 3)
+        self.assertEqual(self.commands(), ["services menu "])
 
 
 def saved_inventory(generated_at=None):
@@ -546,7 +564,7 @@ def checked(name, answered=True, failures=(), warnings=()):
 
 
 class StatusBlock(MenuHarness):
-    """Home's status: Cluster, Serving, Disk and Attention, from saved records only."""
+    """Home's status: Cluster, Services, Storage and Attention, from saved records only."""
 
     def setUp(self):
         super().setUp()
@@ -605,9 +623,9 @@ class StatusBlock(MenuHarness):
         result = self.run_home(["Exit"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines()[1:4], [
-            "Cluster    2 nodes · not checked yet; Cluster… looks",
-            "Serving    not observed yet; Running services… looks",
-            "Disk       not observed yet; Models and disk space… reads it"])
+            "Cluster    2 machines · not checked yet; Cluster… looks",
+            "Services   not observed yet; Running services… looks",
+            "Storage    not observed yet; Models and disk space… reads it"])
         self.assertNotIn("Attention", result.stdout)
         self.assertEqual(self.commands(), [])
         self.assertEqual(list((self.root / "saved").iterdir()), [])
@@ -619,11 +637,11 @@ class StatusBlock(MenuHarness):
         result = self.run_home(["Exit"])
         self.assertEqual(result.returncode, 0, result.stderr)
         text = self.block(result)
-        self.assertIn("Cluster 2 nodes · all answered less than a minute ago", text)
+        self.assertIn("Cluster 2 machines · all answered less than a minute ago", text)
         # The saved inventory holds no API URL: the port, and where to see more.
-        self.assertIn("Serving example/model running on fixture-remote · port 8000 · seen less than a minute ago; "
+        self.assertIn("Services example/model running on fixture-remote · port 8000 · seen less than a minute ago; "
                       "Running services… has the details", text)
-        self.assertIn("Disk room for 150 GiB on fixture-local, fixture-remote · checked less than a minute ago", text)
+        self.assertIn("Storage room for 150 GiB on fixture-local, fixture-remote · checked less than a minute ago", text)
         self.assertNotIn("Attention", text)
         self.assertEqual(self.commands(), [])
         self.assertNotIn("probe:", self.pulsar_log.read_text() if self.pulsar_log.exists() else "")
@@ -633,7 +651,7 @@ class StatusBlock(MenuHarness):
         old = datetime.now(timezone.utc) - timedelta(minutes=30)
         self.saved_inventory.write_text(saved_inventory(utc(old)))
         result = self.run_home(["Exit"])
-        self.assertIn("Serving example/model running on fixture-remote · port 8000 · seen 30 minutes ago",
+        self.assertIn("Services example/model running on fixture-remote · port 8000 · seen 30 minutes ago",
                       self.block(result))
         self.assertNotIn("last seen", result.stdout)
         document = json.loads(saved_inventory())
@@ -641,7 +659,7 @@ class StatusBlock(MenuHarness):
         self.saved_inventory.write_text(json.dumps(document))
         self.again()
         result = self.run_home(["Exit"])
-        self.assertIn("Serving none running · seen less than a minute ago", self.block(result))
+        self.assertIn("Services none running · seen less than a minute ago", self.block(result))
 
     def test_only_exited_containers_lead_with_none_running(self):
         document = json.loads(saved_inventory(utc(datetime.now(timezone.utc) - timedelta(hours=6))))
@@ -649,7 +667,7 @@ class StatusBlock(MenuHarness):
         self.saved_inventory.write_text(json.dumps(document))
         result = self.run_home(["Exit"])
         text = self.block(result)
-        self.assertIn("Serving none running · exited containers of example/model remain on fixture-remote · "
+        self.assertIn("Services none running · exited containers of example/model remain on fixture-remote · "
                       "seen 6 hours ago", text)
         self.assertNotIn("last seen", text)
         self.assertNotIn("port 8000", text)
@@ -658,7 +676,7 @@ class StatusBlock(MenuHarness):
         self.saved_inventory.write_text(json.dumps(document))
         self.again()
         text = self.block(self.run_home(["Exit"]))
-        self.assertIn("Serving exited containers of example/model remain on fixture-remote · seen 6 hours ago; "
+        self.assertIn("Services exited containers of example/model remain on fixture-remote · seen 6 hours ago; "
                       "others unknown, fixture-local not observed", text)
         self.assertNotIn("none running", text)
 
@@ -670,8 +688,8 @@ class StatusBlock(MenuHarness):
         self.saved_changes.write_text(saved_changes(missing=["fixture-remote"]))
         result = self.run_home(["Exit"])
         text = self.block(result)
-        self.assertIn("Serving unknown; fixture-remote not observed", text)
-        self.assertIn("Cluster 2 nodes · 1 of 2 answered less than a minute ago", text)
+        self.assertIn("Services unknown; fixture-remote not observed", text)
+        self.assertIn("Cluster 2 machines · 1 of 2 answered less than a minute ago", text)
         self.assertIn("Attention fixture-remote did not answer (less than a minute ago); Cluster… → Review what "
                       "changed…", text)
 
@@ -681,14 +699,14 @@ class StatusBlock(MenuHarness):
                                                            checked("fixture-remote", answered=None)]))
         result = self.run_home(["Exit"])
         text = self.block(result)
-        self.assertIn("Cluster 2 nodes · not observed at the last check less than a minute ago; Cluster… looks "
+        self.assertIn("Cluster 2 machines · not observed at the last check less than a minute ago; Cluster… looks "
                       "again", text)
         self.assertNotIn("0 of 2", text)
         self.assertNotIn("Attention", text)
         self.saved_changes.write_text(saved_changes(check=[checked("fixture-local"),
                                                            checked("fixture-remote", answered=None)]))
         self.again()
-        self.assertIn("Cluster 2 nodes · 1 of 2 answered, 1 not observed less than a minute ago",
+        self.assertIn("Cluster 2 machines · 1 of 2 answered, 1 not observed less than a minute ago",
                       self.block(self.run_home(["Exit"])))
 
     def test_a_kept_node_stays_under_attention(self):
@@ -701,7 +719,7 @@ class StatusBlock(MenuHarness):
                                                     check=[checked("fixture-local")]))
         result = self.run_home(["Exit"])
         text = self.block(result)
-        self.assertIn("Cluster 2 nodes · not checked since membership was saved; Cluster… looks", text)
+        self.assertIn("Cluster 2 machines · not checked since membership was saved; Cluster… looks", text)
         self.assertNotIn("Attention", text)
         self.assertNotIn("did not answer", text)
 
@@ -758,7 +776,7 @@ class StatusBlock(MenuHarness):
                 # A blank line, the block, then the menu: Gum adds 5 rows to its 6 choices.
                 self.assertLessEqual(len(lines) + 5 + 6, 24, result.stdout)
                 self.assertEqual([line.split()[0] for line in lines if line and not line.startswith(" ")],
-                                 ["Cluster", "Serving", "Disk", "Attention"])
+                                 ["Cluster", "Services", "Storage", "Attention"])
                 self.assertEqual("Record model files" in " ".join(result.stdout.split()), not recorded)
 
     def test_narrow_terminals_wrap_every_line_inside_the_width(self):
@@ -772,10 +790,10 @@ class StatusBlock(MenuHarness):
                 self.assertTrue(all(len(line) <= width for line in result.stdout.splitlines()), result.stdout)
                 self.assertIn("Running services… has the details", self.block(result))
 
-    def test_the_block_prints_again_only_when_a_saved_record_changes(self):
+    def test_the_block_rereads_each_saved_record_on_return(self):
         self.saved_inventory.write_text(saved_inventory())
         result = self.run_home(["Help and troubleshooting…", "Back", "Exit"])
-        self.assertEqual(result.stdout.count("Serving"), 1)
+        self.assertEqual(result.stdout.count("Services"), 2)
         later = datetime.now(timezone.utc) + timedelta(seconds=5)
         changes = self.root / "changes.json"
         changes.write_text(saved_changes(missing=["fixture-remote"]))
@@ -790,7 +808,110 @@ class StatusBlock(MenuHarness):
                 self.saved_changes.unlink(missing_ok=True)
                 result = self.run_home([choice, "Exit"], **{name: str(after)})
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.count("Serving"), 2, result.stdout)
+                self.assertEqual(result.stdout.count("Services"), 2, result.stdout)
+
+    def test_clock_advances_on_return_without_a_new_record_or_machine_check(self):
+        clock = self.root / "bin/date"
+        clock.write_text('#!/bin/sh\nif [ -s "$CHOOSE_LOG" ]; then echo 2026-09-05T00:08:00Z; '
+                         'else echo 2026-09-05T00:02:00Z; fi\n')
+        clock.chmod(0o755)
+        self.saved_inventory.write_text(saved_inventory("2026-09-05T00:00:00Z"))
+        self.saved_changes.write_text(saved_changes(observed_at="2026-09-05T00:01:00Z"))
+        self.saved_budget.write_text(saved_budget("2026-09-05T00:01:30Z"))
+        before = {p: p.read_bytes() for p in (self.root / "saved").iterdir()}
+        result = self.run_home(["Help and troubleshooting…", "esc", "Exit"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        first, second = result.stdout.strip().split("\n\n")
+        for text, ages in ((first, ("1 minute ago", "2 minutes ago", "less than a minute ago")),
+                           (second, ("7 minutes ago", "8 minutes ago", "6 minutes ago"))):
+            for age in ages:
+                self.assertIn(age, " ".join(text.split()))
+        self.assertEqual(self.commands(), [])
+        self.assertEqual(before, {p: p.read_bytes() for p in (self.root / "saved").iterdir()})
+
+    def test_partial_inventory_and_a_storage_deficit_name_the_working_destinations(self):
+        inventory = json.loads(saved_inventory())
+        inventory["services"] = []
+        inventory["nodes"]["worker"].update(probe_status="unreachable", probe_reason="timed out")
+        self.saved_inventory.write_text(json.dumps(inventory))
+        budget = json.loads(saved_budget())
+        budget["nodes"][0]["available"] = 30 * 1024 ** 3
+        self.saved_budget.write_text(json.dumps(budget))
+        for width in (80, 44, 32):
+            with self.subTest(width=width):
+                self.again()
+                result = self.run_home(["Exit"], COLUMNS=str(width), LINES="24")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                text = self.block(result)
+                self.assertNotIn("none running", text)
+                self.assertIn("unknown", text)
+                self.assertIn("Running services…", text)
+                self.assertIn("Models and disk space… → Free up space…", text)
+                self.assertIn("ago", text)
+                self.assertLessEqual(len(result.stdout.splitlines()) + 5 + len(HOME) - 1, 24)
+                self.assertTrue(all(len(line) <= width for line in result.stdout.splitlines()))
+                self.assertEqual(self.commands(), [])
+
+    def test_machine_added_since_the_last_inventory_is_unknown_on_both_layouts(self):
+        self.enroll(schema2_enrolled(3, hostnames=["fixture-local", "fixture-remote", "new-machine"]))
+        inventory = json.loads(saved_inventory())
+        inventory["services"] = []
+        self.saved_inventory.write_text(json.dumps(inventory))
+        self.saved_budget.write_text(saved_budget())
+        for lines in ("24", "12"):
+            with self.subTest(lines=lines):
+                self.again()
+                result = self.run_home(["Exit"], COLUMNS="80", LINES=lines)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                text = self.block(result)
+                self.assertIn("Services unknown", text)
+                self.assertNotIn("none running", text)
+                self.assertIn("Running services…", text)
+                self.assertIn("Models and disk space…", text)
+                if lines == "24":
+                    self.assertIn("new-machine not observed", text)
+                    self.assertIn("new-machine headroom not observed", text)
+                else:
+                    self.assertIn("room partly unknown", text)
+                    self.assertNotIn("150 GiB", text)
+                self.assertEqual(self.commands(), [])
+
+    def test_short_summary_keeps_ages_and_distinguishes_partial_and_empty(self):
+        document = json.loads(saved_inventory())
+        self.saved_changes.write_text(saved_changes(check=[checked("fixture-local"),
+                                                           checked("fixture-remote", answered=None)]))
+        self.saved_budget.write_text(saved_budget())
+        for state, expected in (("running", "1 running"), ("partial", "issues"),
+                                ("stale", "none running, containers remain"), (None, "none running")):
+            with self.subTest(state=state):
+                self.again()
+                if state is None:
+                    document["services"] = []
+                else:
+                    document["services"][0]["state"] = state
+                self.saved_inventory.write_text(json.dumps(document))
+                result = self.run_home(["Exit"], COLUMNS="80", LINES="12")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                text = self.block(result)
+                self.assertIn("1/2 answered, 1 unknown", text)
+                self.assertIn(f"Services {expected}", text)
+                self.assertIn("least room for copies 150 GiB", text)
+                self.assertEqual(text.count("ago"), 3)
+                self.assertEqual(len(result.stdout.strip().splitlines()), 3)
+                self.assertEqual(self.commands(), [])
+
+    def test_unreadable_records_keep_their_destinations_and_do_not_claim_a_check(self):
+        for path in (self.saved_budget, self.saved_inventory, self.saved_changes):
+            path.write_text("{broken")
+        result = self.run_home(["Exit"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.block(result)
+        self.assertEqual(text.count("unreadable"), 3)
+        for choice in ("Cluster…", "Running services…", "Models and disk space…"):
+            self.assertIn(choice, text)
+        for claim in ("ago", "none running", "not checked yet", "not observed yet"):
+            self.assertNotIn(claim, text)
+        self.assertEqual(self.commands(), [])
 
     def test_one_call_reads_the_records_at_one_instant(self):
         log = self.root / "observations.log"

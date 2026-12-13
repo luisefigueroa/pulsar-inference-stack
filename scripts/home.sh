@@ -145,33 +145,6 @@ columns=$(_ui_terminal_columns) || columns=""
 with_width() {
   if [ -n "$columns" ]; then COLUMNS=$columns "$@"; else "$@"; fi
 }
-# The status prints on entry, then again only when a saved record changed;
-# the previous run of this menu passes the key it printed.
-if [ "$complete" = 1 ]; then
-  # The catalog names the services' models; a catalog that cannot be read
-  # leaves them by their served names, and Serve a model… reports the error.
-  catalog_json=$("$REPO_DIR/pulsar" models list --json 2>/dev/null) || catalog_json='{"entries": []}'
-  now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  output=$(printf '%s' "$catalog_json" | with_width python3 -m scripts.cluster_status home \
-    --now "$now" --repo-root "$REPO_DIR" 2>/dev/null) || output=""
-  status_key="" status_text=""
-  case "$output" in
-    key$'\t'*$'\n'?*)
-      status_key=${output%%$'\n'*}
-      status_key=${status_key#key$'\t'}
-      status_text=${output#*$'\n'}
-      ;;
-  esac
-else
-  # Render the same snapshot that selected the first row.
-  status_text=$(printf '%s' "$status_json" | with_width python3 -c 'import json,sys
-from scripts.setup_status import render_text
-render_text(json.load(sys.stdin))')
-  status_key="$status_text"
-fi
-shown=${PULSAR_HOME_STATUS_SHOWN-}
-unset PULSAR_HOME_STATUS_SHOWN
-[ -z "$status_text" ] || [ "$status_key" = "$shown" ] || printf '\n%s\n' "$status_text"
 
 # Build each row with its action so neither its position nor its wording
 # determines which command runs. Help and Exit belong to both menus.
@@ -205,7 +178,45 @@ home_choice help "Help and troubleshooting…"
 home_choice exit "Exit"
 unset PULSAR_HOME_FOCUS
 
-choice=$(PULSAR_CHOOSE_ESC="exit" PULSAR_CHOOSE_DEFAULT="$home_default" \
+# Leave a separator and five rows for Gum's padding and two header lines.
+# On a short terminal, keep the three primary observations and page the choices.
+rows=$(_ui_terminal_rows) || rows=24
+summary_lines=$((rows - 6 - ${#home_labels[@]}))
+if ((summary_lines < 3)); then summary_lines=3; fi
+
+# Recompute ages even if no record changed. A catalog that cannot be read
+# leaves services by their served names. Serve a model… reports the error.
+if [ "$complete" = 1 ]; then
+  catalog_json=$("$REPO_DIR/pulsar" models list --json 2>/dev/null) || {
+    [ "$?" -ne 130 ] || exit 130
+    catalog_json='{"entries": []}'
+  }
+  now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  status_text=$(printf '%s' "$catalog_json" | with_width python3 -m scripts.cluster_status home \
+    --now "$now" --repo-root "$REPO_DIR" --max-lines "$summary_lines") || {
+    [ "$?" -ne 130 ] || exit 130
+    status_text="Saved summary unavailable"
+  }
+else
+  # Render the same snapshot that selected the first row. Keep the outcome
+  # of an unsuccessful setup step above the summary, even on a short screen.
+  status_text=$(printf '%s' "$status_json" | with_width python3 -c 'import json,sys
+from scripts.setup_status import render_text
+render_text(json.load(sys.stdin))')
+  breaks=${status_text//[!$'\n']/}
+  if ((${#breaks} >= summary_lines)) || [ "${PULSAR_HOME_SETUP_FAILED-}" = 1 ]; then
+    case "$topology_state" in
+      confirmed) status_text="Membership saved · SSH setup incomplete" ;;
+      invalid) status_text="Saved cluster membership is invalid" ;;
+      *) status_text="No saved cluster membership" ;;
+    esac
+    status_text=$(printf '%s\n' "$status_text" | with_width python3 -m scripts.terminal_format)
+  fi
+fi
+unset PULSAR_HOME_SETUP_FAILED
+printf '\n%s\n' "$status_text"
+breaks=${status_text//[!$'\n']/}
+choice=$(_UI_CHOOSE_ABOVE=$((${#breaks} + 1)) PULSAR_CHOOSE_ESC="exit" PULSAR_CHOOSE_DEFAULT="$home_default" \
   choose_index "Pulsar Inference Stack" "${home_labels[@]}") \
   || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
 action=${home_actions[$choice]}
@@ -228,6 +239,7 @@ esac
 [ "$rc" -ne 130 ] || exit 130
 if [[ $rc -ne 0 && ( $action = setup || $action = forget ) ]]; then
   printf '✗ Setup step did not complete; details above\n'
+  export PULSAR_HOME_SETUP_FAILED=1
 fi
 # A submenu may have changed the saved setup state.
-PULSAR_HOME_STATUS_SHOWN="$status_key" exec "$REPO_DIR/scripts/home.sh"
+exec "$REPO_DIR/scripts/home.sh"
