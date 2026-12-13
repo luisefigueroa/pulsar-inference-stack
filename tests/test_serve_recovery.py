@@ -60,7 +60,18 @@ class PreviousService(Scenario):
             with self.assertRaises(ValueError):
                 recovery.before_stop(plan, placement, dict(envelope(launch), schema_version=version), 0)
         plan["steps"][0]["facts"]["conf"] = spec
-        self.assertEqual(recovery.before_stop(plan, placement, start_blocked("service_exists"), 1), "weights")
+        clear = {"id": "port", "outcome": "pass"}
+        busy = {"id": "port", "outcome": "fail"}
+        for records, reported in (((), []), ((), [busy]), ((), [dict(clear, outcome="not_run")]),
+                                  (("port_in_use",), []), (("port_in_use",), [clear])):
+            with self.subTest(records=records, reported=reported), self.assertRaisesRegex(ValueError, "ports"):
+                recovery.before_stop(plan, placement, start_blocked("service_exists", *records, checks=reported), 1)
+        checked = start_blocked("service_exists", checks=[clear])
+        self.assertEqual(recovery.before_stop(plan, placement, checked, 1), "weights")
+        held = start_blocked("service_exists", "port_in_use", checks=[busy])
+        self.assertEqual(recovery.before_stop(plan, placement, held, 1), "weights")
+        with self.assertRaisesRegex(ValueError, "port conflict changed"):
+            recovery.before_stop(dict(plan, port_conflicts=[]), placement, held, 1)
         with self.assertRaisesRegex(ValueError, "port conflict changed"):
             recovery.before_stop(dict(plan, port_conflicts=[]), placement, start_blocked("port_in_use"), 1)
         self.assertEqual(recovery.before_stop(dict(plan, restart=True, port_conflicts=[]), placement,

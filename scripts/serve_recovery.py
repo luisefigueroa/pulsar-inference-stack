@@ -58,6 +58,16 @@ def before_stop(plan, placement, document, rc):
     if any(item["blocker"] == "service_exists" for item in error["details"]):
         if not any(step["kind"] == "stop" and step["facts"]["conf"] == spec for step in plan["steps"]):
             raise ValueError("A service outside the planned stop already uses this recipe.")
+        if not plan.get("restart"):
+            # A normal dry run stops at service_exists. Missing port
+            # evidence is not a report that a previous conflict cleared.
+            checks = error.get("checks")
+            if not isinstance(checks, list) or not all(isinstance(check, dict) for check in checks):
+                raise ValueError(refused)
+            ports = [check.get("outcome") for check in checks if check.get("id") == "port"]
+            busy = sum(item["blocker"] == "port_in_use" for item in error["details"])
+            if ports != (["fail"] * busy if busy else ["pass"]):
+                raise ValueError("Start could not confirm the ports. Review the plan again before stopping a service.")
         return "weights"
     return "ready"
 

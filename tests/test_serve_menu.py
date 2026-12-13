@@ -176,7 +176,9 @@ case "$*" in
   "model acquire "*"--plan --json") key=acquire-plan ;;
   "model prepare "*"--plan --json") key=prepare-plan ;;
   "image stage "*"--plan --json") key=image-plan ;;
-  "start "*"--dry-run --json") key=start-plan ;;
+  "start "*"--dry-run --json")
+    printf '%s\n' "${_PULSAR_CHECK_BLOCKED_PORTS:-0}" >> "$FIXTURES/check-blocked-ports"
+    key=start-plan ;;
   "model acquire "*) key=acquire ;;
   "model restore "*) key=restore ;;
   "model prepare "*) key=prepare ;;
@@ -951,10 +953,25 @@ else:"""))
         self.assertEqual(json.loads(log.read_text())[0], "preview")
         self.assertEqual(self.ran(), [])
 
+    def test_existing_target_cannot_hide_unchecked_ports_before_a_switch(self):
+        log = self.reviewed_stops()
+        self.inventory(inventory((SPEC, "stale", ["head", "w1", "w2"]), (OTHER, "running", ["head", "w1", "w2"])))
+        self.fixture("start-plan", start_blocked("service_exists", "port_in_use"), rc=1, nth=1)
+        self.fixture("start-plan", start_blocked("service_exists", checks=[{"id": "port", "outcome": "not_run"}]),
+                     rc=1, nth=2)
+        result = self.run_menu(["enter", "Switch model", "yes", "Back"], "--switch-from", OTHER,
+                               PULSAR_MENU_PARENT="Home › Running services › org/other")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("could not confirm the ports", result.stderr)
+        self.assertEqual((self.fixtures / "check-blocked-ports").read_text().splitlines(), ["1", "1"])
+        self.assertEqual(json.loads(log.read_text())[0], "preview")
+        self.assertEqual(self.ran(), [])
+
     def test_switch_applies_the_group_once_and_only_then_starts(self):
         log = self.reviewed_stops()
         self.inventory(inventory((SPEC, "stale", ["head", "w1", "w2"]), (OTHER, "running", ["head", "w1", "w2"])))
-        self.fixture("start-plan", start_blocked("service_exists", "port_in_use"), rc=1)
+        self.fixture("start-plan", start_blocked("service_exists", "port_in_use",
+                                                 checks=[{"id": "port", "outcome": "fail"}]), rc=1)
         result = self.run_menu(["enter", "Switch model", "yes", "Back"], "--switch-from", OTHER,
                                PULSAR_MENU_PARENT="Home › Running services › org/other")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

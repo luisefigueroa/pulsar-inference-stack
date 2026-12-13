@@ -793,7 +793,7 @@ check_start_before_stop() {
   fi
   preview=$(spin "Rechecking the serving requirements before Stop…" \
     bash -c 'unset PULSAR_LAUNCH_PLAN_OUT; exec "$@" </dev/null 2>/dev/null' _ \
-    "$REPO_DIR/pulsar" start "${request[@]}" --dry-run --json) || rc=$?
+    env _PULSAR_CHECK_BLOCKED_PORTS=1 "$REPO_DIR/pulsar" start "${request[@]}" --dry-run --json) || rc=$?
   [ "$rc" != 130 ] || return 130
   verdict=$("${check[@]}" --preview-rc "$rc" <<<"$preview") || return $?
   case "$verdict" in
