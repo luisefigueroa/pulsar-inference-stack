@@ -168,9 +168,8 @@ date() {
         self.assertNotIn("Open in catalog…", self.menus()[1])
         self.assertNotIn("Restart…", self.menus()[1])
 
-    def test_verification_uses_a_recorded_service_id_and_no_health_probe(self):
-        from tests.test_service_verification import Scenario, inventory as classified, observation
-        from tests.test_serve_plan import envelope
+    def launched(self):
+        from tests.test_service_verification import Scenario, inventory as classified
         cluster_case = Scenario()
         self.addCleanup(cluster_case.doCleanups)
         cluster_case.setUp()
@@ -179,6 +178,55 @@ date() {
         self.entries(checked(spec_id=spec["spec_id"], geometry={"nodes": 2, "tp": 2, "pp": 1}))
         self.inventory(classified(cluster))
         self.topology.write_text(json.dumps(cluster.topology))
+        return cluster, plan
+
+    def test_how_to_connect_confirms_the_recorded_api_role_without_a_health_or_file_check(self):
+        cluster, plan = self.launched()
+        result = self.run_menu(["enter", "How to connect", "Continue", "Back", "Back"], PULSAR_MENU_PARENT="Home",
+                               PULSAR_MODEL_LIBRARY_DIR=str(cluster.store.root))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        text = self.text(result)
+        self.assertEqual(self.menus()[1][1:5], ["Check health", "How to connect", "View logs", "Verify running service"])
+        self.assertIn(f"http://{plan['ranks'][0]['control_ip']}:{plan['port']}/v1/completions", text)
+        self.assertIn("First request", text)
+        self.assertNotIn("Bearer", text)
+        self.assertNotIn("Check it now", text)
+        self.assertEqual(self.commands(), ["inventory --json", "inventory --json"])
+
+    def test_disappearance_before_check_never_probes_an_old_endpoint(self):
+        cluster, _ = self.launched()
+        (self.root / "scripts/lib.sh").write_text(":\n")
+        self.fixture("inventory", {**json.loads((self.fixtures / "inventory.json").read_text()),
+                                   "services": []}, nth=2)
+        self.fixture("inventory", {**json.loads((self.fixtures / "inventory.json").read_text()),
+                                   "services": []}, nth=3)
+        result = self.run_menu(["enter", "Check health", "Continue", "Back"], PULSAR_MENU_PARENT="Home",
+                               PULSAR_MODEL_LIBRARY_DIR=str(cluster.store.root))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("does not show one running service", self.text(result))
+        self.assertNotIn("Healthy", self.text(result))
+        self.assertEqual(self.commands(), ["inventory --json"] * 3)
+
+    def test_a_configured_port_is_not_a_live_port_on_the_list_or_service_page(self):
+        raw = service(SPEC, port=9123)
+        raw["ranks"][0]["observed_api_port"] = None
+        self.inventory(inventory(raw))
+        text = self.walk("enter", "Back", "Back")
+        self.assertNotIn("9123", self.menus()[0][1])
+        self.assertNotIn("9123", text)
+
+    def test_without_a_record_neither_the_current_port_nor_authentication_is_assumed(self):
+        text = self.walk("enter", "Back", "Back")
+        self.assertNotIn("How to connect", self.menus()[1])
+        self.assertNotIn("Check health", self.menus()[1])
+        self.assertIn("View logs", self.menus()[1])
+        self.assertIn("API Unknown", text)
+        self.assertNotIn("http://", text)
+        self.assertNotIn("No key required", text)
+
+    def test_verification_uses_a_recorded_service_id_and_no_health_probe(self):
+        from tests.test_service_verification import observation
+        cluster, plan = self.launched()
         self.fixture("other", envelope(observation(plan)))
         result = self.run_menu(["enter", "Verify running service", "Continue", "Back", "Back"], PULSAR_MENU_PARENT="Home",
                                PULSAR_MODEL_LIBRARY_DIR=str(cluster.store.root))
@@ -318,28 +366,23 @@ date() {
                 self.assertNotIn("Recipe", text)
                 self.assertNotIn("Published results", text)
 
-    def test_health_survives_an_aged_inventory_only_for_the_same_launch(self):
+    def test_selection_tracks_the_launch_and_endpoint_across_refreshes(self):
         launch = service(SPEC, plan=PLAN_ID)
         launch["ranks"][0]["container_id"] = "1" * 64
-        self.inventory(inventory(launch))
-        (self.fixtures / "status.result").write_text(json.dumps(STATUS_OK))
-        ui = self.root / "scripts/ui.sh"
-        ui.write_text(ui.read_text() + """
-date() {
-  if [[ $* = +%s && -s "$WORK/status.json" ]]; then echo $(( $(command date +%s) + 90 )); else command date "$@"; fi
-}
-""")
-        self.fixture("inventory", inventory(launch), nth=2)
-        launch["ranks"][0]["container_id"] = "2" * 64
-        self.fixture("inventory", inventory(launch), nth=3)
-        result = self.run_menu(["enter", "Check it now", "How to connect (a first request to copy)", "Continue",
-                                "Refresh service information", "Back", "Back"], PULSAR_MENU_PARENT="Home")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.commands(), ["inventory --json", f"status {SPEC}", "inventory --json", "inventory --json"])
-        text = self.text(result)
-        self.assertEqual(text.count("Health answered /health"), 2)
-        self.assertIn("From Check it now", text)
-        self.assertIn("Health not checked", text.rsplit("Health answered", 1)[-1])
+
+        def selection(**options):
+            return services_page.Page(inventory(launch, **options), []).selection(SPEC)
+
+        original = selection(minutes=3)
+        launch["ranks"].reverse()
+        self.assertEqual(selection(), original)
+        for field, value in (("container_id", "2" * 64), ("observed_api_port", 8001)):
+            with self.subTest(field=field):
+                rank = launch["ranks"][-1]
+                before = rank[field]
+                rank[field] = value
+                self.assertNotEqual(selection(), original)
+                rank[field] = before
 
     def test_an_outside_service_has_its_own_review_and_no_global_control(self):
         self.inventory(inventory(service(THIRD)))

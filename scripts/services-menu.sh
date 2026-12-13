@@ -9,6 +9,7 @@
 # there unknown, not absent. Each fact on a service's card says where it came
 # from and how old it is (scripts/services_page.py). Its choices:
 #   Check it now      ./pulsar status SPEC: its API, key and health
+#   Check health      the recorded API's /health endpoint (from Home)
 #   Verify running service  ./pulsar observe --service-id ID --json
 #   How to connect    the Connect card from that check (a first request)
 #   Logs              ./pulsar logs SPEC, in the pager
@@ -132,6 +133,28 @@ connect() {
     printf '\n✗ Check it now did not find its API, so there is no first request to show; the reason is above.\n' | text
   fi
   wait_continue "How to connect" || return $?
+}
+
+# From Home, recheck the exact launch before displaying a request or
+# contacting the API. Load any configured key only inside the health process.
+service_access() {
+  local conf="$1" action="$2" title="How to connect" rc=0
+  local -a command=("$REPO_DIR/scripts/service-check.sh" "$action" "$conf" "$INVENTORY")
+  if [ "$action" = health ]; then
+    title="Check health"
+    STATUS_KEY=""
+    page_output "Checking the API…" "${command[@]}" "$STATUS_FILE" || rc=$?
+    if [ "$rc" = 0 ]; then STATUS_KEY=$3 STATUS_RC=0 STATUS_AT=$(date +%s); fi
+  else
+    # Gum's pager inserts borders and hard breaks inside the copyable request.
+    # Let the terminal wrap it and keep the original lines in scrollback.
+    PAGE_OUTPUT_IN_PLACE=1
+    spin "Checking the running service…" "${command[@]}" || rc=$?
+  fi
+  [ "$rc" != 130 ] || return 130
+  [ "$rc" = 0 ] || forget
+  if [ "${PAGE_OUTPUT_IN_PLACE:-1}" = 1 ]; then wait_continue "$title" || return $?; fi
+  return 0
 }
 
 logs() {
@@ -276,6 +299,7 @@ service_page() {
     [ -z "$path" ] || focus=${actions[$choice]}
     rc=0
     case "${actions[$choice]}" in
+      health|request) service_access "$conf" "${actions[$choice]}" "$key" || rc=$? ;;
       check) check_now "$conf" "$key" || rc=$? ;;
       connect) connect "$conf" "$key" || rc=$? ;;
       logs) logs "$conf" || rc=$? ;;
@@ -311,7 +335,7 @@ list_page() {
     confs=() options=() actions=()
     while IFS=$'\t' read -r conf body; do
       confs+=("$conf"); options+=("${body//$'\x1f'/$'\n'}")
-    done < <(view names)
+    done < <(view names "${HOME_ARGS[@]}")
     [[ -n $SERVICES_PATH || ${#confs[@]} -gt 1 ]] || return "$CHANGED"
     while IFS=$'\t' read -r action label; do actions+=("$action"); options+=("$label"); done \
       < <(view choices "${HOME_ARGS[@]}")

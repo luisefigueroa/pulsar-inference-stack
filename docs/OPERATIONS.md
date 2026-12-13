@@ -2110,32 +2110,33 @@ See the [Services labels](#catalog-labels).
 Each service has one name on every screen, as home's Serving line has it:
 `MODEL running on NODES · port PORT`, or `exited containers of MODEL remain on
 NODES`, with `· outside the catalog` for a service this checkout does not
-publish. A name too long for the line keeps its end. Its card:
+publish. A long model name keeps its end. The port appears only when
+Pulsar observed it on the serving machine that runs the API.
 
 ```
 <model> running on <node-1>, <node-2> · port 8000
-  Seen      by the service inventory 2 minutes ago
-  Model     <served name>, the model name requests use
-  API       http://<address>:8000/v1 · seen
-  Key       none: the API accepts requests without a key · from its launch record
-  Health    not checked here; choose Check it now
+  Seen       by the service inventory less than a minute ago
+  Recipe     Selected and effective spec [abcdef123456]
+  Model      <served name> · name for requests
+  API        http://<address>:8000/v1
+  API key    No key required for this service
+  Health     Not checked. Choose Check health.
 ```
 
-The API address comes from the inventory the Seen row dates (`· seen`), the
-way `./pulsar status` falls back to it: the port the first serving node's
-container runs with, at that node's address. When that node is this machine the
-address is a loopback address, and the card says it works only from there.
-Whether a key is required comes from the launch plan the service's containers
-name, as the Connect card reads it, and reads `not recorded` when they name
-none. Health needs the service itself, so it waits for **Check it now**, which
-also replaces the API and key with what it found, each with its age. GPU
-work and containers Pulsar did not start are named under the card, read-only,
-and offered nothing. The choices:
+Pulsar compares the observed machines, container IDs and launch labels with
+the active launch record. The observed port must match the recorded port.
+A loopback address works only on the API machine. The API key requirement
+comes from the recorded launch. The example reads a required key from
+`VLLM_API_KEY`. Pulsar never prints the key.
+
+If Pulsar cannot establish these facts, it withholds the request example
+and health check. You can still inspect logs and review an eligible stop.
+The card also lists GPU work and containers outside Pulsar's control.
 
 | Choice | Does | Same as |
 | --- | --- | --- |
-| **Check it now** | Asks the service: its output, then the card with its API, key and health. | `./pulsar status SPEC` |
-| **How to connect (a first request to copy)** | The Connect card from the last check, checking first when there is none. | `./pulsar status SPEC` |
+| **Check health** | Check the API and show the age of the response. | The `/health` request used by `./pulsar status SPEC` |
+| **How to connect** | Confirm the launch and show a first request. | Recorded service and current inventory |
 | **View logs** | Show the output of its containers. | `./pulsar logs SPEC` |
 | **Verify running service** | Check the recorded effective recipe, containers and model files on every serving machine. | `./pulsar observe --service-id ID --json` with inventory checks before and after |
 | **Refresh service information** | Update the observed state and placement. | `./pulsar inventory --json` |

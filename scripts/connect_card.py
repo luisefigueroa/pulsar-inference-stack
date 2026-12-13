@@ -97,6 +97,11 @@ def main(argv: list[str] | None = None) -> int:
         result = json.loads(Path(args.result).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return 0  # no card; the command's own output stands
+    return display(result)
+
+
+def display(result: dict) -> int:
+    """Render a first request without reflowing its shell arguments."""
     lines = card(result) if isinstance(result, dict) else []
     if lines:
         # Printed as is: wrapping would break the copyable request. On a
