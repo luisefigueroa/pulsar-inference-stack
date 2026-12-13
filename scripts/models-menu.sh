@@ -121,7 +121,7 @@ capture() {
   local rc=0 direct=0
   # A shared scan can start before the operation finishes. Check again
   # from here and require a successful exit before using the result.
-  case "${1:-}" in after-backup|after-download) direct=1 ;; esac
+  case "${1:-}" in after-*) direct=1 ;; esac
   if [[ $direct = 0 && $FILES_AT != 0 ]]; then return 0; fi
   if [[ $direct = 0 && -n ${PULSAR_MENU_SESSION:-} ]]; then
     python3 -u "$REPO_DIR/scripts/storage_overview.py" manage "$WORK" "${REFRESH[@]}" 2>"$WORK/files.err" || rc=$?
@@ -307,9 +307,9 @@ run_plan() {
   elif [[ -z $failed && ${#ran[@]} -gt 0 && $MODELS_PATH = "Home › "* ]]; then
     case "${2:-}" in
       find:*) review_registered || return $? ;;
-      restore:*) completed_storage "Restore complete" || return $? ;;
-      backup:*|backup-files:*) completed_storage "Backup complete" || return $? ;;
-      move:*|move-files:*) completed_storage "Move complete" || return $? ;;
+      restore:*) completed_storage "Restore complete" restore || return $? ;;
+      backup:*|backup-files:*) completed_storage "Backup complete" backup || return $? ;;
+      move:*|move-files:*) completed_storage "Move complete" move || return $? ;;
       *) wait_continue "$title" || return $? ;;
     esac
   else
@@ -325,7 +325,7 @@ inspect_restore() {
     choose_index "Restore inspection" "Inspect files" "Back") \
     || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
   [ "$choice" = 0 ] || return 0
-  capture || return $?
+  capture after-restore || return $?
   if [ -n "$FILES_ERROR" ]; then
     printf '\nThe file scan failed. Refresh storage information before retrying.\n' | text
     wait_continue "Inspect files" || return $?
@@ -342,7 +342,7 @@ completed_storage() {
   local title="$1" rc=0 menu action key label choice position
   local -a actions=() keys=() labels=()
   local MODELS_PATH="$MODELS_PATH › $title"
-  capture || return $?
+  capture "after-$2" || return $?
   if [ -z "$FILES_ERROR" ] && menu=$(view completed --plan "$PLAN"); then
     while IFS=$'\t' read -r action key label; do
       [ -n "$action" ] || continue
@@ -880,7 +880,7 @@ review_registered() {
     choose_index "Registration complete" "Review registered files…" "Back") \
     || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
   [ "$choice" = 0 ] || return 0
-  capture || return $?
+  capture after-registration || return $?
   if [ -z "$FILES_ERROR" ] && menu=$(view registration --plan "$PLAN"); then
     while IFS=$'\t' read -r key label; do
       [ -n "$key" ] || continue

@@ -214,6 +214,21 @@ class Restore(Menu):
         self.assertEqual(self.commands().count("model files --json"), 2)
         self.assertFalse(any(menu[0] == "Restore complete" for menu in self.menus()))
 
+    def test_failed_file_scan_after_restore_cannot_confirm_files_or_offer_preparation(self):
+        for rc in (0, 130):
+            with self.subTest(rc=rc):
+                self.again()
+                self.fixture("restore", rc=rc)
+                self.refreshed()
+                self.fixture("files", rc=2, nth=2)
+                inspect = ["Inspect files"] if rc else []
+                text = self.restore([*self.path, "1", *inspect, "Continue", "Back"])
+                self.assertIn("The file scan failed" if rc else "could not confirm the files", text)
+                self.assertNotIn("Registered originals", text)
+                self.assertNotIn("Prepare model…", [label for menu in self.menus() for label in menu])
+                self.assertEqual(self.ran(), [self.command + " --yes"])
+                self.assertEqual(self.commands()[-1], "model files --json")
+
     def test_destination_folder_change_after_review_prevents_restore(self):
         self.fixture("restore-plan", restore_preview(self.archive, self.key, destination_root="/other"), nth=2)
         text = self.restore([*self.path, "Go ahead", "Continue", "Back"])
@@ -341,6 +356,28 @@ class LocalModels(Menu):
         self.walk([*path, "Manage model…", "Back", "Back", "Back"], **self.with_archive())
         self.assertIn("Verify backup", self.menus()[-3])
         self.assertEqual(self.ran(), [f"model archive create {SPEC} --yes"])
+
+    def test_failed_file_scan_after_backup_cannot_offer_verification_or_management(self):
+        self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "snapshot_manifest_id": MODEL,
+                                               "home": {"node_id": "n0"}, "archive_root": str(self.archive)}))
+        receipt = dict(archived(), root=str(self.archive))
+        self.fixture("files", envelope(files([ready_model(archive=receipt)])), nth=2, rc=1)
+        result = self.walk(["0", "Create backup…", "1", "Continue", "Back", "Back"], **self.with_archive())
+        self.assertIn("could not confirm the files", self.text(result))
+        self.assertNotIn("Verify backup…", [label for menu in self.menus() for label in menu])
+        self.assertEqual(self.ran(), [f"model archive create {SPEC} --yes"])
+
+    def test_failed_file_scan_after_move_cannot_confirm_the_location(self):
+        self.entries(recipe(nodes=1, snapshot_revision="c" * 40))
+        self.fixture("files", envelope(files([entry(MODEL, "org/model", [home("n0")], specs=[SPEC])])))
+        self.fixture("move-plan", envelope({"kind": "pulsar-home-move-plan", "source_node": "n0",
+                                            "snapshot_manifest_id": MODEL, "destination_node": "n2",
+                                            "transfer_route": "direct-ssh-roce"}))
+        self.fixture("files", envelope(files([entry(MODEL, "org/model", [home("n2")], specs=[SPEC])])), nth=2, rc=1)
+        result = self.walk(["0", "Move files…", "1", "1", "Continue", "Back", "Back"])
+        self.assertIn("could not confirm the files", self.text(result))
+        self.assertNotIn("Review new location…", [label for menu in self.menus() for label in menu])
+        self.assertEqual(self.ran(), [f"model move {SPEC} --node spark-3 --yes"])
 
     def test_one_scan_supplies_the_model_list_locations_and_actions(self):
         result = self.walk(["enter", "Files and locations", "Back", "Back"], **self.with_archive())
@@ -1081,6 +1118,16 @@ class LookForFiles(Menu):
         self.assertEqual(self.commands(), SCAN + [preview, preview, f"model acquire {OTHER} --node spark-1 --yes"] + SCAN)
         self.assertIn("No download, copy, replacement or deletion is allowed.", self.text(result))
         self.assert_plain_choices()
+
+    def test_failed_file_scan_after_registration_cannot_select_a_model(self):
+        self.shared_original()
+        self.fixture("files", nth=2, rc=2)
+        result = self.register("1", "1", "Review registered files…", "Continue")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("could not confirm the registered files", self.text(result))
+        self.assertNotIn("Manage model", [menu[0] for menu in self.menus()])
+        self.assertEqual(self.ran(), [f"model acquire {OTHER} --node spark-1 --yes"])
+        self.assertEqual(self.commands()[-1], "model files --json")
 
     def test_registration_keeps_cancel_first_and_blocks_a_changed_folder(self):
         self.shared_original()
