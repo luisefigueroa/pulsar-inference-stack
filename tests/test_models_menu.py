@@ -239,6 +239,37 @@ class Restore(Menu):
         self.assertFalse(any(menu[0] == "Restore complete" for menu in self.menus()))
         self.assertEqual(self.ran(), [self.command + " --yes"])
 
+    def test_failed_preview_list_never_runs_previews_or_offers_restore(self):
+        env = self.fail_plan_read()
+        for code in (2, 130):
+            with self.subTest(code=code):
+                self.again()
+                result = self.run_menu([*self.path, "Continue", "Back", "Back", "Back", "Back"], "--storage",
+                                       PULSAR_MENU_PARENT="Home › Storage", FAIL_READ="previews",
+                                       FAIL_READ_RC=str(code), FAIL_OUTPUT="partial", **self.with_archive(), **env)
+                self.assertEqual(result.returncode, 130 if code == 130 else 0, result.stdout + result.stderr)
+                if code == 2:
+                    self.assertIn("Preview commands unavailable. No further steps ran.", result.stderr)
+                self.assertFalse(any(menu[0] == "Review restore" for menu in self.menus()))
+                self.assertEqual(self.commands(), SCAN)
+                self.assertEqual(self.ran(), [])
+
+    def test_an_incomplete_choice_list_cannot_authorize_restore(self):
+        env = self.fail_plan_read()
+        for output in ("empty", "partial"):
+            for rc in (2, 130):
+                with self.subTest(output=output, rc=rc):
+                    self.again()
+                    result = self.run_menu([*self.path, "Back", "Back", "Back", "Back"], "--storage",
+                                           PULSAR_MENU_PARENT="Home › Storage", FAIL_READ="choices-of",
+                                           FAIL_READ_RC=str(rc), FAIL_OUTPUT=output, **self.with_archive(), **env)
+                    self.assertEqual(result.returncode, 130 if rc == 130 else 0, result.stdout + result.stderr)
+                    if rc == 2:
+                        self.assertIn("Plan choices unavailable", result.stderr)
+                    self.assertFalse(any(menu[0] == "Review restore" for menu in self.menus()))
+                    self.assertEqual(self.commands(), SCAN + [self.command + " --plan --json"])
+                    self.assertEqual(self.ran(), [])
+
     def test_an_unreadable_restore_command_cannot_run_or_report_success(self):
         env = self.fail_plan_read()
         for output in ("empty", "partial"):
@@ -663,7 +694,8 @@ class FreeUpSpace(Menu):
                          + [f"model purge {SPEC} --yes"] + SCAN)
         self.assert_plain_choices()
 
-    def backup_before_removal(self, *, checked=True, extra=None, fail=False, answer=None, scan_rc=0):
+    def backup_before_removal(self, *, checked=True, extra=None, fail=False, answer=None, scan_rc=0,
+                              expected_rc=0, **env):
         self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": {"node_id": "n0"},
                                                "archive_root": str(self.archive), "snapshot_manifest_id": MODEL}))
         record = dict(archived(), root=str(self.archive)) if checked else None
@@ -675,10 +707,17 @@ class FreeUpSpace(Menu):
             self.fixture("archive", rc=1)
         answers = ["Free up space…", "Remove org/model from the cluster: frees 636 GiB",
                    "Back it up first, then remove it", "Go ahead", answer or "Continue", "Back", "Back"]
-        result = self.run_menu(answers, **self.with_archive())
-        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.run_menu(answers, **self.with_archive(), **env)
+        self.assertEqual(result.returncode, expected_rc, result.stderr)
         self.assertEqual(self.ran(), [f"model archive create {SPEC} --yes"])
         return self.text(result)
+
+    def test_interrupted_removal_check_reports_the_completed_backup_and_exits(self):
+        text = self.backup_before_removal(expected_rc=130, FAIL_READ="after-backup", FAIL_READ_RC="130",
+                                          FAIL_OUTPUT="partial", **self.fail_plan_read())
+        self.assertIn("Completed backup step", text)
+        self.assertIn("No removal ran", text)
+        self.assertIn("the removal plan could not be rebuilt", text)
 
     def test_removal_requires_a_verified_backup_on_the_new_scan(self):
         text = self.backup_before_removal(checked=False)

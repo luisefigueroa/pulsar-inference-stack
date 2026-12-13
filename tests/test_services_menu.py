@@ -161,6 +161,29 @@ date() {
         self.assertIn("Serve a model…", self.menus()[-1])
         self.assertEqual(self.inventories(), 2)
 
+    def test_failed_plan_arguments_never_open_restart_or_switch(self):
+        wrapper = self.root / "bin/python3"
+        first, body = wrapper.read_text().split("\n", 1)
+        wrapper.write_text(first + "\n" + r'''
+if [[ $1 = -m && $2 = scripts.services_page && $3 = command &&
+      ( " $* " = *" --action restart "* || " $* " = *" --action switch "* ) ]]; then
+    "$TEST_PYTHON" "$@"
+    exit "$FAIL_RC"
+fi
+''' + body)
+        (self.root / "scripts/serve-menu.sh").write_text("#!/bin/bash\ntouch entered\n")
+        for action in ("Restart…", "Switch to another model…"):
+            for code in (2, 130):
+                with self.subTest(action=action, code=code):
+                    self.answers = self.root / f"plan-{action[:1]}-{code}"
+                    result = self.run_menu(["enter", action, "Back", "Back"], PULSAR_MENU_PARENT="Home",
+                                           TEST_PYTHON=sys.executable, FAIL_RC=str(code))
+                    self.assertEqual(result.returncode, 130 if code == 130 else 0, result.stdout + result.stderr)
+                    if code == 2:
+                        self.assertIn("service plan could not be read", result.stderr)
+                    self.assertFalse((self.root / "entered").exists())
+                    self.assertEqual(self.ran(), [])
+
     def test_conflicting_selected_id_never_redirects_or_offers_restart(self):
         self.inventory(inventory(dict(service(SPEC), selected_spec_id=OTHER, spec_id=SPEC)))
         text = self.walk("enter", "Back", "Back")

@@ -300,7 +300,7 @@ if [[ $1 = -m && ( $2 = scripts.serve_plan || $2 = scripts.models_page ) ]]; the
     if [[ ( $FAIL_READ = recovery && $3 = outcome && " $* " = *" --choices "* ) ||
           ( $3 = "$FAIL_READ" && " $* " != *" --preview "* ) ]]; then
         if [[ $FAIL_OUTPUT = partial ]]; then "$TEST_PYTHON" "$@"; fi
-        exit 2
+        exit "${FAIL_READ_RC:-2}"
     fi
 fi
 ''' + body)
@@ -575,6 +575,45 @@ class Switch(Harness):
                               " ".join(result.stdout.split()))
                 self.assertEqual(self.ran(), [])
                 self.assertFalse(log.exists())
+
+    def test_failed_recipe_or_plan_choices_never_reach_start(self):
+        self.inventory(NOTHING_RUNNING)
+        self.fixture("start-plan", envelope({"checks": []}), rc=0)
+        env = self.fail_plan_read()
+        for stage in ("list", "choices"):
+            for code in (2, 130):
+                with self.subTest(stage=stage, code=code):
+                    self.answers = self.root / f"{stage}-{code}"
+                    args = () if stage == "list" else ("--selected-spec", SPEC)
+                    answers = ["enter", "Go ahead"] if stage == "list" else ["Go ahead"]
+                    result = self.run_menu(answers, *args, PULSAR_MENU_PARENT="Home", FAIL_READ=stage,
+                                           FAIL_READ_RC=str(code), FAIL_OUTPUT="partial", **env)
+                    self.assertEqual(result.returncode, 130 if code == 130 else 0, result.stdout + result.stderr)
+                    self.assertEqual(self.menus(), [])
+                    self.assertEqual(self.ran(), [])
+
+    def test_failed_preview_list_never_runs_previews_or_offers_start(self):
+        self.inventory(NOTHING_RUNNING)
+        env = self.fail_plan_read()
+        for code in (2, 130):
+            with self.subTest(code=code):
+                self.answers = self.root / f"previews-{code}"
+                result = self.run_menu(["Continue"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home",
+                                       FAIL_READ="previews", FAIL_READ_RC=str(code), FAIL_OUTPUT="partial", **env)
+                self.assertEqual(result.returncode, 130 if code == 130 else 0, result.stdout + result.stderr)
+                if code == 2:
+                    self.assertIn("Preview commands unavailable", result.stderr)
+                self.assertFalse(any("Go ahead" in menu for menu in self.menus()))
+                self.assertEqual(set(self.commands()), {"inventory --json"})
+                self.assertEqual(self.ran(), [])
+
+    def test_interrupted_plan_details_cannot_open_change_plan(self):
+        self.fixture("image-plan", envelope(image_plan((0, "ok"), (1, "missing"), (2, "ok"))))
+        result = self.run_menu(["Change…"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home",
+                               FAIL_READ="facts", FAIL_READ_RC="130", FAIL_OUTPUT="partial", **self.fail_plan_read())
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertEqual([menu[0] for menu in self.menus()], ["Serve model"])
+        self.assertEqual(self.ran(), [])
 
     def test_a_diagnosed_machine_no_longer_eligible_cannot_be_replaced_by_the_default(self):
         self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home=HOME, local_state="ready"))

@@ -254,13 +254,19 @@ stop_save_continue() {
 # 2. and 3. The list and the machine question
 # ---------------------------------------------------------------------------
 
-# read_cards — the list's KIND<TAB>TEXT lines on stdin into CARD_IDS and
+# read_cards — read the list's KIND<TAB>TEXT lines into CARD_IDS and
 # CARD_OPTIONS, one menu option per recipe; a model's name leads its first
 # recipe's option and a gap ends its last one (as the catalog list's cards).
 CARD_IDS=() CARD_OPTIONS=()
 read_cards() {
-  local line kind body heading=""
+  local line kind body heading="" rows rc
   CARD_IDS=() CARD_OPTIONS=() CARD_QUERY="" CARD_COUNTS=()
+  rows=$(printf '%s' "$CATALOG" | serve_plan list "$@") || {
+    rc=$?
+    [ "$rc" != 130 ] || return 130
+    printf 'The recipe list could not be read. Nothing changed.\n' >&2
+    return 1
+  }
   while IFS= read -r line; do
     kind=${line%%$'\t'*} body=${line#*$'\t'}
     case "$kind" in
@@ -274,7 +280,7 @@ read_cards() {
       line) [ "${#CARD_OPTIONS[@]}" -eq 0 ] || CARD_OPTIONS[-1]+=$'\n'"$body" ;;
       gap) [ "${#CARD_OPTIONS[@]}" -eq 0 ] || CARD_OPTIONS[-1]+=$'\n' ;;
     esac
-  done
+  done <<<"$rows"
 }
 
 # choose_node SPEC: a one-node recipe's machine, as its node_id; a two-node
@@ -372,6 +378,11 @@ build_plan() {
     # The list arrives on descriptor 3 and each preview reads /dev/null: a
     # preview that reads its standard input (ssh to a remote node does) must
     # not take the previews still to run. Gum's spinner keeps the terminal.
+    printf '%s' "$CATALOG" | serve_plan previews "${args[@]}" >"$WORK/preview-commands" || {
+      rc=$?
+      [ "$rc" = 130 ] || printf 'Preview commands unavailable. Nothing changed.\n' >&2
+      return "$rc"
+    }
     while IFS= read -r -u 3 line; do
       name=${line%%$'\t'*} rest=${line#*$'\t'}
       IFS=$'\t' read -r -a command <<<"$rest"
@@ -399,7 +410,7 @@ build_plan() {
           [ "$rc" -ne 130 ] || return 130
           previews+=(--preview "$name=$file") ;;
       esac
-    done 3< <(printf '%s' "$CATALOG" | serve_plan previews "${args[@]}")
+    done 3<"$WORK/preview-commands"
   done
   mapfile -t inventory < <(inventory_args)
   COMPOSE_ARGS=("${args[@]}" "${previews[@]}" "${hf[@]}" "${inventory[@]}")
@@ -411,7 +422,13 @@ change_menu() {
   local key a b choice rc path="${SERVE_PATH:+$SERVE_PATH › $1 › Change the plan}"
   [ -z "$SELECTED_SPEC" ] || path="$SERVE_PATH › Change the plan"
   local -a labels=() actions=() destinations=() names=()
-  local nodes=0 files=0 archive=0 source=- image=- copy=0
+  local nodes=0 files=0 archive=0 source=- image=- copy=0 rows
+  rows=$(serve_plan facts --plan "$PLAN") || {
+    [ "$?" != 130 ] || return 130
+    printf 'Plan details unavailable. Nothing changed.\n' >&2
+    rebuild=0
+    return 0
+  }
   while IFS=$'\t' read -r key a b; do
     case "$key" in
       image) image=$a copy=$b ;;
@@ -421,7 +438,7 @@ change_menu() {
       source) source=$a ;;
       destination) destinations+=("$a"); names+=("$b") ;;
     esac
-  done < <(serve_plan facts --plan "$PLAN")
+  done <<<"$rows"
   # A one-node recipe's machine; a pair of a two-node recipe is chosen again from the list.
   if [ -n "$NODE" ] && [[ "$NODE" != *,* ]]; then labels+=("Serve it on another machine…"); actions+=(node); fi
   if [ "$files" = 1 ] && [ "$source" = restore ]; then
@@ -470,7 +487,7 @@ change_menu() {
 # comparison of the two specs in the pager, as the catalog menu's Compare.
 compare_menu() {
   local index rc
-  read_cards < <(printf '%s' "$CATALOG" | serve_plan list --leave-out "$SPEC")
+  read_cards --leave-out "$SPEC" || { [ "$?" != 130 ] || return 130; return 0; }
   if [ "${#CARD_IDS[@]}" -eq 0 ]; then
     printf '\nNo other recipe in the catalog can be compared with this one.\n' | text
     return 0
@@ -521,7 +538,7 @@ reload_catalog() {
 
 serve_recipe() {
   SPEC="$1" NODE="" SOURCE="" FILES_NODE="" IMAGE_SOURCE="" NOT_FOUND=()
-  local rc=0 action label PLAN_CHOICE rebuild=1 model=""
+  local rc=0 action label PLAN_CHOICE rebuild=1 model="" rows
   local -a actions=() labels=() browse=()
   if [ "$MODE" = restart ]; then
     # The node it runs on, as Running services… saw it; Start uses the saved order otherwise.
@@ -538,12 +555,16 @@ serve_recipe() {
     fi
     rebuild=1
     actions=() labels=() browse=()
+    rows=$(serve_plan choices --plan "$PLAN") || {
+      [ "$?" != 130 ] || return 130
+      rows=""
+    }
     while IFS=$'\t' read -r action label; do
       case "$action" in
         change|details) browse+=(--browse "${#actions[@]}") ;;
       esac
       actions+=("$action"); labels+=("$label")
-    done < <(serve_plan choices --plan "$PLAN")
+    done <<<"$rows"
     if [ "${actions[0]:-}" != cancel ]; then
       printf 'Plan choices unavailable. Nothing changed.\n' >&2
       return 0
@@ -858,7 +879,7 @@ while true; do
   while true; do
     filters=()
     [ -z "$SERVE_PATH" ] || filters=("--search=$FILTER_MODEL" --machines "$FILTER_MACHINES")
-    read_cards < <(printf '%s' "$CATALOG" | serve_plan list "${inventory[@]}" "${filters[@]}")
+    read_cards "${inventory[@]}" "${filters[@]}" || { [ "$?" != 130 ] || exit 130; exit 0; }
     if [[ ${#CARD_IDS[@]} = 0 && -z $FILTER_MODEL && $FILTER_MACHINES = 0 ]]; then
       printf '\nThe catalog has no recipe this menu can serve.\n'
       wait_continue "Serve a model" || exit $?
