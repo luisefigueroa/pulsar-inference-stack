@@ -1424,6 +1424,13 @@ should also be recorded in local catalog state.
 
 ## Stop and reclaim storage
 
+A menu that uses a reviewed stop names the affected services and machines.
+After approval, the stop operation checks the saved membership, launch
+records and exact container identities under the lifecycle lock.
+If a target changed, refresh the service list and review the new selection.
+After a partial failure, inspect the services before retrying.
+The direct commands below select their targets at execution time.
+
 Stop a service independently of storage cleanup:
 
 ```sh

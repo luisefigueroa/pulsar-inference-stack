@@ -1,0 +1,247 @@
+"""A reviewed TUI stop must never expand its targets during execution."""
+from copy import deepcopy
+import fcntl
+import json
+from pathlib import Path
+
+from scripts import stop_review as review
+from scripts.container_runtime import PREFIX, PLAN_LABEL, SELECTED_SPEC_LABEL, SPEC_LABEL
+from scripts.service_state import recorded_bindings
+from tests.test_stop_default_order import Scenario
+
+
+COMMAND = "scripts/stop-reviewed.sh"
+
+
+class Scope(Scenario):
+    """Change one fact at a time in an inventory from the real classifier."""
+
+    @classmethod
+    def setUpClass(cls):
+        test = Scenario()
+        test.setUp()
+        try:
+            c = test.cluster
+            cls.spec, cls.plan, _ = test.service(2, [2, 3])
+            cls.ids = [c.node_id(i) for i in range(4)]
+            cls.topology = c.topology_id
+            cls.records = recorded_bindings(c.store)
+            result = c.pulsar("inventory", "--json")
+            if result.returncode:
+                raise AssertionError(result.stderr)
+            cls.inventory = json.loads(result.stdout)
+        finally:
+            test.doCleanups()
+
+    def setUp(self):
+        self.doc = deepcopy(self.inventory)
+        self.service = self.doc["services"][0]
+        self.ranks = self.service["ranks"]
+        self.conf = self.spec["spec_id"]
+
+    def scope(self, action="stop", records=None):
+        return review.scope(self.doc, self.topology, self.ids, self.records if records is None else records,
+                            action, [self.conf] if action != "stop-all" else [])
+
+    def test_inventory_order_and_volatile_readings_are_not_launch_identity(self):
+        expected = self.scope()
+        self.doc["generated_at"] = "2035-01-01T12:00:00Z"
+        self.ranks.reverse()
+        self.ranks[0]["mem_available_gib"] = 100
+        self.assertEqual(self.scope(), expected)
+        self.assertNotEqual(review.fingerprint(self.scope("stop-all")), review.fingerprint(expected))
+        self.assertNotEqual(review.fingerprint(self.scope("restart")), review.fingerprint(expected))
+        self.assertNotEqual(review.fingerprint(self.scope(records=[])), review.fingerprint(expected))
+
+    def test_incomplete_or_ambiguous_observations_refuse_a_stop(self):
+        for field, value in (("complete", False), ("observability", "partial"),
+                             ("ownership", "mismatch"), ("safe_to_stop", False)):
+            with self.subTest(field=field):
+                old = self.service[field]
+                self.service[field] = value
+                with self.assertRaises(review.Refusal):
+                    self.scope()
+                self.service[field] = old
+        self.doc["services"].append(deepcopy(self.service))
+        with self.assertRaises(review.Refusal):
+            self.scope()
+        self.doc["services"].pop()
+        self.doc["nodes"]["head"]["probe_status"] = "failed"
+        with self.assertRaises(review.Refusal):
+            self.scope()
+
+    def test_role_order_plan_and_both_recipe_identities_must_agree(self):
+        for label in (PLAN_LABEL, SELECTED_SPEC_LABEL, SPEC_LABEL, PREFIX + "node-id", PREFIX + "rank"):
+            with self.subTest(label=label):
+                labels = self.ranks[0]["labels"]
+                old = labels[label]
+                labels[label] = "b" * 64
+                with self.assertRaises(review.Refusal):
+                    self.scope()
+                labels[label] = old
+        reversed_roles = dict(self.records[0], node_ids=list(reversed(self.records[0]["node_ids"])))
+        with self.assertRaises(review.Refusal):
+            self.scope(records=[reversed_roles])
+
+    def test_a_modified_recipe_is_stoppable_but_cannot_be_reproduced_by_restart(self):
+        effective = self.service["spec_id"] = "b" * 64
+        for rank in self.ranks:
+            rank["labels"][SPEC_LABEL] = effective
+        records = [dict(self.records[0], spec_id=effective)]
+        self.assertIn("modified recipe", review.question(self.scope(records=records)))
+        with self.assertRaisesRegex(review.Refusal, "cannot reproduce"):
+            self.scope("restart", records=records)
+
+    def test_evidence_lost_on_a_machine_cannot_be_used_as_an_empty_inventory(self):
+        self.doc["nodes"].pop("worker")
+        with self.assertRaisesRegex(review.Refusal, "does not cover"):
+            self.scope("stop-all")
+
+    def test_legacy_labels_keep_stop_but_cannot_authorize_a_restart(self):
+        self.service["spec_id"] = self.service["selected_spec_id"] = None
+        for rank in self.ranks:
+            for key in (PLAN_LABEL, SPEC_LABEL, SELECTED_SPEC_LABEL):
+                rank["labels"].pop(key)
+        self.assertEqual(self.scope(records=[])["services"][0]["conf"], self.conf)
+        with self.assertRaisesRegex(review.Refusal, "cannot reproduce"):
+            self.scope("restart", [])
+
+    def test_even_a_safe_rank_needs_a_complete_container_identity(self):
+        self.ranks[0]["container_id"] = self.ranks[0]["container_id_short"]
+        with self.assertRaises(ValueError):
+            self.scope()
+
+
+class ReviewedStop(Scenario):
+    def preview(self, *args):
+        c = self.cluster
+        result = c.script(COMMAND, "preview", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt, self.question = result.stdout.strip().split("\n")
+        self.assertRegex(receipt, r"^[a-f0-9]{64}$")
+        self.assertIn("Model files, pins and archives are kept", self.question)
+        self.assertEqual(c.removed(), [])
+        return receipt
+
+    def refuse(self, receipt, *args, **env):
+        c = self.cluster
+        result = c.script(COMMAND, "apply", receipt, *args, **env)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("Nothing was stopped", result.stderr)
+        self.assertEqual(c.removed(), [])
+
+    def test_a_replacement_under_the_same_spec_and_plan_is_not_approved(self):
+        c = self.cluster
+        spec, plan, (container,) = self.service(1, [0])
+        args = ("stop", spec["spec_id"])
+        receipt = self.preview(*args)
+        self.refuse(receipt, "stop-all")
+        self.refuse(receipt, "restart", spec["spec_id"])
+        container["id"] = "a" * 64
+        c.write()
+        self.refuse(receipt, *args)
+        self.assertTrue(c.recorded(plan))
+
+    def test_a_new_or_missing_service_invalidates_global_approval(self):
+        c = self.cluster
+        self.service(1, [0])
+        first = self.preview("stop-all")
+        self.service(1, [1], variant=1)
+        self.refuse(first, "stop-all")
+        both = self.preview("stop-all")
+        c.containers.pop(0)
+        c.write()
+        self.refuse(both, "stop-all")
+
+    def test_an_unreachable_idle_machine_refuses_both_preview_and_application(self):
+        c = self.cluster
+        self.service(1, [0])
+        receipt = self.preview("stop-all")
+        env = {"SERVICE_UNREACHABLE": c.node_id(2)}
+        result = c.script(COMMAND, "preview", "stop-all", **env)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.refuse(receipt, "stop-all", **env)
+
+    def test_a_different_order_of_saved_machines_refuses_the_operation(self):
+        c = self.cluster
+        self.service(1, [0])
+        receipt = self.preview("stop-all")
+        changed = c.changed_membership()
+        c.fixture.path.write_bytes(changed.read_bytes())
+        c.fixture.config.write_bytes(Path(str(changed) + ".ssh-config").read_bytes())
+        self.refuse(receipt, "stop-all")
+
+    def test_a_nondefault_pair_stops_in_role_order_and_preserves_the_other_service(self):
+        c = self.cluster
+        _, other, (kept,) = self.service(1, [0])
+        spec, plan, pair = self.service(2, [2, 3])
+        args = ("stop", spec["spec_id"])
+        receipt = self.preview(*args)
+        self.assertIn(f"{c.hostname(2)}, {c.hostname(3)}", self.question)
+        self.assertNotIn(c.hostname(0), self.question)
+        result = c.script(COMMAND, "apply", receipt, *args, SERVICE_SSH_READS_STDIN="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(c.removed(), [(row["node"], row["id"]) for row in reversed(pair)])
+        self.assertEqual(c.remaining(), [kept])
+        self.assertTrue(c.recorded(other))
+        self.assertFalse(c.recorded(plan))
+
+    def test_a_claimed_inherited_lock_cannot_bypass_the_comparison(self):
+        c = self.cluster
+        self.service(1, [0])
+        result = c.script(COMMAND, "apply", self.preview("stop-all"), "stop-all",
+                          PULSAR_MODEL_LIBRARY_LOCK_FD="9", PULSAR_MODEL_LIBRARY_LOCK_MODE="exclusive")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("lifecycle lock", result.stderr)
+        self.assertEqual(c.removed(), [])
+
+    def test_a_partial_failure_stops_before_the_next_step_and_keeps_the_record(self):
+        c = self.cluster
+        _, plan, ranks = self.service(3, [0, 1, 2])
+        result = c.script(COMMAND, "apply", self.preview("stop-all"), "stop-all", SERVICE_RM_KEEPS=c.node_id(1))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Removed 1 container", result.stderr)
+        self.assertIn(c.hostname(1), result.stderr)
+        self.assertIn("uncertain", result.stderr)
+        self.assertEqual(c.remaining(), ranks[:2])
+        self.assertEqual(len(c.removed()), 2)
+        self.assertTrue(c.recorded(plan))
+
+    def test_no_lock_during_review_and_exclusive_lock_through_removal(self):
+        c = self.cluster
+        _, _, (first,) = self.service(1, [0], catalog=False, record=False)
+        lock = c.root / "test.lock"
+        c.env.update(PULSAR_MODEL_LIBRARY_LOCK_FILE=str(lock), PULSAR_MODEL_LIBRARY_LOCK_TIMEOUT_SECONDS="0")
+        with lock.open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH)
+            receipt = self.preview("stop-all")
+            result = c.script(COMMAND, "apply", receipt, "stop-all")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(c.removed(), [])
+        # Insert a new service only when removal starts. The checked list must
+        # be the only source of IDs, even for Stop all.
+        _, _, (late,) = self.service(1, [1], variant=1)
+        c.containers.pop()
+        c.write()
+        docker = c.root / "bin/docker"
+        original = docker.read_text()
+        marker = '    trace("docker rm "'
+        self.assertIn(marker, original)
+        docker.write_text(original.replace(marker, f"""
+    import fcntl
+    with open(os.environ["PULSAR_MODEL_LIBRARY_LOCK_FILE"]) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            sys.exit("removal lacked the exclusive lock")
+    everything.append({late!r})
+""" + marker))
+        result = c.script(COMMAND, "apply", receipt, "stop-all")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(c.removed(), [(first["node"], first["id"])])
+        self.assertEqual(c.remaining(), [late])
+        with lock.open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
