@@ -829,7 +829,7 @@ class BundledGumIntentHome(BundledGum):
                 _, title, menu = ANSI_TEXT.sub("", output).partition("Pulsar Inference Stack")
                 self.assertTrue(title, output)
                 self.assertIn(label, menu)
-                self.assertIn("Browse the catalog (read-only)", menu)
+                self.assertIn("Browse catalog (read-only)…", menu)
                 self.assertEqual("View saved cluster information" in menu, show_saved)
 
     def test_failed_setup_stays_visible_above_home_on_short_terminals(self):
@@ -884,7 +884,7 @@ class BundledGumIntentHome(BundledGum):
                 if expected == 0:
                     self.assertIn("> View saved cluster information", plain.rsplit("Pulsar Inference Stack", 1)[1])
 
-    def test_the_home_draws_its_status_above_the_six_choices_at_80_by_24(self):
+    def test_home_draws_its_status_above_the_six_destinations_and_exit(self):
         for columns in (80, 60):
             with self.subTest(columns=columns):
                 code, output = self.drive(self.fixture() + 'exec "$REPO_DIR/scripts/home.sh"\n', b"\x1b",
@@ -893,8 +893,35 @@ class BundledGumIntentHome(BundledGum):
                 plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", output)
                 for text in ("Cluster    3 machines · 2 of 3 answered", "Services", "Storage", "Attention",
                              "fixture-node-3 did not answer", "Pulsar Inference Stack", "esc exit",
-                             "Serve a model…", "Running services…", "Models and disk space…", "Cluster…", "Exit"):
+                             "Serve a model…", "Running services…", "Models…", "Storage…", "Cluster…", "Exit"):
                     self.assertIn(text, plain)
+
+    def test_home_groups_choices_without_extra_cursor_stops_and_returns_to_models(self):
+        session = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        script = (self.fixture() + f'export PULSAR_MENU_SESSION={shlex.quote(str(session))}\n'
+                  'exec "$REPO_DIR/scripts/home.sh"\n')
+        code, output = self.drive(script, b"\x1b[B\x1b[B\r", ready=b"esc exit",
+                                  then=[(b"Checks files and disk space", b"\r"),
+                                        (b"Select a catalog spec (read-only)", b"\x1b"),
+                                        (b"Checks files and disk space", b"\x1b"),
+                                        (b"esc exit", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        screens = ["\n".join(screen) for screen in views(output, 24, 80)]
+        self.assertIn("> Serve a model…\n  Running services…\n\n  Models…\n  Storage…\n\n"
+                      "  Cluster…\n\n  Help and troubleshooting…\n\n  Exit", screens[0])
+        models = [screen for screen in screens if "Home › Models" in screen]
+        self.assertGreaterEqual(len(models), 2)
+        for screen in (models[0], models[-1]):
+            self.assertIn("> Browse catalog…\n  Models on this cluster…\n  Checks files and disk space", screen)
+        self.assertIn("> Models…", screens[-2])
+        self.assertFalse((session / "storage-request").exists())
+
+    def test_long_setup_action_wraps_above_the_catalog_at_32_columns(self):
+        code, output = self.drive(self.before_setup({}), b"\x1b", ready=b"esc exit", columns=32)
+        self.assertEqual(code, 0, output)
+        screen = " ".join("\n".join(views(output, 24, 32)[-2]).split())
+        self.assertIn("> Forget invalid cluster configuration… Browse catalog (read-only)…", screen)
+        self.assertIn("Help and troubleshooting… Exit", screen)
 
     def test_home_summary_stays_visible_as_the_choices_page_on_a_short_terminal(self):
         for color in ("unset NO_COLOR", "export NO_COLOR=1"):
@@ -924,7 +951,7 @@ class BundledGumIntentHome(BundledGum):
         for columns in (80, 60):
             with self.subTest(columns=columns):
                 code, output = self.drive(self.fixture() + '"$REPO_DIR/scripts/home.sh"; echo "HOME rc=$?"\n',
-                                          b"\x1b[B\x1b[B\x1b[B\r", ready=b"Help and troubleshooting",
+                                          b"\x1b[B" * 4 + b"\r", ready=b"Help and troubleshooting",
                                           columns=columns, rows=60,
                                           then=[(b"Start over: forget this cluster", b"\x1b"),
                                                 (b"Help and troubleshooting", b"\x1b")])
@@ -1054,14 +1081,16 @@ class BundledGumModels(BundledGum):
     """Models and disk space… with real Gum over fixture records and the ./pulsar double: Esc leaves
     every screen, so nothing is approved."""
 
-    def fixture(self):
-        import shlex
+    def fixture(self, *, session=False):
         from tests.test_models_page import budget, files, ready_model, recipe  # noqa: PLC0415
         from model_library.state import now
         from tests.test_serve_menu import build_root, root_environment  # noqa: PLC0415
         from tests.test_serve_plan import envelope  # noqa: PLC0415
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        build_root(root, ("models-menu.sh", "serve-menu.sh"), gum=True)
+        menus = ("models-menu.sh", "serve-menu.sh")
+        if session:
+            menus += ("home.sh", "storage_overview.py", "menu_session.py", "setup_status.py")
+        build_root(root, menus, gum=True)
         (root / "catalog.json").write_text(json.dumps({"entries": [recipe()]}))
         current_files = dict(files([ready_model()]), observed_at=now())
         for key, document in (("files", envelope(current_files)), ("budget", envelope(budget())),
@@ -1072,7 +1101,23 @@ class BundledGumModels(BundledGum):
                                   "incomplete_preparations": []}))):
             (root / "fixtures" / f"{key}.json").write_text(json.dumps(document))
         exports = "".join(f"export {key}={shlex.quote(value)}\n" for key, value in root_environment(root).items())
+        if session:
+            from tests.test_setup_status import schema2_enrolled
+            topology = schema2_enrolled(3, hostnames=["spark-1", "spark-2", "spark-3"])
+            (root / "topology.json").write_text(json.dumps(topology))
+            return root, exports + f'exec python3 {shlex.quote(str(root / "scripts/menu_session.py"))}\n'
         return root, exports + f'exec bash {shlex.quote(str(root / "scripts/models-menu.sh"))}\n'
+
+    def test_storage_returns_through_the_overview_and_reuses_the_session_checks(self):
+        root, script = self.fixture(session=True)
+        code, output = self.drive(script, b"\x1b[B" * 3 + b"\r", ready=b"esc exit", columns=120, rows=40,
+                                  then=[(b"Check and manage", b"m"), (b"Look again", b"\x1b"),
+                                        (b"Check and manage", b"q"), (b"esc exit", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.count("Home › Storage"), 2)
+        self.assertIn("> Storage…", ANSI_TEXT.sub("", output).rsplit("Pulsar Inference Stack", 1)[1])
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["model files --json", "model budget --json"])
+        self.assertEqual(list(root.glob("pulsar-menu-*")), [])
 
     def test_the_page_draws_room_and_models_above_its_choices_on_a_short_terminal(self):
         root, script = self.fixture()

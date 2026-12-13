@@ -338,7 +338,7 @@ class TopologyCommands(unittest.TestCase):
         # Cluster… and Back; then Help and troubleshooting… → Advanced (after Why will a
         # model not start?, which setup adds first) → Cluster
         # topology, Back three times to the home menu, then Exit.
-        self.use_gum(TOPOLOGY_GUM_HOME='3,4,5', TOPOLOGY_GUM_CLUSTER='3', TOPOLOGY_GUM_HELP='6,7',
+        self.use_gum(TOPOLOGY_GUM_HOME='4,5,6', TOPOLOGY_GUM_CLUSTER='3', TOPOLOGY_GUM_HELP='6,7',
                      TOPOLOGY_GUM_ADVANCED='3,5', TOPOLOGY_GUM_CHOICE='5', PULSAR_COLD_ROOT=str(f.root))
         result, output = self.interactive(['gum'], '', '')
         self.assertEqual(result, 0, output)
@@ -591,7 +591,7 @@ class TopologyCommands(unittest.TestCase):
         result, output = self.interactive(['gum'], '', '')
         self.assertEqual(result, 0, output)
         menus = (json.loads(line) for line in (f.root/'menus.jsonl').read_text().splitlines())
-        homes = [[line.split('\t')[0] for line in lines] for header, lines in menus if header == 'Pulsar Inference Stack']
+        homes = [[line.split('\t')[0].rstrip('\n') for line in lines] for header, lines in menus if header == 'Pulsar Inference Stack']
         self.assertEqual([rows[0] for rows in homes], ['Set up this cluster…', 'Set up this cluster…',
                                                        'Complete SSH setup…', 'Serve a model…'])
         self.assertEqual(['View saved cluster information' in rows for rows in homes], [False, False, True, False])

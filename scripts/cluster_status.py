@@ -60,7 +60,8 @@ CHECK = "**Check the cluster now**"
 REVIEW = "**Review what changed…**"
 SETTINGS = "**Settings…**"
 RUNNING = "**Running services…**"
-MODELS = "**Models and disk space…**"
+STORAGE = "**Storage…**"
+MODELS = "**Models…** → **Models on this cluster…**"
 FREE = "**Free up space…**"
 FIND = "**Record model files found on the nodes…**"
 
@@ -436,9 +437,9 @@ def serving_rows(records: Records, entries: list[dict], room: int) -> list[str]:
 
 def disk_text(records: Records, *, compact: bool = False) -> str:
     if records.budget_unreadable:
-        return f"saved budget {STATUS_WORDS['unreadable']}; {MODELS} replaces it"
+        return f"saved budget {STATUS_WORDS['unreadable']}; {STORAGE} replaces it"
     if records.budget is None:
-        return f"{STATUS_WORDS['not-observed-yet']}; {MODELS} reads it"
+        return f"{STATUS_WORDS['not-observed-yet']}; {STORAGE} reads it"
     # Only use the saved budget of each current machine. Missing amounts
     # must not disappear into a total or an apparently healthy minimum.
     saved_room = {node["node_id"]: can_still_copy(node) for node in records.budget["nodes"]}
@@ -446,8 +447,10 @@ def disk_text(records: Records, *, compact: bool = False) -> str:
     known = [size for _, size in room if size is not None]
     deficits = sum(size < 0 for size in known)
     incomplete = not known or len(known) < len(room)
-    route = f" → {MODELS}" if deficits or incomplete else ""
+    route = f" → {STORAGE}" if deficits or incomplete else ""
     if deficits and not incomplete:
+        if os.environ.get("PULSAR_MENU_SESSION"):
+            route += " → **m**"  # Check and manage in the interactive overview.
         route += f" → {FREE}"
     if compact:
         if deficits:
@@ -564,8 +567,9 @@ def home_block(records: Records, entries: list[dict], *, width: int | None = Non
     machines = f"{count} machine{'s' if count != 1 else ''}"
     room = max(16, TerminalWriter(width=width).width - LABEL_WIDTH - 24)
     attention = attention_items(records, entries)
-    full = render(f"{machines} · {answered_text(records).replace(CHECK, CLUSTER)}",
-                  serving_rows(records, entries, room), disk_text(records), attention)
+    services = serving_rows(records, entries, room)
+    storage = disk_text(records)
+    full = render(f"{machines} · {answered_text(records).replace(CHECK, CLUSTER)}", services, storage, attention)
     if max_lines is None or full.count("\n") <= max_lines:
         return full
 
@@ -574,6 +578,11 @@ def home_block(records: Records, entries: list[dict], *, width: int | None = Non
         cluster = f"{machines} · {cluster} → {CLUSTER}"
     elif any(node["answered"] is None for node in (_check(records) or {}).get("nodes", [])):
         cluster += f" → {CLUSTER}"
+    # The extra destination can cost one line. Keep service names and
+    # machine-specific storage when shortening the cluster count suffices.
+    shorter = render(cluster, services, storage, attention)
+    if shorter.count("\n") <= max_lines:
+        return shorter
     services = [_compact_services(records, entries)]
     storage = disk_text(records, compact=True)
     compact = render(cluster, services, storage, attention)

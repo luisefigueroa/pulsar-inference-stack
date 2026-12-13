@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Models and disk space… (home menu): room on each node, each model on the
+# Models on this cluster… and Storage → Check and manage: room on each node, each model on the
 # cluster with its size, where it is, and whether it is ready, kept and
 # archived; then what to do about them, each answered with a plan.
 #
