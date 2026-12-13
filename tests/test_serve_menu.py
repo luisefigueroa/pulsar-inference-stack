@@ -176,7 +176,9 @@ case "$*" in
   "model acquire "*"--plan --json") key=acquire-plan ;;
   "model prepare "*"--plan --json") key=prepare-plan ;;
   "image stage "*"--plan --json") key=image-plan ;;
-  "start "*"--dry-run --json") key=start-plan ;;
+  "start "*"--dry-run --json")
+    printf '%s\n' "${_PULSAR_CHECK_BLOCKED_PORTS:-0}" >> "$FIXTURES/check-blocked-ports"
+    key=start-plan ;;
   "model acquire "*) key=acquire ;;
   "model restore "*) key=restore ;;
   "model prepare "*) key=prepare ;;
@@ -252,6 +254,7 @@ def build_root(root: Path, menus=("serve-menu.sh", "cluster-review.sh"), *, gum:
     for name, body in (("check-memory.sh", 'if [ -f "$FIXTURES/low-memory-$3" ]; then '
                                           """echo '{"kind":"pulsar-memory-check","mode":"cold-start","result":"fail","head_available_gib":12}'; exit 1; fi; """
                                           """echo '{"kind":"pulsar-memory-check","mode":"cold-start","result":"pass","head_available_gib":100}'"""),
+                       ("check-weights.sh", 'printf "%s\\n" "$*" >> "$FIXTURES/weights"; test ! -e "$FIXTURES/missing"'),
                        ("node-prerequisites.sh", 'echo "prerequisites $1" >> "$PULSAR_LOG"; cat "$FIXTURES/hf.json"'),
                        ("with-connect-card.sh", 'exec "$@"'),
                        ("cluster-overview.sh", 'echo "cluster check" >> "$PULSAR_LOG"')):
@@ -897,10 +900,78 @@ else:"""))
         self.assertIn("Stop cancelled.", result.stdout)
         self.assertNotIn("Still serving", result.stdout)
 
+    def test_new_blocker_after_confirmation_preserves_the_current_service(self):
+        log = self.reviewed_stops()
+        self.fixture("start-plan", start_blocked("port_in_use", "image_missing"), rc=1, nth=2)
+        result = self.run_menu(["Switch model", "yes", "Back"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn("Stop and Start did not run", result.stdout)
+        self.assertEqual(self.commands().count(f"start {SPEC} --dry-run --json"), 2)
+        self.assertEqual(json.loads(log.read_text())[0], "preview")
+        self.assertEqual(self.ran(), [])
+
+    def test_an_additional_busy_port_after_confirmation_cancels_the_switch(self):
+        from scripts.start_blockers import blocker
+        log = self.reviewed_stops()
+        document = start_blocked()
+        for number, port in enumerate((8000, 29500), 1):
+            document["error"]["details"].append(
+                blocker("port_in_use", node="spark-1", node_id="n0", detail=f"port {port}"))
+            self.fixture("start-plan", document, rc=1, nth=number)
+        result = self.run_menu(["Switch model", "yes", "Back"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn("port conflict changed", result.stderr)
+        self.assertEqual(self.commands().count(f"start {SPEC} --dry-run --json"), 2)
+        self.assertEqual(json.loads(log.read_text())[0], "preview")
+        self.assertEqual(self.ran(), [])
+
+    def test_partial_before_stop_request_does_not_authorize_any_stop(self):
+        log = self.reviewed_stops()
+        result = self.run_menu(["Switch model", "yes", "Back"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home",
+                               FAIL_READ="before-stop", FAIL_OUTPUT="partial", **self.fail_plan_read())
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertEqual(self.commands().count(f"start {SPEC} --dry-run --json"), 1)
+        self.assertEqual(json.loads(log.read_text())[0], "preview")
+        self.assertEqual(self.ran(), [])
+
+    def test_restart_checks_the_files_even_when_the_running_service_blocks_the_dry_run(self):
+        log = self.reviewed_stops()
+        self.fixture("start-plan", start_blocked("service_exists"), rc=1)
+        (self.fixtures / "missing").touch()
+        result = self.run_menu(["Restart service", "yes", "Back"], "--restart", OTHER, PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.fixtures / "weights").read_text().strip(), OTHER)
+        self.assertEqual(json.loads(log.read_text())[0], "preview")
+        self.assertIn("Stop and Start did not run", result.stdout)
+        self.assertEqual(self.ran(), [])
+
+    def test_interrupted_preparation_check_after_yes_does_not_dispatch_stop(self):
+        log = self.reviewed_stops()
+        self.fixture("start-plan", rc=130, nth=2)
+        result = self.run_menu(["Switch model", "yes"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertEqual(json.loads(log.read_text())[0], "preview")
+        self.assertEqual(self.ran(), [])
+
+    def test_existing_target_cannot_hide_unchecked_ports_before_a_switch(self):
+        log = self.reviewed_stops()
+        self.inventory(inventory((SPEC, "stale", ["head", "w1", "w2"]), (OTHER, "running", ["head", "w1", "w2"])))
+        self.fixture("start-plan", start_blocked("service_exists", "port_in_use"), rc=1, nth=1)
+        self.fixture("start-plan", start_blocked("service_exists", checks=[{"id": "port", "outcome": "not_run"}]),
+                     rc=1, nth=2)
+        result = self.run_menu(["enter", "Switch model", "yes", "Back"], "--switch-from", OTHER,
+                               PULSAR_MENU_PARENT="Home › Running services › org/other")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("could not confirm the ports", result.stderr)
+        self.assertEqual((self.fixtures / "check-blocked-ports").read_text().splitlines(), ["1", "1"])
+        self.assertEqual(json.loads(log.read_text())[0], "preview")
+        self.assertEqual(self.ran(), [])
+
     def test_switch_applies_the_group_once_and_only_then_starts(self):
         log = self.reviewed_stops()
         self.inventory(inventory((SPEC, "stale", ["head", "w1", "w2"]), (OTHER, "running", ["head", "w1", "w2"])))
-        self.fixture("start-plan", start_blocked("service_exists", "port_in_use"), rc=1)
+        self.fixture("start-plan", start_blocked("service_exists", "port_in_use",
+                                                 checks=[{"id": "port", "outcome": "fail"}]), rc=1)
         result = self.run_menu(["enter", "Switch model", "yes", "Back"], "--switch-from", OTHER,
                                PULSAR_MENU_PARENT="Home › Running services › org/other")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

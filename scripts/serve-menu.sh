@@ -413,6 +413,9 @@ build_plan() {
         *)
           file="$WORK/preview-${name//[^A-Za-z0-9_-]/_}.json"
           resolve "${command[@]}"
+          if [[ -n $SERVE_PATH && $name = start ]]; then
+            COMMAND=(env _PULSAR_CHECK_BLOCKED_PORTS=1 "${COMMAND[@]}")
+          fi
           spin "$(preview_title "$name")" bash -c '"$@" 2>"$0" </dev/null' "$WORK/preview.err" "${COMMAND[@]}" \
             >"$file" || rc=$?
           [ "$rc" -ne 130 ] || return 130
@@ -806,7 +809,8 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
           break
         fi
         mapfile -t targets <<<"$request"
-        _PULSAR_SERVE_TOPOLOGY="$membership" reviewed_stop --reference "$INVENTORY" "${targets[@]}" || rc=$?
+        _PULSAR_SERVE_TOPOLOGY="$membership" reviewed_stop --before-start "$PLAN" \
+          --reference "$INVENTORY" "${targets[@]}" || rc=$?
         forget_inventory
         case "$rc" in
           0) stopped=1 ;;

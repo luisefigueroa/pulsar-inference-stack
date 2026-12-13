@@ -11,6 +11,67 @@ from scripts.stop_review import members
 UNAVAILABLE = (AttributeError, KeyError, TypeError, ValueError, OSError, StatusError)
 
 
+def reviewed_start(plan, placement):
+    """Only the reviewed recipe and placement can be used for Start's final checks."""
+    spec = checked_id(plan["spec_id"])
+    if plan["steps"][-1]["command"] != ["./pulsar", "start", spec, *placement]:
+        raise ValueError("The reviewed Start has changed. Review the plan again.")
+
+    return [spec, *placement]
+
+
+def before_stop(plan, placement, document, rc):
+    """Validate the dry run. Return the remaining check before Stop, if any."""
+    spec = reviewed_start(plan, placement)[0]
+    refused = "Start could not confirm the serving requirements. Review the plan again."
+    if (not isinstance(document, dict) or type(document.get("schema_version")) is not int
+            or document["schema_version"] != 1):
+        raise ValueError(refused)
+    if rc == 0 and document.get("ok") is True:
+        from scripts.container_runtime import service_identifier
+        from scripts.start_checks import complete_dry_run
+
+        launch = document.get("result")
+        service = service_identifier(spec, plan["membership"]["id"], plan["serving"])
+        if (isinstance(launch, dict) and launch.get("selected_spec_id") == spec
+                and launch.get("spec_id") == spec and launch.get("matches_selected_spec") is True
+                and launch.get("service_id") == service
+                and complete_dry_run(launch, expected_nodes=len(plan["serving"]))):
+            return "ready"
+        raise ValueError(refused)
+
+    # Only these conflicts can be cleared by stopping the reviewed services.
+    error = document.get("error")
+    if (rc != 1 or document.get("ok") is not False or not isinstance(error, dict)
+            or error.get("code") != "prerequisite_failed" or not isinstance(error.get("details"), list)
+            or not error["details"]):
+        raise ValueError(refused)
+    conflicts = {"service_exists", "port_in_use", "memory_insufficient", "memory_warning"}
+    for item in error["details"]:
+        if (not isinstance(item, dict) or item.get("field") != "blocker" or item.get("stage") != "check"
+                or not isinstance(item.get("blocker"), str) or item["blocker"] not in conflicts):
+            raise ValueError(refused)
+        if (item["blocker"] == "port_in_use" and not plan.get("restart")
+                and item not in plan.get("port_conflicts", [])):
+            raise ValueError("A port conflict changed. Review the plan again before stopping a service.")
+    # An existing container stops the dry run before its model file check.
+    if any(item["blocker"] == "service_exists" for item in error["details"]):
+        if not any(step["kind"] == "stop" and step["facts"]["conf"] == spec for step in plan["steps"]):
+            raise ValueError("A service outside the planned stop already uses this recipe.")
+        if not plan.get("restart"):
+            # A normal dry run stops at service_exists. Missing port
+            # evidence is not a report that a previous conflict cleared.
+            checks = error.get("checks")
+            if not isinstance(checks, list) or not all(isinstance(check, dict) for check in checks):
+                raise ValueError(refused)
+            ports = [check.get("outcome") for check in checks if check.get("id") == "port"]
+            busy = sum(item["blocker"] == "port_in_use" for item in error["details"])
+            if ports != (["fail"] * busy if busy else ["pass"]):
+                raise ValueError("Start could not confirm the ports. Review the plan again before stopping a service.")
+        return "weights"
+    return "ready"
+
+
 def previous_launches(root, plan, inventory):
     """Preserve the roles of verified, reproducible launches before Stop retires their records."""
     for item in plan["stopped"]:

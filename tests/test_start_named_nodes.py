@@ -298,6 +298,31 @@ class OneServicePerSpec(Cluster):
                               f"{spec['spec_id'][:12]}", ' '.join(result.stdout.split()))
                 self.assertFalse([line for line in self.trace() if 'docker' in line])
 
+    def test_menu_dry_run_checks_both_ports_even_with_an_existing_container(self):
+        c = self.cluster
+        spec, plan = self.recorded_on([2, 1])
+        c.run(plan, state='exited')
+        for menu, port in ((False, 29500), (True, plan['port']), (True, 29500), (True, None)):
+            with self.subTest(menu=menu, port=port):
+                c.forget_calls()
+                result = c.start(spec['spec_id'], '--placement-nodes', 'fixture-ring-echo,fixture-ring-bravo',
+                                 '--dry-run', '--json', SERVICE_BUSY_PORT=f'{port}:ring-echo',
+                                 **({'_PULSAR_CHECK_BLOCKED_PORTS': '1'} if menu else {}))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                error = json.loads(result.stdout)['error']
+                expected = ['service_exists']
+                if menu and port:
+                    expected.append('port_in_use')
+                    self.assertEqual(error['details'][-1]['message'],
+                                     f'fixture-ring-echo: the service port is already in use (port {port})')
+                    self.assertEqual(error['details'][-1]['node_id'], c.node_id(2))
+                self.assertEqual([item['blocker'] for item in error['details']], expected)
+                checks = [row['outcome'] for row in error['checks'] if row['id'] == 'port']
+                self.assertEqual(checks, ['not_run' if not menu else 'fail' if port else 'pass'])
+                probes = [line for line in c.trace() if line.startswith('port ')]
+                self.assertEqual(probes, [f"port {plan['port']} on ring-echo", "port 29500 on ring-echo"] if menu else [])
+                self.assertEqual(c.removed(), [])
+
     def test_an_ordinary_dry_run_still_reports_a_record_on_other_nodes(self):
         c = self.cluster
         spec, _ = self.recorded_on([2, 3])

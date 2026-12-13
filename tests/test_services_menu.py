@@ -141,6 +141,37 @@ date() {
         self.assertEqual(self.menus()[1], self.menus()[2])
         self.assertEqual(self.inventories(), 1)
 
+    def restart_on_second_machine(self):
+        self.entries(checked(home=HOME, local_state="ready", geometry={"nodes": 1, "tp": 1, "pp": 1}))
+        self.inventory(inventory(service(SPEC, keys=("w1",))))
+        log = stop_runner(self.root)
+        self.fixture("start-plan", start_blocked("service_exists"), rc=1)
+        self.fixture("launch", {"selected_spec_id": SPEC, "plan_id": "d" * 64})
+        result = self.run_menu(["enter", "Restart…", "Restart service", "yes", "enter", "Back"],
+                               PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.menus()[2][:3], ["Restart a service", "Cancel", "Restart service"])
+        self.assertEqual(self.menus()[-1], self.menus()[0])
+        self.assertIn(f"start {SPEC} --node spark-2 --dry-run --json", self.commands())
+        self.assertEqual((self.fixtures / "weights").read_text().strip(), f"{SPEC} --node spark-2")
+        self.assert_no_unapproved_authority()
+        reviews = [json.loads(row) for row in log.read_text().splitlines()]
+        for command in reviews:
+            self.assertEqual(command[-2:], ["restart", SPEC])
+        return result, [command[0] for command in reviews]
+
+    def test_restart_rechecks_and_starts_only_on_the_selected_machine(self):
+        _, reviews = self.restart_on_second_machine()
+        self.assertEqual(reviews, ["preview", "apply"])
+        self.assertEqual(self.ran(), [f"start {SPEC} --node spark-2"])
+
+    def test_restart_with_missing_files_cannot_stop_the_selected_service(self):
+        (self.fixtures / "missing").touch()
+        result, reviews = self.restart_on_second_machine()
+        self.assertIn("prepared files could not be verified", result.stderr)
+        self.assertEqual(reviews, ["preview"])
+        self.assertEqual(self.ran(), [])
+
     def test_view_logs_targets_only_the_selected_service_and_returns_to_its_details(self):
         self.inventory(inventory(service(SPEC), service(OTHER)))
         result = self.run_menu(["1", "View logs", "Back", "Back"], PULSAR_MENU_PARENT="Home")

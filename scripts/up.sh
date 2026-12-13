@@ -456,6 +456,43 @@ else
 fi
 rm -f "$img_err"
 
+# A menu switch must compare the same ports even when an existing
+# container prevents the dry run from reaching the normal port check.
+check_start_ports() {
+  local -a port_rows
+  local ports_busy head_index row index checked_port port_host port_rc ports
+  port_rows=() ports_busy=0
+  if [ "$NODES" -eq 1 ]; then
+    port_rows=("${SINGLE_NODE_INDEX:-0}:$PORT")
+  else
+    head_index="${SERVING_NODE_INDEXES[0]:-0}"
+    port_rows=("$head_index:$PORT" "$head_index:${MASTER_PORT:-29500}")
+  fi
+  for row in "${port_rows[@]}"; do
+    index="${row%%:*}" checked_port="${row#*:}" port_host="" port_rc=0
+    if [ "$index" -gt 0 ]; then port_host="${CLUSTER_NODE_SSH_HOSTS[$index]}"; fi
+    port_free "$checked_port" ${port_host:+"$port_host"} || port_rc=$?
+    [ "$port_rc" != 0 ] || continue
+    ports_busy=1
+    if [ "$port_rc" = 1 ]; then
+      status_line "FAIL  port      $checked_port is in use on $(human_node_name "$index")"
+      start_check fail port "$checked_port is in use" --node "$(human_node_name "$index")"
+      blocked port_in_use --node "$(human_node_name "$index")" --node-id "${CLUSTER_NODE_IDS[$index]:-}" \
+        --detail "port $checked_port"
+    else
+      # Unknown is not in use: the node did not answer the check.
+      status_line "FAIL  port      $checked_port could not be checked on $(human_node_name "$index")"
+      start_check fail port "$checked_port could not be checked" --node "$(human_node_name "$index")"
+      blocked port_check_failed --node "$(human_node_name "$index")" --node-id "${CLUSTER_NODE_IDS[$index]:-}" \
+        --detail "port $checked_port"
+    fi
+  done
+  if [ "$ports_busy" = 0 ]; then
+    ports=$(printf '%s, ' "${port_rows[@]##*:}")
+    start_check pass port "${ports%, } free on $(human_node_name "${port_rows[0]%%:*}")"
+  fi
+}
+
 # --- existing service: before memory and port, which a running service distorts ---
 CONTAINER=$(container_name_for "$NAME" "$NODES")
 REPLACING=0
@@ -499,13 +536,14 @@ if [ "${#existing_hosts[@]}" -gt 0 ]; then
     REPLACING=1
     echo "INFO  service   $CONTAINER exists on $where; --replace removes it after the image recheck"
     start_check info service "$CONTAINER exists on $where; --replace removes it after the image recheck"
-  elif [ "$NODES" -eq 1 ]; then
-    start_check fail service "container $CONTAINER exists on $where"
-    blocked service_exists --node "${existing_hosts[0]}" --node-id "${existing_ids[0]}" --detail "container $CONTAINER"
-    stop_if_blocked
   else
     start_check fail service "container $CONTAINER exists on $where"
-    blocked service_exists --detail "container $CONTAINER on $where"
+    if [ "$NODES" -eq 1 ]; then
+      blocked service_exists --node "${existing_hosts[0]}" --node-id "${existing_ids[0]}" --detail "container $CONTAINER"
+    else
+      blocked service_exists --detail "container $CONTAINER on $where"
+    fi
+    if [[ $DRY = 1 && ${_PULSAR_CHECK_BLOCKED_PORTS:-0} = 1 ]]; then check_start_ports; fi
     stop_if_blocked
   fi
 else
@@ -607,36 +645,7 @@ if [ "$REPLACING" = 1 ]; then
   echo "SKIP  port      rechecked after the previous service is removed"
   start_check info port "rechecked after the previous service is removed"
 else
-  port_rows=() ports_busy=0
-  if [ "$NODES" -eq 1 ]; then
-    port_rows=("${SINGLE_NODE_INDEX:-0}:$PORT")
-  else
-    head_index="${SERVING_NODE_INDEXES[0]:-0}"
-    port_rows=("$head_index:$PORT" "$head_index:${MASTER_PORT:-29500}")
-  fi
-  for row in "${port_rows[@]}"; do
-    index="${row%%:*}" checked_port="${row#*:}" port_host="" port_rc=0
-    if [ "$index" -gt 0 ]; then port_host="${CLUSTER_NODE_SSH_HOSTS[$index]}"; fi
-    port_free "$checked_port" ${port_host:+"$port_host"} || port_rc=$?
-    [ "$port_rc" != 0 ] || continue
-    ports_busy=1
-    if [ "$port_rc" = 1 ]; then
-      status_line "FAIL  port      $checked_port is in use on $(human_node_name "$index")"
-      start_check fail port "$checked_port is in use" --node "$(human_node_name "$index")"
-      blocked port_in_use --node "$(human_node_name "$index")" --node-id "${CLUSTER_NODE_IDS[$index]:-}" \
-        --detail "port $checked_port"
-    else
-      # Unknown is not in use: the node did not answer the check.
-      status_line "FAIL  port      $checked_port could not be checked on $(human_node_name "$index")"
-      start_check fail port "$checked_port could not be checked" --node "$(human_node_name "$index")"
-      blocked port_check_failed --node "$(human_node_name "$index")" --node-id "${CLUSTER_NODE_IDS[$index]:-}" \
-        --detail "port $checked_port"
-    fi
-  done
-  if [ "$ports_busy" = 0 ]; then
-    ports=$(printf '%s, ' "${port_rows[@]##*:}")
-    start_check pass port "${ports%, } free on $(human_node_name "${port_rows[0]%%:*}")"
-  fi
+  check_start_ports
 fi
 stop_if_blocked
 
