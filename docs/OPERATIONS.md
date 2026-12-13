@@ -211,7 +211,7 @@ below are for reading.
 | Serve: needs its files checked on … or … | On a *ring*: the machines named first, chosen as for `ready to start on …`, and the other machines or pairs after them are in the same state. Each has a complete copy of its files recorded for this saved cluster, in that role order, and no saved check has found them prepared. A pair is `first + second`: the first serves the API. A one-node recipe names up to two other machines, then how many more; a two-node recipe names one other pair, then how many more. The plan for the machines you choose checks and records the copies; nothing is copied. |
 | Serve: copies recorded on … | On a *ring*, when the machines named first are not ready to start and their own copies are not recorded for this saved cluster (only the home, a copy from an earlier saved cluster, or none): saved records of this saved cluster show a complete copy of its files on these other machines, in this role order, and the first of a pair serves the API. `and N more` counts the other machines or pairs. A record is not a check: no saved check has said these copies are ready, and a plan that serves there checks them first. Copies recorded for an earlier saved cluster never count. |
 | Serve: needs restoring from its archive | No home (the copy Pulsar keeps) is recorded, and its archive is there: the plan restores the files from it, without the internet. |
-| Serve: needs downloading · … | No home is recorded and no archive can restore it: the plan downloads that much from Hugging Face. **Change…** on the plan can pick the node it goes to. |
+| Serve: needs downloading · … | No home is recorded and no archive can restore it: the plan downloads that much from Hugging Face. **Change plan…** on the plan can pick the node it goes to. |
 | Serve: needs …; the cluster has … | The recipe serves on more nodes than the cluster has, so it cannot be served here. |
 | Serve: needs every one of its nodes cabled to the others; the cluster is a ring | The saved cluster is a *ring*: each machine is cabled only to its two *neighbours*. This recipe needs every one of its nodes cabled to the others, so Start refuses it here. |
 | Serve: needs … cabled in a closed loop; the ring has … | The recipe passes data around a closed loop of its nodes, each cabled to the next and the last to the first: its spec sets `NCCL_ALGO=Ring`. On a *ring* three or more machines form such a loop only when they are all of its machines, so a recipe on more than two and fewer than all of them does not start here. |
@@ -2009,7 +2009,7 @@ needs, which the operator approves once.
 4. **The plan.** The previews that can run now, in order: a model files scan
    when a required snapshot has no home, the restore plan, the `hf`
    prerequisites of the node a download goes to (one Hub request; a missing or
-   unusable CLI blocks that node and **Change…** offers another, a rejected
+   unusable CLI blocks that node and **Change plan…** offers another, a rejected
    login warns, an unreachable Hub is not checked), the prepare plan once
    every snapshot has a home, the image plan and Start's dry run. Missing
    files come from files found on a node that no record names, then the
@@ -2041,23 +2041,28 @@ needs, which the operator approves once.
    it, and no plan passes `--accept-memory-warn`. The screen says what a failure leaves
    and whether the API will require a key. Commands name the spec by its
    complete ID; the outcome shows a catalog spec's 12-character prefix where
-   the command accepts one. Choices: **Cancel**
-   (where the cursor starts), **Go ahead**, **Get it ready, but do not start**
-   (the same plan without Stop and Start), **Change…** (a one-node recipe's
-   serving machine; for another pair, **Cancel** and choose the recipe again;
-   the archive or a download, the node that keeps the files, and the serving
-   image's source where both are possible: **Pull the serving image from its
-   registry instead** when this machine was seen holding it, and **Copy the
-   serving image from this machine instead** to go back) and **Details**
-   (recipe details, published results, and **Compare with another recipe**,
-   which lists the other recipes as the list does and shows `./pulsar spec
-   compare` of the two in the pager).
+   the command accepts one. Each plan starts on **Cancel**.
+   From Home, check the selected spec, recipe, machines and original file locations.
+   Choose **Start model**, **Switch model** or **Restart service** as applicable.
+   A stop requires a separate review. **Prepare without starting** runs only the
+   preparation steps. The standalone menu keeps **Go ahead** and
+   **Get it ready, but do not start**.
+
+   From Home, **Change plan… → Serving machines…** reopens the machine or neighboring
+   pair selection at the current choice. The first machine serves the API.
+   A change rebuilds the plan for review. Restart keeps the service's machines.
+   Other changes include the archive or a download, the node that keeps the files, and the serving
+   image's source. When both sources are possible, choose **Pull the serving
+   image from its registry instead** or **Copy the serving image from this
+   machine instead**. **Recipe details…** shows recipe details, published results, and
+   **Compare with another recipe**. Compare lists the other recipes and shows
+   `./pulsar spec compare` of the two in the pager.
 
    If the full plan and its choices cannot fit together, the pager opens
    first. Close it to review the changes with **Cancel** selected.
    **Show full plan** reopens the same preview. Resizing also resets the
    choice to **Cancel**. If the changes still cannot fit, enlarge the
-   terminal to approve. **Details** and any available **Change…** stay
+   terminal to approve. **Recipe details…** and any available **Change plan…** stay
    accessible. The stop before saving a cluster change uses the same
    review and keeps the affected services visible with **Cancel**.
 

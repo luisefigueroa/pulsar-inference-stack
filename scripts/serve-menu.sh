@@ -124,14 +124,17 @@ capture_inventory() {
   spin "Checking running services on every node…" bash -c '"$@" 2>"$0"' "$WORK/inventory.err" \
     "$REPO_DIR/pulsar" inventory --json >"$INVENTORY.next" || rc=$?
   [ "$rc" -ne 130 ] || return 130
-  # A node that did not answer still gives a document; the plan names that node.
-  if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d,dict) and "services" in d' \
+  # A successful partial inventory still names each unobserved machine.
+  # A failed collector cannot make a Home plan runnable, even with valid JSON.
+  if [[ -z $SERVE_PATH || $rc = 0 ]] && python3 -c \
+      'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d,dict) and "services" in d' \
       "$INVENTORY.next" 2>/dev/null; then
     mv -f -- "$INVENTORY.next" "$INVENTORY"
     INVENTORY_AT=$now INVENTORY_ERROR=""
   else
     rm -f -- "$INVENTORY.next" "$INVENTORY"
     INVENTORY_AT=0 INVENTORY_ERROR="the service inventory exited $rc without a readable result"
+    if [[ -n $SERVE_PATH && $rc != 0 ]]; then INVENTORY_ERROR="the service inventory exited $rc"; fi
   fi
 }
 forget_inventory() { INVENTORY_AT=0; }
@@ -283,7 +286,7 @@ read_cards() {
   done <<<"$rows"
 }
 
-# choose_node SPEC: a one-node recipe's machine, as its node_id; a two-node
+# choose_node SPEC [REQUIRED [CURRENT]]: a one-node recipe's machine, as its node_id; a two-node
 # recipe's pair of neighbours on a ring, as their node_ids in role order
 # (ID,ID); nothing for any other recipe, which serves on the saved node order.
 # A choice too wide continues on "line" rows. Back returns 1, Home 90, Ctrl-C 130.
@@ -328,6 +331,8 @@ choose_node() {
     return 1
   fi
   [ "${#ids[@]}" -gt 0 ] || return 0
+  # A change starts on the current placement, including its API role.
+  default=${3:-$default}
   for index in "${!ids[@]}"; do [ "${ids[$index]}" != "$default" ] || start=$index; done
   index=$(_UI_MENU_PATH="${SERVE_PATH:+$SERVE_PATH › $title}" PULSAR_CHOOSE_DEFAULT="$start" \
     choose_index "$title" "${labels[@]}" "Back") || return $?
@@ -414,6 +419,7 @@ build_plan() {
   done
   mapfile -t inventory < <(inventory_args)
   COMPOSE_ARGS=("${args[@]}" "${previews[@]}" "${hf[@]}" "${inventory[@]}")
+  [ -z "$SERVE_PATH" ] || COMPOSE_ARGS+=(--from-home)
   printf '%s' "$CATALOG" | serve_plan compose "${COMPOSE_ARGS[@]}" --out "$PLAN"
 }
 COMPOSE_ARGS=()
@@ -439,8 +445,13 @@ change_menu() {
       destination) destinations+=("$a"); names+=("$b") ;;
     esac
   done <<<"$rows"
-  # A one-node recipe's machine; a pair of a two-node recipe is chosen again from the list.
-  if [ -n "$NODE" ] && [[ "$NODE" != *,* ]]; then labels+=("Serve it on another machine…"); actions+=(node); fi
+  # Home can reopen the same placement question. Fixed layouts have no NODE.
+  if [ -n "$SERVE_PATH" ]; then
+    rebuild=0
+    if [ -n "$NODE" ]; then labels+=("Serving machines…"); actions+=(node); fi
+  elif [[ -n $NODE && $NODE != *,* ]]; then
+    labels+=("Serve it on another machine…"); actions+=(node)
+  fi
   if [ "$files" = 1 ] && [ "$source" = restore ]; then
     labels+=("Download the files instead of restoring them"); actions+=(download)
   elif [ "$files" = 1 ] && [ "$archive" = 1 ]; then
@@ -468,8 +479,15 @@ change_menu() {
   case "${actions[$choice]}" in
     node)
       local picked
-      picked=$(choose_node "$SPEC") || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
-      [ -z "$picked" ] || NODE=$picked ;;
+      picked=$(SERVE_PATH="$path" choose_node "$SPEC" "" "${path:+$NODE}") \
+        || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+      [[ -n $picked && $picked != "$NODE" ]] || return 0
+      NODE=$picked
+      if [ -n "$path" ]; then
+        NOT_FOUND=()
+        rm -f -- "$WORK/files.json"
+        forget_inventory
+      fi ;;
     download) SOURCE=download ;;
     archive) SOURCE=archive ;;
     pull) IMAGE_SOURCE=pull ;;
@@ -481,6 +499,7 @@ change_menu() {
       [ "$choice" -lt "${#destinations[@]}" ] || return 0
       FILES_NODE=${destinations[$choice]} ;;
   esac
+  rebuild=1
 }
 
 # compare_menu: the other recipes as the list's cards, then the canonical
@@ -549,7 +568,7 @@ serve_recipe() {
   fi
   while true; do
     # Details changes nothing, so the plan already made shows again without
-    # its previews; Change… and a run plan again from the state as it is now.
+    # its previews. A material change or a run needs a new review.
     if [ "$rebuild" = 1 ]; then
       build_plan "$SPEC" || { rc=$?; [ "$rc" -ne 130 ] || return 130; wait_continue "Plan not made" || return $?; return 0; }
     fi

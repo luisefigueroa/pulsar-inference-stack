@@ -56,7 +56,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from model_library.catalog import archive_facts  # noqa: E402
+from model_library.catalog import archive_facts, recipe_text  # noqa: E402
 from model_library.catalog_menu import (ARCHIVE_LOCATION, SERVICE_STATES, CARD_NAME_COLUMN,  # noqa: E402
                                         CARD_SPEC_COLUMN, CARD_WRAP_COLUMN, _fit_name, _plan_actions,
                                         _plan_document, clean, copy_route_sentences, distinguishing_facts,
@@ -849,7 +849,7 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
     placement = placement_args(row, names, serving, node)
     told = [part for part in (_facts(entries).get(spec) or []) if part != node_count(nodes)]
     plan: dict = {"kind": PLAN_KIND, "spec_id": spec, "model_id": model, "ready_only": ready_only,
-                  "restart": restart,
+                  "restart": restart, "pair_choice": bool(node and "," in node and asks_for_a_pair(row, names)),
                   "title": (f"{'Get' if ready_only else 'Restart' if restart else 'Serve'} {model}"
                             + (f" ({' · '.join(told)})" if told else "")
                             + (" ready" if ready_only else "") + (f" on {_list(hosts)}" if hosts else "")),
@@ -1322,13 +1322,54 @@ def save_plan(services: list[list[str]], *, remove_missing: bool, brief: bool, w
     return output.getvalue()
 
 
+def placement_error(inventory: dict, serving: list[str], names: NodeNames, topology_id: str | None) -> str | None:
+    """Require one observation of each selected machine at its saved position."""
+    if not topology_id or inventory.get("topology_id") != topology_id:
+        return "the inventory does not identify the saved cluster"
+    nodes = inventory.get("nodes")
+    if not isinstance(nodes, dict) or any(not isinstance(item, dict) for item in nodes.values()):
+        return "the inventory has no usable machine list"
+    for node in serving:
+        if node not in names.order:
+            return "the selected machine is no longer in the saved cluster"
+        index = names.order.index(node)
+        matches = [item for item in nodes.values()
+                   if item.get("node_id") == node or item.get("topology_index") == index]
+        if (len(matches) != 1 or matches[0].get("node_id") != node
+                or type(matches[0].get("topology_index")) is not int or matches[0]["topology_index"] != index
+                or matches[0].get("confirmed") is not True or matches[0].get("probe_status") != "ok"):
+            return f"the inventory did not confirm {names(node)} at its saved position"
+    return None
+
+
+def review_identity(row: dict, entries: list[dict], names: NodeNames) -> list[str]:
+    """Identify the recipe and the original files behind a Home plan."""
+    spec = row["spec_id"]
+    prefix = spec[:12]
+    if any(other["spec_id"] != spec and other["spec_id"].startswith(prefix) for other in entries):
+        prefix = spec
+    lines = [f"Selected spec  {prefix}", f"Recipe  {recipe_text(row['geometry'])}"]
+    for role, member in members(row).items():
+        home = (member.get("home") or {}).get("node_id")
+        location = names(home) if home else "no recorded location"
+        suffix = f" ({clean(role)})" if role else ""
+        lines.append(f"Original files{suffix}  {location}")
+    return lines
+
+
+def review_heading(out: TerminalWriter, plan: dict) -> None:
+    out.emit(plan["title"], role="heading")
+    for line in plan.get("review", ()):
+        out.emit(line)
+
+
 def decision(plan: dict, *, width: int | None = None) -> str:
     """Keep each effect, the ordered placement and the failure consequences at the choice."""
     if not plan["blocked"] and (plan.get("already") or not plan["steps"]):
         return render(plan, width=width)
     output = io.StringIO()
     out = TerminalWriter(width=width, stream=output)
-    out.emit(plan["title"], role="heading")
+    review_heading(out, plan)
     if plan["blocked"]:
         for reason in plan["blocked"]:
             out.emit(reason, "Blocked: ", "  ", prefix_role="fail")
@@ -1359,7 +1400,7 @@ def decision(plan: dict, *, width: int | None = None) -> str:
 def render(plan: dict, *, width: int | None = None) -> str:
     output = io.StringIO()
     out = TerminalWriter(width=width, stream=output)
-    out.emit(plan["title"], role="heading")
+    review_heading(out, plan)
     out.blank()
     if plan.get("already"):
         # "Nothing to do" only when it runs on the machines chosen.
@@ -1367,9 +1408,10 @@ def render(plan: dict, *, width: int | None = None) -> str:
         return output.getvalue()
     steps = plan["steps"]
     if not steps:
-        out.emit("Nothing to do: the files are ready on every serving node.")
+        out.emit("No steps are available." if plan["blocked"] else
+                 "Nothing to do: the files are ready on every serving node.")
     else:
-        out.emit("Pulsar will:")
+        out.emit("Planned steps:" if plan["blocked"] else "Pulsar will:")
         for index, step in enumerate(steps, 1):
             mark = f"  {index}. "
             out.emit(step["sentence"], mark, " " * len(mark))
@@ -1390,18 +1432,23 @@ def render(plan: dict, *, width: int | None = None) -> str:
 def footer(plan: dict) -> list[str]:
     """What the plan leaves untouched, and what a failure leaves."""
     steps = plan["steps"]
-    lines = ["Nothing is deleted."]
+    lines = ["Model files are kept." if plan.get("review") else "Nothing is deleted."]
     serving = {item["conf"] for item in plan.get("stopped") or []}
     stops = [index for index, step in enumerate(steps, 1)
              if step["kind"] == "stop" and (step.get("facts") or {}).get("conf") in serving]
     start = next((index for index, step in enumerate(steps, 1) if step["kind"] == "start"), None)
     others = [item["name"] for item in plan.get("stopped") or []]
-    if stops and others:
+    if plan.get("review") and any(step["kind"] == "stop" for step in steps):
+        lines.append("Review the listed stops separately. Stopped services stay down if startup fails.")
+    elif stops and others:
         lines[0] += (f" {_list(others)} keeps serving until step {stops[0]}."
                      + (f" If step {start} fails, nothing is serving; Pulsar says so and offers to start "
                         f"{'it' if len(others) == 1 else 'them'} again." if start else ""))
     elif steps:
-        lines[0] += " If a step fails, the steps before it stay done and the plan stops there."
+        if plan.get("review"):
+            lines.append("No running services will stop. Completed steps stay done if a later step fails.")
+        else:
+            lines[0] += " If a step fails, the steps before it stay done and the plan stops there."
     projected = [index + 1 for index in plan.get("projected") or []]
     if projected:
         lines.append(f"{'Step' if len(projected) == 1 else 'Steps'} {_list([str(n) for n in projected])} "
@@ -1412,27 +1459,33 @@ def footer(plan: dict) -> list[str]:
 
 
 def choices(plan: dict) -> list[tuple[str, str]]:
-    """The plan screen's choices: Cancel first, then Go ahead only when nothing blocks."""
+    """Keep Cancel first and offer execution only for runnable plans."""
     found = [("cancel", "Cancel")]
+    home = bool(plan.get("review"))
+    details = ("details", "Recipe details…" if home else "Details")
     if plan.get("already"):
-        return found + [("details", "Details")]
-    if plan.get("restart"):
-        return found + ([("go", "Go ahead")] if plan["steps"] and not plan["blocked"] else []) + [
-            ("details", "Details")]
+        return found + [details]
     runnable = plan["steps"] and not plan["blocked"]
     if runnable and not plan.get("ready_only"):
-        found.append(("go", "Go ahead"))
+        if plan.get("restart"):
+            label = "Restart service"
+        else:
+            label = "Switch model" if plan.get("stopped") else "Start model"
+        found.append(("go", label if home else "Go ahead"))
+    if plan.get("restart"):
+        return found + [details]
     if runnable and any(step["kind"] not in ("stop", "start") for step in plan["steps"]):
-        found.append(("ready", "Get it ready, but do not start" if not plan.get("ready_only") else "Go ahead"))
-    # Change… only where something can change: a one-node recipe's machine,
+        label = "Go ahead" if plan.get("ready_only") else "Get it ready, but do not start"
+        found.append(("ready", "Prepare without starting" if home else label))
+    # Change… only where something can change: a machine, an eligible pair from Home,
     # where restored or downloaded files come from and go, or the serving
     # image's source where both a copy and a pull are possible.
-    if len(plan.get("serving") or []) == 1 or any(
+    if len(plan.get("serving") or []) == 1 or (home and plan.get("pair_choice")) or any(
             step["kind"] in ("restore", "download")
             or (step["kind"] == "image" and (step.get("facts") or {}).get("copy_possible"))
             for step in plan["steps"]):
-        found.append(("change", "Change…"))
-    found.append(("details", "Details"))
+        found.append(("change", "Change plan…" if home else "Change…"))
+    found.append(details)
     return found
 
 
@@ -1892,6 +1945,7 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("render", "steps", "choices", "facts", "model", "stop-request"):
         sub.add_parser(name).add_argument("--plan", required=True)
     sub.choices["render"].add_argument("--brief", action="store_true")
+    compose_.add_argument("--from-home", action="store_true")
     command_ = sub.add_parser("command")
     command_.add_argument("--plan", required=True)
     which = command_.add_mutually_exclusive_group(required=True)
@@ -2023,14 +2077,19 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError("previews must use NAME=FILE")
                 loaded["restore:None" if key == "restore:-" else key] = load_json(path)
             inventory = load_json(args.inventory)
+            error = args.inventory_error
+            if args.from_home and serving and isinstance(inventory, dict) and not error:
+                error = placement_error(inventory, serving, names, _topology_id(args.repo_root))
             plan = compose(row, entries, names=names, node=args.node, archive_location=location,
                            sizes=snapshot_sizes(args.repo_root, row["spec_id"]),
                            inventory=inventory if isinstance(inventory, dict) else None,
-                           inventory_error=args.inventory_error, sources=found, previews=loaded,
+                           inventory_error=error, sources=found, previews=loaded,
                            hf=load_json(args.hf) if args.hf else None,
                            unanswered=_unanswered(args.repo_root, _topology_id(args.repo_root)),
                            ready_only=args.ready_only, api_key=_api_key(args.repo_root),
                            image_source=args.image_source, stop=args.stop, restart=args.restart)
+            if args.from_home:
+                plan["review"] = review_identity(row, entries, names)
             Path(args.out).write_text(json.dumps(plan, sort_keys=True), encoding="utf-8")
             return 0
         plan = load_json(args.plan)

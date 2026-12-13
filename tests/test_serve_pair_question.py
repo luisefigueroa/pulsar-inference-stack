@@ -36,7 +36,7 @@ def ring_topology(root: Path) -> dict:
 def ring_inventory(*services):
     """A service inventory of the ring; each service is (spec_id, state, saved positions)."""
     nodes = {f"k{index}": {"node_id": IDS[index], "hostname": HOSTS[index], "confirmed": True,
-                           "probe_status": "ok"} for index in range(4)}
+                           "topology_index": index, "probe_status": "ok"} for index in range(4)}
     rows = [{"service_id": spec, "conf": spec, "state": state, "ownership": "managed", "safe_to_stop": True,
              "matches_selected_spec": True,
              "ranks": [{"rank": str(rank), "node": f"k{position}"} for rank, position in enumerate(positions)]}
@@ -55,8 +55,9 @@ def recipe(nodes=2, **fields):
 class RingHarness(Harness):
     def setUp(self):
         super().setUp()
-        self.use_topology(ring_topology(self.root))
-        self.inventory(ring_inventory())
+        topology = ring_topology(self.root)
+        self.use_topology(topology)
+        self.inventory(dict(ring_inventory(), topology_id=topology["topology_id"]))
         self.fixture("image-plan", envelope(image_plan((0, "ok"), (1, "ok"))))
         self.fixture("start-plan", envelope({"checks": []}))
         self.fixture("prepare-plan", envelope(prepare_plan((IDS[0], "reuse"), (IDS[1], "reuse"))))
@@ -221,6 +222,47 @@ class PairQuestion(RingHarness):
         self.assertIn(f"Serve org/model on {HOSTS[3]} and {HOSTS[2]}", text)
         self.assertIn(f"./pulsar start abababababab {placement}", text.replace(" \\ ", " "))
         self.assert_no_unapproved_authority()
+
+    def test_home_reopens_the_current_pair_and_reviews_the_new_roles(self):
+        self.reviewed_stops()
+        self.fixture("prepare-plan", envelope(prepare_plan((IDS[2], "copy"), (IDS[3], "copy"))), nth=2)
+        self.fixture("image-plan", envelope(image_plan((2, "ok"), (3, "ok"))), nth=2)
+        result = self.run_menu(["enter", "1", "Change plan…", "Serving machines…", "3", "enter", "Back"],
+                               PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{QUESTION}\t1", self.default_log.read_text().splitlines())
+        self.assertEqual(self.menus()[4], self.menus()[1])
+        self.assertEqual(self.menus()[5][1:], ["Cancel", "Start model", "Prepare without starting",
+                                                "Change plan…", "Recipe details…"])
+        self.assertIn("No running services will stop.", result.stdout)
+        placement = f"--placement-nodes {HOSTS[2]},{HOSTS[3]}"
+        self.assertIn(f"model prepare {SPEC} {placement} --plan --json", self.commands())
+        self.assertIn(f"image stage {SPEC} {placement} --plan --json", self.commands())
+        self.assertIn(f"start {SPEC} {placement} --dry-run --json", self.commands())
+        self.assertIn(f"Serve org/model on {HOSTS[2]} and {HOSTS[3]}", " ".join(result.stdout.split()))
+        self.assertEqual(self.ran(), [])
+
+    def test_catalog_preparation_can_change_a_diagnosed_pair_without_start(self):
+        self.fixture("prepare-plan", envelope(prepare_plan((IDS[0], "reuse"), (IDS[3], "copy"))), nth=2)
+        self.fixture("image-plan", envelope(image_plan((0, "ok"), (3, "ok"))), nth=2)
+        result = self.run_menu(["Change plan…", "Serving machines…", "1", "Cancel"], "--ready",
+                               "--selected-spec", SPEC, "--node", f"{IDS[2]},{IDS[3]}",
+                               PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{QUESTION}\t3", self.default_log.read_text().splitlines())
+        self.assertIn(f"model prepare {SPEC} --placement-nodes {HOSTS[0]},{HOSTS[3]} --plan --json",
+                      self.commands())
+        self.assertFalse(any(line.startswith(("stop ", "start ")) for line in self.commands()))
+        self.assertEqual(self.ran(), [])
+
+    def test_back_from_home_pair_change_preserves_review_and_previews(self):
+        result = self.run_menu(["1", "Change plan…", "Serving machines…", "esc", "Cancel"],
+                               "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus()[-1], self.menus()[1])
+        self.assertEqual([line for line in self.commands() if line.startswith("start ")],
+                         [f"start {SPEC} --placement-nodes {HOSTS[0]},{HOSTS[3]} --dry-run --json"])
+        self.assertEqual(self.ran(), [])
 
     def test_change_never_offers_another_machine_for_a_pair(self):
         self.fixture("image-plan", envelope(image_plan((0, "ok"), (3, "missing"))))
