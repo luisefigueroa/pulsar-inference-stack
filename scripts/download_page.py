@@ -95,24 +95,37 @@ def nodes(files: dict | None) -> list[str]:
     return found
 
 
-def _matches(document: dict, model: str, commit: str, node: str) -> bool:
-    """The preview must cover the model and node the operator selected."""
+def _preview_problem(document: dict, model: str, ref: str, commit: str, node: str) -> str | None:
+    """Explain a mismatch separately from a missing or unreadable plan."""
+    action = document.get("action")
+    if document.get("kind") != "pulsar-acquisition-plan" or action not in ("download", "reuse"):
+        return "its preview could not be read"
+    if not COMMIT.fullmatch(commit) or (COMMIT.fullmatch(ref) and ref != commit):
+        return "the preview did not confirm the requested commit"
+    if not node or document.get("selected_node") != node:
+        return "the preview did not confirm the selected machine"
     try:
         source = validate_source(document.get("source"))
-        if document.get("action") == "reuse":
-            if validate_home(document.get("home"))["node_id"] != node:
-                return False
-        else:
-            search = document.get("archive_search")
-            if (not isinstance(search, dict) or search.get("archives") != []
-                    or search.get("state") not in ("searched", "unreadable", "not-configured")
-                    or search.get("model_id") != model or search.get("snapshot_revision") != commit):
-                return False
     except ValueError:
-        return False
-    return bool(node and document.get("selected_node") == node
-                and document.get("model_id") == model == source["model_id"]
-                and commit == source["snapshot_revision"])
+        return "the preview did not include a valid file list"
+    if document.get("model_id") != model or source["model_id"] != model or source["snapshot_revision"] != commit:
+        return "the preview and its file list did not confirm the same model and commit"
+    if action == "reuse":
+        try:
+            home = validate_home(document.get("home"))
+        except ValueError:
+            return "the preview did not identify the existing home"
+        if home["node_id"] != node:
+            return "the existing home is on a different machine"
+    # A matching home normally skips the archive search. If a result is
+    # present, it must describe this model and commit for either action.
+    search = document.get("archive_search")
+    if action == "download" or search is not None:
+        if (not isinstance(search, dict) or search.get("archives") != []
+                or search.get("state") not in ("searched", "unreadable", "not-configured")
+                or search.get("model_id") != model or search.get("snapshot_revision") != commit):
+            return "the archive search did not confirm this plan for the selected model and commit"
+    return None
 
 
 def plan(preview, rc: int, *, model: str, ref: str, host: str, node: str, repo_root: Path,
@@ -129,11 +142,10 @@ def plan(preview, rc: int, *, model: str, ref: str, host: str, node: str, repo_r
         document = {}
     commit = str(document.get("snapshot_revision") or "")
     action = document.get("action")
-    if (rc != 0 or document.get("kind") != "pulsar-acquisition-plan"
-            or action not in ("download", "reuse") or not COMMIT.fullmatch(commit)
-            or (COMMIT.fullmatch(ref) and ref != commit) or not _matches(document, model, commit, node)):
-        reason = clean((error or {}).get("message") or (f"its preview exited {rc}" if rc else
-                                                        "its preview could not be read"))
+    reason = (error or {}).get("message") or (f"its preview exited {rc}" if rc else
+                                              _preview_problem(document, model, ref, commit, node))
+    if reason:
+        reason = clean(reason)
         out.emit(f"{model} at {ref} was not downloaded to {host}: {reason}.".replace("..", "."),
                  "✗ ", "  ", prefix_role="fail")
         out.emit("Nothing was changed.", "  ", "  ")
@@ -188,11 +200,10 @@ def plan(preview, rc: int, *, model: str, ref: str, host: str, node: str, repo_r
     # The displayed amount is rounded. Bind approval to all source paths,
     # byte counts and object hashes, even if that amount does not change.
     # A fresh verification may change the timestamp without moving the files.
-    if action == "reuse":
-        location = [document["home"][key] for key in ("snapshot_manifest_id", "hub_path", "path")]
-    else:
-        location = [search["state"], search.get("root")]
-    scope = [node, document["source"], manifest_id, location]
+    home = ([document["home"][key] for key in ("snapshot_manifest_id", "hub_path", "path")]
+            if action == "reuse" else None)
+    archive = [search["state"], search.get("root")] if search is not None else None
+    scope = [node, document["source"], manifest_id, home, archive]
     digest = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
     facts.update(action=action, commit=commit, manifest=str(saved), save=0 if kept else 1, scope=digest)
     return output.getvalue().replace(KEEP, " "), facts

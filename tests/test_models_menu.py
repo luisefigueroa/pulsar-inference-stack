@@ -824,12 +824,53 @@ class DownloadWithoutARecipe(Menu):
                 self.assertEqual(len(self.ran()), 0 if moved else 1)
                 self.assertEqual("changed after the plan was shown" in self.text(result), moved)
 
+    def test_reuse_rechecks_any_archive_search_in_addition_to_the_existing_home(self):
+        for change in ("added", "removed", "state", "root", "identity"):
+            with self.subTest(change=change):
+                original = acquire_plan("reuse", search=None if change == "added" else "searched")
+                updated = acquire_plan("reuse", search=None if change == "removed" else "searched")
+                search = updated["result"]["archive_search"]
+                if change == "state":
+                    search["state"] = "unreadable"
+                elif change == "root":
+                    search["root"] = "/other-backup"
+                elif change == "identity":
+                    search["snapshot_revision"] = "e" * 40
+                self.fixture("acquire-plan", original, nth=1)
+                self.fixture("acquire-plan", updated, nth=2)
+                result = self.go("Keep the files found on spark-2", "Continue", "Back")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.ran(), [])
+                self.assertEqual(self.commands(), SCAN + [self.PLAN, self.CHECK] + SCAN)
+                self.assertIn("changed after the plan was shown", self.text(result))
+
+    def test_a_readable_mismatch_names_what_the_preview_did_not_confirm(self):
+        from scripts.download_page import plan
+        for field, reason in (("commit", "requested commit"), ("source", "valid file list"),
+                              ("search", "archive search"), ("home", "existing home")):
+            with self.subTest(field=field):
+                preview = acquire_plan("reuse")
+                document = preview["result"]
+                if field == "source":
+                    del document["source"]
+                elif field == "search":
+                    document["archive_search"]["model_id"] = "org/other"
+                elif field == "home":
+                    document["home"]["node_id"] = "n2"
+                text, facts = plan(preview, 0, model=NEW, ref="d" * 40 if field == "commit" else COMMIT,
+                                   host="spark-2", node="n1", repo_root=self.root)
+                self.assertEqual(facts["action"], "blocked")
+                self.assertIn(reason, " ".join(text.split()))
+                self.assertNotIn("could not be read", text)
+
     def test_an_initial_preview_for_a_different_machine_never_offers_a_download(self):
         self.fixture("acquire-plan", acquire_plan(host="n2"))
         result = self.go("Continue", "Back")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.commands(), SCAN + [self.PLAN])
         self.assertNotIn("Cancel", [label for menu in self.menus() for label in menu])
+        self.assertIn("the preview did not confirm the selected machine", self.text(result))
+        self.assertNotIn("could not be read", self.text(result))
         self.assertFalse(self.manifest().exists())
 
     def test_files_that_were_to_be_kept_and_are_gone_at_the_run_never_become_a_download(self):
