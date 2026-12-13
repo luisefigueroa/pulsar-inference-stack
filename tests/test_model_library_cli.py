@@ -1318,6 +1318,29 @@ class ModelLibraryCLI(unittest.TestCase):
         self.assertEqual(saved["local_state"], "ready")
         self.assertIn("checked_at", saved)
 
+    def test_reviewed_move_cannot_switch_from_copying_to_reusing_a_destination(self):
+        from model_library.menu_review import fingerprint
+
+        f = self.fixture(2)
+        acquired = self.acquire_candidate(f, nodes=2)
+        args = ("move", "--node", "node-1")
+        plan = self.success(f.run(*args, "--plan", spec=True))
+        source = Path(acquired["home"]["hub_path"])
+        destination = Path(f.cfg["nodes"][1]["home_root"]) / "pulsar-homes" / plan["snapshot_manifest_id"]
+        shutil.copytree(source, destination)
+        retry = self.success(f.run(*args, "--plan", spec=True))
+        self.assertTrue(retry["destination_present"])
+        f.env["_PULSAR_STORAGE_REVIEW"] = fingerprint("move", f.spec["spec_id"], plan)
+        self.failure(f.run(*args, "--yes", spec=True), "changed after review")
+        self.assertTrue(source.is_dir())
+        self.assertTrue(destination.is_dir())
+        self.assertEqual(Store(f.state).home(plan["snapshot_manifest_id"])["node_id"], "node-0")
+
+        f.env["_PULSAR_STORAGE_REVIEW"] = fingerprint("move", f.spec["spec_id"], retry)
+        self.assertEqual(self.success(f.run(*args, "--yes", spec=True))["home"]["node_id"], "node-1")
+        self.assertFalse(source.exists())
+        self.assertFalse(f.events("transfer"))
+
     def test_movement_requires_dependencies_cleared(self):
         f = self.fixture(nodes=2)
         acquired = self.acquire_candidate(f, nodes=2)

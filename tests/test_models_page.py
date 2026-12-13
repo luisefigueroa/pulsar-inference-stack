@@ -1493,6 +1493,79 @@ class MoveAModel(unittest.TestCase):
         self.assertIn("no other node can take it", mp.move_page_options(none)[1][0])
         self.assertEqual(mp.move_destinations(found, "x" * 64), [])
 
+    def test_the_selected_file_set_moves_through_its_named_role(self):
+        first = recipe(nodes=1, snapshots={"target": {"snapshot_manifest_id": MODEL, "model_id": "org/model"},
+                                          "draft": {"snapshot_manifest_id": DRAFT, "model_id": "org/draft"}})
+        second = recipe(OTHER, "org/draft", DRAFT, nodes=1)
+        item = entry(DRAFT, "org/draft", [home("n0")], 4 * G, specs=[SPEC, OTHER])
+        item["catalog_specs"][0]["snapshot"] = "draft"
+        found = cluster([first, second], files([item]))
+        options = mp.move_recipes(found, f"move:{DRAFT}:n2")
+        key = next(target for target, label in options if " · draft" in label)
+        plan = mp.compose(found, key)
+        self.assertEqual(plan["steps"][0]["command"], ["./pulsar", "model", "move", SPEC, "--snapshot",
+                                                       "draft", "--node", "spark-3", "--yes"])
+        self.assertIn("draft · org/draft", mp.render(plan))
+        item["catalog_specs"][0]["snapshot"] = "target"
+        with self.assertRaisesRegex(ValueError, "cannot be moved"):
+            mp.compose(found, key)
+
+    def test_a_shared_move_requires_the_same_selected_recipe_after_reordering(self):
+        rows = [recipe(OTHER, nodes=1), recipe(nodes=1)]
+        target = f"move:{MODEL}:n1"
+        chosen = None
+        for order in ([SPEC, OTHER], [OTHER, SPEC]):
+            found = cluster(rows, files([entry(MODEL, "org/model", [home("n0")], specs=order)]))
+            with self.assertRaisesRegex(ValueError, "select a recipe"):
+                mp.compose(found, target)
+            options = mp.move_recipes(found, target)
+            self.assertEqual(len(options), 2)
+            selected = next(key for key, name in options if OTHER[:12] in name)
+            self.assertEqual(selected, chosen or selected)
+            chosen = selected
+            plan = mp.compose(found, chosen)
+            self.assertEqual(plan["steps"][0]["command"][3], OTHER)
+            self.assertEqual(plan["steps"][0]["facts"]["manifest"], MODEL)
+            for text in (mp.decision(plan), mp.render(plan)):
+                self.assertIn(f"also used by [{SPEC[:12]}]", flat(text))
+        lost = cluster(rows, files([entry(MODEL, "org/model", [home("n0")], specs=[SPEC])]))
+        with self.assertRaisesRegex(ValueError, "cannot be moved"):
+            mp.compose(lost, chosen)
+
+    def test_move_checks_the_selected_manifest_and_explains_destination_reuse(self):
+        target = f"move:{OTHER_FILES}:n2"
+        found = self.found()
+        step = mp.compose(found, target)["steps"][0]
+        preview = {"kind": "pulsar-home-move-plan", "source_node": "n0", "destination_node": "n2",
+                   "snapshot_manifest_id": OTHER_FILES, "transfer_route": "direct-ssh-roce"}
+        for changed in ({"snapshot_manifest_id": MODEL}, {"snapshot_manifest_id": None},
+                        {"destination_present": "unknown"}, {"transfer_route": None}):
+            self.assertNotEqual(mp.assess(step, {"ok": True, "result": {**preview, **changed}})[0], "same")
+        preview["destination_present"] = True
+        plan = mp.compose(found, target, previews={"0": ({"ok": True, "result": preview}, 0)})
+        for view in (mp.render(plan), mp.decision(plan)):
+            self.assertIn("Verify and reuse", flat(view))
+            self.assertIn("No copy is made", flat(view))
+            self.assertIn("spark-3 · 1.80 TiB free after reserve", flat(view))
+            self.assertNotIn("Pulsar copies", flat(view))
+
+    def test_a_short_move_review_still_names_the_other_recipe_and_retirement_condition(self):
+        found = cluster([recipe(OTHER, nodes=1), recipe(nodes=1)],
+                        files([entry(MODEL, "org/model", [home("n0")], specs=[SPEC, OTHER])]))
+        chosen = mp.move_recipes(found, f"move:{MODEL}:n2")[1][0]
+        for reuse in (False, True):
+            document = {"kind": "pulsar-home-move-plan", "source_node": "n0", "destination_node": "n2",
+                        "snapshot_manifest_id": MODEL, "transfer_route": "direct-ssh-roce"}
+            if reuse:
+                document["destination_present"] = True
+            plan = mp.compose(found, chosen, previews={"0": ({"ok": True, "result": document}, 0)})
+            brief = mp.decision(plan, width=80)
+            self.assertLessEqual(len(brief.splitlines()), 7)
+            for word in ("spark-1", "spark-3", "212 GiB", "free after reserve", SPEC[:12], OTHER[:12],
+                         "only after verification" if reuse else "verifies them, then deletes them"):
+                self.assertIn(word, flat(brief))
+            self.assertIn("If interrupted, check both machines", flat(mp.render(plan)))
+
     def test_a_target_is_the_plan_free_up_space_makes_for_the_same_move(self):
         found = self.found()
         plan = mp.compose(found, f"move:{OTHER_FILES}:n2")

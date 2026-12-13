@@ -1929,6 +1929,8 @@ def plan_summary(action: str, row: dict, plan: dict, *, names: NodeNames | None 
         if effect["nothing"]:
             return [f"Nothing to move: the home is already on {target}."]
         source = names(document["source_node"]) if document.get("source_node") else "its current node"
+        if document.get("destination_present"):
+            return [f"Move the home from {source} to {target}. Verify and reuse the files there. No copy is made."]
         routes = {"direct-ssh-roce": "a direct copy over the confirmed RoCE rail",
                   "controller-stream-relay": "streamed through this node over RoCE; this node keeps no copy"}
         if document.get("passes_through"):
@@ -2015,6 +2017,9 @@ def question(action: str, row: dict, *, plan: dict | None = None, snapshot: str 
         target = names(plan.get("destination_node") or node) if (plan.get("destination_node") or node) else "the selected node"
         if plan.get("transfer_route") == "already-home":
             return f"Move the home of {identity} to {target}? It is already there; nothing is copied."
+        if plan.get("destination_present"):
+            return (f"Move the home of {identity} from {source} to {target}? Verify the files already on {target} "
+                    f"before removing the originals from {source}. No copy is made.")
         return f"Move the home of {identity} from {source} to {target}?"
     if action == "prepare":
         steps = _plan_actions(plan)

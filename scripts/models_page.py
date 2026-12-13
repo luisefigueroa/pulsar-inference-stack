@@ -68,7 +68,7 @@ if str(ROOT) not in sys.path:
 
 from model_library.catalog import age_seconds, age_text, record_age  # noqa: E402
 from model_library.catalog_menu import (ARCHIVE_LOCATION, _plan_actions, _plan_document, clean,  # noqa: E402
-                                        members, plan_blocked, plan_effect, plan_summary)
+                                        copy_route_sentences, members, plan_blocked, plan_effect, plan_summary)
 from model_library import menu_review  # noqa: E402
 from model_library.node_names import NodeNames  # noqa: E402
 from model_library.render import can_still_copy, short_size  # noqa: E402
@@ -965,10 +965,10 @@ def move_options(cluster: Cluster) -> list[dict]:
                 if node == short or room is None or room < size:
                     continue
                 if entry.get("catalog_specs"):
-                    choice = move_spec(cluster, entry, node)
-                    if choice is None:
+                    recipes = move_specs(cluster, entry, node)
+                    if not recipes:
                         continue
-                    name, kind = cluster.name(choice[0]), "move"
+                    name, kind = cluster.model_name(spec for spec, _ in recipes), "move"
                 elif entry["snapshot_manifest_id"] in cluster.saved:
                     # No recipe limits where these files may be kept; the command takes their manifest.
                     name, kind = _model(entry), "move-files"
@@ -985,9 +985,9 @@ def move_options(cluster: Cluster) -> list[dict]:
     return found
 
 
-def move_spec(cluster: Cluster, entry: dict, node: str) -> tuple[str, Any] | None:
-    """A catalog recipe of ENTRY's files whose Move home may put them on NODE: any node for a one-node
-    recipe, a serving node for a multi-node one (Move home refuses others)."""
+def move_specs(cluster: Cluster, entry: dict, node: str) -> list[tuple[str, str | None]]:
+    """Recipes that may keep these files on NODE and the set each one uses."""
+    choices = []
     order = cluster.names.order
     for item in entry.get("catalog_specs") or []:
         spec = item.get("spec_id")
@@ -996,9 +996,24 @@ def move_spec(cluster: Cluster, entry: dict, node: str) -> tuple[str, Any] | Non
             continue
         nodes = row["geometry"]["nodes"]
         if nodes == 1 or (node in order and order.index(node) < nodes):
-            name = item.get("snapshot")
-            return spec, (None if not isinstance(row.get("snapshots"), dict) else name)
-    return None
+            name = item.get("snapshot") if isinstance(row.get("snapshots"), dict) else None
+            choices.append((spec, name))
+    return sorted(set(choices), key=lambda pair: (pair[0], pair[1] or ""))
+
+
+def move_recipes(cluster: Cluster, target: str) -> list[tuple[str, str]]:
+    """Use the exact spec and file set after a choice among shared files."""
+    kind, manifest, node = target.split(":", 2)
+    entry = cluster.entry(manifest)
+    if kind != "move" or entry is None:
+        raise ValueError("those files are not in the scan")
+    options = []
+    for spec, role in move_specs(cluster, entry, node):
+        name = cluster.name(spec)
+        suffix = f" · {clean(role)}" if role else ""
+        options.append((f"move:spec:{spec}:{role or ''}:{manifest}:{node}",
+                        f"{name} · {spec[:12]}{suffix}"))
+    return options
 
 
 def unfinished_on(cluster: Cluster, entry: dict) -> list[str]:
@@ -1020,7 +1035,7 @@ def unfinished_on(cluster: Cluster, entry: dict) -> list[str]:
 
 def move_destinations(cluster: Cluster, manifest: str) -> list[tuple[str, str]]:
     """(target, label) for each node that can take the home of MANIFEST's files: every node that
-    answered but its own, where a recipe of the files may keep its home (move_spec; any node for
+    answered but its own, where a recipe of the files may keep its home (move_specs; any node for
     files no recipe uses) and whose homes folder is not known to lack the room. TARGET is what
     compose takes; the command's own preview still decides."""
     entry = cluster.entry(manifest)
@@ -1036,7 +1051,7 @@ def move_destinations(cluster: Cluster, manifest: str) -> list[tuple[str, str]]:
     for node in cluster.ordered(item["node_id"] for item in cluster.nodes):
         if node == home["node_id"] or node in cluster.unread or node in outside:
             continue
-        if kind == "move" and move_spec(cluster, entry, node) is None:
+        if kind == "move" and not move_specs(cluster, entry, node):
             continue
         room = home_room(cluster, node)
         if room is not None and type(size) is int and room < size:
@@ -1324,12 +1339,12 @@ def find_items(cluster: Cluster) -> dict:
                           "Look again.")
             continue
         location = found[0]
-        choice = move_spec(cluster, entry, location["node_id"])
-        if choice is None:
+        choices = move_specs(cluster, entry, location["node_id"])
+        if not choices:
             cannot.append(f"Files of {name} on {cluster.host(location['node_id'])}: its recipes keep their files on "
                           f"their serving nodes, and this node serves none of them. {GET_BACK}.")
             continue
-        spec, snapshot = choice
+        spec, snapshot = choices[0]
         register.append({"spec": spec, "snapshot": snapshot, "node": location["node_id"], "manifest": manifest,
                          "size": entry.get("payload_bytes"), "name": name})
     registered = {item["manifest"] for item in register}
@@ -1582,6 +1597,8 @@ def describe_files(cluster: Cluster, plan: dict) -> None:
                     brief.append(f"{label} · {size} each. " + ". ".join((actions or changes) + shared))
                 elif kind == "move":
                     brief.append(f"{label} · Move originals from {where} to {cluster.host(facts['to'])} ({size})")
+                    brief.append("Verify and reuse destination files." if facts.get("reuse") else "Copy and verify.")
+                    brief.append("Delete originals only after verification.")
                 elif kind == "verify":
                     brief.append(f"{label} · Verify backup ({size})")
                 elif kind == "archive":
@@ -1940,32 +1957,53 @@ def _cluster_plan(cluster: Cluster, plan: dict, spec: str) -> None:
     plan["done"] = f"{name} is removed from the cluster"
 
 
+def _move_step(cluster: Cluster, plan: dict, name: str, what: str, source: str, node: str, size: str,
+               command: list[str], preview: list[str], files: dict) -> None:
+    origin, destination = cluster.host(source), cluster.host(node)
+    room = home_room(cluster, node)
+    capacity = f"{_size(room)} free after reserve" if room is not None else "free space unknown"
+    title = f"Move {what} of {name} from {origin} to {destination} ({size})."
+    plan["steps"].append(_step(
+        "move", f"{title} Pulsar copies the files to {destination}, verifies them, then deletes them on {origin}.",
+        command, preview, {**files, "from": source, "to": node, "changes": f"frees {size} on {origin}"},
+        authority=True, entries=cluster.entries, summary=title.rstrip(".")))
+    plan["footer"] = [f"{destination} · {capacity}. Dependent copies block the move."]
+    plan["move_help"] = [
+        f"Nothing is lost: the files on {origin} are deleted only after the copy on {destination} verifies.",
+        "If interrupted, check both machines before retrying."]
+    plan["done"] = f"the files of {name} are on {destination}"
+
+
 def _move_plan(cluster: Cluster, plan: dict, rest: str) -> None:
+    choice = None
+    if rest.startswith("spec:"):
+        _, spec, role, rest = rest.split(":", 3)
+        choice = (spec, role or None)
     manifest, _, node = rest.partition(":")
     entry = cluster.entry(manifest)
     if entry is None:
         raise ValueError("those files are not in the scan")
     home = next((location for location in entry.get("locations") or [] if location.get("registered_home")), None)
-    choice = move_spec(cluster, entry, node)
-    if home is None or choice is None:
+    eligible = move_specs(cluster, entry, node)
+    if not choice and len(eligible) > 1:
+        raise ValueError("select a recipe for these shared files")
+    if home is None or not eligible or (choice and choice not in eligible):
         raise ValueError("those files cannot be moved there")
-    spec, snapshot = choice
+    spec, snapshot = choice or eligible[0]
+    if cluster.manifests(spec).get(snapshot) != manifest:
+        raise ValueError("the selected recipe no longer uses this file set")
     row = cluster.catalog[spec]
     name = cluster.name(spec)
     source, size = home["node_id"], _size(entry.get("payload_bytes"))
     plan["title"] = f"Move the files of {name} to {cluster.host(node)}"
     args = _snapshot_args(row, snapshot)
-    plan["steps"].append(_step(
-        "move", f"Move {_what(row, snapshot)} of {name} from {cluster.host(source)} to {cluster.host(node)} ({size}). "
-                f"Pulsar copies them to {cluster.host(node)}, checks them there, then deletes them on "
-                f"{cluster.host(source)}. They stay its home, the copy Pulsar keeps.",
-        ["./pulsar", "model", "move", spec, *args, "--node", cluster.host(node), "--yes"],
-        ["./pulsar", "model", "move", spec, *args, "--node", cluster.host(node), "--plan", "--json"],
-        {"spec": spec, "snapshot": snapshot, "from": source, "to": node, "changes": f"frees {size} on "
-         f"{cluster.host(source)}"}, authority=True, entries=cluster.entries))
-    plan["footer"] = [f"Nothing is lost: the files on {cluster.host(source)} are deleted only after the copy on "
-                      f"{cluster.host(node)} verifies. If the move stops, the files stay on {cluster.host(source)}."]
-    plan["done"] = f"the files of {name} are on {cluster.host(node)}"
+    command = ["./pulsar", "model", "move", spec, *args, "--node", cluster.host(node)]
+    _move_step(cluster, plan, name, _what(row, snapshot), source, node, size, [*command, "--yes"],
+               [*command, "--plan", "--json"], {"spec": spec, "snapshot": snapshot, "manifest": manifest})
+    others = sorted({item["spec_id"] for item in entry.get("catalog_specs") or [] if item.get("spec_id")} - {spec})
+    if others:
+        plan["footer"].insert(0, "These originals are also used by " +
+                              _list([f"[{other[:12]}]" for other in others]) + ".")
 
 
 def _files_command(action: list[str], item: dict, *extra: str) -> tuple[list[str], list[str]]:
@@ -2022,15 +2060,8 @@ def _files_move_plan(cluster: Cluster, plan: dict, rest: str) -> None:
     if item["stays"]:
         plan["blocked"].append(f"Its home cannot move: {item['stays']}.")
     command, preview = _files_command(["move"], item, "--node", cluster.host(node))
-    plan["steps"].append(_step(
-        "move", f"Move the files of {item['name']} from {cluster.host(source)} to {cluster.host(node)} ({size}). "
-                f"Pulsar copies them to {cluster.host(node)}, checks them there, then deletes them on "
-                f"{cluster.host(source)}. They stay its home, the copy Pulsar keeps.", command, preview,
-        {"manifest": item["id"], "from": source, "to": node, "changes": f"frees {size} on {cluster.host(source)}"},
-        authority=True, entries=cluster.entries))
-    plan["footer"] = [f"Nothing is lost: the files on {cluster.host(source)} are deleted only after the copy on "
-                      f"{cluster.host(node)} verifies. If the move stops, the files stay on {cluster.host(source)}."]
-    plan["done"] = f"the files of {item['name']} are on {cluster.host(node)}"
+    _move_step(cluster, plan, item["name"], "the files", source, node, size, command, preview,
+               {"manifest": item["id"]})
 
 
 def _files_backup_plan(cluster: Cluster, plan: dict, manifest: str) -> None:
@@ -2260,8 +2291,12 @@ def assess(step: dict, preview: Any, rc: int = 0, names: NodeNames | None = None
     if kind == "move":
         if document.get("kind") != "pulsar-home-move-plan":
             return "blocked", "Move home's preview did not return its plan"
+        if not facts.get("manifest") or not isinstance(document.get("destination_present", False), bool):
+            return "blocked", "the move preview did not identify the files or the destination"
         if document.get("transfer_route") == "already-home":
             return "skip", f"the files are already on {names(facts.get('to'))}"
+        if document.get("transfer_route") not in ("direct-ssh-roce", "controller-stream-relay"):
+            return "blocked", "the move preview did not identify its transfer route"
         if document.get("source_node") != facts.get("from") or document.get("destination_node") != facts.get("to"):
             return "differs", "it would move the files between other nodes than the plan said"
         return "same", ""
@@ -2334,6 +2369,17 @@ def refine(step: dict, preview: Any, cluster: Cluster) -> None:
     document, _ = envelope_result(preview)
     if step["kind"] in menu_review.ACTIONS:
         step["review"] = _reviewed_records(step, document)
+    if step["kind"] == "move":
+        step["facts"]["reuse"] = bool(document.get("destination_present"))
+        if document.get("destination_present"):
+            step["sentence"] = (step["summary"] + ". Verify and reuse the files already there. "
+                                "Remove the originals only after verification. No copy is made.")
+        else:
+            routes = copy_route_sentences(document, cluster.names)
+            if document.get("transfer_route") == "controller-stream-relay":
+                routes.insert(0, "The transfer goes through this machine.")
+            if routes:
+                step["sentence"] += " " + " ".join(routes)
     if step["kind"] == "archive":
         step["facts"]["archive_root"] = document["archive_root"]
     if step["kind"] == "purge" and isinstance(document, dict):
@@ -2384,7 +2430,7 @@ def render(plan: dict, *, width: int | None = None) -> str:
             mark = f"  {index}. "
             out.emit(step["sentence"], mark, " " * len(mark))
         out.blank()
-        for line in plan["footer"]:
+        for line in plan["footer"] + plan.get("move_help", []):
             out.emit(line)
         if plan.get("file_details"):
             out.blank()
@@ -2549,6 +2595,9 @@ def main(argv: list[str] | None = None) -> int:
     destinations = sub.add_parser("destinations")
     destinations.add_argument("--manifest", required=True)
     readers.append(destinations)
+    recipes = sub.add_parser("move-recipes")
+    recipes.add_argument("--target", required=True)
+    readers.append(recipes)
     refresh = sub.add_parser("after-backup")
     refresh.add_argument("--plan", required=True)
     readers.append(refresh)
@@ -2592,7 +2641,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     width = max(MIN_WIDTH, min(MAX_WIDTH, args.width or terminal_width()))
     try:
-        if args.command in ("page", "choices", "screen", "options", "previews", "compose", "destinations", "after-backup"):
+        if args.command in ("page", "choices", "screen", "options", "previews", "compose", "destinations", "move-recipes", "after-backup"):
             if args.catalog:
                 with open(args.catalog, encoding="utf-8") as stream:
                     entries = _entries(stream)
@@ -2613,6 +2662,9 @@ def main(argv: list[str] | None = None) -> int:
                 for action, label, card in page_cards(cluster, width,
                                                       lambda line: writer.paint(line, ["choice"] * len(line))):
                     print(f"{action}\t{label}\t{card}")
+            elif args.command == "move-recipes":
+                for target, label in move_recipes(cluster, args.target):
+                    print(f"{target}\t{choice_label(label, width)}")
             elif args.command == "destinations":
                 for target, label in move_destinations(cluster, args.manifest):
                     print(f"{target}\t{choice_label(label, width)}")

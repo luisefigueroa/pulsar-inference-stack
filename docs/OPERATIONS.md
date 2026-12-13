@@ -1520,8 +1520,11 @@ the manifest and where the original files are. Protection and removal
 of serving copies cover the complete recipe. Releasing a reference can
 leave files for another spec. The preview names those shared copies.
 
-For menu actions that pin, unpin, purge, back up files or remove originals,
+For menu actions that pin, unpin, purge, move, back up files or remove originals,
 Pulsar checks the reviewed step again while it holds the storage lock.
+When several recipes can move the same files, select a recipe for the move.
+A move must still use the selected file set, machines and transfer route.
+If the destination files appear or disappear, review the move again.
 A backup must still select the same files and archive location. If the records
 changed, the step stops. Check the files again before you proceed.
 Earlier steps that completed stay in effect.

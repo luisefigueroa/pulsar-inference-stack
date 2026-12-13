@@ -420,11 +420,32 @@ class FreeUpSpace(Menu):
         # Unpinning is the operator's own choice and plan; nothing is purged with it.
         self.assertEqual(self.ran(), [f"model unpin {SPEC} --yes"])
 
+    def test_a_shared_move_asks_for_the_recipe_and_preserves_the_destination_on_back(self):
+        self.entries(recipe(OTHER, nodes=1), recipe(nodes=1))
+        self.fixture("files", envelope(files([entry(MODEL, "org/model", [home("n0")], specs=[OTHER, SPEC])])))
+        self.fixture("move-plan", envelope({"kind": "pulsar-home-move-plan", "source_node": "n0",
+                                            "snapshot_manifest_id": MODEL, "destination_node": "n2",
+                                            "transfer_route": "direct-ssh-roce"}))
+        destination = "spark-3 (1.80 TiB free after its reserve)"
+        selected = f"org/model (recipe 1 of 2) · {OTHER[:12]}"
+        result = self.run_menu([MOVE, "Move org/model from spark-1", destination, "Back", destination,
+                                selected, "Cancel", selected, "Go ahead", "Continue", "Back", "Back"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ran(), [f"model move {OTHER} --node spark-3 --yes"])
+        menus = [page for page in self.menus() if page[0] == "Which recipe should move the files?"]
+        self.assertEqual(len(menus), 3)
+        self.assertIn(SPEC[:12], menus[0][1])
+        self.assertIn(OTHER[:12], menus[0][2])
+        self.assertIn("Which node should keep the files?\t1", self.default_log.read_text())
+        self.assertIn("Which recipe should move the files?\t1", self.default_log.read_text())
+        self.assertEqual(self.commands().count("model files --json"), 2)
+
     def test_moving_a_home_off_a_node_past_its_reserve_is_a_named_step(self):
         self.entries(recipe(OTHER, "org/other", OTHER_FILES, home_node="n0", nodes=1))
         self.fixture("files", envelope(files([entry(OTHER_FILES, "org/other", [home("n0")], 60 * G, specs=[OTHER])])))
         self.fixture("budget", envelope(budget(short=("n0",))))
         self.fixture("move-plan", envelope({"kind": "pulsar-home-move-plan", "source_node": "n0",
+                                            "snapshot_manifest_id": OTHER_FILES,
                                             "destination_node": "n1", "transfer_route": "direct-ssh-roce"}))
         result = self.run_menu(["Free up space…", "1", "Go ahead", "Continue", "Back", "Back"], COLUMNS="60")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -567,6 +588,17 @@ class FilesWithNoRecipe(Menu):
         self.assertIn("✓ Done: the files of new/model @ cccccccc are on spark-3.", text)
         self.assert_plain_choices()
         self.assert_no_unapproved_authority()
+
+    def test_move_rechecks_destination_reuse_before_dispatch(self):
+        move = {"kind": "pulsar-home-move-plan", "snapshot_manifest_id": self.files_id, "source_node": "n1",
+                "destination_node": "n2", "transfer_route": "controller-stream-relay"}
+        self.fixture("move-plan", envelope(move))
+        self.fixture("move-plan", envelope({**move, "destination_present": True}), nth=2)
+        result = self.run_menu([MOVE, "Move new/model @ cccccccc from spark-2",
+                                "spark-3 (1.80 TiB free after its reserve)", "Go ahead", "Continue", "Back", "Back"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ran(), [])
+        self.assertIn("Step 1 did not run: the storage records changed after review", self.text(result))
 
     def test_move_a_model_runs_nothing_on_back_or_cancel(self):
         for answers in ([MOVE, "Back", "Back"],

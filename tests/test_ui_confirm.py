@@ -1852,6 +1852,7 @@ class BundledGumModels(BundledGum):
             ready_model(), entry(OTHER_FILES, "org/other", [home("n0")], 60 * G, specs=[OTHER])]))))
         (root / "fixtures" / "move-plan.json").write_text(json.dumps(envelope({
             "kind": "pulsar-home-move-plan", "source_node": "n0", "destination_node": "n1",
+            "snapshot_manifest_id": OTHER_FILES,
             "transfer_route": "direct-ssh-roce"})))
         for columns in (80, 60):
             with self.subTest(columns=columns):
