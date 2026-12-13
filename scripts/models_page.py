@@ -906,7 +906,7 @@ def files_archive_after(cluster: Cluster, item: dict, *, plan: bool, archive_fir
 def _archive_after(cluster: Cluster, archived: bool, age, size, *, plan: bool, archive_first: bool) -> str:
     configured = cluster.archive_location == "configured"
     if archive_first:
-        return "Its archive is made first and stays, so it can be restored without the internet."
+        return "Removal needs verified backups. They stay for offline recovery."
     if archived:
         verified = f"verified {age_text(age)}" if age is not None else "verified (age unknown)"
         if configured:
@@ -1555,7 +1555,12 @@ def describe_files(cluster: Cluster, plan: dict) -> None:
             original = next((item["node_id"] for item in entry.get("locations") or []
                              if item.get("registered_home")), None)
             where = cluster.host(original) if original else "not confirmed"
-            if not whole and role:
+            if kind == "archive" and facts.get("archive_action") == "verify":
+                step["sentence"] = (f"Verify the originals of {label} on {where} and the existing backup. "
+                                    "No files are copied or replaced.")
+                step["summary"] = f"Verify the existing backup of {label}"
+                facts["changes"] = "records the verified backup"
+            elif not whole and role:
                 step["summary"] = f"{label} · {step['summary']}"
             if (spec, role) in named:
                 details.append(label)
@@ -1568,7 +1573,8 @@ def describe_files(cluster: Cluster, plan: dict) -> None:
             if whole:
                 changes, shared, grouped = _serving_changes(cluster, spec, entry, manifest, kind, labels[kind], released)
             else:
-                changes, shared, grouped = [labels[kind]], [], {}
+                action = "Verify existing backup" if facts.get("archive_action") == "verify" else labels[kind]
+                changes, shared, grouped = [action], [], {}
             details.extend(changes + shared)
             if compact:
                 if whole:
@@ -1579,7 +1585,13 @@ def describe_files(cluster: Cluster, plan: dict) -> None:
                 elif kind == "verify":
                     brief.append(f"{label} · Verify backup ({size})")
                 elif kind == "archive":
-                    brief.append(f"{label} · Back up from {where} ({size})")
+                    mode = facts.get("archive_action")
+                    if mode == "verify":
+                        brief.append(f"{label} · Verify originals on {where} and existing backup ({size}). No copy.")
+                    elif mode == "copy":
+                        brief.append(f"{label} · Copy from {where} to a new backup ({size}).")
+                    else:
+                        brief.append(f"{label} · Verify the backup if present. Only copy from {where} if absent ({size}).")
                 else:
                     brief.append(f"{label} · Remove originals on {where} ({size})")
             elif role or len(specs) > 1 or shared:
@@ -2265,6 +2277,8 @@ def assess(step: dict, preview: Any, rc: int = 0, names: NodeNames | None = None
     if kind == "archive":
         if document.get("kind") != "pulsar-archive-plan":
             return "blocked", "the archive preview did not return its plan"
+        if "archive_action" in document and document["archive_action"] not in ("copy", "verify"):
+            return "blocked", "the archive preview did not identify what would be copied"
         if not facts.get("manifest") or not isinstance(document.get("archive_root"), str) or not document["archive_root"]:
             return "blocked", "the archive preview did not identify the files and backup location"
         if (document.get("home") or {}).get("node_id") != facts.get("node"):
@@ -2326,6 +2340,8 @@ def refine(step: dict, preview: Any, cluster: Cluster) -> None:
         size = plan_effect("purge", document).get("removed_bytes")
         if type(size) is int and STATUS_WORDS["size-unknown"] in step["sentence"]:
             step["sentence"] = step["sentence"].replace(STATUS_WORDS["size-unknown"], _size(size), 1)
+    if step["kind"] == "archive" and "archive_action" in document:
+        step["facts"]["archive_action"] = document["archive_action"]
     if step["kind"] == "adopt" and isinstance(document, dict) and step["facts"].get("copy_to") is None:
         # Prepare acts on every serving node at once: a node with neither files nor a copy to take over
         # gets a copy in the same run. The plan says so, so the run never copies what it did not say.
@@ -2414,7 +2430,7 @@ def decision(plan: dict, *, width: int | None = None) -> str:
     if plan.get("unknown"):
         out.emit(plan["unknown"])
     if plan.get("compact_sets") and any(step["kind"] == "archive" for step in plan["steps"]):
-        out.emit("Create missing backups. Verify any existing backups without replacing them.")
+        out.emit("No backup is replaced.")
     for step in ([] if plan.get("compact_sets") else plan["steps"]):
         # Remove records a shorter sentence with the same file set, machine
         # and size. Keep every effect of the other steps, including releases

@@ -612,10 +612,11 @@ class Intents(Menu):
         self.assert_plain_choices()
 
     def test_backup_stops_when_the_file_set_or_archive_location_changes(self):
-        current = {"kind": "pulsar-archive-plan", "home": {"node_id": "n0"},
+        current = {"kind": "pulsar-archive-plan", "home": {"node_id": "n0"}, "archive_action": "verify",
                    "archive_root": str(self.archive), "snapshot_manifest_id": MODEL}
         self.fixture("archive-plan", envelope(current))
-        for change in ({"snapshot_manifest_id": DRAFT}, {"archive_root": str(self.root / "another")}):
+        for change in ({"snapshot_manifest_id": DRAFT}, {"archive_root": str(self.root / "another")},
+                       {"archive_action": "copy"}):
             self.fixture("archive-plan", envelope({**current, **change}), nth=2)
             result = self.run_menu(["Back up a model to the archive…", "Back up org/model", "Go ahead", "Continue",
                                     "Back", "Back"], **self.with_archive())

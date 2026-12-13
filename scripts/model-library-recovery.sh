@@ -18,7 +18,14 @@ archive_create() {
     model_transfer_plan_route "$rank" 0 || true
   fi
   if [ "$PLAN" -eq 1 ] || [ -n "${_PULSAR_STORAGE_REVIEW:-}" ]; then
-    result=$(model_json kind pulsar-archive-plan snapshot_manifest_id "$MANIFEST_ID" home: "$HOME_JSON" archive_root "$PULSAR_COLD_ROOT")
+    # Only the Storage menu needs the distinction for its review. The
+    # ordinary command's preview keeps its existing JSON shape.
+    local -a detail=()
+    if [ "${_PULSAR_MENU_ARCHIVE:-0}" = 1 ]; then
+      if [ "$exists" = 1 ]; then detail=(archive_action verify); else detail=(archive_action copy); fi
+    fi
+    result=$(model_json kind pulsar-archive-plan snapshot_manifest_id "$MANIFEST_ID" home: "$HOME_JSON" \
+      archive_root "$PULSAR_COLD_ROOT" "${detail[@]}")
     if [ "$ROUTE_PASSES" != '[]' ] || [ -n "$ROUTE_REFUSAL" ]; then
       result=$(model_transfer_route_plan "$result" "$(json_fields "$HOME_JSON" node_id)") || die "could not check the copy route"
     fi

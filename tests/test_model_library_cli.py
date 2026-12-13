@@ -497,6 +497,24 @@ class ModelLibraryCLI(unittest.TestCase):
         self.assertEqual(f.events('transfer'), transfers)
         self.success(f.run('purge', '--plan', spec=True))
 
+    def test_storage_menu_checks_archive_presence_again_under_the_lock(self):
+        from model_library.menu_review import fingerprint
+
+        f = self.fixture()
+        self.acquire_candidate(f)
+        public = self.success(f.run("archive", "create", "--plan", spec=True))
+        self.assertNotIn("archive_action", public)
+        f.env["_PULSAR_MENU_ARCHIVE"] = "1"
+        plan = self.success(f.run("archive", "create", "--plan", spec=True))
+        self.assertEqual(plan, {**public, "archive_action": "copy"})
+        f.env["_PULSAR_STORAGE_REVIEW"] = fingerprint("archive", f.spec["spec_id"], plan)
+        self.assertTrue(self.success(f.run("archive", "create", "--yes", spec=True))["verified"])
+        self.failure(f.run("archive", "create", "--yes", spec=True), "changed after review")
+        plan = self.success(f.run("archive", "create", "--plan", spec=True))
+        self.assertEqual(plan["archive_action"], "verify")
+        f.env["_PULSAR_STORAGE_REVIEW"] = fingerprint("archive", f.spec["spec_id"], plan)
+        self.assertTrue(self.success(f.run("archive", "create", "--yes", spec=True))["verified"])
+
     def test_reviewed_backup_cannot_write_to_a_different_location(self):
         from model_library.menu_review import fingerprint
 
