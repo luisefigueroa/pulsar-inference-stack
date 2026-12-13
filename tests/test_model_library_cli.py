@@ -1054,6 +1054,44 @@ class ModelLibraryCLI(unittest.TestCase):
         self.assertEqual({p: p.read_bytes() for p in f.state.rglob('*.json')}, before)
         self.assertEqual(f.events('transfer'), [])
 
+    def test_reviewed_restore_checks_archive_location_and_destination_before_staging(self):
+        from model_library.menu_review import fingerprint
+
+        f = self.fixture(2)
+        acquired = self.acquire_candidate(f, nodes=2)
+        self.success(f.run("archive", "create", "--yes", spec=True))
+        self.success(f.run("remove", "--yes", spec=True))
+        args = ("restore", "--node", "node-0")
+        plan = self.success(f.run(*args, "--plan", spec=True))
+        f.env["_PULSAR_STORAGE_REVIEW"] = fingerprint("restore", f.spec["spec_id"], plan)
+
+        other = self.root / "alternate"
+        shutil.copytree(plan["archive_root"], other)
+        f.env["PULSAR_COLD_ROOT"] = str(other)
+        before = len(f.events("node-operation"))
+        self.failure(f.run(*args, "--yes", spec=True), "changed after review")
+        f.env["PULSAR_COLD_ROOT"] = plan["archive_root"]
+        self.failure(f.run("restore", "--node", "node-1", "--yes", spec=True), "changed after review")
+        f.cfg["node_fault"] = dict(operation="space", rank=0)
+        f.save()
+        self.failure(f.run(*args, "--yes", spec=True), "changed after review")
+        self.assertNotIn("begin-home", [event["operation"] for event in f.events("node-operation")[before:]])
+        self.assertFalse(Path(acquired["home"]["path"]).exists())
+        del f.cfg["node_fault"]
+        f.save()
+        self.assertEqual(self.success(f.run(*args, "--yes", spec=True))["home"]["node_id"], "node-0")
+
+    def test_reviewed_restore_tracks_the_capacity_result_across_disk_activity(self):
+        from model_library.menu_review import fingerprint
+
+        def review(available):
+            return fingerprint("restore", "spec", {"total_bytes": 200, "destination_space": available})
+
+        self.assertEqual(review({"available": 200}), review({"available": 280}))
+        self.assertNotEqual(review({"available": 200}), review({"available": 199}))
+        self.assertNotEqual(review({"available": 199}), review(None))
+        self.assertNotEqual(review(None), review({"available": 200}))
+
     def test_restore_preview_shows_payload_and_optional_space_without_staging(self):
         f = self.fixture(nodes=2)
         acquired = self.acquire_candidate(f, nodes=2)
@@ -1160,6 +1198,40 @@ class ModelLibraryCLI(unittest.TestCase):
         self.failure(f.run("acquire", "--model-id", f.cfg["model_id"], "--revision", "main", "--yes"), "exact commit")
         self.failure(f.run("acquire", "--model-id", f.cfg["model_id"], "--revision", f.cfg["revision"]), "requires --yes")
         self.assertFalse(f.events("download"))
+
+    def test_reviewed_registration_never_downloads_if_the_original_disappears(self):
+        from model_library.menu_review import fingerprint
+
+        f = self.fixture(2)
+        self.acquire_candidate(f, nodes=2)
+        args = ("acquire", "--node", "node-0")
+        reuse = self.success(f.run(*args, "--plan", spec=True))
+        review = fingerprint("register", f.spec["spec_id"], reuse)
+        f.env["_PULSAR_STORAGE_REVIEW"] = review
+        self.assertTrue(self.success(f.run(*args, "--yes", spec=True))["reused"])
+        del f.env["_PULSAR_STORAGE_REVIEW"]
+        self.success(f.run("remove", "--yes", spec=True))
+        f.cfg["hub_unavailable"] = True
+        f.save()
+        f.env["_PULSAR_STORAGE_REVIEW"] = "reuse:preview"
+        self.failure(f.run(*args, "--plan", spec=True), "Nothing was downloaded")
+        f.env["_PULSAR_STORAGE_REVIEW"] = review
+        self.failure(f.run(*args, "--yes", spec=True), "Nothing was downloaded")
+        self.assertEqual(len(f.events("download")), 1)
+        self.assertFalse(Path(reuse["home"]["path"]).exists())
+
+    def test_a_reviewed_download_cannot_change_machines_even_at_the_same_commit(self):
+        from model_library.menu_review import fingerprint
+
+        f = self.fixture(2)
+        args = ("acquire", "--model-id", f.cfg["model_id"], "--revision", f.cfg["revision"])
+        plan = self.success(f.run(*args, "--node", "node-1", "--plan"))
+        f.env["_PULSAR_STORAGE_REVIEW"] = fingerprint("acquire", "", plan)
+        self.failure(f.run(*args, "--node", "node-0", "--yes"), "changed after review")
+        self.assertFalse(f.events("download"))
+        result = self.success(f.run(*args, "--node", "node-1", "--yes"))
+        self.assertEqual(result["home"]["node_id"], "node-1")
+        self.assertEqual(len(f.events("download")), 1)
 
     def test_verified_reuse_does_not_download_again(self):
         f = self.fixture(nodes=2)
@@ -1765,6 +1837,89 @@ class ModelLibraryCLI(unittest.TestCase):
     def node_views(self, f):
         return {node["node_id"]: [(v["rank"], v["hub_path"]) for v in Store(Path(node["view_root"]) / ".pulsar-node")
                                   .views(spec_id=f.spec["spec_id"])] for node in f.cfg["nodes"]}
+
+    def test_reviewed_registration_cannot_copy_into_a_missing_folder(self):
+        from model_library.menu_review import fingerprint
+
+        f, folders = self.records_lost_everywhere()
+        args = ("prepare", "--adopt-unrecorded")
+        plan = self.success(f.run(*args, "--plan", spec=True))
+        self.assertEqual(plan["actions"][1]["action"], "adopt")
+        before = len(f.events("transfer"))
+        f.env["_PULSAR_STORAGE_REVIEW"] = fingerprint("adopt", f.spec["spec_id"], plan)
+        kept = self.root / "original"
+        folders[1].rename(kept)
+        self.failure(f.run(*args, "--yes", spec=True), "changed after review")
+        self.assertFalse(folders[1].exists())
+        self.assertEqual(len(f.events("transfer")), before)
+        self.assertEqual(self.node_views(f), {node["node_id"]: [] for node in f.cfg["nodes"]})
+
+        kept.rename(folders[1])
+        self.success(f.run(*args, "--yes", spec=True))
+        self.assertEqual(len(f.events("transfer")), before)
+        self.assertEqual(self.node_views(f)["node-1"], [(1, str(folders[1]))])
+
+    def test_another_name_for_prepared_files_can_only_reuse_them_on_the_same_machines(self):
+        from model_library.menu_review import preparation_member
+
+        member = {"snapshot_manifest_id": "a" * 64, "actions": [
+            {"node_id": "n1", "rank": 0, "action": "copy", "remaining_bytes": 100},
+            {"node_id": "n2", "rank": 1, "action": "home-view"}]}
+        first, second = dict(member, snapshot="target"), dict(member, snapshot="draft")
+        plan = {"snapshots": [first, second]}
+        self.assertEqual(preparation_member(plan, "target"), first)
+        self.assertEqual(preparation_member(plan, "draft")["actions"], [
+            {"node_id": "n1", "rank": 0, "action": "reuse"},
+            {"node_id": "n2", "rank": 1, "action": "reuse"}])
+        self.assertEqual(second["actions"][0]["action"], "copy")
+        with self.assertRaises(ValueError):
+            preparation_member(plan, "missing")
+
+    def test_reviewed_preparation_binds_rehashed_copies_through_the_verification_cache(self):
+        from model_library.menu_review import fingerprint
+
+        f = self.speculative_fixture(nodes=2, draft_home=1)
+        self.success(f.run("prepare", "--yes", spec=True))
+        previous = self.recipe_variant(f)
+        transfers = f.events("transfer")
+        for view in Store(f.state).views(spec_id=previous["spec_id"]):
+            path = Path(view["path"]) / "weights.bin"
+            observed = path.stat()
+            os.utime(path, ns=(observed.st_atime_ns, observed.st_mtime_ns + 1_000_000))
+
+        plan = self.success(f.run("prepare", "--plan", spec=True))
+        stamps = [step["source_view"]["verification"] for member in plan["snapshots"]
+                  for step in member["actions"] if step["action"] == "bind"]
+        self.assertEqual([stamp["method"] for stamp in stamps], ["sha256", "sha256"])
+        review = fingerprint("prepare", f.spec["spec_id"], plan)
+        stamps[0]["method"] = "metadata"
+        self.assertEqual(fingerprint("prepare", f.spec["spec_id"], plan), review)
+        stamps[0]["files"]["weights.bin"][-1] += 1
+        self.assertNotEqual(fingerprint("prepare", f.spec["spec_id"], plan), review)
+
+        f.env["_PULSAR_STORAGE_REVIEW"] = review
+        self.success(f.run("prepare", "--yes", spec=True))
+        self.assertEqual(f.events("transfer"), transfers)
+        self.assertEqual(len(Store(f.state).views(spec_id=f.spec["spec_id"])), 4)
+
+    def test_reviewed_preparation_checks_every_file_set_before_creating_any_copy(self):
+        from model_library.menu_review import fingerprint
+
+        f = self.speculative_fixture(nodes=2, draft_home=1)
+        plan = self.success(f.run("prepare", "--plan", spec=True))
+        self.assertEqual(len(plan["snapshots"]), 2)
+        other = copy.deepcopy(plan)
+        other["snapshots"][-1]["actions"][0]["action"] = "reuse"
+        self.assertNotEqual(other, plan)
+        before = len(f.events("transfer"))
+        f.env["_PULSAR_STORAGE_REVIEW"] = fingerprint("prepare", f.spec["spec_id"], other)
+        self.failure(f.run("prepare", "--yes", spec=True), "changed after review")
+        self.assertEqual(len(f.events("transfer")), before)
+        self.assertEqual(Store(f.state).views(spec_id=f.spec["spec_id"]), [])
+
+        f.env["_PULSAR_STORAGE_REVIEW"] = fingerprint("prepare", f.spec["spec_id"], plan)
+        self.success(f.run("prepare", "--yes", spec=True))
+        self.assertEqual(len(Store(f.state).views(spec_id=f.spec["spec_id"])), 4)
 
     def test_prepare_adopts_an_unrecorded_copy_only_when_asked_and_after_hashing_it(self):
         self.failure(subprocess.run(["bash", str(ROOT / "scripts/model-library.sh"), "purge", "f" * 64,

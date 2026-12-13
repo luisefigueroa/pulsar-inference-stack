@@ -701,11 +701,15 @@ class Intents(Menu):
 
 class LookForFiles(Menu):
     def test_it_records_a_home_through_downloads_reuse_then_takes_over_the_copies_with_the_flag(self):
+        pulsar = self.root / "pulsar"
+        pulsar.write_text(pulsar.read_text().replace(
+            "key=acquire-plan ;;", 'key=acquire-plan; echo "${_PULSAR_STORAGE_REVIEW:-}" > "$TMPDIR/preview" ;;'))
         self.entries(recipe(home_node=None))
         self.fixture("files", envelope(files([entry(MODEL, "org/model", [found_home("n0"), lost_copy("n1"),
                                                                          lost_copy("n2")], specs=[SPEC])])))
         self.fixture("acquire-plan", envelope({"kind": "pulsar-acquisition-plan", "action": "reuse",
-                                               "home": {"node_id": "n0"}}))
+                                               "manifest": {"manifest_id": MODEL},
+                                               "home": {"node_id": "n0", "snapshot_manifest_id": MODEL}}))
         self.fixture("prepare-plan", prepare_preview(("n0", "home-view"), ("n1", "adopt"), ("n2", "adopt")))
         result = self.run_menu([FIND, "Go ahead", "Continue", "Back"])
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -716,6 +720,7 @@ class LookForFiles(Menu):
                       "Download checks them first; nothing is downloaded.", text)
         self.assertIn("2. Take over the copies of org/model found on spark-2 and spark-3 after checking every file",
                       text)
+        self.assertEqual((self.root / "preview").read_text().strip(), "reuse:preview")
         # Nothing ran before Go ahead: each step's own preview runs at its turn, then the step.
         self.assertEqual(self.commands(), SCAN + [
             f"model acquire {SPEC} --node spark-1 --plan --json", f"model acquire {SPEC} --node spark-1 --yes",

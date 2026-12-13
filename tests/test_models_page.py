@@ -1065,14 +1065,18 @@ class LookForFiles(unittest.TestCase):
     def test_the_register_step_holds_only_when_download_reuses_the_files_found(self):
         step = mp.compose(cluster([recipe(home_node=None)], files([entry(MODEL, "org/model", [found_home("n1")],
                                                                          specs=[SPEC])])), "find")["steps"][0]
-        reuse = {"ok": True, "result": {"kind": "pulsar-acquisition-plan", "action": "reuse", "home": {"node_id": "n1"}}}
+        reuse = {"ok": True, "result": {"kind": "pulsar-acquisition-plan", "action": "reuse",
+                                        "manifest": {"manifest_id": MODEL},
+                                        "home": {"node_id": "n1", "snapshot_manifest_id": MODEL}}}
         self.assertEqual(mp.assess(step, reuse, 0, NAMES), ("same", ""))
         fetch = {"ok": True, "result": {"kind": "pulsar-acquisition-plan", "selected_node": "n1"}}
         verdict, reason = mp.assess(step, fetch, 0, NAMES)
         self.assertEqual(verdict, "differs")
         self.assertIn("this plan never downloads", reason)
-        elsewhere = {"ok": True, "result": {"kind": "pulsar-acquisition-plan", "action": "reuse",
-                                            "home": {"node_id": "n2"}}}
+        changed = {"ok": True, "result": {**reuse["result"], "manifest": {"manifest_id": DRAFT}}}
+        self.assertEqual(mp.assess(step, changed, 0, NAMES)[0], "differs")
+        elsewhere = {"ok": True, "result": {**reuse["result"],
+                                            "home": {"node_id": "n2", "snapshot_manifest_id": MODEL}}}
         self.assertEqual(mp.assess(step, elsewhere, 0, NAMES)[0], "differs")
         self.assertEqual(mp.assess(step, {"ok": False, "error": {"message": "multiple managed homes match"}}, 1,
                                    NAMES), ("blocked", "multiple managed homes match"))

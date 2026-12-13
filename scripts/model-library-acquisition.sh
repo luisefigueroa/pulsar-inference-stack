@@ -92,7 +92,11 @@ acquire_model() {
       HOME_JSON=$(json_fields "$candidate" home)
       printf '%s' "$candidate" | python3 -c 'import json,sys; assert json.load(sys.stdin)["manifest"]==json.loads(sys.argv[1]), "home differs from selected manifest"' "$MANIFEST_JSON" || die "existing home has different bytes"
       if [ -n "$NODE" ] && [ "$(json_fields "$HOME_JSON" node_id)" != "${CLUSTER_NODE_IDS[$rank]}" ]; then die "home is on another node; use explicit move"; fi
-      if [ "$PLAN" -eq 1 ]; then emit_result "$(model_json kind pulsar-acquisition-plan action reuse manifest: "$MANIFEST_JSON" home: "$HOME_JSON")"; return; fi
+      if [ "$PLAN" -eq 1 ] || [ -n "${_PULSAR_STORAGE_REVIEW:-}" ]; then
+        result=$(model_json kind pulsar-acquisition-plan action reuse manifest: "$MANIFEST_JSON" home: "$HOME_JSON")
+        if [ "$PLAN" -eq 1 ]; then emit_result "$result"; return; fi
+        check_storage_review "$result"
+      fi
       [ "$YES" -eq 1 ] || die "registering verified reuse requires --yes"
       result=$(save_home_result "$(model_json home: "$HOME_JSON")") || die "verified home registration failed"
       if [ -n "$MANIFEST_OUT" ]; then
@@ -101,6 +105,9 @@ acquire_model() {
       emit_result "$(model_json kind pulsar-acquisition-result reused: true manifest: "$MANIFEST_JSON" home: "$(json_fields "$result" home)")"
       return
     fi
+  fi
+  if [[ ${_PULSAR_STORAGE_REVIEW:-} = reuse:* ]]; then
+    die "the reviewed files are no longer present. Nothing was downloaded. Check the files again."
   fi
   # With no spec and an exact commit, look for the files before the Hub is asked.
   if [ -z "$original_manifest" ] && [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]; then
@@ -120,13 +127,13 @@ acquire_model() {
   count=$(printf '%s' "$existing" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')
   [ "$count" -le 1 ] || die "multiple managed homes match; resolve the duplicate before acquisition"
   [ "$count" -eq 0 ] || action=reuse
-  if [ "$PLAN" -eq 1 ]; then
+  if [ "$PLAN" -eq 1 ] || [ -n "${_PULSAR_STORAGE_REVIEW:-}" ]; then
     result=$(model_json kind pulsar-acquisition-plan action "$action" model_id "$MODEL_ID" snapshot_revision "$REVISION" selected_node "${CLUSTER_NODE_IDS[$rank]}" source: "$source" existing_homes: "$existing" archive_search: "$ARCHIVE_SEARCH")
     if [ "$action" = reuse ]; then
       result=$(printf '%s' "$result" | python3 -c 'import json,sys; d=json.load(sys.stdin); d["home"]=d["existing_homes"][0]["home"]; print(json.dumps(d))')
     fi
-    emit_result "$result"
-    return
+    if [ "$PLAN" -eq 1 ]; then emit_result "$result"; return; fi
+    check_storage_review "$result"
   fi
   [ "$YES" -eq 1 ] || die "acquisition requires --yes after reviewing the exact commit and selected node"
   if [ "$count" -eq 1 ]; then

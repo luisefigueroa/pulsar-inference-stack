@@ -632,9 +632,9 @@ plan_and_confirm() {
   rc=0
   confirm_or_review "$question" "$label" "${FULL_PREVIEW[@]}" "$plan" "${render_args[@]}" || rc=$?
   case "$action:$rc" in
-    pin:0|unpin:0|purge:0|remove:0|archive:0|move:0)
+    pin:0|unpin:0|purge:0|remove:0|archive:0|move:0|acquire:0|restore:0|prepare:0)
       MENU_STORAGE_REVIEW=$(python3 -m model_library.menu_review "$action" "$spec" <"$plan") || rc=$?
-      [[ $MENU_STORAGE_REVIEW =~ ^[0-9a-f]{64}$ ]] || rc=1 ;;
+      [[ $MENU_STORAGE_REVIEW =~ ^(reuse:)?[0-9a-f]{64}$ ]] || rc=1 ;;
   esac
   rm -f "$plan"
   [ "$rc" -ne 0 ] || return 0

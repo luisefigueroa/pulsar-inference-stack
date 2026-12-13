@@ -240,6 +240,11 @@ run_plan() {
     if [ "${previews[$index]}" = 1 ]; then
       mapfile -t COMMAND < <(models command --plan "$PLAN" --step "$index" --preview)
       resolve "${COMMAND[@]}"
+      # Registration checks existing originals only, including during
+      # the preview after confirmation. Never fall through to a Hub lookup.
+      if [ "${kinds[$index]}" = register ]; then
+        COMMAND=(env _PULSAR_STORAGE_REVIEW=reuse:preview "${COMMAND[@]}")
+      fi
       spin "Checking step $((index + 1)) of $total before it runs…" bash -c '"$@" 2>"$0"' "$WORK/step.err" \
         "${COMMAND[@]}" >"$WORK/step.json" || rc=$?
       [ "$rc" -ne 130 ] || { failed=$index; break; }
@@ -248,7 +253,9 @@ run_plan() {
       rc=0
     fi
     case "${kinds[$index]}:$verdict" in
-      pin:same|unpin:same|purge:same|remove:same|archive:same|move:same)
+      register:same)
+        [[ $review =~ ^reuse:[0-9a-f]{64}$ ]] || { failed=$index halted="the files could not be identified"; break; } ;;
+      pin:same|unpin:same|purge:same|remove:same|archive:same|move:same|adopt:same)
         [[ $review =~ ^[0-9a-f]{64}$ ]] || { failed=$index halted="its review could not be checked"; break; } ;;
       *) review="" ;;
     esac
@@ -412,7 +419,7 @@ download() {
 # run, 130 on Ctrl-C, else 0.
 download_page() {
   local title="Download a model" model ref host choice rc=0 interrupted
-  local action commit manifest save label screen PLAN_CHOICE
+  local action commit manifest save label screen PLAN_CHOICE review
   local -a hosts=() selector=() ran=() manifest_args=() plan_args=()
   model=$(prompt_input "Which model on Hugging Face?" "ORG/NAME") || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
   if ! [[ "$model" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
@@ -446,7 +453,7 @@ download_page() {
              --preview "$WORK/download-preview.json" --preview-rc "$rc")
   screen=$(download plan "${plan_args[@]}" --out "$WORK/download.facts") \
     || { rc=$?; [ "$rc" -ne 130 ] || return 130; wait_continue "$title" || return $?; return 0; }
-  IFS=$'\x1f' read -r action commit manifest save label _ <"$WORK/download.facts"
+  IFS=$'\x1f' read -r action commit manifest save label review _ <"$WORK/download.facts"
   if [ "$action" = blocked ]; then
     printf '\n%s\n' "$screen"
     wait_continue "$title" || return $?
@@ -476,6 +483,11 @@ download_page() {
     wait_continue "$title" || return $?
     return "$CHANGED"
   fi
+  if ! [[ $review =~ ^[0-9a-f]{64}$ ]]; then
+    printf '\nThe download review could not be checked. Nothing was downloaded.\n' | text
+    wait_continue "$title" || return $?
+    return 0
+  fi
   # The run names the exact commit the preview printed, never the branch or tag.
   ran=(./pulsar model acquire --model-id "$model" --model-commit "$commit" --node "$host")
   manifest_args=(--manifest "$manifest")
@@ -492,7 +504,7 @@ download_page() {
   interrupted=0 rc=0
   trap 'interrupted=1' INT
   set +e
-  "${COMMAND[@]}"
+  _PULSAR_STORAGE_REVIEW="$review" "${COMMAND[@]}"
   rc=$?
   set -e
   trap - INT

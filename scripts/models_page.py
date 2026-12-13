@@ -2207,7 +2207,7 @@ def _find_plan(cluster: Cluster, plan: dict, _: str) -> None:
                         "the copy Pulsar keeps. Download checks them first; nothing is downloaded.",
             [*command, "--yes"], [*command, "--plan", "--json"],
             {"spec": item["spec"], "snapshot": item["snapshot"], "node": item["node"],
-             "changes": f"records the files on {host}"},
+             "manifest": item["manifest"], "changes": f"records the files on {host}"},
             authority=False, at_turn=True, entries=cluster.entries,
             summary=f"Record the files of {item['name']} found on {host}"))
     for item in items["adopt"]:
@@ -2332,7 +2332,11 @@ def assess(step: dict, preview: Any, rc: int = 0, names: NodeNames | None = None
         if document.get("action") != "reuse":
             return "differs", (f"the files found on {names(facts.get('node'))} do not match the recipe, so Download "
                                "would fetch them from Hugging Face; this plan never downloads")
-        node = (document.get("home") or {}).get("node_id")
+        home, manifest = document.get("home") or {}, document.get("manifest") or {}
+        if (not facts.get("manifest") or manifest.get("manifest_id") != facts["manifest"]
+                or home.get("snapshot_manifest_id") != facts["manifest"]):
+            return "differs", "the files no longer match the selected manifest"
+        node = home.get("node_id")
         if node != facts.get("node"):
             return "differs", f"Download would record the files on {names(node)}, not {names(facts.get('node'))}"
         return "same", ""
