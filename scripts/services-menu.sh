@@ -239,6 +239,11 @@ details() {
 # stop_one CONF: today's question, then ./pulsar stop. Returns CHANGED when it ran.
 stop_one() {
   local conf="$1" question rc=0 name
+  if [ -n "$STARTED_CONTAINERS" ]; then
+    # A new launch of the same recipe can have the same confirmation text.
+    stop_from_home --reference "$INVENTORY" stop "$conf"
+    return $?
+  fi
   if [ -n "$SERVICES_PATH" ]; then stop_from_home stop "$conf"; return $?; fi
   capture_inventory || return $?
   if ! question=$(view question --conf "$conf" 2>/dev/null); then

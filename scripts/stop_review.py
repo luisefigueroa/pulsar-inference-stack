@@ -191,6 +191,9 @@ def planned_scope(inventory, original, topology_id, node_ids, records, action, s
         by_conf = {service["conf"]: service for service in result["services"]}
         require(specs and set(by_conf) == set(specs), "the plan has no explicit service selection")
         result["services"] = [by_conf[conf] for conf in specs]
+        if action == "stop":
+            # A service card selects only that launch. Other services can change.
+            return result
         # The plan used the other services to decide which steps and
         # placements were possible. Never silently add one to this stop.
         result["managed"] = sorted((member["index"], checked_id(row["id"]))
@@ -241,7 +244,7 @@ def main():
     parser.add_argument("--topology")
     parser.add_argument("--node", action="append", default=[])
     parser.add_argument("--approved")
-    parser.add_argument("--reference", help="the inventory used to build the serving plan")
+    parser.add_argument("--reference", help="the inventory used to select the service or build the plan")
     parser.add_argument("action", choices=("stop", "stop-all", "restart", "switch", "blocker", "membership"))
     parser.add_argument("spec", nargs="*")
     args = parser.parse_args()

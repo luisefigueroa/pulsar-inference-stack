@@ -273,6 +273,15 @@ date() {
         self.assertIn("differs from this Start", text)
         self.assertEqual(self.commands(), ["inventory --json"])
 
+    def test_stop_on_the_opened_service_compares_the_launch_shown_after_start(self):
+        log = stop_runner(self.root)
+        plan, _ = self.from_start("open", ["Stop service…", "no", "Back"])
+        [preview] = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(preview[:2], ["preview", "--reference"])
+        self.assertTrue(preview[2])
+        self.assertEqual(preview[3:], ["stop", plan["selected_spec_id"]])
+        self.assertEqual(self.commands(), ["inventory --json"])
+
     def test_start_refuses_to_open_a_different_launch_of_the_same_recipe(self):
         _, text = self.from_start("logs", ["Continue"], changed=True)
         self.assertIn("differs from this Start", text)
