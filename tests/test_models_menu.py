@@ -1420,6 +1420,26 @@ class DownloadWithoutARecipe(Menu):
         self.assertEqual(self.menus()[-1], ["Check model files", "Continue"])
         self.assertEqual(self.commands(), SCAN + [self.PLAN, self.CHECK, self.ran()[0], "model files --json"])
 
+    def test_post_download_checks_cannot_join_a_scan_that_started_before_the_command_returned(self):
+        # Ordinary scans ask the session first. A shared refresh can still
+        # contain an observation from before the download, even with --again.
+        helper = self.root / "scripts/storage_overview.py"
+        helper.write_text('import sys\nwith open("shared", "a") as log:\n'
+                          '    print(*sys.argv[3:], file=log)\nraise SystemExit(10)\n')
+        self.fixture("acquire-plan", acquire_plan())
+        self.fixture("files", envelope(files([])), nth=2, rc=1)
+        for rc, choice in ((0, "Manage downloaded model…"), (130, "Check model files")):
+            with self.subTest(rc=rc):
+                (self.root / "shared").write_text("")
+                self.fixture("acquire", rc=rc)
+                result = self.form(NEW, "main", "spark-2", "Download 212 GiB to spark-2",
+                                   choice, "Continue", PULSAR_MENU_SESSION=str(self.root))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((self.root / "shared").read_text().splitlines(), [""])
+                self.assertEqual(len(self.ran()), 1)
+                self.assertEqual(self.commands(), SCAN + [self.PLAN, self.CHECK, self.ran()[0], "model files --json"])
+                self.assertIn("Refresh model information", self.text(result))
+
     def test_recovery_and_download_choices_exclude_retired_machines(self):
         from model_library.file_inventory import OUTSIDE_MEMBERSHIP
         inventory = files([])

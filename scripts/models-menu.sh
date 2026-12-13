@@ -118,10 +118,12 @@ FILES="$WORK/files.json" BUDGET="$WORK/budget.json" CATALOG="$WORK/catalog.json"
 REFRESH=()
 READ=(--files "$FILES" --budget "$BUDGET" --catalog "$CATALOG")
 capture() {
-  local rc=0
-  [ "$FILES_AT" -eq 0 ] || return 0
-  # After backup the exit status of a new scan is required before removal.
-  if [[ -n ${PULSAR_MENU_SESSION:-} && ${1:-} != after-backup ]]; then
+  local rc=0 direct=0
+  # A shared scan can start before the operation finishes. Check again
+  # from here and require a successful exit before using the result.
+  case "${1:-}" in after-backup|after-download) direct=1 ;; esac
+  if [[ $direct = 0 && $FILES_AT != 0 ]]; then return 0; fi
+  if [[ $direct = 0 && -n ${PULSAR_MENU_SESSION:-} ]]; then
     python3 -u "$REPO_DIR/scripts/storage_overview.py" manage "$WORK" "${REFRESH[@]}" 2>"$WORK/files.err" || rc=$?
     case "$rc" in
       0) FILES_AT=$(date +%s) FILES_ERROR=""; return 0 ;;
@@ -137,7 +139,7 @@ capture() {
   spin "Checking model files on every node…" bash -c '"$@" 2>"$0"' "$WORK/files.err" \
     "$REPO_DIR/pulsar" model files --json >"$FILES" || rc=$?
   [ "$rc" -ne 130 ] || return 130
-  if [[ ( ${1:-} = after-backup || ${1:-} = after-download ) && $rc != 0 ]]; then
+  if [[ $direct = 1 && $rc != 0 ]]; then
     FILES_ERROR="the file scan after ${1#after-} exited $rc"
     return 0
   fi
