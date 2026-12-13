@@ -618,6 +618,27 @@ class CableOrderCheck(unittest.TestCase):
 class SavedRingLoaders(unittest.TestCase):
     """A saved ring loads in the shell; the launch gate refuses multi-node recipes on it cleanly."""
 
+    def test_a_reviewed_command_requires_its_saved_cluster_even_when_the_default_order_would_work(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Fixture(Path(directory), probes=shuffled(ring_probes(4)))
+            script = 'set -u; . "$1/cluster/topology.sh"; load_cluster_topology'
+
+            def run(expected):
+                return subprocess.run(['bash', '-c', script, 'gate', str(ROOT)],
+                                      env=dict(fixture.env, _PULSAR_SERVE_TOPOLOGY=expected),
+                                      capture_output=True, text=True, timeout=60)
+
+            approved = fixture.topology["topology_id"]
+            self.assertEqual(run(approved).returncode, 0)
+            changed = run("0" * 64)
+            self.assertNotEqual(changed.returncode, 0)
+            self.assertIn("reviewed cluster changed", changed.stderr)
+            fixture.path.rename(fixture.path.with_suffix(".old"))
+            missing = run(approved)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("reviewed cluster is unavailable", missing.stderr)
+            self.assertEqual(run("").returncode, 0)
+
     def test_the_launch_gate_refuses_a_multi_node_recipe_and_lets_one_node_through(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = Fixture(Path(directory), probes=shuffled(ring_probes(4)))

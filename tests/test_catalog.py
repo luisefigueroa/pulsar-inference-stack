@@ -852,6 +852,55 @@ raise SystemExit(rc)
             "PULSAR_MENU_PARENT": "Home › Models", "PULSAR_CATALOG_BROWSE": "1",
             **(extra(spec) if extra else {})}, **kwargs)
 
+    def start_membership(self, spec):
+        from tests.test_serve_menu import topology
+        saved = topology()
+        saved["nodes"][0].update(hostname="fixture-host", node_id="fixture-node")
+        path = self.root / "saved.json"
+        path.write_text(json.dumps(saved))
+        saved["nodes"][0]["hostname"] = "renamed"
+        changed = self.root / "changed.json"
+        changed.write_text(json.dumps(saved))
+        return {"CLUSTER_TOPOLOGY_FILE": str(path), "CHANGED_MEMBERSHIP": str(changed),
+                "EXPECTED_TOPOLOGY": saved["topology_id"]}
+
+    def browse_start(self):
+        self.ACTION = self.ACTION.replace("raise SystemExit(rc)", """
+if sys.argv[1] == "start":
+    assert os.environ["_PULSAR_SERVE_TOPOLOGY"] == os.environ["EXPECTED_TOPOLOGY"]
+    print("Checked reviewed membership")
+raise SystemExit(rc)
+""")
+        spec, result, actions, _, questions = self.browse(
+            ["<enter>", "Advanced operations…", "Start only…", "fixture-host", "Back", "Back", "Back"],
+            confirms=["yes", "yes"], env_extra=self.start_membership,
+            launch={"start_rc": 1, "blockers": ["memory_warning"]})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("Checked reviewed membership"), len(actions))
+        return spec, result, actions, questions
+
+    def test_catalog_start_checks_the_same_membership_for_the_memory_retry(self):
+        spec, _, actions, questions = self.browse_start()
+        command = ["pulsar", "start", spec, "--node", "fixture-node"]
+        self.assertEqual(actions, [command, command + ["--accept-memory-warn"]])
+        self.assertEqual(len(questions.splitlines()), 2)
+
+    def test_a_machine_changed_during_catalog_start_confirmation_cannot_start(self):
+        self.UI = self.UI.replace("confirm() {\n", """confirm() {
+  cat "$CHANGED_MEMBERSHIP" >"$CLUSTER_TOPOLOGY_FILE"
+""")
+        _, result, actions, _ = self.browse_start()
+        self.assertEqual(actions, [])
+        self.assertIn("serving machines changed", result.stderr)
+
+    def test_a_machine_changed_during_catalog_memory_confirmation_cannot_retry(self):
+        self.UI = self.UI.replace("confirm() {\n", """confirm() {
+  if [[ $1 = *"reduced free-memory"* ]]; then cat "$CHANGED_MEMBERSHIP" >"$CLUSTER_TOPOLOGY_FILE"; fi
+""")
+        spec, result, actions, _ = self.browse_start()
+        self.assertEqual(actions, [["pulsar", "start", spec, "--node", "fixture-node"]])
+        self.assertIn("serving machines changed", result.stderr)
+
     def test_browse_submenus_are_local_and_offer_all_eligible_actions_in_plain_words(self):
         from tests.test_cluster_menu import FORBIDDEN
         from model_library.catalog_menu import BROWSE_LABELS

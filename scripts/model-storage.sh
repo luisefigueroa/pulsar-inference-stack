@@ -172,6 +172,8 @@ run_operation() {
   set +e
   if [ "$action" = check ]; then
     "$@" --json >"$result"
+  elif [[ $action = start && -n ${MENU_START_REVIEW:-} ]]; then
+    _PULSAR_SERVE_TOPOLOGY="${MENU_START_REVIEW%%:*}" "$@"
   elif [ -n "${MENU_IMAGE_REVIEW:-}" ] && [ "$action" = image-stage ]; then
     _PULSAR_IMAGE_REVIEW="$MENU_IMAGE_REVIEW" "$@"
   elif [ -n "${MENU_STORAGE_REVIEW:-}" ]; then
@@ -256,8 +258,43 @@ start_question_document() {
   printf '%s' "$document"
 }
 
+# The first confirmation and any memory retry must name the same machines.
+# Check again after the answer. The launcher also checks the topology it loads.
+confirm_catalog_start() {
+  local action="$1" spec="$2" document question placement current
+  local -a args=(confirm --spec-id "$spec" --action "$action") review=()
+  [ -z "$MENU_NODE" ] || args+=(--node "$MENU_NODE")
+  if [ "$BROWSE_PAGE" = 1 ]; then
+    review=(--placement include)
+    HOLD_SCREEN=1
+  fi
+  document=$(start_question_document) || return $?
+  question=$(printf '%s' "$document" | catalog_menu "${args[@]}" "${review[@]}") || return $?
+  if [ "$BROWSE_PAGE" = 1 ]; then
+    placement=${question%%$'\n'*}
+    question=${question#*$'\n'}
+    if [[ ! $placement =~ ^[0-9a-f]{64}:[0-9a-f]{64}$ || -z $question || $question = "$placement" ||
+          ( -n $MENU_START_REVIEW && $placement != "$MENU_START_REVIEW" ) ]]; then
+      printf 'The serving machines changed. Review the recipe and cluster again.\n' >&2
+      return 1
+    fi
+  fi
+  HOLD_SCREEN=0
+  confirm "$question" no || return $?
+  if [ "$BROWSE_PAGE" = 1 ]; then
+    HOLD_SCREEN=1
+    current=$(printf '%s' "$document" | catalog_menu "${args[@]}" --placement only) || return $?
+    if [ "$current" != "$placement" ]; then
+      printf 'The serving machines changed. Review the recipe and cluster again.\n' >&2
+      return 1
+    fi
+    MENU_START_REVIEW=$placement
+    HOLD_SCREEN=0
+  fi
+}
+
 start_catalog_spec() {
-  local label="$1" spec="$2" blockers checks question allow=0 rc
+  local label="$1" spec="$2" blockers checks allow=0 rc
   shift 2
   blockers=$(mktemp) || return 1
   checks=$(mktemp) || { rm -f "$blockers"; return 1; }
@@ -276,11 +313,14 @@ start_catalog_spec() {
   fi
   rm -f "$blockers"
   [ "$allow" -eq 1 ] || return 0
-  question=$(start_question_document | catalog_menu confirm --spec-id "$spec" \
-    --action start-memory ${MENU_NODE:+--node "$MENU_NODE"}) || return 0
-  # The question keeps the first outcome on screen; no Continue before it.
+  # The question keeps the first outcome on screen. No Continue before it.
   HOLD_SCREEN=0
-  confirm "$question" no || { rc=$?; echo 'Start was not retried.'; [ "$rc" -ne 130 ] || return 130; return 0; }
+  confirm_catalog_start start-memory "$spec" || {
+    rc=$?
+    echo 'Start was not retried.'
+    [ "$rc" -ne 130 ] || return 130
+    return 0
+  }
   # The retry's own checks replace the refused attempt's.
   checks=$(mktemp) || return 1
   run_operation start 'Start accepting memory warning' "$spec" "$RECIPE_MODEL" \
@@ -297,11 +337,14 @@ START_AGAIN=4
 # ask_start LABEL SPEC START_ARGS... — Start's question, then Start. Returns 0
 # when Start ran or could not be asked, 1 when declined, START_AGAIN, or 130.
 ask_start() {
-  local label="$1" spec="$2" question rc
+  local label="$1" spec="$2" rc
   shift 2
-  question=$(start_question_document | catalog_menu confirm --spec-id "$spec" --action start \
-    ${MENU_NODE:+--node "$MENU_NODE"}) || return 0
-  confirm "$question" no || { rc=$?; echo 'Nothing changed.'; return "$rc"; }
+  confirm_catalog_start start "$spec" || {
+    rc=$?
+    [ "$rc" != 130 ] || return 130
+    echo 'Nothing changed.'
+    return 1
+  }
   start_catalog_spec "$label" "$spec" "$@"
 }
 
@@ -707,7 +750,7 @@ perform() {
 
 # perform_action ACTION LABEL SPEC — gathers snapshot and node, previews, confirms, runs.
 perform_action() {
-  local action="$1" label="$2" spec="$3" rc question choice MENU_STORAGE_REVIEW=""
+  local action="$1" label="$2" spec="$3" rc question choice MENU_STORAGE_REVIEW="" MENU_START_REVIEW=""
   local -a args=() snapshots=() choices=()
   MENU_SNAPSHOT="" MENU_NODE=""
   if [[ $BROWSE_PAGE = 1 && $action = observe ]]; then
@@ -783,27 +826,20 @@ perform_action() {
       page_output "Hashing every prepared file; this can take many minutes…" \
         "$REPO_DIR/pulsar" model info "$spec" --full "${args[@]}" \
         || { rc=$?; [ "$rc" -ne 130 ] || return 130; HOLD_SCREEN=1; } ;;
-    start|stop)
+    start)
+      rc=0
+      ask_start "$label" "$spec" "${args[@]}" || rc=$?
+      start_until_done "$rc" "$MENU_NODE" "$MENU_SNAPSHOT" "$label" "$spec" "${args[@]}" ;;
+    stop)
+      # The inventory was refreshed before the node step. After a failed
+      # refresh the question names only where Stop acts.
       local -a scope=()
-      if [ "$action" = stop ]; then
-        # The inventory was refreshed before the node step. After a failed
-        # refresh the question names only where Stop acts.
-        live_args
-        [ "$LIVE_REFRESHED" = 0 ] || scope=("${LIVE_ARGS[@]}")
-      fi
-      local document=$ROW_JSON
-      [ "$action" = stop ] || document=$(start_question_document)
-      question=$(printf '%s' "$document" | catalog_menu confirm --spec-id "$spec" --action "$action" \
+      live_args
+      [ "$LIVE_REFRESHED" = 0 ] || scope=("${LIVE_ARGS[@]}")
+      question=$(printf '%s' "$ROW_JSON" | catalog_menu confirm --spec-id "$spec" --action stop \
         ${MENU_NODE:+--node "$MENU_NODE"} "${scope[@]}") || return 0
       confirm "$question" no || { rc=$?; echo 'Nothing changed.'; return "$rc"; }
-      if [ "$action" = start ]; then
-        rc=0
-        start_catalog_spec "$label" "$spec" "${args[@]}" || rc=$?
-        # Start again restores the node and snapshot selected for this Start.
-        start_until_done "$rc" "$MENU_NODE" "$MENU_SNAPSHOT" "$label" "$spec" "${args[@]}"
-      else
-        run_operation stop "$label" "$spec" "$RECIPE_MODEL" "$REPO_DIR/scripts/down.sh" "$spec" "${args[@]}"
-      fi ;;
+      run_operation stop "$label" "$spec" "$RECIPE_MODEL" "$REPO_DIR/scripts/down.sh" "$spec" "${args[@]}" ;;
     archive)
       plan_and_confirm archive "$label" "$spec" archive create "$spec" "${args[@]}" || return $?
       run_operation archive "$label" "$spec" "$RECIPE_MODEL" "$REPO_DIR/scripts/model-library.sh" archive create "$spec" "${args[@]}" --yes ;;

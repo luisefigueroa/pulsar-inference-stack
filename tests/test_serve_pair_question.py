@@ -49,7 +49,7 @@ def recipe(nodes=2, **fields):
     """A ready recipe on NODES nodes whose files have their home on this machine."""
     return checked(**{"geometry": {"nodes": nodes, "tp": nodes, "pp": 1}, "image": {"digest": IMAGE},
                       "home": {"node_id": IDS[0], "path": "/fixture/home", "verified_at": "2026-09-05T00:00:00Z"},
-                      "local_state": "ready", **fields})
+                      "local_state": "ready", "snapshot_manifest_id": "e" * 64, **fields})
 
 
 class RingHarness(Harness):
@@ -225,6 +225,7 @@ class PairQuestion(RingHarness):
 
     def test_home_reopens_the_current_pair_and_reviews_the_new_roles(self):
         self.reviewed_stops()
+        self.fixture("prepare-plan", envelope(prepare_plan((IDS[0], "reuse"), (IDS[3], "copy"))))
         self.fixture("image-plan", envelope(image_plan((0, "ok"), (3, "ok"))))
         self.fixture("prepare-plan", envelope(prepare_plan((IDS[2], "copy"), (IDS[3], "copy"))), nth=2)
         self.fixture("image-plan", envelope(image_plan((2, "ok"), (3, "ok"))), nth=2)
@@ -244,6 +245,7 @@ class PairQuestion(RingHarness):
         self.assertEqual(self.ran(), [])
 
     def test_catalog_preparation_can_change_a_diagnosed_pair_without_start(self):
+        self.fixture("prepare-plan", envelope(prepare_plan((IDS[2], "copy"), (IDS[3], "copy"))))
         self.fixture("image-plan", envelope(image_plan((2, "ok"), (3, "ok"))))
         self.fixture("prepare-plan", envelope(prepare_plan((IDS[0], "reuse"), (IDS[3], "copy"))), nth=2)
         self.fixture("image-plan", envelope(image_plan((0, "ok"), (3, "ok"))), nth=2)
@@ -258,6 +260,7 @@ class PairQuestion(RingHarness):
         self.assertEqual(self.ran(), [])
 
     def test_back_from_home_pair_change_preserves_review_and_previews(self):
+        self.fixture("prepare-plan", envelope(prepare_plan((IDS[0], "reuse"), (IDS[3], "copy"))))
         self.fixture("image-plan", envelope(image_plan((0, "ok"), (3, "ok"))))
         result = self.run_menu(["1", "Change plan…", "Serving machines…", "esc", "Cancel"],
                                "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")

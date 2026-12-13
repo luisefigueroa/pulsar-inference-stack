@@ -747,6 +747,44 @@ class ForeignContainers(unittest.TestCase):
                 self.assertNotIn("Blocked", text)
 
 
+class ReviewedFiles(unittest.TestCase):
+    def setUp(self):
+        self.plan = {"spec_id": SPEC, "membership": {"id": "a" * 64}, "serving": ["n1", "n0"],
+                     "file_sets": {"target": {"manifest": "e" * 64}, "draft": {"manifest": "f" * 64}}}
+        self.step = {"kind": "prepare", "projected": False}
+        parts = [{**prepare_plan(("n1", "home-view"), ("n0", "copy")), "snapshot": name, "spec_id": SPEC,
+                  "topology_id": "a" * 64, "snapshot_manifest_id": item["manifest"]}
+                 for name, item in self.plan["file_sets"].items()]
+        self.preview = {"kind": "pulsar-preparation-set-plan", "spec_id": SPEC, "eligible": True, "snapshots": parts}
+
+    def test_preparation_matches_each_manifest_and_role_including_the_draft(self):
+        self.assertRegex(serve.storage_review(self.plan, self.step, self.preview), "^[a-f0-9]{64}$")
+        target, draft = self.preview["snapshots"]
+        for parts in ([target], [target, target], [target, dict(draft, snapshot_manifest_id="e" * 64)],
+                      [target, dict(draft, topology_id="b" * 64)], [target, dict(draft, spec_id=OTHER)],
+                      [target, dict(draft, eligible=False)], [target, dict(draft, actions=draft["actions"][::-1])]):
+            with self.subTest(parts=parts), self.assertRaises(ValueError):
+                serve.storage_review(self.plan, self.step, dict(self.preview, snapshots=parts))
+
+    def test_a_projected_copy_cannot_take_over_or_share_a_copy_instead(self):
+        self.step["projected"] = True
+        for action in ("bind", "rebind", "adopt", "unknown"):
+            self.preview["snapshots"][1]["actions"][1]["action"] = action
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                serve.storage_review(self.plan, self.step, self.preview)
+
+    def test_restore_binds_archive_and_destination_to_the_named_file_set(self):
+        step = {"kind": "restore", "snapshot": "draft", "facts": {"node": "n1"}}
+        proposal = {"kind": "pulsar-restore-plan", "archive_root": "/fixture/archive", "selected_node": "n1",
+                    "snapshot_manifest_id": "f" * 64, "total_bytes": 10, "destination_space": {"available": 100}}
+        stamp = serve.storage_review(self.plan, step, proposal)
+        for changed in ({"archive_root": "/fixture/other"}, {"destination_space": {"available": 5}}):
+            self.assertNotEqual(serve.storage_review(self.plan, step, {**proposal, **changed}), stamp)
+        for changed in ({"archive_root": ""}, {"selected_node": "n0"}, {"snapshot_manifest_id": "e" * 64}):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                serve.storage_review(self.plan, step, {**proposal, **changed})
+
+
 class CheckStep(unittest.TestCase):
     """A step's own preview, run when its turn comes, against the approved plan."""
 

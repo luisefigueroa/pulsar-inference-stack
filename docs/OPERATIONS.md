@@ -2048,12 +2048,18 @@ needs, which the operator approves once.
    reviewed preparation steps. Confirm each image transfer separately. Check
    the source, destination machines and exact image digest before you confirm.
    If the transfer plan changes, review it again. Declining leaves completed
-   steps in place and prevents later steps, including stops and starts. The standalone menu keeps **Go ahead** and
+   steps in place and prevents later steps, including stops and starts.
+   Check the original file revision and any archive location. A different file
+   set, source, placement or copy operation requires another review. After a
+   download or restore, review any proposal to share or take over existing copies.
+   The standalone menu keeps **Go ahead** and
    **Get it ready, but do not start**.
 
    From Home, **Change plan… → Serving machines…** reopens the machine or neighboring
    pair selection at the current choice. The first machine serves the API.
    A change rebuilds the plan for review. Restart keeps the service's machines.
+   Pulsar checks the saved machine order before each step. If the cluster
+   changes, review a new plan. Check any completed steps before you continue.
    Other changes include the archive or a download, the node that keeps the files, and the serving
    image's source. When both sources are possible, choose **Pull the serving
    image from its registry instead** or **Copy the serving image from this
@@ -2819,6 +2825,9 @@ because of a memory warning, the menu offers one separately confirmed retry
 with `--accept-memory-warn`, for the same spec and node selection. Insufficient
 memory and other blockers still prevent start. This acknowledgement is not
 remembered for later starts and does not authorize image pulls or replacement.
+From Home, **Start only…** checks the reviewed machines and their order again
+after confirmation. A change closes the request, including a memory retry.
+Review the cluster before you select the recipe again.
 
 For any other refusal or failure, and when **Check launch prerequisites**
 finds a blocker, the menu offers a choice for each menu operation that

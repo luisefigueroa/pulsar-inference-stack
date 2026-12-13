@@ -260,14 +260,18 @@ def members(row: dict) -> dict[str | None, dict]:
 
 
 def found_files(path: str | None) -> dict[str, list[str]]:
+    """Use an available scan as a hint. A missing or failed scan supplies no locations."""
+    return discovered_files(path) or {}
+
+
+def discovered_files(path: str | None) -> dict[str, list[str]] | None:
     """Homes the Model files scan saw on a node with no record naming them.
 
     PATH is the scan this menu session saved (``model files --json``). The
     result maps each snapshot_manifest_id to the node_ids holding such a
     home folder, in scan order. A folder a home record or any spec's
     prepared-copy binding names is in Pulsar's records, as on the Model files
-    page. A missing, failed or unreadable scan maps nothing: it is a hint for
-    the menu, never a gate.
+    page. None distinguishes a failed scan from one that found no locations.
     """
     if not path:
         return {}
@@ -275,7 +279,10 @@ def found_files(path: str | None) -> dict[str, list[str]]:
     from .integrity import StorageError
     found: dict[str, list[str]] = {}
     try:
-        for snapshot in read_inventory(Path(path)).get("snapshots") or []:
+        snapshots = read_inventory(Path(path)).get("snapshots")
+        if not isinstance(snapshots, list):
+            return None
+        for snapshot in snapshots:
             for location in snapshot.get("locations") or []:
                 if (location.get("kind") == "home" and location.get("state") == "present"
                         and not location.get("registered_home") and not location.get("bindings")
@@ -284,7 +291,7 @@ def found_files(path: str | None) -> dict[str, list[str]]:
                     if str(location["node_id"]) not in nodes:
                         nodes.append(str(location["node_id"]))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, StorageError):
-        return {}
+        return None
     return found
 
 
@@ -2319,6 +2326,8 @@ def main(argv: list[str] | None = None) -> int:
     confirm = sub.add_parser("confirm", help="confirmation question; catalog JSON on stdin")
     confirm.add_argument("--spec-id", required=True)
     confirm.add_argument("--action", required=True, choices=sorted(MUTATIONS | {"start", "stop", "start-memory"}))
+    confirm.add_argument("--placement", choices=("include", "only"),
+                         help="return the reviewed Start placement with the question or on its own")
     confirm.add_argument("--plan-file")
     confirm.add_argument("--snapshot")
     confirm.add_argument("--node")
@@ -2493,6 +2502,19 @@ def main(argv: list[str] | None = None) -> int:
             if plan_blocked(plan):
                 return 3
         if args.action in ("start", "start-memory"):
+            if args.placement:
+                from release_spec.normalize import canonical_json_digest
+                from scripts.serve_plan import review_membership, serving_nodes
+                # Use the exact names and order that render this question.
+                membership = review_membership(names, ROOT)
+                serving = serving_nodes(row, names.order, args.node)
+                if (not serving or not set(serving) <= set(names.order)
+                        or (args.node and serving != [args.node])):
+                    raise ValueError("the selected machines changed. Review the recipe and cluster again")
+                identity = canonical_json_digest([row["spec_id"], membership, serving])
+                print(f"{membership['id']}:{identity}")
+                if args.placement == "only":
+                    return 0
             notice = withdrawal_notice(row)
             if notice:
                 out = TerminalWriter(stream=sys.stderr)

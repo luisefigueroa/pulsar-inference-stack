@@ -399,6 +399,8 @@ build_plan() {
           spin "$(preview_title files)" bash -c '"$@" 2>"$0" </dev/null' "$WORK/files.err" "${COMMAND[@]}" \
             >"$WORK/files.json" || rc=$?
           [ "$rc" -ne 130 ] || return 130
+          # Never reuse a partial scan, including after a later Change plan.
+          if [[ -n $SERVE_PATH && $rc != 0 ]]; then rm -f -- "$WORK/files.json"; fi
           args+=(--files "$WORK/files.json")
           again=1
           break ;;
@@ -406,7 +408,8 @@ build_plan() {
           spin "$(preview_title hf)" bash -c '"$@" 2>"$0" </dev/null' "$WORK/hf.err" \
             "$REPO_DIR/scripts/node-prerequisites.sh" "${command[0]}" >"$WORK/hf.json" || rc=$?
           [ "$rc" -ne 130 ] || return 130
-          hf=(--hf "$WORK/hf.json") ;;
+          hf=()
+          if [[ -z $SERVE_PATH || $rc = 0 ]]; then hf=(--hf "$WORK/hf.json"); fi ;;
         *)
           file="$WORK/preview-${name//[^A-Za-z0-9_-]/_}.json"
           resolve "${command[@]}"
@@ -631,6 +634,25 @@ serve_recipe() {
 # 5. The run
 # ---------------------------------------------------------------------------
 
+# Read the saved order immediately before each step. The command also compares
+# the reviewed digest with the manifest it loads to resolve its actual roles.
+reviewed_membership() {
+  local digest
+  digest=$(serve_plan checked-membership --plan "$PLAN") || return $?
+  [[ $digest =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s\n' "$digest"
+}
+
+run_recovery_start() {
+  local membership
+  if [ -n "$SERVE_PATH" ]; then
+    membership=$(reviewed_membership) || return $?
+    _PULSAR_SERVE_TOPOLOGY="$membership" "$REPO_DIR/scripts/with-connect-card.sh" "${COMMAND[@]}"
+  else
+    "$REPO_DIR/scripts/with-connect-card.sh" "${COMMAND[@]}"
+  fi
+}
+
 # Process substitution can pass on a partial command even when the planner
 # failed. Check its exit status before accepting any arguments.
 read_plan_command() {
@@ -660,7 +682,7 @@ run_plan() {
   DISCARD_CAPTURE=1
   local index kind preview snapshot sentence verdict reason rc interrupted done=0 total
   local failed="" halted="" choice action label name back="" stopped=0 stop_result="" request
-  local STOP_APPLY_STARTED=0 approval stamp question
+  local STOP_APPLY_STARTED=0 approval stamp question membership="" file_review
   local -a targets=()
   local -a indexes=() kinds=() previews=() snapshots=() sentences=() ran=() actions=() labels=()
   local steps checked
@@ -678,7 +700,15 @@ run_plan() {
   done <<<"$steps"
   total=${#indexes[@]}
   for index in "${indexes[@]}"; do
-    kind=${kinds[$index]} rc=0 verdict=same reason=""
+    kind=${kinds[$index]} rc=0 verdict=same reason="" file_review=""
+    if [ -n "$SERVE_PATH" ]; then
+      membership=$(reviewed_membership) || {
+        rc=$?
+        forget_inventory
+        failed=$index halted="the reviewed cluster or machine order is no longer confirmed. Review a new plan"
+        break
+      }
+    fi
     # Single-node Start checks memory again. Refresh Docker visibility too.
     if [ "$kind" = start ] && [ -n "$NODE" ] && [[ "$NODE" != *,* ]]; then
       forget_inventory
@@ -701,7 +731,7 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
           break
         fi
         mapfile -t targets <<<"$request"
-        reviewed_stop --reference "$INVENTORY" "${targets[@]}" || rc=$?
+        _PULSAR_SERVE_TOPOLOGY="$membership" reviewed_stop --reference "$INVENTORY" "${targets[@]}" || rc=$?
         forget_inventory
         case "$rc" in
           0) stopped=1 ;;
@@ -728,7 +758,7 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
           rc=$? failed=$index halted="the plan check did not finish"
           break
         }
-        IFS=$'\t' read -r verdict reason <<<"$checked"
+        IFS=$'\t' read -r verdict _ reason <<<"$checked"
       fi
     elif [ "${previews[$index]}" = 1 ]; then
       read_plan_command --step "$index" --preview || {
@@ -736,6 +766,10 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
         break
       }
       resolve "${COMMAND[@]}"
+      # A registration preview may check existing files but must never fall back to a Hub lookup.
+      if [[ -n $SERVE_PATH && $kind = register ]]; then
+        COMMAND=(env _PULSAR_STORAGE_REVIEW=reuse:preview "${COMMAND[@]}")
+      fi
       spin "Checking step $((index + 1)) of $total before it runs…" bash -c '"$@" 2>"$0"' "$WORK/step.err" \
         "${COMMAND[@]}" >"$WORK/step.json" || rc=$?
       [ "$rc" -ne 130 ] || { failed=$index; rc=130; break; }
@@ -744,7 +778,7 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
         rc=$? failed=$index halted="the plan check did not finish"
         break
       }
-      IFS=$'\t' read -r verdict reason <<<"$checked"
+      IFS=$'\t' read -r verdict file_review reason <<<"$checked"
     fi
     case "$verdict" in
       same) ;;
@@ -763,7 +797,13 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
       break
     }
     resolve "${COMMAND[@]}"
-    if [[ $kind = image && -n $SERVE_PATH ]]; then
+    if [[ -n $SERVE_PATH && $kind =~ ^(prepare|download|restore|register)$ ]]; then
+      if [[ ! $file_review =~ ^(reuse:)?[0-9a-f]{64}$ ]]; then
+        failed=$index halted="the reviewed files could not be verified"
+        break
+      fi
+      COMMAND=(env "_PULSAR_STORAGE_REVIEW=$file_review" "${COMMAND[@]}")
+    elif [[ $kind = image && -n $SERVE_PATH ]]; then
       approval=$(serve_plan stage-review --plan "$PLAN") || {
         rc=$? failed=$index halted="the image staging approval could not be read"
         break
@@ -785,6 +825,7 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
       COMMAND=(env PULSAR_START_BLOCKERS_FILE="$WORK/blockers.jsonl" "$REPO_DIR/scripts/with-connect-card.sh"
         "${COMMAND[@]}")
     fi
+    [ -z "$SERVE_PATH" ] || COMMAND=(env "_PULSAR_SERVE_TOPOLOGY=$membership" "${COMMAND[@]}")
     printf '\n→ Step %s of %s: %s Ctrl-C requests interruption; this menu returns when the command exits.\n' \
       $((index + 1)) "$total" "${sentences[$index]}" | text
     interrupted=0
@@ -843,7 +884,7 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
       # The label is "Start MODEL again": the sentence names the model once, with one "again".
       name=${labels[$choice]#Start } name=${name% again}
       printf '\n→ Starting %s again.\n' "$name" | text
-      "$REPO_DIR/scripts/with-connect-card.sh" "${COMMAND[@]}" || rc=$?
+      run_recovery_start || rc=$?
       forget_inventory
       [ "$rc" -ne 130 ] || return 130
       echo
@@ -854,7 +895,7 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
       # it is never part of a plan approved beforehand.
       recovery_command --accept-memory-warning || return $?
       printf '\n→ %s.\n' "${labels[$choice]}" | text
-      "$REPO_DIR/scripts/with-connect-card.sh" "${COMMAND[@]}" || rc=$?
+      run_recovery_start || rc=$?
       forget_inventory
       [ "$rc" -ne 130 ] || return 130
       echo
