@@ -47,21 +47,21 @@ cluster…**: it checks this machine, finds the others, checks each one's
 prerequisites, then saves the cluster and records its SSH identities, each with
 its own question. If you saved membership but did not record SSH identities,
 choose **Complete SSH setup…** to reuse that membership.
-After setup, the menu opens with a short status from saved
-records, each with its age (the cluster, what is serving, disk room, and what
-needs attention), then offers what you came to do: **Serve a model…**, which
-shows the steps a model still needs as one plan to approve, **Running services…**, **Models and disk space…**, **Cluster…** (where **Check
-the cluster now** checks every node) and **Help and troubleshooting…**, whose
-**Advanced: single operations…** keeps each single operation. Archive storage
-is optional. After Pulsar's records were lost, **Models and disk space… → Record
-model files found on the nodes…** records the model files the nodes still
-hold, checking every file first.
-**Models and disk space…** on the home menu, and **Model files and disk space
-(checks nodes now)** in the catalog, list managed downloads and prepared copies across all confirmed nodes,
-including uncataloged downloads, with each node's storage budget and what each
-spec's Purge would free. Use `./pulsar model files` for the read-only report;
-cleanup keeps its existing previews and confirmations.
+After setup, Home shows saved cluster, service and storage information with
+the age of each observation. Choose **Serve a model…** to review a plan or
+**Running services…** to inspect services. **Cluster…** includes **Check the
+cluster now**. **Help and troubleshooting…** includes **Advanced: single operations…**.
 
+**Models… → Browse catalog…** lets you read the catalog without checking
+machines. **Models… → Models on this cluster…** checks files and disk space.
+It lists managed downloads and prepared copies, including downloads without
+a recipe. If Pulsar lost its records, choose **Record model files found on
+the nodes…** there. Pulsar verifies the files before recording them.
+
+**Storage…** shows the storage overview. Press `m` for **Check and manage**
+to open the same file management controls. Archive storage is optional.
+For a read-only report, use `./pulsar model files`. Cleanup still requires
+a preview and confirmation.
 
 See the [menu reference](docs/OPERATIONS.md#menu-reference) for interactive
 actions. The walkthrough below gives the corresponding direct commands.

@@ -274,7 +274,7 @@ def view(screen, session):
         else:
             rows.append("Storage observations unavailable. Check and manage reads the nodes.")
         body = [part for line in rows for part in (textwrap.wrap(line, cols, replace_whitespace=False) or [""])]
-        header = ["Models and disk space", *textwrap.wrap("q Back   m Check and manage   Up/down Scroll", cols)]
+        header = ["Home › Storage", *textwrap.wrap("q Back   m Check and manage   Up/down Scroll", cols)]
         room = max(0, height - len(header))
         offset = min(max(0, offset), max(0, len(body) - room))
         screen.erase()

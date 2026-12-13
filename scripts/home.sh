@@ -4,11 +4,8 @@
 # no SSH, Docker, GPU or Hugging Face probes: the status block reads only
 # saved records, each with its age (scripts/cluster_status.py home).
 #
-# After setup: Serve a model…, Running services…, Models and disk space…,
-# Cluster…, Help and troubleshooting…, Exit. Serve a model… answers with a
-# plan (scripts/serve-menu.sh); Running services… shows what runs and how to
-# reach it (scripts/services-menu.sh); Models and disk space… shows room and
-# models and answers each of its choices with a plan (scripts/models-menu.sh).
+# Models… opens a local menu for catalog browsing and model management.
+# Storage… opens the storage overview, with the same management controls.
 # Before setup, the first row follows saved membership and SSH identities.
 # Guided setup uses saved membership when only SSH setup remains. Invalid
 # membership goes to the Forget preview. Before SSH setup, saved membership
@@ -92,15 +89,40 @@ help_menu() {
   done
 }
 
+# Only an explicit request for models on this cluster opens the file scan.
+# The full catalog controls remain available through Advanced.
+models_menu() {
+  local choice rc selected=0
+  local -a actions=(browse local_models back)
+  local -a labels=("Browse catalog…" $'Models on this cluster…\n  Checks files and disk space\n' "Back")
+  while true; do
+    choice=$(PULSAR_CHOOSE_DEFAULT=$selected choose_index "Home › Models" "${labels[@]}") \
+      || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+    selected=$choice
+    rc=0
+    case "${actions[$choice]}" in
+      browse) catalog_menu --read-only || rc=$? ;;
+      local_models) "$REPO_DIR/scripts/models-menu.sh" || rc=$? ;;
+      *) return 0 ;;
+    esac
+    [ "$rc" -ne 130 ] || return 130
+  done
+}
+
 # The interactive overview returns 10 to open management. Without a menu
 # session, management reads the files and storage budget directly.
-models_and_disk_space() {
+storage_menu() {
   local rc=0
-  if [[ -n ${PULSAR_MENU_SESSION:-} ]]; then
+  if [[ -z ${PULSAR_MENU_SESSION:-} ]]; then
+    "$REPO_DIR/scripts/models-menu.sh"
+    return $?
+  fi
+  while true; do
+    rc=0
     python3 "$REPO_DIR/scripts/storage_overview.py" view || rc=$?
     [ "$rc" -eq 10 ] || return "$rc"
-  fi
-  "$REPO_DIR/scripts/models-menu.sh"
+    "$REPO_DIR/scripts/models-menu.sh" || return $?
+  done
 }
 
 SETUP_PY="${PULSAR_SETUP_STATUS_PY:-$REPO_DIR/scripts/setup_status.py}"
@@ -150,18 +172,31 @@ with_width() {
 # determines which command runs. Help and Exit belong to both menus.
 home_actions=()
 home_labels=()
+home_groups=()
+home_extra=0
 home_default=${PULSAR_CHOOSE_DEFAULT-}
 home_choice() {
-  # Reselect a report by its action only if it still has a row.
+  local label="$2" breaks
+  # Reselect the caller by its action only if it still has a row.
   if [ "$1" = "${PULSAR_HOME_FOCUS-}" ]; then home_default=${#home_actions[@]}; fi
   home_actions+=("$1")
-  home_labels+=("$2")
+  if [[ -n $columns ]] && ((${#label} > columns - 2)); then
+    label=$(_ui_wrap "$((columns - 2))" "$label")
+    label=${label//$'\n'/$'\n  '}
+    breaks=${label//[!$'\n']/}
+    home_extra=$((home_extra + ${#breaks}))
+  fi
+  home_labels+=("$label")
 }
+end_group() { home_groups+=("$((${#home_labels[@]} - 1))"); }
 
 if [ "$complete" = 1 ]; then
   home_choice serve "Serve a model…"
   home_choice services "Running services…"
-  home_choice models "Models and disk space…"
+  end_group
+  home_choice models "Models…"
+  home_choice storage "Storage…"
+  end_group
   home_choice cluster "Cluster…"
 else
   if [ "$topology_state" = invalid ]; then
@@ -169,19 +204,23 @@ else
   else
     home_choice setup "$setup_label"
   fi
-  home_choice browse "Browse the catalog (read-only)"
+  end_group
+  home_choice browse "Browse catalog (read-only)…"
   if [ "$topology_state" = confirmed ]; then
     home_choice saved_cluster "View saved cluster information"
   fi
 fi
+end_group
 home_choice help "Help and troubleshooting…"
+end_group
 home_choice exit "Exit"
 unset PULSAR_HOME_FOCUS
 
 # Leave a separator and five rows for Gum's padding and two header lines.
 # On a short terminal, keep the three primary observations and page the choices.
 rows=$(_ui_terminal_rows) || rows=24
-summary_lines=$((rows - 6 - ${#home_labels[@]}))
+available=$((rows - 6 - ${#home_labels[@]} - home_extra))
+summary_lines=$available
 # Count a failed setup result as part of this visit's summary, including
 # any continuation line on a narrow screen.
 setup_failure=""
@@ -226,6 +265,10 @@ fi
 status_text="$setup_failure$status_text"
 printf '\n%s\n' "$status_text"
 breaks=${status_text//[!$'\n']/}
+# Group related choices with a blank line only if every choice still fits.
+if ((${#breaks} + 1 + ${#home_groups[@]} <= available)); then
+  for index in "${home_groups[@]}"; do home_labels[index]+=$'\n'; done
+fi
 choice=$(_UI_CHOOSE_ABOVE=$((${#breaks} + 1)) PULSAR_CHOOSE_ESC="exit" PULSAR_CHOOSE_DEFAULT="$home_default" \
   choose_index "Pulsar Inference Stack" "${home_labels[@]}") \
   || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
@@ -234,15 +277,15 @@ rc=0
 case "$action" in
   serve) "$REPO_DIR/scripts/serve-menu.sh" || rc=$? ;;
   services) "$REPO_DIR/scripts/services-menu.sh" || rc=$? ;;
-  models) models_and_disk_space || rc=$? ;;
+  models) models_menu || rc=$? ;;
+  storage) storage_menu || rc=$? ;;
   cluster) "$REPO_DIR/scripts/cluster-menu.sh" || rc=$? ;;
   forget) "$REPO_DIR/pulsar" topology forget || rc=$? ;;
   setup) "$REPO_DIR/pulsar" topology setup || rc=$? ;;
   browse) catalog_menu --read-only || rc=$? ;;
   saved_cluster)
     # Even one machine can scroll out of view above Home on a short terminal.
-    _UI_PAGER_LINES=0 page_output "" "$REPO_DIR/pulsar" topology show || rc=$?
-    export PULSAR_HOME_FOCUS="$action" ;;
+    _UI_PAGER_LINES=0 page_output "" "$REPO_DIR/pulsar" topology show || rc=$? ;;
   help) help_menu || rc=$? ;;
   exit) exit 0 ;;
 esac
@@ -250,5 +293,7 @@ esac
 if [[ $rc -ne 0 && ( $action = setup || $action = forget ) ]]; then
   export PULSAR_HOME_SETUP_FAILED=1
 fi
-# A submenu may have changed the saved setup state.
+# A submenu may have changed the saved setup state. Let a setup step
+# choose the next primary action. Otherwise return to the same destination.
+if [[ $action != setup && $action != forget ]]; then export PULSAR_HOME_FOCUS="$action"; fi
 exec "$REPO_DIR/scripts/home.sh"

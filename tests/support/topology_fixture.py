@@ -235,7 +235,9 @@ def double_main():
     if tool == 'gum':
         calls = [json.loads(line) for line in (root/'calls.jsonl').read_text().splitlines()]
         if args[:1] == ['choose']:
-            lines = sys.stdin.read().splitlines()
+            data = sys.stdin.read()
+            # Grouped choices may include newlines before their hidden index.
+            lines = data.split('\x1e') if '--input-delimiter=\x1e' in args else data.splitlines()
             # The header's last line is the key hint; the rows above it are the
             # title, which scripts/ui.sh wraps to the terminal's width.
             def title(logged):

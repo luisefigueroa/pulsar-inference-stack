@@ -11,9 +11,10 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 
-HOME = ["Pulsar Inference Stack", "Serve a model…", "Running services…", "Models and disk space…", "Cluster…",
+HOME = ["Pulsar Inference Stack", "Serve a model…", "Running services…", "Models…", "Storage…", "Cluster…",
         "Help and troubleshooting…", "Exit"]
-FIRST_RUN = ["Pulsar Inference Stack", "Set up this cluster…", "Browse the catalog (read-only)",
+MODELS = ["Home › Models", "Browse catalog…", "Models on this cluster…", "Back"]
+FIRST_RUN = ["Pulsar Inference Stack", "Set up this cluster…", "Browse catalog (read-only)…",
              "Help and troubleshooting…", "Exit"]
 SSH_PENDING = [FIRST_RUN[0], "Complete SSH setup…", FIRST_RUN[2], "View saved cluster information", *FIRST_RUN[3:]]
 HELP = ["Help and troubleshooting", "Run diagnostics (checks nodes now)", "What the words mean",
@@ -74,8 +75,9 @@ _ui_terminal_rows() { [ -n "${LINES:-}" ] || return 1; printf '%s\n' "$LINES"; }
 require_gum() { :; }
 ui_keep_styles() { :; }
 choose_index() {
-  local n answer
-  { printf '%s\n' "$@"; printf '\n'; } >> "$CHOOSE_LOG"
+  local n answer option
+  # Record the first line of each card. Terminal tests check descriptions and group spacing.
+  { for option in "$@"; do printf '%s\n' "${option%%$'\n'*}"; done; printf '\n'; } >> "$CHOOSE_LOG"
   n=$(cat "$ANSWERS.n" 2>/dev/null || echo 0); echo $((n + 1)) > "$ANSWERS.n"
   answer=$(sed -n "$((n + 1))p" "$ANSWERS")
   case "$answer" in
@@ -85,10 +87,10 @@ choose_index() {
     enter) printf '%s\n' "${PULSAR_CHOOSE_DEFAULT:-0}" ;;
     [0-9]*) printf '%s\n' "$answer" ;;
     *)
-      local index=0 option
+      local index=0
       shift
       for option in "$@"; do
-        [ "$option" != "$answer" ] || { printf '%s\n' "$index"; return 0; }
+        [ "${option%%$'\n'*}" != "$answer" ] || { printf '%s\n' "$index"; return 0; }
         index=$((index+1))
       done
       echo "UNEXPECTED MENU ANSWER: $answer" >> "$CHOOSE_LOG"; return 1 ;;
@@ -136,7 +138,7 @@ wait_continue() {
                               # Running services… saves the inventory it takes.
                               + ('[ -z "${INVENTORY_AFTER:-}" ] || cp "$INVENTORY_AFTER" '
                                  '"$PULSAR_SERVICE_INVENTORY_FILE"\n' if name == "services-menu.sh" else '')
-                              # Models and disk space… saves the storage budget it reads.
+                              # Model management saves the storage budget it reads.
                               + ('[ -z "${BUDGET_AFTER:-}" ] || cp "$BUDGET_AFTER" '
                                  '"$PULSAR_STORAGE_BUDGET_FILE"\n' if name == "models-menu.sh" else '')
                               + 'exit "${MENU_RC:-0}"\n')
@@ -279,7 +281,7 @@ class FirstRun(MenuHarness):
         self.assertNotIn("Setup step did not complete", result.stdout)
 
     def test_a_saved_information_cursor_does_not_follow_a_reused_row(self):
-        # SSH setup finished while the report was open. Its former row now opens Models and disk space.
+        # SSH setup finished while the report was open. Its former row now opens Models.
         self.enroll()
         result = self.run_home(["enter", "esc"], PULSAR_HOME_FOCUS="saved_cluster")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -312,7 +314,7 @@ class FirstRun(MenuHarness):
         self.assertEqual(saved.read_bytes(), before)
 
     def test_catalog_details_are_read_only_and_return_to_the_menu(self):
-        result = self.run_home(["Browse the catalog (read-only)", "Exit"])
+        result = self.run_home(["Browse catalog (read-only)…", "Exit"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.commands(), ["models menu --read-only"])
         menus = self.menus()
@@ -433,7 +435,7 @@ class Home(MenuHarness):
         super().setUp()
         self.enroll()
 
-    def test_home_offers_the_five_intents_and_exit(self):
+    def test_home_offers_the_six_intents_and_exit(self):
         result = self.run_home(["Exit"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.menus(), [HOME])
@@ -443,12 +445,14 @@ class Home(MenuHarness):
         self.assertEqual(list((self.root / "saved").iterdir()), [])
 
     def test_each_intent_opens_its_own_flow(self):
-        result = self.run_home(["Serve a model…", "Running services…", "Models and disk space…", "Cluster…", "Exit"])
+        result = self.run_home(["Serve a model…", "Running services…", "Models…", "Models on this cluster…",
+                                "Back", "Storage…", "Cluster…", "Exit"])
         self.assertEqual(result.returncode, 0, result.stderr)
         # Each intent is its own page; today's catalog menu, inventory menu and Model files page
         # stay under Advanced.
-        self.assertEqual(self.commands(), ["serve menu ", "services menu ", "models menu ", "cluster menu "])
-        self.assertEqual(self.menus(), [HOME] * 5)
+        self.assertEqual(self.commands(), ["serve menu ", "services menu ", "models menu ", "models menu ",
+                                           "cluster menu "])
+        self.assertEqual(self.menus(), [HOME, HOME, HOME, MODELS, MODELS, HOME, HOME, HOME])
 
     def test_services_still_opens_when_renamed_and_the_first_row_is_omitted(self):
         # Vary the menu in the fixture copy only. A fixed index would now open Serve.
@@ -461,21 +465,88 @@ class Home(MenuHarness):
         self.assertEqual(self.menus(), [[HOME[0], "Inspect services…", *HOME[3:]]] * 2)
         self.assertEqual(self.commands(), ["services menu "])
 
-    def test_only_a_management_request_opens_the_models_menu_from_the_overview(self):
+    def test_models_and_catalog_use_only_saved_records_from_a_new_session(self):
+        session = self.root / "session"
+        session.mkdir()
+        result = self.run_home(["Models…", "Browse catalog…", "esc", "Exit"], PULSAR_MENU_SESSION=str(session))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus(), [HOME, MODELS, MODELS, HOME])
+        self.assertEqual(self.commands(), ["models menu --read-only"])
+        self.assertFalse((session / "storage-request").exists())
+        self.assertEqual(self.catalog_log.read_text(), "list --json\n" * 2)
+        self.assertEqual(list((self.root / "saved").iterdir()), [])
+
+    def test_browsing_after_storage_requests_no_additional_collection(self):
+        session = self.root / "session"
+        session.mkdir()
         (self.root / "scripts/storage_overview.py").write_text(
-            'import os, sys\n'
-            'with open(os.environ["PULSAR_LOG"], "a") as log:\n'
-            '    print("overview", *sys.argv[1:], file=log)\n'
-            'sys.exit(int(os.environ["OVERVIEW_RC"]))\n')
-        for code in (0, 1, 10, 130):
-            with self.subTest(code=code):
+            'from pathlib import Path\nimport os, sys\n'
+            'with open(Path(os.environ["PULSAR_MENU_SESSION"]) / "storage-request", "a") as log:\n'
+            '    print(*sys.argv[1:], file=log)\n')
+        result = self.run_home(["Storage…", "Models…", "Browse catalog…", "Back", "Exit"],
+                               PULSAR_MENU_SESSION=str(session))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus(), [HOME, HOME, MODELS, MODELS, HOME])
+        self.assertEqual((session / "storage-request").read_text(), "view\n")
+        self.assertEqual(self.commands(), ["models menu --read-only"])
+
+    def test_models_cancel_and_interrupt_never_start_management(self):
+        for answers, code in ((["esc", "Exit"], 0), (["Back", "Exit"], 0), (["ctrl-c"], 130)):
+            with self.subTest(answers=answers):
+                self.again()
+                result = self.run_home(["Models…", *answers])
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(self.menus(), [HOME, MODELS] + ([HOME] if not code else []))
+                self.assertEqual(self.commands(), [])
+
+    def test_catalog_error_and_interruption_return_to_their_caller(self):
+        result = self.run_home(["Models…", "Browse catalog…", "Continue", "Back", "Exit"], PULSAR_RC="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus(), [HOME, MODELS, ["Catalog error", "Continue"], MODELS, HOME])
+        self.again()
+        result = self.run_home(["Models…", "Browse catalog…"], PULSAR_RC="130")
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(self.menus(), [HOME, MODELS])
+        self.assertEqual(self.commands(), ["models menu --read-only"] * 2)
+
+    def test_model_management_returns_to_models_and_preserves_both_cursors(self):
+        result = self.run_home(["Models…", "Models on this cluster…", "enter", "Back", "enter", "esc", "Exit"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus(), [HOME, MODELS, MODELS, MODELS, HOME, MODELS, HOME])
+        self.assertEqual(self.commands(), ["models menu "] * 2)
+
+    def test_interrupt_from_model_management_exits_both_routes(self):
+        for answers in (["Models…", "Models on this cluster…"], ["Storage…"]):
+            with self.subTest(answers=answers):
                 self.again()
                 self.pulsar_log.write_text("")
-                result = self.run_home(["Models and disk space…", "Exit"],
-                                       PULSAR_MENU_SESSION=str(self.root), OVERVIEW_RC=str(code))
-                self.assertEqual(result.returncode, 130 if code == 130 else 0, result.stderr)
-                self.assertEqual(self.menus(), [HOME] * (1 if code == 130 else 2))
-                expected = ["overview view", "models menu "] if code == 10 else ["overview view"]
+                result = self.run_home(answers, MENU_RC="130")
+                self.assertEqual(result.returncode, 130, result.stderr)
+                self.assertEqual(self.commands(), ["models menu "])
+
+    def test_overview_opens_management_on_request_and_comes_back_unless_interrupted(self):
+        (self.root / "scripts/storage_overview.py").write_text(
+            'import os, sys\n'
+            'from pathlib import Path\n'
+            'log = Path(os.environ["PULSAR_LOG"])\n'
+            'first = not log.read_text()\n'
+            'with log.open("a") as stream:\n'
+            '    print("overview", *sys.argv[1:], file=stream)\n'
+            'sys.exit(int(os.environ["OVERVIEW_RC"]) if first else 0)\n')
+        for code, manager in ((0, 0), (1, 0), (10, 0), (130, 0), (10, 130)):
+            with self.subTest(overview=code, manager=manager):
+                self.again()
+                self.pulsar_log.write_text("")
+                result = self.run_home(["Storage…", "Exit"], PULSAR_MENU_SESSION=str(self.root),
+                                       OVERVIEW_RC=str(code), MENU_RC=str(manager))
+                interrupted = 130 in (code, manager)
+                self.assertEqual(result.returncode, 130 if interrupted else 0, result.stderr)
+                self.assertEqual(self.menus(), [HOME] * (1 if interrupted else 2))
+                expected = ["overview view"]
+                if code == 10:
+                    expected.append("models menu ")
+                    if not interrupted:
+                        expected.append("overview view")
                 self.assertEqual(self.commands(), expected)
 
     def test_serve_a_model_returns_home_and_ctrl_c_there_exits(self):
@@ -580,8 +651,8 @@ class StatusBlock(MenuHarness):
         self.without_recorded_files()
         result = self.run_home(["Exit"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Attention no model has files recorded yet; Models and disk space… → Record "
-                      "model files found on the nodes…",
+        self.assertIn("Attention no model has files recorded yet; Models… → Models on this cluster… → "
+                      "Record model files found on the nodes…",
                       self.block(result))
         # From the catalog's saved records alone: opening home probes nothing.
         self.assertEqual(self.commands(), [])
@@ -613,7 +684,7 @@ class StatusBlock(MenuHarness):
                 lines = result.stdout.splitlines()
                 self.assertTrue(all(len(line) <= width for line in lines), result.stdout)
                 if width == 80:
-                    self.assertLessEqual(len(lines) + 5 + 6, 24, result.stdout)
+                    self.assertLessEqual(len(lines) + 5 + len(HOME) - 1, 24, result.stdout)
 
     def block(self, result):
         """The status block as printed, one string with single spaces."""
@@ -625,7 +696,7 @@ class StatusBlock(MenuHarness):
         self.assertEqual(result.stdout.splitlines()[1:4], [
             "Cluster    2 machines · not checked yet; Cluster… looks",
             "Services   not observed yet; Running services… looks",
-            "Storage    not observed yet; Models and disk space… reads it"])
+            "Storage    not observed yet; Storage… reads it"])
         self.assertNotIn("Attention", result.stdout)
         self.assertEqual(self.commands(), [])
         self.assertEqual(list((self.root / "saved").iterdir()), [])
@@ -790,8 +861,8 @@ class StatusBlock(MenuHarness):
                 result = self.run_home(["Exit"], COLUMNS="80")
                 lines = result.stdout.splitlines()
                 self.assertTrue(all(len(line) <= 80 for line in lines), result.stdout)
-                # A blank line, the block, then the menu: Gum adds 5 rows to its 6 choices.
-                self.assertLessEqual(len(lines) + 5 + 6, 24, result.stdout)
+                # A blank line, the block, then the menu: Gum adds 5 rows to the choices.
+                self.assertLessEqual(len(lines) + 5 + len(HOME) - 1, 24, result.stdout)
                 self.assertEqual([line.split()[0] for line in lines if line and not line.startswith(" ")],
                                  ["Cluster", "Services", "Storage", "Attention"])
                 self.assertEqual("Record model files" in " ".join(result.stdout.split()), not recorded)
@@ -816,7 +887,7 @@ class StatusBlock(MenuHarness):
         changes.write_text(saved_changes(missing=["fixture-remote"]))
         for choice, name, content in (
                 ("Running services…", "INVENTORY_AFTER", saved_inventory(utc(later))),
-                ("Models and disk space…", "BUDGET_AFTER", saved_budget("2030-01-01T00:00:00Z")),
+                ("Storage…", "BUDGET_AFTER", saved_budget("2030-01-01T00:00:00Z")),
                 ("Cluster…", "CHANGES_AFTER", saved_changes(missing=["fixture-remote"]))):
             with self.subTest(choice=choice):
                 after = self.root / "after.json"
@@ -857,17 +928,24 @@ class StatusBlock(MenuHarness):
         for width in (80, 44, 32):
             with self.subTest(width=width):
                 self.again()
-                result = self.run_home(["Exit"], COLUMNS=str(width), LINES="24")
+                result = self.run_home(["Exit"], COLUMNS=str(width), LINES="24",
+                                       PULSAR_MENU_SESSION=str(self.root))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 text = self.block(result)
                 self.assertNotIn("none running", text)
                 self.assertIn("unknown", text)
                 self.assertIn("Running services…", text)
-                self.assertIn("Models and disk space… → Free up space…", text)
+                self.assertIn("Storage… → m → Free up space…", text)
                 self.assertIn("ago", text)
                 self.assertLessEqual(len(result.stdout.splitlines()) + 5 + len(HOME) - 1, 24)
                 self.assertTrue(all(len(line) <= width for line in result.stdout.splitlines()))
                 self.assertEqual(self.commands(), [])
+        self.again()
+        direct = self.run_home(["Exit"], PULSAR_MENU_SESSION="")
+        self.assertEqual(direct.returncode, 0, direct.stderr)
+        self.assertIn("Storage… → Free up space…", self.block(direct))
+        self.assertNotIn("→ m →", self.block(direct))
+        self.assertEqual(self.commands(), [])
 
     def test_machine_added_since_the_last_inventory_is_unknown_on_both_layouts(self):
         self.enroll(schema2_enrolled(3, hostnames=["fixture-local", "fixture-remote", "new-machine"]))
@@ -884,7 +962,7 @@ class StatusBlock(MenuHarness):
                 self.assertIn("Services unknown", text)
                 self.assertNotIn("none running", text)
                 self.assertIn("Running services…", text)
-                self.assertIn("Models and disk space…", text)
+                self.assertIn("Storage…", text)
                 if lines == "24":
                     self.assertIn("new-machine not observed", text)
                     self.assertIn("new-machine headroom not observed", text)
@@ -924,7 +1002,7 @@ class StatusBlock(MenuHarness):
         self.assertEqual(result.returncode, 0, result.stderr)
         text = self.block(result)
         self.assertEqual(text.count("unreadable"), 3)
-        for choice in ("Cluster…", "Running services…", "Models and disk space…"):
+        for choice in ("Cluster…", "Running services…", "Storage…"):
             self.assertIn(choice, text)
         for claim in ("ago", "none running", "not checked yet", "not observed yet"):
             self.assertNotIn(claim, text)
@@ -969,7 +1047,7 @@ class Vocabulary(MenuHarness):
             (None, ["Help and troubleshooting…", "Back", "Exit"]),
             ("{broken", ["Exit"]),
             (json.dumps(schema1(2)), ["Exit"]),
-            (json.dumps(enrolled_two_node()), ["Help and troubleshooting…", "Back", "Exit"]),
+            (json.dumps(enrolled_two_node()), ["Models…", "Back", "Help and troubleshooting…", "Back", "Exit"]),
         )
         labels = []
         for topology, answers in runs:
@@ -989,13 +1067,15 @@ class Vocabulary(MenuHarness):
         self.assertIn("View saved cluster information", labels)
         self.assertIn("Forget invalid cluster configuration…", labels)
         self.assertIn("Serve a model…", labels)
+        for label in MODELS[1:]:
+            self.assertIn(label, labels)
         self.assertEqual([label for label in labels if FORBIDDEN.search(label)], [])
 
     def test_the_rule_catches_each_forbidden_term(self):
         for label in ("Remove home", "Pin prepared copies", "Purge", "Prepared copies", "rank 1", "Snapshot",
                       "Enroll SSH trust", "Show 5e5e5e5e5e5e"):
             self.assertRegex(label, FORBIDDEN)
-        for label in ("Models and disk space…", "Help and troubleshooting…", "Set up this cluster…"):
+        for label in ("Models…", "Storage…", "Help and troubleshooting…", "Set up this cluster…"):
             self.assertNotRegex(label, FORBIDDEN)
 
 

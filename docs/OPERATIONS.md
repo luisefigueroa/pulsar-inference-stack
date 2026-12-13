@@ -123,7 +123,7 @@ JSON fields, and container labels retain their existing names. The menu's
 | rank | A serving slot in the spec's geometry, always shown with its node, such as `spark-2 (rank 1)`. |
 | controller | The machine that runs `./pulsar` from this checkout and keeps its saved records. It may also be a node. |
 | service inventory | What `./pulsar inventory` observed on every node: Pulsar services, their containers and memory, at one time. The home menu's Serving line shows the last saved one with its age; Running services… and Check the cluster now save a new one. |
-| storage budget | What `./pulsar model budget` observed where each node keeps prepared copies: disk free, the reserve, Pulsar files and what it can still copy. The home menu's Disk line shows the last saved one with its age; Models and disk space… and Check the cluster now save a new one. |
+| storage budget | What `./pulsar model budget` observed where each node keeps prepared copies: disk free, the reserve, Pulsar files and what it can still copy. Home shows the last saved budget and its age under Storage. Storage… and Check the cluster now can save a new budget. |
 | membership | The nodes you confirmed for this checkout and saved. A saved node may not be reachable now; `./pulsar topology check` tests each one. |
 | changes noticed | What the last discovery saw against saved membership: machines found that are not members, members that did not answer, and changed addresses or links. Discovery saves it with its time, except during a configuration preview, and the last Check the cluster now keeps its findings beside it; it changes nothing by itself. Cluster… → Review what changed… shows it and saves a change after one question. |
 | SSH trust | The SSH host identities Pulsar records for each member after you confirm them. Pulsar does not install login keys; key-based SSH login must already work. |
@@ -240,7 +240,7 @@ below are for reading.
 | Why: not run: an earlier blocker ended the checks | **Why will a model not start?** shows each of Start's checks; Start stops at the first blocking group, so later checks did not run. It does not mean they passed. After the fix, **Check again** runs them. |
 | Why: Nothing blocks it | Start's checks all passed without starting. **Serve a model…** starts it, after its plan. |
 | Why: Start's checks could not run | The dry run gave no answer Pulsar could read, for the reason given. **Run diagnostics** checks Docker, the GPUs and every node's prerequisites. |
-| Models: free, room for … of copies | On **Models and disk space…**, a node's free disk space from the model files scan, then what it can still copy from the storage budget: the smaller of disk free after the reserve and the copy budget left. |
+| Models: free, room for … of copies | On **Models… → Models on this cluster…**, a node's free disk space from the model files scan, then what it can still copy from the storage budget: the smaller of disk free after the reserve and the copy budget left. |
 | Models: past its reserve | The node's disk is below its storage budget's reserve by that amount. **Free up space…** offers to move a home off it when another node has room. |
 | Models: not checked, so its files and room are unknown | The node did not answer the scan, so what is on it is unknown, not absent. Removing, moving or keeping files needs every node, so **Free up space…** offers nothing until it answers; choose **Look again**. |
 | Models: home on, (also its copy there) | Where the model's *home* is: the copy Pulsar downloaded or restored and keeps, from which serving nodes are given copies. *also its copy there* means that node serves straight from the home. |
@@ -254,13 +254,13 @@ below are for reading.
 | Models: no recipe in this catalog uses these files | Files on the nodes that no catalog recipe needs, such as a model downloaded before it has a recipe. The page names them read-only; with their manifest file, `./pulsar model remove --manifest FILE --plan` and `./pulsar model archive create --manifest FILE --plan` select them. |
 | Models: size unknown | The size could not be read, for example of a copy that never finished. It is not zero. |
 | Storage: least room for copies | The smallest amount that any one machine could still copy at the last check. |
-| Storage: over limit, partial, room partly unknown, room unknown | Some machines exceeded their reserve or copy budget, or the budget did not cover every machine. Open **Models and disk space…** to check the limits. |
-| Storage: room for … on … | What each node can still copy in the last saved storage budget, the smaller of disk free after the reserve and the copy budget left, with the budget's age. Nodes with the same room share a part. **Models and disk space…** shows the whole table. |
+| Storage: over limit, partial, room partly unknown, room unknown | Some machines exceeded their reserve or copy budget, or the budget did not cover every machine. Open **Storage…** to check the limits. |
+| Storage: room for … on … | What each node can still copy in the last saved storage budget, the smaller of disk free after the reserve and the copy budget left, with the budget's age. Nodes with the same room share a part. **Storage…** shows the whole table. |
 | Storage: past its reserve or copy budget by, headroom not observed | The node is past its reserve or its copy budget by that amount, or the budget could not tell what it can still copy. |
-| Storage: not observed yet, saved budget unreadable | No storage budget is saved yet, or it could not be read. **Models and disk space…** reads one. |
+| Storage: not observed yet, saved budget unreadable | No storage budget is saved yet, or it could not be read. **Storage…** reads one. |
 | Attention: the archive location setting could not be read | The archive location setting in `.env` or the environment is not a readable literal path. **Cluster…** → **Settings…** says where it is set. |
 | Attention: and … more | More items need attention than home shows; **Cluster…** shows them all. |
-| Attention: no model has files recorded yet | No recipe in the catalog has a *home* recorded, from Pulsar's saved records alone; the nodes may still hold model files, for example after the controller's records were lost. **Models and disk space…** → **Record model files found on the nodes…** scans the nodes and records what verifies. |
+| Attention: no model has files recorded yet | No recipe in the catalog has a *home* recorded, from Pulsar's saved records alone; the nodes may still hold model files, for example after the controller's records were lost. **Models… → Models on this cluster… → Record model files found on the nodes…** scans the nodes and records what verifies. |
 | State: candidate | A label the maintainer sets: the spec is published with no claim yet about its quality or readiness. It is not a test result and does not affect serving. |
 | State: measured or released | A label the maintainer set by hand after review. It is not a test result itself; **Published results** shows the measurements. |
 | Review: experimental, stable, validated or failed | An advisory review the maintainer recorded, with its date. Launch checks still apply. |
@@ -853,11 +853,11 @@ While no spec names the files, select them with the saved manifest:
 `./pulsar model archive verify --manifest <file>` checks that archive,
 `./pulsar model move --manifest <file> --node <hostname> --plan` moves the home
 and `./pulsar model remove --manifest <file> --plan` removes it. In the menu,
-**Models and disk space…** offers the same four for a home whose manifest is
+**Models… → Models on this cluster…** offers the same four for a home whose manifest is
 saved under `.pulsar/manifests/` of the checkout; see
 [files that no recipe uses](#files-that-no-recipe-uses).
 
-In the menu this is **Models and disk space… → Download a model that has no
+Choose **Models… → Models on this cluster… → Download a model that has no
 recipe yet…**. It asks for the model, the commit, branch or tag, and the node,
 shows the command's own preview with the cursor on **Cancel**, then runs the
 command with the exact commit the preview printed. Directly before the run it
@@ -912,8 +912,8 @@ for a large model, and records the folder as that rank's prepared copy only
 when every file matches. A folder that does not match is left as it is: nothing
 in it is deleted, moved or written, and Prepare exits 1. If the run is
 interrupted after a node recorded the folder, the next Prepare reuses that
-record, as after an interrupted copy. In the menu, **Record model files found
-on the nodes…** on **Models and disk space…** lists each such folder as its
+record, as after an interrupted copy. In the menu, **Models… → Models on this cluster… → Record model files found
+on the nodes…** lists each such folder as its
 own step; Serve and Get ready never take a folder over on their own. When the
 folder is not needed, remove it outside Pulsar, then prepare again, which copies
 and verifies the files.
@@ -1332,7 +1332,7 @@ verifies existing bytes or a transfer before changing the home record.
 Archives and restoration run in the foreground; failures remain explicit.
 No background archive-job or receipt-recovery service is required.
 
-In the menu, **Models and disk space… → Back up a model to the archive…** covers every
+In the menu, **Models… → Models on this cluster… → Back up a model to the archive…** covers every
 required snapshot of a model in one plan: one `archive create` step per
 snapshot that has no verified archive, each with its own preview at its turn.
 Snapshots already archived are named and left alone, since an existing archive
@@ -1387,7 +1387,7 @@ node's records were lost with the controller's, Prepare stops at that folder;
 hashing every file, and never changes a folder that does not match (see
 [Prepare all serving nodes](#prepare-all-serving-nodes)).
 
-From the menu, **Models and disk space…** → **Record model files found on the
+From the menu, **Models… → Models on this cluster… → Record model files found on the
 nodes…** does both from one scan: a step per home folder found, through
 Download's reuse, then a step per recipe whose copies no record names, with
 what it cannot record and why. Home's **Attention** line suggests it while no
@@ -1406,7 +1406,7 @@ comes first.
 Download's machine question then starts on that machine, labelled `files found
 here, not in Pulsar's records`. The choice stays **Download**: its preview
 says whether the files are reused. Only a scan from this catalog session
-counts; **Models and disk space…** on the home menu runs on its own.
+counts. **Models… → Models on this cluster…** and **Storage…** use a separate scan.
 
 ### Check archive integrity
 
@@ -1479,8 +1479,8 @@ shown as a two-step plan that starts on **Cancel**; neither it nor **Switch to
 another model…** passes `--replace`. Stopping removes containers only; no
 model files are deleted.
 
-To reclaim storage from the menu, choose **Models and disk space… → Free up
-space…**. It lists what can go as outcomes, largest gain first: removing a
+To reclaim storage from the menu, open **Storage…**. Press `m` for
+**Check and manage**, then choose **Free up space…**. It lists what can go as outcomes, largest gain first: removing a
 model from its serving nodes (Purge), removing it from the cluster (Purge, then
 Remove home, with its archive state said and an offer to back it up first),
 moving a home off a node past its reserve, and clearing unfinished copies.
@@ -1526,8 +1526,8 @@ In the catalog menu, a blocked plan offers **Stop** for that Pulsar service
 
 Choose **Help and troubleshooting… → Advanced: single operations… → Model files
 and disk space (checks nodes now)**, or the same choice in the catalog list;
-both open the same page. (**Models and disk space…** on the home menu is the
-page by outcome above it.) It
+both open the same page. For plans organized by task, use
+**Models… → Models on this cluster…** instead. The Model files page
 lists model snapshots across every confirmed node,
 including managed downloads that have no catalog recipe. You do not need to open
 each recipe to see placement. Entering this menu always checks nodes and their
@@ -1785,13 +1785,16 @@ are gone. `start --json` reports the same record in its `cancelled` error.
 ### Home
 
 Each visit to Home reads saved records without contacting any machines.
-After setup, Home shows a summary and six choices.
+After setup, Home shows a summary, six destinations and Exit.
+When space permits, blank lines separate groups. They have no cursor stops.
+Returning from a destination selects that choice again if it is still available.
 
 | Choice | Opens | Same as |
 | --- | --- | --- |
-| **Serve a model…** | A model's plan: the steps it still needs, approved once; see [Serve a model…](#serve-a-model). The catalog menu is under **Help and troubleshooting… → Advanced: single operations…**. | The commands each plan lists; its outcome names those that ran |
+| **Serve a model…** | A model's plan: the steps it still needs, approved once; see [Serve a model…](#serve-a-model). The full catalog controls remain under **Help and troubleshooting… → Advanced: single operations…**. | The commands each plan lists; its outcome names those that ran |
 | **Running services…** | What runs, how to connect, and Restart, Switch and Stop; see [Running services…](#running-services). Today's inventory menu is under **Help and troubleshooting… → Advanced: single operations…**. | `./pulsar inventory`, then the commands each choice names |
-| **Models and disk space…** | Room on each node and each model on the cluster, then Free up space, Get ready, Keep, Back up and Check, each as a plan; see [Models and disk space…](#models-and-disk-space). Today's Model files page is under **Help and troubleshooting… → Advanced: single operations…**. | `./pulsar model files` and `./pulsar model budget`, then the commands each plan lists |
+| **Models…** | [Browse catalog](#models) from saved records, or choose **Models on this cluster…** to check files and disk space. | `./pulsar models menu --read-only`, or `./pulsar model files` and `./pulsar model budget` |
+| **Storage…** | [Storage overview and management](#models-and-disk-space). Press `m` for **Check and manage**. | `./pulsar model files` and `./pulsar model budget`, then the commands each plan lists |
 | **Cluster…** | The cluster's one place; see [Cluster…](#cluster). | `./pulsar topology show`, then the commands below |
 | **Help and troubleshooting…** | Diagnostics, the guides and Advanced; see [Help and troubleshooting…](#help-and-troubleshooting). | `./pulsar help` |
 | **Exit** | Leaves the menu; Esc does too. | |
@@ -1807,10 +1810,10 @@ Ages stay fixed until you leave the screen.
   **Running services…** checks again and shows how to connect.
   Only a complete inventory can establish that no service was running.
 - **Storage** shows how much each machine could still copy at the last [storage budget](#terms) check.
-  **Models and disk space… → Free up space…** shows options when a machine exceeds its reserve or copy budget.
+  **Storage… → m → Free up space…** shows options when a machine exceeds its reserve or copy budget.
 - **Attention** identifies the destination for changes, failed checks or an unreadable archive setting.
   When the catalog has recipes but no recorded original files, it suggests
-  **Models and disk space… → Record model files found on the nodes…**.
+  **Models… → Models on this cluster… → Record model files found on the nodes…**.
   An empty or unreadable catalog gives no such suggestion.
 
 On smaller screens, Home shows counts and shorter ages such as `2 min ago`.
@@ -1820,8 +1823,8 @@ When space is limited, Home folds warnings into the summary and omits secondary 
 Use the arrow keys to reach choices on another page.
 
 Every `./pulsar inventory` and `./pulsar model budget` run, including those
-from **Running services…**, **Models and disk space…** and **Check the cluster
-now**, saves its observation on the controller in
+from **Running services…**, **Models on this cluster…**, **Storage…** and
+**Check the cluster now**, saves its observation on the controller in
 `.pulsar/service-inventory.json` and `.pulsar/storage-budget.json`; every
 discovery and cluster check saves `.pulsar/cluster-changes.json`. None is ever
 tracked. A record that is missing reads `not observed yet` or `not checked
@@ -2015,10 +2018,26 @@ None of these choices passes `--replace`, `--pull-image` or
 `--accept-memory-warn`. With nothing running it offers **Serve a model…**,
 **Look again** and **Back**.
 
+### Models…
+
+**Models…** opens a menu without contacting machines or starting a storage check.
+**Browse catalog…** opens the same [read-only catalog](#before-cluster-setup)
+as before setup. View details, compare specs and read published results here.
+For individual operations, use **Help and troubleshooting… → Advanced: single
+operations… → Catalog and storage**.
+
+**Models on this cluster…** opens [Models and disk space](#models-and-disk-space).
+It checks files and disk space when fresh observations are unavailable.
+Back or Esc from either choice returns to Models. Back or Esc there returns to Home.
+
 ### Models and disk space…
 
-**Models and disk space…** shows the latest file scan and storage budget with their ages.
+**Storage…** shows the latest file scan and storage budget with their ages.
 Opening this overview starts background checks for the rest of the menu session.
+Press `m` for **Check and manage** to open the same controls as **Models on this cluster…**.
+Back or Esc returns to the overview. Press `q` or Esc there to return to Home.
+Without a menu session, Storage opens the controls directly.
+
 **Check and manage** reuses each result if it is less than a minute old when requested.
 A storage change makes both checks due. A service change makes the file scan due.
 If another session is checking the same data, the menu shares its results.
@@ -2201,7 +2220,7 @@ Without Gum the page does not open; it names the commands behind its choices.
 ### Before cluster setup
 
 Home shows the [next setup step](#confirm-membership-and-ssh-trust) first.
-**Browse the catalog (read-only)**, **Help and troubleshooting…** and **Exit**
+**Browse catalog (read-only)…**, **Help and troubleshooting…** and **Exit**
 are always available.
 
 When membership is confirmed and SSH setup is incomplete, **View saved
@@ -2214,7 +2233,7 @@ For invalid membership, **Forget invalid cluster configuration…** opens the
 existing preview. Review what Pulsar removes and keeps. The question starts
 on **No**. After a confirmed Forget, Home offers **Set up this cluster…** again.
 
-**Browse the catalog (read-only)** lets you select a published spec, inspect
+**Browse catalog (read-only)…** lets you select a published spec, inspect
 its summary, details and published results, or compare it with another
 catalog spec, then return with **Back** or Esc. It offers no storage or
 serving operations. The same catalog browser is available directly as

@@ -1741,9 +1741,10 @@ def _amount(size: object, count: object, unknown: str) -> str:
 # Inside the menu, the fix for a folder no record names names the choice that
 # takes it over (D7), not Prepare's flag: no menu Prepare passes the flag
 # except that choice's own approved step.
-UNRECORDED_MENU_FIX = ("Pulsar has no record of this folder and never deletes files it did not record. Record "
-                       "model files found on the nodes… on Models and disk space… checks every file and takes "
-                       "it over if all of them match; if it is not needed, remove it outside Pulsar.")
+UNRECORDED_MENU_FIX = ("Pulsar has no record of this folder and never deletes files it did not record. "
+                       "Models… → Models on this cluster… → Record model files found on the nodes… "
+                       "checks every file and takes it over if all of them match. If you do not need the folder, "
+                       "remove it outside Pulsar.")
 
 
 def menu_fix(detail: dict) -> str:

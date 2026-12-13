@@ -403,6 +403,7 @@ class Vocabulary(Harness):
 ADVANCED = "advanced"
 MENUS = {
     ("home.sh", '"Pulsar Inference Stack"'): ["tests.test_home_menu.Vocabulary"],
+    ("home.sh", '"Home › Models"'): ["tests.test_home_menu.Vocabulary"],
     ("home.sh", '"Help and troubleshooting"'): ["tests.test_home_menu.Vocabulary"],
     ("home.sh", '"Advanced: single operations"'): ADVANCED,
     ("cluster-menu.sh", '"Cluster"'): ["tests.test_cluster_menu.Vocabulary"],
@@ -432,7 +433,7 @@ MENUS = {
     ("topology.sh", '"Change membership"'): ADVANCED,
     ("inventory-menu.sh", '"$title"'): ADVANCED,
     ("inventory-menu.sh", '"Select a service"'): ADVANCED,
-    # The catalog menu. Before setup, home's Browse the catalog (read-only) opens
+    # The catalog menu. Before setup, home's Browse catalog (read-only)… opens
     # it read-only, so its cards, which begin with a spec's 12-character prefix,
     # are reached outside Advanced too, where FORBIDDEN would refuse the prefix; it is today's
     # menu, unchanged (D11), and not checked here.
