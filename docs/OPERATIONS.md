@@ -2085,9 +2085,13 @@ needs, which the operator approves once.
 5. **The run.** Each step runs its own preview when its turn comes, then its
    command. A step that is blocked, or would do what the plan did not say,
    stops the run before it changes anything and offers **Plan again from the
-   state as it is now**. A failed step says what is done and what still
-   serves; after the Stop, a failed Start says nothing is serving and offers
-   to start the stopped service again. A Start refused for nothing but its
+   state as it is now**. The result lists completed steps.
+   From Home, an unsuccessful Start checks the requested service and any previous
+   service. Incomplete inventory leaves the current state unknown. To restore
+   a service, select its previous recipe and machine order when offered.
+   Pulsar needs a matching unmodified launch record and a current catalog recipe.
+   It rechecks the machines and inventory after your choice.
+   A Start refused for nothing but its
    memory warning says what the warning was and also offers **Start MODEL
    with less free memory than recommended**, which runs `./pulsar start SPEC
    --accept-memory-warn`; that choice appears on no other outcome and is never
