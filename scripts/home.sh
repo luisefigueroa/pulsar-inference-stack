@@ -182,6 +182,16 @@ unset PULSAR_HOME_FOCUS
 # On a short terminal, keep the three primary observations and page the choices.
 rows=$(_ui_terminal_rows) || rows=24
 summary_lines=$((rows - 6 - ${#home_labels[@]}))
+# Count a failed setup result as part of this visit's summary, including
+# any continuation line on a narrow screen.
+setup_failure=""
+if [ "${PULSAR_HOME_SETUP_FAILED-}" = 1 ]; then
+  setup_failure=$(printf '✗ Setup step did not complete; details above\n' | with_width python3 -m scripts.terminal_format)
+  setup_failure+=$'\n'
+  breaks=${setup_failure//[!$'\n']/}
+  summary_lines=$((summary_lines - ${#breaks}))
+fi
+unset PULSAR_HOME_SETUP_FAILED
 if ((summary_lines < 3)); then summary_lines=3; fi
 
 # Recompute ages even if no record changed. A catalog that cannot be read
@@ -204,7 +214,7 @@ else
 from scripts.setup_status import render_text
 render_text(json.load(sys.stdin))')
   breaks=${status_text//[!$'\n']/}
-  if ((${#breaks} >= summary_lines)) || [ "${PULSAR_HOME_SETUP_FAILED-}" = 1 ]; then
+  if ((${#breaks} >= summary_lines)) || [ -n "$setup_failure" ]; then
     case "$topology_state" in
       confirmed) status_text="Membership saved · SSH setup incomplete" ;;
       invalid) status_text="Saved cluster membership is invalid" ;;
@@ -213,7 +223,7 @@ render_text(json.load(sys.stdin))')
     status_text=$(printf '%s\n' "$status_text" | with_width python3 -m scripts.terminal_format)
   fi
 fi
-unset PULSAR_HOME_SETUP_FAILED
+status_text="$setup_failure$status_text"
 printf '\n%s\n' "$status_text"
 breaks=${status_text//[!$'\n']/}
 choice=$(_UI_CHOOSE_ABOVE=$((${#breaks} + 1)) PULSAR_CHOOSE_ESC="exit" PULSAR_CHOOSE_DEFAULT="$home_default" \
@@ -238,7 +248,6 @@ case "$action" in
 esac
 [ "$rc" -ne 130 ] || exit 130
 if [[ $rc -ne 0 && ( $action = setup || $action = forget ) ]]; then
-  printf '✗ Setup step did not complete; details above\n'
   export PULSAR_HOME_SETUP_FAILED=1
 fi
 # A submenu may have changed the saved setup state.

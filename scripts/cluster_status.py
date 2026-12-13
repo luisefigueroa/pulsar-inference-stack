@@ -236,10 +236,12 @@ def answered_text(records: Records, *, compact: bool = False) -> str:
         # fail to answer; it is counted apart.
         unknown = sum(1 for node in check["nodes"] if node["answered"] is None)
         if unknown:
+            if unknown == len(check["nodes"]):
+                if compact:
+                    return f"{unknown} {STATUS_WORDS['not-observed']} · {when}"
+                return f"{STATUS_WORDS['not-observed']} at the last check {when}; {CHECK} looks again"
             if compact:
                 return f"{answered}/{total} answered, {unknown} unknown · {when}"
-            if unknown >= len(check["nodes"]):
-                return f"{STATUS_WORDS['not-observed']} at the last check {when}; {CHECK} looks again"
             return (f"{answered} of {total} {STATUS_WORDS['answered']}, {unknown} {STATUS_WORDS['not-observed']} "
                     f"{when}")
     else:

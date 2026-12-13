@@ -709,6 +709,23 @@ class StatusBlock(MenuHarness):
         self.assertIn("Cluster 2 machines · 1 of 2 answered, 1 not observed less than a minute ago",
                       self.block(self.run_home(["Exit"])))
 
+    def test_short_home_distinguishes_no_observations_from_no_answers(self):
+        self.saved_inventory.write_text(saved_inventory())
+        self.saved_budget.write_text(saved_budget())
+        for answer, expected, absent in ((None, "2 not observed", "0/2 answered"),
+                                         (False, "0/2 answered", "not observed")):
+            with self.subTest(answer=answer):
+                self.again()
+                self.saved_changes.write_text(saved_changes(check=[checked("fixture-local", answered=answer),
+                                                                   checked("fixture-remote", answered=answer)]))
+                result = self.run_home(["Exit"], COLUMNS="80", LINES="12")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                cluster = result.stdout.strip().splitlines()[0]
+                for word in (expected, "ago", "Cluster…"):
+                    self.assertIn(word, cluster)
+                self.assertNotIn(absent, cluster)
+                self.assertEqual(self.commands(), [])
+
     def test_a_kept_node_stays_under_attention(self):
         self.saved_changes.write_text(saved_changes(missing=["fixture-remote"], kept=True))
         result = self.run_home(["Exit"])

@@ -832,6 +832,29 @@ class BundledGumIntentHome(BundledGum):
                 self.assertIn("Browse the catalog (read-only)", menu)
                 self.assertEqual("View saved cluster information" in menu, show_saved)
 
+    def test_failed_setup_stays_visible_above_home_on_short_terminals(self):
+        from tests.test_setup_status import schema1
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "scripts").symlink_to(ROOT / "scripts")
+        pulsar = root / "pulsar"
+        pulsar.write_text('#!/bin/sh\n[ "$*" = "topology setup" ] || exit 130\nexit 1\n')
+        pulsar.chmod(0o755)
+        topology = root / "topology.json"
+        topology.write_text(json.dumps(schema1(1)))
+        script = ('export PYTHONPATH="$REPO_DIR" PULSAR_COLD_ROOT=\n'
+                  f'export CLUSTER_TOPOLOGY_FILE={shlex.quote(str(topology))}\n'
+                  f'exec {shlex.quote(str(root / "scripts/home.sh"))}\n')
+        for columns in (80, 44, 32):
+            with self.subTest(columns=columns):
+                code, output = self.drive(script, b"\r", ready=b"esc exit", columns=columns, rows=12,
+                                          then=[(b"esc exit", b"\x1b")])
+                self.assertEqual(code, 0, output)
+                screen = " ".join("\n".join(views(output, 12, columns)[-2]).split())
+                self.assertIn("✗ Setup step did not complete; details above", screen)
+                self.assertIn("Membership saved · SSH setup incomplete", screen)
+                self.assertIn("> Complete SSH setup…", screen)
+                self.assertEqual(output.count("Setup step did not complete"), 1)
+
     def test_one_saved_machine_stays_visible_on_a_short_terminal(self):
         from tests.test_setup_status import schema1
         code, output = self.drive(self.before_setup(schema1(1)), b"\x1b[B\x1b[B\r",
