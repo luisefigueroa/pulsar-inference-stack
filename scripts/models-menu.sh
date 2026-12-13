@@ -248,7 +248,7 @@ run_plan() {
       rc=0
     fi
     case "${kinds[$index]}:$verdict" in
-      pin:same|unpin:same|purge:same|remove:same|archive:same)
+      pin:same|unpin:same|purge:same|remove:same|archive:same|move:same)
         [[ $review =~ ^[0-9a-f]{64}$ ]] || { failed=$index halted="its review could not be checked"; break; } ;;
       *) review="" ;;
     esac
@@ -323,6 +323,47 @@ plan_page() {
 # The intents
 # ---------------------------------------------------------------------------
 
+# Ask for the recipe only when several choices fit this destination.
+# Return 1 for Back to the destination picker, 0 for a closed plan.
+move_recipe_page() {
+  local title="$1" target="$2" path="$3" entry label choice=0 rc
+  local -a recipes=() labels=()
+  if [[ $target = move-files:* ]]; then plan_page "$title" "$target"; return $?; fi
+  while IFS=$'\t' read -r entry label; do recipes+=("$entry"); labels+=("${label//$'\x1f'/$'\n'}"); done \
+    < <(view move-recipes --target "$target")
+  if (( ${#recipes[@]} == 0 )); then
+    printf '\nNo recipe can move those files there. Check the files again.\n' | text
+    return 0
+  fi
+  while true; do
+    if (( ${#recipes[@]} > 1 )); then
+      choice=$(_UI_MENU_PATH="${path:+$path › Select a recipe}" PULSAR_CHOOSE_DEFAULT="$choice" \
+        choose_index "Which recipe should move the files?" "${labels[@]}" "Back") || return $?
+      (( choice < ${#recipes[@]} )) || return 1
+    fi
+    rc=0
+    plan_page "$title" "${recipes[$choice]}" || rc=$?
+    [ "$rc" = 0 ] && (( ${#recipes[@]} > 1 )) || return "$rc"
+  done
+}
+
+move_page() {
+  local title="$1" manifest="$2" path="$3" target label choice=0 rc
+  local -a places=() hosts=()
+  while IFS=$'\t' read -r target label; do places+=("$target"); hosts+=("${label//$'\x1f'/$'\n'}"); done \
+    < <(view destinations --manifest "$manifest")
+  (( ${#places[@]} > 0 )) || return 0
+  while true; do
+    choice=$(_UI_MENU_PATH="${path:+$path › Which node should keep the files?}" PULSAR_CHOOSE_DEFAULT="$choice" \
+      choose_index "Which node should keep the files?" "${hosts[@]}" "Back") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    (( choice < ${#places[@]} )) || return 0
+    rc=0
+    move_recipe_page "$title" "${places[$choice]}" "${path:+$path › Which node should keep the files?}" || rc=$?
+    [ "$rc" = 1 ] || return "$rc"
+  done
+}
+
 # intent_page INTENT TITLE: its screen and choices until Back; a plan that ran
 # returns CHANGED, so the page looks again.
 intent_page() {
@@ -343,21 +384,13 @@ intent_page() {
     [ "${targets[$choice]}" != back ] || return 0
     target=${targets[$choice]}
     [ -z "$path" ] || focus=$target
-    if [[ "$target" == pick:* ]]; then
-      # Move a model to another node…: the operator names the node; no plan chooses it.
-      local -a places=() hosts=()
-      while IFS=$'\t' read -r target label; do places+=("$target"); hosts+=("${label//$'\x1f'/$'\n'}"); done \
-        < <(view destinations --manifest "${targets[$choice]#pick:}")
-      [ "${#places[@]}" -gt 0 ] || continue
-      choice=$(_UI_MENU_PATH="${path:+$path › Which node should keep the files?}" \
-        choose_index "Which node should keep the files?" "${hosts[@]}" "Back") \
-        || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; continue; }
-      [ "$choice" -lt "${#places[@]}" ] || continue
-      target=${places[$choice]}
-    fi
     rc=0
-    plan_page "$title" "$target" || rc=$?
-    [ "$rc" -ne 130 ] || return 130
+    case "$target" in
+      pick:*) move_page "$title" "${target#pick:}" "$path" || rc=$? ;;
+      move:*) move_recipe_page "$title" "$target" "$path" || rc=$? ;;
+      *) plan_page "$title" "$target" || rc=$? ;;
+    esac
+    [[ $rc != 90 && $rc != 130 ]] || return "$rc"
     [ "$rc" -ne "$CHANGED" ] || return "$CHANGED"
   done
 }

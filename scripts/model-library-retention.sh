@@ -164,7 +164,16 @@ move_destination_present() {
   [ "$(json_fields "$state" state)" = present ]
 }
 
+# A reviewed move can either verify existing destination files or copy
+# them. Verify that choice again after reading the actual destination.
+check_move_destination() {
+  [ -n "${_PULSAR_STORAGE_REVIEW:-}" ] || return 0
+  [ "$(json_fields "$1" exists)" = "$2" ] \
+    || die "the destination changed after review. Check the files again."
+}
+
 move_home() {
+  local destination_present=false
   require_home
   [ -n "$NODE" ] || die "move requires an explicit destination --node"
   local source_rank target_rank target_node views observations plan stage result dependencies source_state previous="$HOME_JSON" existing count route
@@ -182,7 +191,9 @@ move_home() {
   if [ "$source_rank" -eq "$target_rank" ]; then route=already-home; elif [ "$source_rank" -gt 0 ] && [ "$target_rank" -gt 0 ]; then route=controller-stream-relay; fi
   plan=$(model_json kind pulsar-home-move-plan snapshot_manifest_id "$MANIFEST_ID" source_node "$(json_fields "$HOME_JSON" node_id)" destination_node "$target_node" transfer_route "$route")
   ROUTE_PASSES='[]' ROUTE_REFUSAL=""
-  if [ "$route" != already-home ] && [ "$PLAN" -eq 1 ] && move_destination_present "$target_rank"; then
+  if [ "$route" != already-home ] && { [ "$PLAN" -eq 1 ] || [ -n "${_PULSAR_STORAGE_REVIEW:-}" ]; } \
+      && move_destination_present "$target_rank"; then
+    destination_present=true
     # A retry after a copy that finished: the run verifies the files already
     # there and copies nothing, so the plan has no copy route to check.
     plan=$(printf '%s' "$plan" | python3 -c 'import json,sys; d=json.load(sys.stdin); d["destination_present"]=True; print(json.dumps(d))')
@@ -193,11 +204,13 @@ move_home() {
     plan=$(model_transfer_route_plan "$plan" "$target_node") || die "could not check the copy route"
   fi
   if [ "$PLAN" -eq 1 ]; then emit_result "$plan"; return; fi
+  check_storage_review "$plan"
   [ "$YES" -eq 1 ] || die "move requires --yes after reviewing destination and transfer route"
   phase 1 3 "verifying the home on $(human_node_name "$source_rank")"
   source_state=$(model_node "$source_rank" "$(model_node_request path-state path "$(json_fields "$HOME_JSON" path)")") || die "source home is unobservable"
   if [ "$(json_fields "$source_state" state)" = missing ]; then
     existing=$(model_node "$target_rank" "$(model_node_request exists)") || die "target cannot be verified"
+    check_move_destination "$existing" "$destination_present"
     [ "$(json_fields "$existing" exists)" = true ] || die "neither source nor destination has the home; restore from the archive"
     result=$(printf '%s' "$existing" | python3 -c 'import json,sys; from pathlib import Path; from model_library.local import home_record; d=json.load(sys.stdin); print(json.dumps({"home":home_record(json.loads(sys.argv[1]),sys.argv[2],Path(d["hub_path"]),d["verification"])}))' "$MANIFEST_JSON" "$target_node") || return 2
     result=$(save_home_result "$result" "$previous") || die "verified move recovery could not update the home record"
@@ -207,6 +220,7 @@ move_home() {
   previous="$HOME_JSON"
   if [ "$source_rank" -eq "$target_rank" ]; then emit_result "$(model_json home: "$HOME_JSON" moved: false)"; return; fi
   existing=$(model_node "$target_rank" "$(model_node_request exists)") || die "destination cannot be verified"
+  check_move_destination "$existing" "$destination_present"
   if [ "$(json_fields "$existing" exists)" = true ]; then
     result=$(printf '%s' "$existing" | python3 -c 'import json,sys; from pathlib import Path; from model_library.local import home_record; d=json.load(sys.stdin); print(json.dumps({"home":home_record(json.loads(sys.argv[1]),sys.argv[2],Path(d["hub_path"]),d["verification"])}))' "$MANIFEST_JSON" "$target_node")
   else

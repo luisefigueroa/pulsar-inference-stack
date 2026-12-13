@@ -2356,6 +2356,8 @@ class PlanSummary(unittest.TestCase):
                          ["Move the home from spark-1 to spark-3: a direct copy over the confirmed RoCE rail."])
         self.assertEqual(self.summary("move", {**plan, "transfer_route": "already-home"}),
                          ["Nothing to move: the home is already on spark-3."])
+        self.assertIn("Verify and reuse the files there. No copy is made.",
+                      self.summary("move", {**plan, "destination_present": True})[0])
 
     def test_a_copy_through_a_neighbour_names_the_nodes_it_passes_through(self):
         leg = {"copies": "to", "node_id": "n2", "through": ["n1"]}

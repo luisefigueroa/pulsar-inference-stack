@@ -3,7 +3,7 @@ import hashlib
 import json
 import sys
 
-ACTIONS = ("pin", "unpin", "purge", "remove", "archive")
+ACTIONS = ("pin", "unpin", "purge", "remove", "archive", "move")
 
 
 def fingerprint(action: str, spec: str, document: dict) -> str:
