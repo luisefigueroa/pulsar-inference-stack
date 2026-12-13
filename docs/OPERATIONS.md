@@ -1198,7 +1198,15 @@ with the reason in `inventory --json`.
 The frame names, one line each, the containers this menu cannot act on, by
 what they serve, their state and their owner, such as `vllm-port80 · running ·
 not started by Pulsar · read-only`, and the unmanaged GPU processes with
-their memory on each node. These stay read-only. **Stop every Pulsar service…** runs
+their memory on each node. These stay read-only.
+
+From Home, the inventory and catalog stop only the selected service.
+Each stop has its own [target check](#stop-and-reclaim-storage).
+If the scope changes, the new question starts on No.
+Stopping a service that blocks file cleanup never resumes the removal.
+Use **Running services…** for a global stop.
+
+In the standalone inventory menu, **Stop every Pulsar service…** runs
 `stop --all --yes` after a fresh inventory: its question lists each service
 with the Pulsar-managed label and its nodes, says containers Pulsar does not
 manage are untouched and files are kept, and defaults to No. **Open in catalog** opens the service's recipe in the catalog

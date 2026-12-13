@@ -770,6 +770,32 @@ confirm() {
   done
 }
 
+# reviewed_stop ACTION [SPEC...] — only for an explicit stop. Never run
+# the equivalent CLI command if the reviewed operation refuses the scope.
+# 0 stopped, 1 declined, 2 inspect the result, 3 no preview, 130 interrupted.
+reviewed_stop() {
+  local runner="$REPO_DIR/scripts/stop-reviewed.sh" preview approval question rc
+  while true; do
+    rc=0
+    preview=$(spin "Checking the services and machines…" "$runner" preview "$@") || rc=$?
+    [ "$rc" -ne 130 ] || return 130
+    approval=${preview%%$'\n'*}
+    question=${preview#*$'\n'}
+    if [[ $rc != 0 || ! $approval =~ ^[a-f0-9]{64}$ || -z $question || $question = "$preview" ]]; then
+      printf '\nThe stop could not be reviewed. Nothing was stopped.\n'
+      return 3
+    fi
+    confirm "$question" no || { rc=$?; echo 'Nothing was stopped.'; [ "$rc" -ne 130 ] || return 130; return 1; }
+    "$runner" apply "$approval" "$@" || rc=$?
+    case "$rc" in
+      0) return 0 ;;
+      3) printf '\nReview the current services and machines again.\n' ;;
+      130) printf '\nStop interrupted. Check the services before retrying.\n'; return 130 ;;
+      *) return 2 ;;
+    esac
+  done
+}
+
 # spin TITLE CMD...
 # Shows a spinner while a short, silent step runs, then replays CMD's stdout
 # (capturable by the caller) and stderr and returns CMD's status. Output is

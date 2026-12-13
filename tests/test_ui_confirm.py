@@ -129,6 +129,42 @@ fi
         self.assertEqual(code, expected, output)
         self.assertEqual("ACTION_CONFIRMED" in output, expected == 0, output)
 
+    def stop_review(self, keys, *, apply=(0,), preview=0, ready=b"machine-0", then=()):
+        from tests.test_catalog import stop_runner
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        log = stop_runner(root, apply=apply, preview=preview)
+        code, output = self.drive('''
+. "$REPO_DIR/scripts/ui.sh"
+REPO_DIR="$1"
+reviewed_stop stop "$2"
+''', keys, ready=ready, args=[str(root), "a" * 64], rows=12, columns=44, then=then)
+        return code, output, [json.loads(line) for line in log.read_text().splitlines()]
+
+    def test_a_changed_stop_requires_a_new_decision_on_the_new_machine(self):
+        code, output, calls = self.stop_review(b"y", apply=(3, 0), then=[(b"machine-1", b"\r")])
+        self.assertEqual(code, 1, output)
+        self.assertEqual(calls, [["preview", "stop", "a" * 64], ["apply", "0" * 64, "stop", "a" * 64],
+                                 ["preview", "stop", "a" * 64]])
+        code, output, calls = self.stop_review(b"y", apply=(3, 0), then=[(b"machine-1", b"y")])
+        self.assertEqual(code, 0, output)
+        self.assertEqual(calls[-1], ["apply", "0" * 63 + "1", "stop", "a" * 64])
+
+    def test_an_incomplete_stop_preview_and_interrupts_never_apply(self):
+        for keys, status in ((b"\r", 1), (b"\x1b", 1), (b"\x03", 130)):
+            with self.subTest(keys=keys):
+                code, output, calls = self.stop_review(keys)
+                self.assertEqual(code, status, output)
+                self.assertEqual(calls, [["preview", "stop", "a" * 64]])
+        code, output, calls = self.stop_review(b"", preview=3, ready=b"could not be reviewed")
+        self.assertEqual(code, 3, output)
+        self.assertEqual(calls, [["preview", "stop", "a" * 64]])
+        self.assertNotIn("Stop the service", output)
+
+    def test_a_partial_stop_is_not_retried(self):
+        code, output, calls = self.stop_review(b"y", apply=(1,))
+        self.assertEqual(code, 2, output)
+        self.assertEqual([c[0] for c in calls], ["preview", "apply"])
+
     def test_enter_declines_by_default(self):
         self.assert_confirmation(b"\r", 1)
 
