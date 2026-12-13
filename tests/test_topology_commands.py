@@ -352,10 +352,26 @@ class TopologyCommands(unittest.TestCase):
         advanced = f'{help_menu} › Advanced'
         self.assertEqual(self.gum_prompts('choose'),
                          ['Pulsar Inference Stack', 'Home › Cluster', 'Pulsar Inference Stack', help_menu,
-                          advanced, 'Cluster topology', advanced, help_menu, 'Pulsar Inference Stack'])
+                          advanced, '… › Advanced › Cluster topology', advanced, help_menu, 'Pulsar Inference Stack'])
         # The Cluster menu's frame comes from saved membership; opening it probes nothing.
         self.assertIn('fixture-rank-0, fixture-rank-1', output)
         self.assertEqual(self.probes(), [])
+
+    def test_home_from_change_membership_skips_the_parents_and_probes_nothing(self):
+        f = self.fixture
+        before = f.path.read_bytes()
+        self.use_gum(TOPOLOGY_GUM_HOME='5,6', TOPOLOGY_GUM_HELP='6,7', TOPOLOGY_GUM_ADVANCED='3,5',
+                     TOPOLOGY_GUM_CHOICE='4,5', TOPOLOGY_GUM_CHANGE='4', COLUMNS='128')
+        result, output = self.interactive(['gum'], '', '')
+        self.assertEqual(result, 0, output)
+        help_menu = 'Home › Help and troubleshooting'
+        advanced = f'{help_menu} › Advanced'
+        topology = f'{advanced} › Cluster topology'
+        self.assertEqual(self.gum_prompts('choose'), ['Pulsar Inference Stack', help_menu, advanced, topology,
+                                                      f'{topology} › Change membership', 'Pulsar Inference Stack'])
+        self.assertEqual(self.probes(), [])
+        self.assertEqual(self.gum_prompts('confirm'), [])
+        self.assertEqual(f.path.read_bytes(), before)
 
     def summary(self, fixture):
         """The topology menu's frame for FIXTURE's saved membership."""

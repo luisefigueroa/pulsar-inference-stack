@@ -65,7 +65,10 @@ select_node() {
     fi
     [ "${ids[$index]}" != "$default" ] || start="$index"
   done
-  index=$(PULSAR_CHOOSE_DEFAULT="$start" choose_index "$title" "${labels[@]}") || { rc=$?; return "$rc"; }
+  [ -z "$PICKER_PATH" ] || labels+=("Back")
+  index=$(_UI_MENU_PATH="${PICKER_PATH:+$PICKER_PATH › $title}" _UI_KEEP_PARENT="$PICKER_KEEP" \
+    PULSAR_CHOOSE_DEFAULT="$start" choose_index "$title" "${labels[@]}") || return $?
+  [ "$index" -lt "${#ids[@]}" ] || return 1
   printf '%s\n' "${ids[$index]}"
 }
 
@@ -391,9 +394,9 @@ start_choices() {
         fi ;;
       inventory)
         # Whatever was stopped there, the next list reads what runs now.
-        "$REPO_DIR/pulsar" inventory menu || rc=$?
+        PULSAR_MENU_PARENT="$PICKER_PATH" "$REPO_DIR/pulsar" inventory menu || rc=$?
         again=(--start-again) refresh=1 ;;
-      topology-menu) "$REPO_DIR/pulsar" topology menu || rc=$? ;;
+      topology-menu) PULSAR_MENU_PARENT="$PICKER_PATH" "$REPO_DIR/pulsar" topology menu || rc=$? ;;
       topology-check) page_output "Checking saved nodes and fabric…" "$REPO_DIR/pulsar" topology check || rc=$? ;;
       doctor) page_output "Running host diagnostics…" "$REPO_DIR/pulsar" doctor || rc=$? ;;
       # Read-only like the diagnostics: whatever it finds, the choices return.
@@ -422,7 +425,7 @@ start_choices() {
           esac
         fi ;;
     esac
-    [ "$rc" -ne 130 ] || return 130
+    [[ $rc != 90 && $rc != 130 ]] || return "$rc"
   done
 }
 
@@ -457,7 +460,8 @@ stage_catalog_image() {
   local label="$1" spec="$2" choice plan rc index verb mode_name
   shift 2
   local -a mode=() names=()
-  choice=$(choose_index "Stage the serving image (exact digest)" "Pull exact digest from registry" \
+  choice=$(_UI_MENU_PATH="${PICKER_PATH:+$PICKER_PATH › Stage the serving image}" _UI_KEEP_PARENT="$PICKER_KEEP" \
+    choose_index "Stage the serving image (exact digest)" "Pull exact digest from registry" \
     "Copy serving image from this node" "Back") || { rc=$?; return "$rc"; }
   case "$choice" in
     0) mode=(--pull); verb=Pull; mode_name=pull-exact-digest ;;
@@ -542,7 +546,7 @@ blocked_plan() {
         run_operation stop Stop "${specs[$choice]}" "${models[$choice]}" "$REPO_DIR/scripts/down.sh" "${specs[$choice]}"
         return 1 ;;
       inventory)
-        "$REPO_DIR/pulsar" inventory menu || { rc=$?; [ "$rc" -ne 130 ] || return 130; } ;;
+        PULSAR_MENU_PARENT="$PICKER_PATH" "$REPO_DIR/pulsar" inventory menu || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; } ;;
     esac
   done
 }
@@ -588,7 +592,7 @@ plan_and_confirm() {
     rc=0
     blocked_plan "$plan" "${render_args[@]}" || rc=$?
     rm -f "$plan"
-    [ "$rc" -ne 130 ] || return 130
+    [[ $rc != 90 && $rc != 130 ]] || return "$rc"
     return 1
   fi
   [ "$rc" -eq 0 ] || { rm -f "$plan"; HOLD_SCREEN=1; return 1; }
@@ -603,13 +607,13 @@ plan_and_confirm() {
   return 1
 }
 
-# perform ACTION LABEL SPEC — runs one menu action, then holds what it printed
-# on screen until Continue. Ctrl-C at the hold returns 130.
+# perform ACTION LABEL SPEC [PARENT [KEEP]] — run one action, then hold
+# its output until Continue. Only ordinary selection menus use the path.
 perform() {
-  local rc=0
+  local rc=0 PICKER_PATH="${4:-}" PICKER_KEEP="${5:-1}"
   HOLD_SCREEN=0
-  perform_action "$@" || rc=$?
-  if [ "$rc" -eq 130 ]; then HOLD_SCREEN=0; return 130; fi
+  perform_action "$1" "$2" "$3" || rc=$?
+  if [[ $rc = 90 || $rc = 130 ]]; then HOLD_SCREEN=0; return "$rc"; fi
   hold_screen || return $?
   return "$rc"
 }
@@ -625,7 +629,10 @@ perform_action() {
   if [ "${#snapshots[@]}" -eq 1 ]; then
     MENU_SNAPSHOT="${snapshots[0]}"
   elif [ "${#snapshots[@]}" -gt 1 ]; then
-    choice=$(choose_index "Select a required snapshot" "${choices[@]}") || { rc=$?; return "$rc"; }
+    [ -z "$PICKER_PATH" ] || choices+=("Back")
+    choice=$(_UI_MENU_PATH="${PICKER_PATH:+$PICKER_PATH › Select a required snapshot}" _UI_KEEP_PARENT="$PICKER_KEEP" \
+      choose_index "Select a required snapshot" "${choices[@]}") || return $?
+    [ "$choice" -lt "${#snapshots[@]}" ] || return 1
     MENU_SNAPSHOT="${snapshots[$choice]}"
   fi
   [ -z "$MENU_SNAPSHOT" ] || args+=(--snapshot "$MENU_SNAPSHOT")
@@ -810,8 +817,8 @@ recipe_menu() {
       # An operation can change the suggested next step. A cancelled
       # choice returns to the operation which opened it.
       rc=0 focus=""
-      perform "${main[$index]}" "$(operation_label "${main_labels[$index]}")" "$spec" || rc=$?
-      [ "$rc" -ne 130 ] || return 130
+      perform "${main[$index]}" "$(operation_label "${main_labels[$index]}")" "$spec" "$path" || rc=$?
+      [[ $rc != 90 && $rc != 130 ]] || return "$rc"
       if [[ -n $path && $rc = 1 ]]; then focus=${keys[$index]}; fi
       continue
     fi
@@ -826,8 +833,9 @@ recipe_menu() {
           [ "$index" -lt "${#launch[@]}" ] || break
           [ -z "$path" ] || group_default=$index
           rc=0
-          perform "${launch[$index]}" "$(operation_label "${launch_labels[$index]}")" "$spec" || rc=$?
-          [ "$rc" -ne 130 ] || return 130
+          perform "${launch[$index]}" "$(operation_label "${launch_labels[$index]}")" "$spec" \
+            "${path:+$path › Launch options}" 2 || rc=$?
+          [[ $rc != 90 && $rc != 130 ]] || return "$rc"
           if [ "$rc" -ne 1 ]; then focus=""; break; fi
         done ;;
       storage_group)
@@ -838,8 +846,9 @@ recipe_menu() {
           [ "$index" -lt "${#storage[@]}" ] || break
           [ -z "$path" ] || group_default=$index
           rc=0
-          perform "${storage[$index]}" "$(operation_label "${storage_labels[$index]}")" "$spec" || rc=$?
-          [ "$rc" -ne 130 ] || return 130
+          perform "${storage[$index]}" "$(operation_label "${storage_labels[$index]}")" "$spec" \
+            "${path:+$path › Storage and archive}" 2 || rc=$?
+          [[ $rc != 90 && $rc != 130 ]] || return "$rc"
           if [ "$rc" -ne 1 ]; then focus=""; break; fi
         done ;;
       details)
@@ -907,7 +916,7 @@ browse() {
         check_running_services "$result" || return $?
         hold_screen || return $? ;;
       files)
-        free_disk_space || { rc=$?; [ "$rc" -ne 130 ] || return 130; } ;;
+        PULSAR_MENU_PARENT="$path" free_disk_space || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; } ;;
       legend)
         page_output "" "$REPO_DIR/pulsar" help labels || { rc=$?; [ "$rc" -ne 130 ] || return 130; } ;;
       *) return 0 ;;
@@ -915,11 +924,11 @@ browse() {
   done
 }
 
-# reclaim_menu SPEC — the recipe's own Stop, Unpin, Purge and Remove home, in
+# reclaim_menu SPEC PARENT — the recipe's own Stop, Unpin, Purge and Remove home, in
 # that order and only where the recipe offers them; each runs with its usual
 # preview and confirmation, so pins and container references still hold.
 reclaim_menu() {
-  local spec="$1" kind a b c index rc action
+  local spec="$1" kind a b c index rc action path="" focus="" start="" OPERATION_RC
   local -a header=() actions=() action_labels=()
   while true; do
     ROW_JSON=$(catalog show "$spec" --json) || return 0
@@ -939,11 +948,21 @@ reclaim_menu() {
     done
     echo
     printf '%s\n' "${header[@]}" | emit_frame
-    index=$(choose_index "Free disk space from this spec" "${action_labels[@]}" "Back") \
-      || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+    if [ -n "$2" ]; then
+      path="$2 › $RECIPE_MODEL [${spec:0:12}] › Free disk space"
+      start=$(menu_position "$focus" "${actions[@]}")
+    fi
+    index=$(_UI_MENU_PATH="$path" _UI_KEEP_PARENT=1 PULSAR_CHOOSE_DEFAULT="$start" \
+      choose_index "Free disk space from this spec" "${action_labels[@]}" "Back") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
     [ "$index" -lt "${#actions[@]}" ] || return 0
-    perform "${actions[$index]}" "$(operation_label "${action_labels[$index]}")" "$spec" \
-      || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
+    focus=${actions[$index]}
+    # A cancelled picker or preview leaves the captured files valid.
+    # A command that ran may have changed them even if it failed.
+    OPERATION_RC=-1
+    perform "$focus" "$(operation_label "${action_labels[$index]}")" "$spec" "$path" 2 \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
+    [ "$OPERATION_RC" -lt 0 ] || FILES_REFRESH=1
   done
 }
 
@@ -960,7 +979,7 @@ file_inventory() {
 
 FILES_REFRESH=0
 files_snapshot_menu() {
-  local snapshot="$1" index rc spec label
+  local snapshot="$1" index rc spec label path="$2" start=""
   local -a specs=() labels=()
   page_output "" python3 -m model_library.file_inventory render --file "$CATALOG_WORK/files.json" --snapshot "$snapshot" \
     || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
@@ -970,20 +989,28 @@ files_snapshot_menu() {
   done < <(file_inventory recipes --file "$CATALOG_WORK/files.json" --snapshot "$snapshot")
   # Files no catalog spec uses have no cleanup here: the page above is the whole answer.
   [ "${#specs[@]}" -gt 0 ] || return 0
+  # Standalone file management has always refreshed after the recipe.
   if [ "${#specs[@]}" -eq 1 ]; then
-    reclaim_menu "${specs[0]}" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
-    FILES_REFRESH=1
+    reclaim_menu "${specs[0]}" "$path" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
+    [ -n "$path" ] || FILES_REFRESH=1
     return 0
   fi
-  index=$(choose_index "Clean up through which spec?" "${labels[@]}" "Back") \
-    || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
-  [ "$index" -lt "${#specs[@]}" ] || return 0
-  reclaim_menu "${specs[$index]}" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
-  FILES_REFRESH=1
+  [ -z "$path" ] || path+=" › Clean up through which spec?"
+  while true; do
+    index=$(_UI_MENU_PATH="$path" _UI_KEEP_PARENT=1 PULSAR_CHOOSE_DEFAULT="$start" \
+      choose_index "Clean up through which spec?" "${labels[@]}" "Back") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    [ "$index" -lt "${#specs[@]}" ] || return 0
+    reclaim_menu "${specs[$index]}" "$path" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
+    [ -n "$path" ] || FILES_REFRESH=1
+    [ "$FILES_REFRESH" -eq 0 ] || return 0
+    start=$index
+  done
 }
 
 free_disk_space() {
-  local rc index snapshot label
+  local rc index snapshot label focus="" start=""
+  local path="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Model files and disk space}"
   local -a ids=() labels=()
   catalog_work || return 0
   while true; do
@@ -1014,11 +1041,15 @@ free_disk_space() {
         [ -n "$snapshot" ] || continue
         ids+=("$snapshot"); labels+=("$label")
       done < <(file_inventory choices --file "$CATALOG_WORK/files.json")
-      index=$(choose_index "Model files and disk space" "${labels[@]}" "Refresh (checks nodes now)" "Back") \
-        || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+      [ -z "$path" ] || start=$(menu_position "$focus" "${ids[@]}")
+      index=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$start" \
+        choose_index "Model files and disk space" "${labels[@]}" "Refresh (checks nodes now)" "Back") \
+        || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
       if [ "$index" -lt "${#ids[@]}" ]; then
         FILES_REFRESH=0
-        files_snapshot_menu "${ids[$index]}" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
+        focus=${ids[$index]}
+        files_snapshot_menu "$focus" "${path:+$path › File set [${focus:0:12}]}" \
+          || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
         [ "$FILES_REFRESH" -eq 0 ] || break
       elif [ "$index" -eq "${#ids[@]}" ]; then
         break
@@ -1041,7 +1072,7 @@ open_recipe() {
   if [ -n "$inventory" ] && [ -s "$inventory" ] && catalog_work; then
     cp -- "$inventory" "$CATALOG_WORK/inventory.json" && LIVE_FILE="$CATALOG_WORK/inventory.json"
   fi
-  recipe_menu "$spec"
+  recipe_menu "$spec" 0 "${PULSAR_MENU_PARENT:-}"
 }
 
 command="${1:-}"

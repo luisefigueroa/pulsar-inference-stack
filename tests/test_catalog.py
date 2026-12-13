@@ -1026,6 +1026,56 @@ emit_frame() {
         self.assertEqual([("--snapshot" in line, "--menu" in line) for line in pages],
                          [(False, True), (True, False), (False, True)])
 
+    def test_back_from_cleanup_restores_the_chosen_spec_without_probing_again(self):
+        # Load menu_position from the real UI. The double still owns the answers.
+        self.UI = (ROOT / "scripts/ui.sh").read_text() + self.UI
+        inventory = self.file_inventory(extra_specs=1)
+        spec, result, actions, choices, questions = self.run_menu(
+            ["Model files and disk space (checks nodes now)", "#0", "#1", "Back", "Back", "Back", "Back"],
+            with_home=True, env_extra=lambda value: dict(inventory(value), PULSAR_MENU_PARENT="Home › Advanced"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"Spec [{spec[:12]}]", choices)
+        self.assertIn("Free disk space from this spec\n", choices)
+        self.assertEqual(self.cursor("Clean up through which spec?"), ["", "1"])
+        self.assertEqual(actions, [["pulsar", "model", "files", "--json"], ["pulsar", "model", "budget", "--json"]])
+        self.assertEqual(questions, "")
+
+    def shared_cleanup(self, confirm):
+        self.UI = (ROOT / "scripts/ui.sh").read_text() + self.UI
+        plan = {"plan": {"kind": "pulsar-purge-plan", "eligible": True, "blockers": [], "views": [],
+                         "actions": [{"rank": 0, "node_id": "fixture-node", "action": "remove-copy",
+                                      "retained_bindings": 0}]}, "incomplete_preparations": []}
+        inventory = self.file_inventory(extra_specs=1)
+        spec, result, actions, _, questions = self.run_menu(
+            ["Model files and disk space (checks nodes now)", "#0", "#1", "Purge prepared copies",
+             "Back", "Back", "Back", "Back"], with_home=True, plan=plan, confirms=[confirm],
+            env_extra=lambda value: dict(inventory(value), PULSAR_MENU_PARENT="Home › Advanced"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Purge", questions)
+        return spec, actions
+
+    def test_declining_cleanup_keeps_the_shared_spec_and_the_file_scan(self):
+        spec, actions = self.shared_cleanup("no")
+        self.assertEqual(self.cursor("Clean up through which spec?"), ["", "1"])
+        self.assertEqual(actions, [["pulsar", "model", "files", "--json"],
+                                   ["pulsar", "model", "budget", "--json"],
+                                   ["model-library.sh", "purge", spec, "--plan", "--json"]])
+
+    def test_cleanup_that_ran_refreshes_both_files_and_budget(self):
+        spec, actions = self.shared_cleanup("yes")
+        scan = [["pulsar", "model", "files", "--json"], ["pulsar", "model", "budget", "--json"]]
+        self.assertEqual(self.cursor("Clean up through which spec?"), [""])
+        self.assertEqual(actions, [*scan, ["model-library.sh", "purge", spec, "--plan", "--json"],
+                                   ["model-library.sh", "purge", spec, "--yes"], *scan])
+
+    def test_back_from_a_catalog_machine_returns_before_any_operation(self):
+        _, result, actions, choices, questions = self.run_menu(
+            ["#0", "Check now (suggested)", "Back", "Back", "Back"], with_home=True,
+            env_extra=lambda _: {"PULSAR_MENU_PARENT": "Home › Advanced"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Which machine's files should be checked?\nfixture-host\nBack\n", choices)
+        self.assertEqual((actions, questions), ([], ""))
+
     def test_files_that_two_specs_share_ask_which_spec_to_clean_up_through(self):
         _, result, actions, choices, questions = self.run_menu(
             ["Model files and disk space (checks nodes now)", "#0", "Back", "Back", "Back"],

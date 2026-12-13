@@ -2392,6 +2392,10 @@ the older menus, including **Catalog and storage** (`./pulsar models menu`),
 (`./pulsar topology menu`) and **Archive storage configuration**
 (`./pulsar configure archive-root menu`).
 
+Inside **Advanced**, **Back** or Esc returns to the screen you came from.
+For example, **Open in catalog** returns to the service in **Live service inventory**
+if it still exists. **Home** skips those screens. It does not run a new check.
+
 ### Catalog operations and confirmations
 
 The catalog menu (`./pulsar`, then **Catalog and storage** under **Help and

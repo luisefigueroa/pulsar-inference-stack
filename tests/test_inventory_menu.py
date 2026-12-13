@@ -341,13 +341,17 @@ else: sys.exit(99)
 ''')
         pulsar.chmod(0o755)
 
-    def run_menu(self, answers, *, snapshots=None, confirms=(), continue_rc=0, **config):
+    def run_menu(self, answers, *, snapshots=None, confirms=(), continue_rc=0, parent="", **config):
         if snapshots is None:
             snapshots = [snapshot(self.spec["spec_id"])]
         (self.root / "fixture.json").write_text(json.dumps({"snapshots": snapshots, **config}))
         (self.root / "answers").write_text("\n".join(answers) + "\n")
         (self.root / "confirms").write_text("\n".join(confirms) + "\n")
         env = {key: value for key, value in os.environ.items() if not key.startswith(("PULSAR_", "CLUSTER_"))}
+        if parent:
+            # Keep the real cursor lookup while driving choices from the fixture.
+            env["PULSAR_MENU_PARENT"] = parent
+            (self.root / "scripts/ui.sh").write_text((ROOT / "scripts/ui.sh").read_text() + catalog_tests.Catalog.UI)
         env.update(PYTHONPATH=str(ROOT), PYTHONDONTWRITEBYTECODE="1", COLUMNS="44",
                    INVENTORY_MENU_FIXTURE=str(self.root), MENU_ANSWERS=str(self.root / "answers"),
                    MENU_CONFIRMS=str(self.root / "confirms"), CHOICES_LOG=str(self.root / "choices"),
@@ -511,6 +515,23 @@ else: sys.exit(99)
         # inventory; the service list refreshes again after that.
         self.assertEqual(calls.count(["inventory", "--json"]), 3)
         self.assertEqual(choices.count("Selected catalog service\n"), 2)
+
+    def test_catalog_focus_follows_the_action_when_stop_is_no_longer_offered(self):
+        spec = self.spec["spec_id"]
+        result, calls, _, questions = self.run_menu(
+            ["#0", "Open in catalog", "<enter>", "Back", "Back"],
+            snapshots=[snapshot(spec), snapshot(spec, safe=False)], parent="Home › Advanced")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([call for call in calls if call[0] != "inventory"], [["models", "menu"]] * 2)
+        defaults = (self.root / "choices.defaults").read_text().splitlines()
+        self.assertIn("Selected catalog service\t2", defaults)
+        self.assertEqual(questions, "")
+
+    def test_home_in_the_opened_catalog_skips_the_inventory_refresh(self):
+        result, calls, _, questions = self.run_menu(["#0", "Open in catalog"], catalog_rc=90, parent="Home › Advanced")
+        self.assertEqual(result.returncode, 90, result.stderr)
+        self.assertEqual(calls, [["inventory", "--json"], ["models", "menu"]])
+        self.assertEqual(questions, "")
 
     def test_ctrl_c_in_the_opened_catalog_exits_the_inventory_menu(self):
         result, calls, _, _ = self.run_menu(["#0", "Open in catalog"], catalog_rc=130)
