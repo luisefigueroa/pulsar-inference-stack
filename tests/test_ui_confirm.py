@@ -1763,8 +1763,24 @@ class BundledGumModels(BundledGum):
                          ["model files --json", "model files --json", "model budget --json"])
         self.assertEqual(list(root.glob("pulsar-menu-*")), [])
 
+    def test_archives_without_a_location_default_to_back_and_preserve_the_storage_selection(self):
+        root, script = self.fixture(session=True)
+        code, output = self.drive(script, b"\x1b[B" * 3 + b"\r", ready=b"esc exit", columns=120, rows=40, then=[
+            (b"Disk usage by machine", b"\x1b[B" * 4 + b"\r"),
+            (b"Set archive location", b"\r"), (b"Disk usage by machine", b"q"), (b"esc exit", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        plain = ANSI_TEXT.sub("", output)
+        self.assertIn("> Back", plain)
+        self.assertIn("> Archives", plain)
+        self.assertNotIn("Verify backups", plain)
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["model files --json", "model budget --json"])
+        self.assertFalse((root / ".env").exists())
+
     def test_home_from_archive_verification_skips_archives_and_the_overview(self):
         root, script = self.fixture(session=True)
+        archive = root / "archive"
+        archive.mkdir()
+        script = script.replace("exec python3 ", f"export PULSAR_COLD_ROOT={shlex.quote(str(archive))}\nexec python3 ")
         code, output = self.drive(script, b"\x1b[B" * 3 + b"\r", ready=b"esc exit", columns=120, rows=40, then=[
             (b"Disk usage by machine", b"\x1b[B" * 4 + b"\r"),
             (b"Verify backups", b"\x1b[B\r"), (b"> Back", b"\x1b[A\r"), (b"esc exit", b"\x1b")])

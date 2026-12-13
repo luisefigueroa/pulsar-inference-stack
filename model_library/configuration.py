@@ -199,9 +199,9 @@ SOURCE_TEXT = {'process': 'PULSAR_COLD_ROOT in the process environment', 'dotenv
                'absent': 'Not set'}
 
 
-def display(state):
+def display(state, *, width=None):
     from scripts.terminal_format import TerminalWriter
-    out = TerminalWriter()
+    out = TerminalWriter(width=width)
 
     def field(label, value):
         out.field(label, value, indent=2, label_width=11)

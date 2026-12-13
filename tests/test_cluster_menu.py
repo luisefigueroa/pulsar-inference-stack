@@ -431,6 +431,7 @@ MENUS = {
     ("serve-menu.sh", '"Details"'): ["tests.test_serve_menu"],
     ("services-menu.sh", '"Running services"'): ["tests.test_services_menu"],
     ("models-menu.sh", '"Archives"'): ["tests.test_cluster_menu.EveryMenu"],
+    ("models-menu.sh", '"Set archive location"'): ["tests.test_models_menu.LocalModels"],
     ("models-menu.sh", '"Storage"'): ["tests.test_cluster_menu.EveryMenu"],
     ("models-menu.sh", '"Models on this cluster"'): ["tests.test_models_menu.LocalModels"],
     ("models-menu.sh", '"Manage model"'): ["tests.test_models_menu.LocalModels"],
@@ -514,6 +515,15 @@ class EveryMenu(unittest.TestCase):
         for label in ("Archive location…", "API key", "Set archive location", "Disable archives",
                       "Serve a model…", "Help and troubleshooting…", "Recipe details", "Go ahead"):
             self.assertIn(label, checked)
+
+    def test_archive_operations_use_plain_words(self):
+        source = (ROOT / "scripts/models-menu.sh").read_text().split("\nstorage_archives() {", 1)[1].split("\n}", 1)[0]
+        choices = source.split("local -a labels=(", 1)[1].split(")", 1)[0]
+        labels = re.findall(r'"([^"]+)"', choices)
+        self.assertIn("Back up a model…", labels)
+        self.assertIn("Verify backups…", labels)
+        for label in labels:
+            self.assertIsNone(FORBIDDEN.search(label), label)
 
     def test_shared_recipe_filters_use_plain_words(self):
         source = (ROOT / "scripts/ui.sh").read_text().split("\nchoose_recipe_index() {", 1)[1].split("\n}", 1)[0]

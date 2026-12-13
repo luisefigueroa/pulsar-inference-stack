@@ -98,6 +98,91 @@ class LocalModels(Menu):
         self.assert_no_unapproved_authority()
         return result
 
+    def use_archive_editor(self):
+        # Run the shared editor and its configuration lock against this fixture checkout.
+        pulsar = self.root / "pulsar"
+        pulsar.write_text(pulsar.read_text().replace("case ",
+            'if [ "$*" = "configure archive-root menu" ]; then\n'
+            '  exec bash "$ARCHIVE_EDITOR" menu\nfi\ncase ', 1))
+        return dict(ARCHIVE_EDITOR=str(ROOT / "scripts/configure-archive.sh"),
+                    PULSAR_SETUP_ROOT=str(self.root), PULSAR_HOME_UI=str(self.root / "scripts/ui.sh"))
+
+    def test_archive_setup_returns_to_a_new_backup_preview_without_starting_it(self):
+        editor = self.use_archive_editor()
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text("unset PULSAR_COLD_ROOT\n" + ui.read_text())
+        self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "snapshot_manifest_id": MODEL,
+                                               "home": {"node_id": "n0"}, "archive_root": str(self.archive)}))
+        self.walk(["0", "Create backup…", "Set archive location…", "Set archive location", str(self.archive),
+                   "yes", "Back", "enter", "Back", "Back"], **editor)
+        self.assertIn(str(self.archive), (self.root / ".env").read_text())
+        self.assertEqual(self.commands(), SCAN * 2 + [f"model archive create {SPEC} --plan --json"])
+        self.assertEqual(self.menus()[-3], ["Create backup", "Cancel", "Go ahead"])
+        self.assertEqual(self.menus()[-2][0], "Manage model")
+        self.assertEqual(self.ran(), [])
+
+    def check_failed_archive_scan(self, action):
+        editor = self.use_archive_editor()
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text("unset PULSAR_COLD_ROOT\n" + ui.read_text())
+        self.fixture("files", {}, nth=2, rc=3)
+        result = self.walk(["0", action, "Set archive location…", "Set archive location", str(self.archive),
+                            "yes", "Back", "enter", "Back", "Back"], **editor)
+        text = self.text(result)
+        self.assertIn("Model files are unknown because the model files scan exited 3 without a readable result", text)
+        self.assertIn("Refresh model information", text)
+        self.assertNotIn("backup choices changed", text)
+        self.assertEqual(self.commands(), SCAN + ["model files --json"] + SCAN)
+        self.assertEqual(self.ran(), [])
+
+    def test_backup_reports_a_failed_scan_after_setting_the_location(self):
+        self.check_failed_archive_scan("Create backup…")
+
+    def test_verification_reports_a_failed_scan_after_setting_the_location(self):
+        receipt = dict(archived(), root=str(self.archive))
+        self.fixture("files", envelope(files([ready_model(archive=receipt)])))
+        self.check_failed_archive_scan("Verify backup")
+
+    def verify_after_setup(self, receipt_root):
+        editor = self.use_archive_editor()
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text("unset PULSAR_COLD_ROOT\n" + ui.read_text())
+        receipt = dict(archived(), root=str(receipt_root))
+        self.fixture("files", envelope(files([ready_model(archive=receipt)])))
+        result = self.walk(["0", "Verify backup", "Set archive location…", "Set archive location", str(self.archive),
+                            "yes", "Back", "enter", "Back", "Back"], **editor)
+        self.assertEqual(self.commands(), SCAN * 2)
+        self.assertEqual(self.ran(), [])
+        return result
+
+    def test_verification_reopens_on_cancel_after_restoring_the_location(self):
+        self.verify_after_setup(self.archive)
+        self.assertEqual(self.menus()[-3][:2], ["Verify backup", "Cancel"])
+        self.assertIn("Verify backup", self.menus()[-2])
+
+    def test_verification_does_not_follow_an_old_receipt_after_changing_location(self):
+        result = self.verify_after_setup(self.root / "other")
+        self.assertIn("backup choices changed", self.text(result))
+        self.assertNotIn("Verify backup", self.menus()[-2])
+        self.assertIn("Create backup…", self.menus()[-2])
+
+    def test_archive_override_stays_disabled_until_the_process_setting_changes(self):
+        result = self.walk(["0", "Create backup…", "Set archive location…", "Set archive location",
+                            str(self.archive), "yes", "Back", "enter", "Back", "Back"], **self.use_archive_editor())
+        self.assertIn(str(self.archive), (self.root / ".env").read_text())
+        self.assertIn("process environment overrides", self.text(result))
+        self.assertEqual(len([menu for menu in self.menus() if menu[0] == "Set archive location"]), 2)
+        self.assertIn("Set archive location\t1", self.default_log.read_text())
+        self.assertEqual(self.commands(), SCAN * 2)
+
+    def test_archive_setup_cancels_safely_when_a_directory_is_unavailable(self):
+        result = self.walk(["enter", "Create backup…", "enter", "Back", "Back"],
+                           PULSAR_COLD_ROOT=str(self.root / "missing"))
+        self.assertIn("unavailable", self.text(result))
+        self.assertEqual(self.commands(), SCAN)
+        self.assertFalse((self.root / "missing").exists())
+        self.assertFalse((self.root / ".env").exists())
+
     def test_one_scan_supplies_the_model_list_locations_and_actions(self):
         result = self.walk(["enter", "Files and locations", "Back", "Back"], **self.with_archive())
         listing, model, again, returned = self.menus()
