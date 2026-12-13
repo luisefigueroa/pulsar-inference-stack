@@ -88,12 +88,12 @@ def service_scope(service, inventory, machines, records, action):
                  or (selected == conf and effective)), "the selected and effective recipes cannot be verified")
     if action == "restart":
         require(effective == conf, "ordinary Start cannot reproduce this service")
-    active = [row for row in records if row["plan_id"] == plan or
-              (row["selected_spec_id"] == conf and row["topology_id"] == inventory["topology_id"]
-               and set(row["node_ids"]).intersection(placement))]
+    # A recipe can have other records on some of these machines. Only the
+    # observed launch label identifies a record that this stop may retire.
+    active = [row for row in records if plan and row["plan_id"] == plan]
     if active:
         record = active[0]
-        require(len(active) == 1 and record["plan_id"] == plan and record["selected_spec_id"] == selected
+        require(len(active) == 1 and record["selected_spec_id"] == selected
                 and record["spec_id"] == effective and record["node_ids"] == placement
                 and record["topology_id"] == inventory["topology_id"]
                 and all(c["name"] == record["container_name"] for c in containers),

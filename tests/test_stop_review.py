@@ -83,6 +83,15 @@ class Scope(Scenario):
         with self.assertRaises(review.Refusal):
             self.scope(records=[reversed_roles])
 
+    def test_overlapping_records_do_not_identify_this_launch(self):
+        active = self.records[0]
+        other = dict(active, plan_id="a" * 64, node_ids=self.ids[1:3])
+        for action in ("stop", "stop-all", "restart"):
+            self.assertEqual(self.scope(action, [other, active]), self.scope(action, [active]))
+            self.assertEqual(self.scope(action, [other]), self.scope(action, []))
+        with self.assertRaises(review.Refusal):
+            self.scope(records=[active, active])
+
     def test_a_modified_recipe_is_stoppable_but_cannot_be_reproduced_by_restart(self):
         effective = self.service["spec_id"] = "b" * 64
         for rank in self.ranks:
@@ -103,6 +112,8 @@ class Scope(Scenario):
             for key in (PLAN_LABEL, SPEC_LABEL, SELECTED_SPEC_LABEL):
                 rank["labels"].pop(key)
         self.assertEqual(self.scope(records=[])["services"][0]["conf"], self.conf)
+        self.assertEqual(self.scope(), self.scope(records=[]))
+        self.assertIsNone(self.scope()["services"][0]["record"])
         with self.assertRaisesRegex(review.Refusal, "cannot reproduce"):
             self.scope("restart", [])
 
@@ -141,6 +152,36 @@ class ReviewedStop(Scenario):
         c.write()
         self.refuse(receipt, *args)
         self.assertTrue(c.recorded(plan))
+
+    def test_stop_preserves_a_record_without_a_matching_launch_label(self):
+        c = self.cluster
+        _, old, (legacy,) = self.service(1, [0], labels={PLAN_LABEL: None, SELECTED_SPEC_LABEL: None,
+                                                         SPEC_LABEL: None})
+        _, different, (current,) = self.service(1, [1], variant=1, labels={PLAN_LABEL: "d" * 64})
+        receipt = self.preview("stop-all")
+        result = c.script(COMMAND, "apply", receipt, "stop-all")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual(c.removed(), [(row["node"], row["id"]) for row in (legacy, current)])
+        self.assertTrue(c.recorded(old))
+        self.assertTrue(c.recorded(different))
+
+    def test_a_pair_with_an_overlapping_record_retires_only_the_observed_launch(self):
+        c = self.cluster
+        spec, manifest = c.spec(2, 0)
+        observed = c.plan(spec, manifest, [0, 1])
+        pair = c.run(observed)
+        # Simulate a second saved placement without starting a second service.
+        other = c.plan(spec, manifest, [1, 2], record=False)
+        c.store.put("service-plans", other["plan_id"], other)
+        c.store.put("services", other["service_id"], {key: other[key] for key in
+                                                      ("service_id", "plan_id", "selected_spec_id")})
+        args = ("stop", spec["spec_id"])
+        receipt = self.preview(*args)
+        result = c.script(COMMAND, "apply", receipt, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(c.removed(), [(row["node"], row["id"]) for row in reversed(pair)])
+        self.assertFalse(c.recorded(observed))
+        self.assertTrue(c.recorded(other))
 
     def test_a_new_or_missing_service_invalidates_global_approval(self):
         c = self.cluster
