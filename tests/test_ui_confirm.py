@@ -1683,26 +1683,81 @@ class BundledGumModels(BundledGum):
             return root, exports + f'exec python3 {shlex.quote(str(root / "scripts/menu_session.py"))}\n'
         return root, exports + f'exec bash {shlex.quote(str(root / "scripts/models-menu.sh"))}\n'
 
-    def test_storage_returns_through_the_overview_and_reuses_the_session_checks(self):
+    def test_storage_arrows_open_actions_and_return_without_any_management_key_or_new_scan(self):
+        for down in (b"\x1bOB", b"\x1b[B"):
+            with self.subTest(down=down):
+                root, script = self.fixture(session=True)
+                code, output = self.drive(script, b"\x1b[B" * 3 + b"\r", ready=b"esc exit", columns=120, rows=40, then=[
+                    (b"Disk usage by machine", down * 2 + b"\r"), (b"> Remove org/model", b"\x1b"),
+                    (b"> Free up space", b"q"), (b"esc exit", b"\x1b")])
+                self.assertEqual(code, 0, output)
+                titles = [line[line.index("Home › Storage"):].strip() for line in ANSI_TEXT.sub("", output).splitlines()
+                          if "Home › Storage" in line]
+                self.assertEqual(titles, ["Home › Storage", "Home › Storage › Free up space", "Home › Storage"])
+                self.assertIn("> Storage…", ANSI_TEXT.sub("", output).rsplit("Pulsar Inference Stack", 1)[1])
+                self.assertEqual((root / "pulsar.log").read_text().splitlines(),
+                                 ["model files --json", "model budget --json"])
+                self.assertEqual(list(root.glob("pulsar-menu-*")), [])
+
+    def test_browsing_in_a_new_session_and_after_storage_never_adds_a_machine_request(self):
+        for prior in (False, True):
+            with self.subTest(storage=prior):
+                root, script = self.fixture(session=True)
+                (root / "scripts/model-storage.sh").write_text((ROOT / "scripts/model-storage.sh").read_text())
+                (root / "scripts/lib.sh").write_text(":\n")
+                # One fixture entry serves both list and show. Use the real catalog menu with the command double.
+                python = root / "bin/python3"
+                python.write_text(python.read_text().replace("list) exec cat", "list|show) exec cat"))
+                pulsar = root / "pulsar"
+                pulsar.write_text(pulsar.read_text().replace(
+                    '  "models list"|', '  "models menu") PULSAR_CATALOG_READ=pulsar exec bash '
+                    '"$(dirname "$0")/scripts/model-storage.sh" menu ;;\n  "models list"|'))
+                stages = [(b"esc exit", b"\x1b[B" * 3 + b"\r"), (b"Disk usage by machine", b"\r"),
+                          (b"Capacity", b"q"), (b"File inventory", b"q")] if prior else []
+                stages += [(b"esc exit", (b"\x1b[A" if prior else b"\x1b[B" * 2) + b"\r"),
+                           (b"Checks files", b"\r"), (b"Search by model name", b"\r"),
+                           (b"> View recipe", b"\x1b"), (b"Check running services", b"\x1b"),
+                           (b"Checks files", b"\x1b"), (b"esc exit", b"\x1b")]
+                code, output = self.drive(script, stages[0][1], ready=stages[0][0], then=stages[1:], columns=110, rows=42)
+                self.assertEqual(code, 0, output)
+                log = root / "pulsar.log"
+                self.assertEqual(log.read_text().splitlines() if log.exists() else [],
+                                 ["model files --json", "model budget --json"] if prior else [])
+                self.assertEqual(list(root.glob("pulsar-menu-*")), [])
+
+    def test_storage_details_and_back_when_the_shared_cache_is_unavailable(self):
         root, script = self.fixture(session=True)
-        code, output = self.drive(script, b"\x1b[B" * 3 + b"\r", ready=b"esc exit", columns=120, rows=40,
-                                  then=[(b"Check and manage", b"m"), (b"Look again", b"\x1b"),
-                                        (b"Check and manage", b"q"), (b"esc exit", b"\x1b")])
+        unusable = root / "no-cache"
+        unusable.touch()
+        script = script.replace("exec python3", f"export PULSAR_MODEL_LIBRARY_DIR={shlex.quote(str(unusable))}\nexec python3")
+        code, output = self.drive(script, b"\x1b[B" * 3 + b"\r", ready=b"esc exit", columns=80, rows=24, then=[
+            (b"Disk usage by machine", b"\r"), (b"Capacity", b"q"), (b"File inventory", b"q"), (b"esc exit", b"\x1b")])
         self.assertEqual(code, 0, output)
-        titles = [line[line.index("Home › Storage"):].strip() for line in ANSI_TEXT.sub("", output).splitlines()
-                  if "Home › Storage" in line]
-        self.assertEqual(titles, ["Home › Storage", "Home › Storage › Models and disk space", "Home › Storage"])
-        self.assertIn("> Storage…", ANSI_TEXT.sub("", output).rsplit("Pulsar Inference Stack", 1)[1])
+        self.assertIn("Direct check", output)
+        self.assertIn("Used or reserved", output)
         self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["model files --json", "model budget --json"])
         self.assertEqual(list(root.glob("pulsar-menu-*")), [])
 
-    def test_home_from_free_up_space_skips_both_file_management_and_the_overview(self):
+    def test_storage_falls_back_if_the_collector_can_open_the_lock_but_cannot_publish(self):
+        root, script = self.fixture(session=True)
+        overview = root / "scripts/storage_overview.py"
+        overview.write_text(overview.read_text().replace("        atomic_json(cache.directory /",
+                                                       '        raise OSError("cannot publish")\n'
+                                                       '        atomic_json(cache.directory /'))
+        code, output = self.drive(script, b"\x1b[B" * 3 + b"\r", ready=b"esc exit", columns=80, rows=24, then=[
+            (b"Direct check", b"\r"), (b"Capacity", b"q"), (b"File inventory", b"q"), (b"esc exit", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(),
+                         ["model files --json", "model files --json", "model budget --json"])
+        self.assertEqual(list(root.glob("pulsar-menu-*")), [])
+
+    def test_home_from_archive_verification_skips_archives_and_the_overview(self):
         root, script = self.fixture(session=True)
         code, output = self.drive(script, b"\x1b[B" * 3 + b"\r", ready=b"esc exit", columns=120, rows=40, then=[
-            (b"Check and manage", b"m"), (b"Look again", b"\x1b[B" * 4 + b"\r"),
-            (b"> Remove org/model", b"\x1b[A\r"), (b"esc exit", b"\x1b")])
+            (b"Disk usage by machine", b"\x1b[B" * 4 + b"\r"),
+            (b"Verify backups", b"\x1b[B\r"), (b"> Back", b"\x1b[A\r"), (b"esc exit", b"\x1b")])
         self.assertEqual(code, 0, output)
-        after = ANSI_TEXT.sub("", output).split("Home › Storage › Models and disk space › Free up space", 1)[1]
+        after = ANSI_TEXT.sub("", output).split("Home › Storage › Archives › Verify backups", 1)[1]
         self.assertNotIn("Home › Storage", after)
         self.assertIn("> Storage…", after)
         self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["model files --json", "model budget --json"])

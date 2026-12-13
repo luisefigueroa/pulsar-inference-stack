@@ -435,6 +435,80 @@ download_page() {
 
 # ---------------------------------------------------------------------------
 
+# Storage shares the models page's plans and the session's collection lock.
+# A returned action names its intent, independently of its row or label.
+storage_archives() {
+  local MODELS_PATH="$MODELS_PATH › Archives" choice rc start=0
+  while true; do
+    choice=$(_UI_MENU_PATH="$MODELS_PATH" PULSAR_CHOOSE_DEFAULT="$start" \
+      choose_index "Archives" "Back up a model…" "Verify backups…" "Archive location…" "Back") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    start=$choice rc=0
+    case "$choice" in
+      0) intent_page backup "Back up a model" || rc=$? ;;
+      1) intent_page check "Verify backups" || rc=$? ;;
+      2) PULSAR_MENU_PARENT="$MODELS_PATH" "$REPO_DIR/pulsar" configure archive-root menu || rc=$?
+         FILES_AT=0 ;;
+      *) return 0 ;;
+    esac
+    [[ $rc != 90 && $rc != 130 ]] || return "$rc"
+    if [ -n "$FILES_ERROR" ]; then return "$CHANGED"; fi
+  done
+}
+
+storage_page() {
+  local MODELS_PATH="Home › Storage" mode=view action=disk rc choice
+  local PULSAR_MENU_SESSION="${PULSAR_MENU_SESSION:-}"
+  if [ -z "${PULSAR_MENU_SESSION:-}" ]; then mode=direct; fi
+  while true; do
+    rc=0
+    if [ -n "$FILES_ERROR" ]; then
+      printf '\n✗ Model files are unknown. %s\n' "$FILES_ERROR" | text
+      choice=$(_UI_MENU_PATH="$MODELS_PATH" PULSAR_CHOOSE_DEFAULT=1 \
+        choose_index "Storage" "Refresh storage information" "Back") \
+        || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+      [ "$choice" = 0 ] || return 0
+      FILES_ERROR=""
+      forget
+    fi
+    if [[ $mode = direct || ${#REFRESH[@]} != 0 ]]; then
+      capture || return $?
+      [ -z "$FILES_ERROR" ] || continue
+      REFRESH=()
+    fi
+    python3 "$REPO_DIR/scripts/storage_overview.py" "$mode" "$WORK" "$action" || rc=$?
+    case "$rc" in
+      0) return 0 ;;
+      10) mode=direct; PULSAR_MENU_SESSION=""; FILES_AT=0; continue ;;
+      20) action=$(<"$WORK/selection") ;;
+      *) return "$rc" ;;
+    esac
+    # A different session may have invalidated the private copy while this page
+    # was open. Rejoin the shared check before opening any plan.
+    if [ "$mode" = view ]; then FILES_AT=0; fi
+    rc=0
+    case "$action" in
+      files) PULSAR_MENU_PARENT="$MODELS_PATH" "$REPO_DIR/pulsar" models files || rc=$?
+             FILES_AT=0 ;;
+      free) intent_page free "Free up space" || rc=$? ;;
+      move) intent_page move "Move model files" || rc=$? ;;
+      archives) storage_archives || rc=$? ;;
+      find)
+        capture || return $?
+        [ -z "$FILES_ERROR" ] || continue
+        plan_page "Review unregistered files" find || rc=$? ;;
+      again) forget ;;
+      *) return 1 ;;
+    esac
+    [[ $rc != 90 && $rc != 130 ]] || return "$rc"
+  done
+}
+
+if [ "${1:-}" = --storage ]; then
+  storage_page
+  exit $?
+fi
+
 focus="" start=0
 while true; do
   rc=0

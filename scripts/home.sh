@@ -5,7 +5,7 @@
 # saved records, each with its age (scripts/cluster_status.py home).
 #
 # Models… opens a local menu for catalog browsing and model management.
-# Storage… opens the storage overview, with the same management controls.
+# Storage… starts the shared collector and offers file operations on the overview.
 # Before setup, the first row follows saved membership and SSH identities.
 # Guided setup uses saved membership when only SSH setup remains. Invalid
 # membership goes to the Forget preview. Before SSH setup, saved membership
@@ -108,22 +108,6 @@ models_menu() {
       *) return 0 ;;
     esac
     [[ $rc != 90 && $rc != 130 ]] || return "$rc"
-  done
-}
-
-# The interactive overview returns 10 to open management. Without a menu
-# session, management reads the files and storage budget directly.
-storage_menu() {
-  local rc=0
-  if [[ -z ${PULSAR_MENU_SESSION:-} ]]; then
-    "$REPO_DIR/scripts/models-menu.sh"
-    return $?
-  fi
-  while true; do
-    rc=0
-    python3 "$REPO_DIR/scripts/storage_overview.py" view || rc=$?
-    [ "$rc" -eq 10 ] || return "$rc"
-    "$REPO_DIR/scripts/models-menu.sh" || return $?
   done
 }
 
@@ -280,7 +264,7 @@ case "$action" in
   serve) PULSAR_MENU_PARENT=Home "$REPO_DIR/scripts/serve-menu.sh" || rc=$? ;;
   services) PULSAR_MENU_PARENT=Home "$REPO_DIR/scripts/services-menu.sh" || rc=$? ;;
   models) models_menu || rc=$? ;;
-  storage) PULSAR_MENU_PARENT="Home › Storage" storage_menu || rc=$? ;;
+  storage) PULSAR_MENU_PARENT="Home › Storage" "$REPO_DIR/scripts/models-menu.sh" --storage || rc=$? ;;
   cluster) PULSAR_MENU_PARENT=Home "$REPO_DIR/scripts/cluster-menu.sh" || rc=$? ;;
   forget) "$REPO_DIR/pulsar" topology forget || rc=$? ;;
   setup) PULSAR_MENU_PARENT="Home › $setup_step" "$REPO_DIR/pulsar" topology setup || rc=$? ;;

@@ -1506,8 +1506,8 @@ shown as a two-step plan that starts on **Cancel**; neither it nor **Switch to
 another model…** passes `--replace`. Stopping removes containers only; no
 model files are deleted.
 
-To reclaim storage from the menu, open **Storage…**. Press `m` for
-**Check and manage**, then choose **Free up space…**. It lists what can go as outcomes, largest gain first: removing a
+Open **Storage… → Free up space…** to review cleanup options.
+The menu lists the largest estimated gains first. Options include removing a
 model from its serving nodes (Purge), removing it from the cluster (Purge, then
 Remove home, with its archive state said and an offer to back it up first),
 moving a home off a node past its reserve, and clearing unfinished copies.
@@ -1821,7 +1821,7 @@ Returning from a destination selects that choice again if it is still available.
 | **Serve a model…** | The steps the model still needs. Review each required stop separately. see [Serve a model…](#serve-a-model). The full catalog controls remain under **Help and troubleshooting… → Advanced: single operations…**. | The commands each plan lists; its outcome names those that ran |
 | **Running services…** | What runs, how to connect, and Restart, Switch and Stop; see [Running services…](#running-services). **Detailed inventory…** opens the inventory menu. | `./pulsar inventory`, then the commands each choice names |
 | **Models…** | [Browse catalog](#models) from saved records, or choose **Models on this cluster…** to check files and disk space. | `./pulsar models list`, or `./pulsar model files` and `./pulsar model budget` |
-| **Storage…** | [Storage overview and management](#models-and-disk-space). Press `m` for **Check and manage**. | `./pulsar model files` and `./pulsar model budget`, then the commands each plan lists |
+| **Storage…** | [Disk usage and file management](#models-and-disk-space). Select a task with the arrow keys and Enter. | `./pulsar model files` and `./pulsar model budget`, then the commands each plan lists |
 | **Cluster…** | The cluster's one place; see [Cluster…](#cluster). | `./pulsar topology show`, then the commands below |
 | **Help and troubleshooting…** | Diagnostics, the guides and Advanced; see [Help and troubleshooting…](#help-and-troubleshooting). | `./pulsar help` |
 | **Exit** | Leaves the menu; Esc does too. | |
@@ -1837,7 +1837,7 @@ Ages stay fixed until you leave the screen.
   **Running services…** checks again and shows how to connect.
   Only a complete inventory can establish that no service was running.
 - **Storage** shows how much each machine could still copy at the last [storage budget](#terms) check.
-  **Storage… → m → Free up space…** shows options when a machine exceeds its reserve or copy budget.
+  **Storage… → Free up space…** shows options when a machine exceeds its reserve or copy budget.
 - **Attention** identifies the destination for changes, failed checks or an unreadable archive setting.
   When the catalog has recipes but no recorded original files, it suggests
   **Models… → Models on this cluster… → Record model files found on the nodes…**.
@@ -2124,11 +2124,21 @@ to the service that opened the list. A plan always starts on **Cancel**.
 
 **Storage…** shows the latest file scan and storage budget with their ages.
 Opening this overview starts background checks for the rest of the menu session.
-Press `m` for **Check and manage** to open the same controls as **Models on this cluster…**.
-Back or Esc returns to the overview. Press `q` or Esc there to return to Home.
-Without a menu session, Storage opens the controls directly.
+Use the arrow keys and Enter to select an action. Choose **Back** or press Esc
+to return to Home. Pressing `q` also leaves the overview.
 
-**Check and manage** reuses each result if it is less than a minute old when requested.
+- **Disk usage by machine** shows capacity, available space, the reserve and
+  the copy limit. Use the arrows to scroll. Press Esc to return.
+  **Used or reserved** is capacity minus space available to your account.
+  The operating system can reserve some space. **Copy files** counts file
+  sizes in the serving-copy folder. Several folders can share the same disk.
+- **File inventory…** checks the machines and shows the detailed file list.
+- **Free up space…** and **Move model files…** open the existing plan choices.
+- **Archives…** offers backup, verification and archive configuration.
+- **Review unregistered files…** appears when the scan finds files to review.
+- **Refresh storage information** requests a new file scan and budget check.
+
+Storage reuses each result if it is less than a minute old when requested.
 A storage change makes both checks due. A service change makes the file scan due.
 If another session is checking the same data, the menu shares its results.
 A slow check can finish even if the other result ages past a minute during the wait.

@@ -430,6 +430,8 @@ MENUS = {
     ("serve-menu.sh", '"Compare with another recipe"'): ["tests.test_serve_menu"],
     ("serve-menu.sh", '"Details"'): ["tests.test_serve_menu"],
     ("services-menu.sh", '"Running services"'): ["tests.test_services_menu"],
+    ("models-menu.sh", '"Archives"'): ["tests.test_cluster_menu.EveryMenu"],
+    ("models-menu.sh", '"Storage"'): ["tests.test_cluster_menu.EveryMenu"],
     ("models-menu.sh", '"Models and disk space"'): ["tests.test_models_page", "tests.test_models_menu"],
     ("models-menu.sh", '"$title"'): ["tests.test_models_page", "tests.test_models_menu"],
     ("models-menu.sh", '"Which node should keep the files?"'): ["tests.test_models_menu"],

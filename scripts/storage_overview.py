@@ -20,9 +20,11 @@ from model_library.file_inventory import _unread
 from model_library.integrity import StorageError, atomic_json, read_json
 from model_library.node_names import topology_path
 from model_library.state import ensure_directory
-from scripts.models_page import observed_cluster, page
+from model_library.catalog_menu import clean
+from model_library.render import short_size
+from scripts.models_page import budget_observation, files_document, find_items, observed_cluster, page
 from scripts.saved_observations import check_budget_nodes
-from scripts.serve_plan import envelope_result
+from scripts.serve_plan import envelope_result, load_json
 from scripts.terminal_format import TerminalWriter
 
 MAX_AGE = 60
@@ -47,6 +49,9 @@ class StorageCache:
             fd = os.open(self.directory / name, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)
             os.close(fd)
         self.loaded = {}
+
+    def open_refresh_lock(self):
+        return os.open(self.directory / "refresh.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
 
     def scope(self):
         topology = topology_path(self.repo)
@@ -145,7 +150,7 @@ def refresh(cache, section, scope, *, since=0, cancelled=lambda: False):
 
 def try_refresh(cache, section, scope, *, since=0, cancelled=lambda: False):
     """One writer probes. A caller that finds the lock busy can read published sections."""
-    fd = os.open(cache.directory / "refresh.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fd = cache.open_refresh_lock()
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -232,65 +237,233 @@ def status(label, record, generation, now):
     return f"{label} · last checked {age}s ago{detail}"
 
 
-def view(screen, session):
-    os.environ["PULSAR_COLOR"] = "never"  # curses owns the screen
-    try:
-        cache = StorageCache(ROOT)
-    except (ValueError, OSError):
-        cache = None
-    else:
-        (session / "storage-request").touch()
-    screen.keypad(True)
-    screen.timeout(300)
-    offset = 0
-    rendered = None
+def _size(value):
+    return "0 bytes" if type(value) is int and value == 0 else short_size(value)
+
+
+def _occupied(total, available):
+    # The probe reports space available to this user. Filesystem reservations
+    # can account for part of the difference from total capacity.
+    if type(total) is int and type(available) is int and 0 <= available <= total:
+        return total - available
+    return None
+
+
+def disk_usage(cluster, width, *, detail=False):
+    """Summarize the serving-copy filesystem. Never add up roots or treat folder sizes as disk use."""
+    table = [["Machine", "Used or reserved", "Available", "Reserve", "Copy limit"]]
+    lines = []
+    for node in cluster.nodes:
+        key = node["node_id"]
+        name = cluster.host(key)
+        if _unread(node):
+            table.append([name, "Unavailable", "unknown", "unknown", "unknown"])
+            lines.append(f"{name} · unavailable · {clean(node.get('error') or node.get('container_error') or 'incomplete check')}")
+            continue
+        budget = (cluster.budget or {}).get(key, {})
+        total, available, reserve = (budget.get(k) for k in ("total", "available", "reserve"))
+        copies, limit = budget.get("used"), budget.get("limit")
+        reserve_state = limit_state = "unknown"
+        if type(available) is int and type(reserve) is int and min(available, reserve) >= 0:
+            reserve_state = "Below" if available < reserve else "OK"
+        if type(copies) is int and type(limit) is int and min(copies, limit) >= 0:
+            limit_state = "Over" if copies > limit else "OK"
+        used = _size(_occupied(total, available))
+        table.append([name, used, _size(available), reserve_state, limit_state])
+        if not detail:
+            continue
+        lines.extend([f"{name} · serving copies",
+                      f"  Capacity {_size(total)} · Used or reserved {used} · Available {_size(available)}",
+                      f"  Reserve {_size(reserve)} ({reserve_state}) · Copy files {_size(copies)} · Limit {_size(limit)} ({limit_state})"])
+        for disk in node.get("disks") or []:
+            path = disk.get("path")
+            kinds = {scope.get("kind") for scope in node.get("scopes") or [] if scope.get("path") == path}
+            label = {"home": "Original files", "prepared": "Serving copies"}
+            roots = " and ".join(word for kind, word in label.items() if kind in kinds)
+            where = f"{roots} at {clean(path)}" if roots else clean(path)
+            if disk.get("error"):
+                lines.append(f"  {where} · unavailable")
+                continue
+            total, available = disk.get("total"), disk.get("available")
+            used = _size(_occupied(total, available))
+            lines.append(f"  {where} · Capacity {_size(total)} · Used or reserved {used} · Available {_size(available)}")
+    if detail:
+        return [*lines, "", "Used or reserved = capacity minus available space. Roots can share a disk.",
+                "Copy files count bytes in the serving-copy folder. Other files also occupy the disk.",
+                "New copies must fit both the copy limit and available space after the reserve."]
+    sizes = [max(map(len, column)) for column in zip(*table)]
+    if sum(sizes) + 2 * (len(sizes) - 1) <= width:
+        return ["  ".join(word.ljust(size) for word, size in zip(row, sizes)).rstrip() for row in table]
+    return [f"{host} · unavailable" if used == "Unavailable" else
+            f"{host} · {free} available · reserve {reserve} · copy limit {limit}"
+            for host, used, free, reserve, limit in table[1:]]
+
+
+def storage_choices(cluster):
+    rows = [("disk", "Disk usage by machine"), ("files", "File inventory…"),
+            ("free", "Free up space…"), ("move", "Move model files…"), ("archives", "Archives…")]
+    if cluster:
+        found = find_items(cluster)
+        if found["register"] or found["adopt"] or found["cannot"]:
+            rows.append(("find", "Review unregistered files…"))
+    return [*rows, ("again", "Refresh storage information"), ("back", "Back")]
+
+
+def direct_records(work):
+    """Display the shell's one direct check when the shared cache is unavailable."""
+    files = files_document(str(work / "files.json"))
+    if files is None:
+        raise ValueError("File inventory unavailable")
+    entries = load_json(str(work / "catalog.json"))["entries"]
+    nodes, _ = budget_observation(str(work / "budget.json"))
+    return ({"data": files, "entries": entries, "checked": (work / "files.json").stat().st_mtime,
+             "last_seen": {node["node_id"]: node.get("observed_at") for node in files["nodes"]}},
+            {"data": {"nodes": nodes}, "checked": (work / "budget.json").stat().st_mtime} if nodes
+            else {"error": "storage budget unavailable"})
+
+
+def screen_rows(records, *, width, detail):
+    files, budget = records
+    cluster = None
     content = []
-    while True:
-        height, width = screen.getmaxyx()
-        cols = max(1, width - 1)
-        scope = cache.scope() if cache else None
-        rows = []
-        if scope:
-            records = {s: cache.record(s, scope) for s in SECTIONS}
-            files, budget = records["files"], records["budget"]
-            for section, label in zip(SECTIONS, ("Model files", "Storage budget")):
-                rows.append(status(label, records[section], cache.generation(section), time.time()))
-            identity = (scope, files.get("attempt"), budget.get("attempt"), cols)
-            if identity != rendered:
-                content = []
-                if files.get("data"):
-                    nodes = (budget.get("data") or {}).get("nodes") if not budget.get("error") else None
-                    cluster = observed_cluster(ROOT, files["entries"], files["data"], nodes)
-                    content = page(cluster, width=cols).splitlines()[1:]
-                rendered = identity
-            for node in (files.get("data") or {}).get("nodes", []):
+    if files.get("data"):
+        nodes = (budget.get("data") or {}).get("nodes") if not budget.get("error") else None
+        cluster = observed_cluster(ROOT, files["entries"], files["data"], nodes)
+        if files.get("error"):
+            content.append("Previous results only. Current file locations are unknown.")
+        content.extend(disk_usage(cluster, width, detail=detail))
+        if detail:
+            for node in cluster.nodes:
                 seen = files["last_seen"].get(node["node_id"])
                 age = age_seconds(seen) if seen else None
                 words = f"last checked {age}s ago" if age is not None else "check time unknown" if seen else "no successful check"
                 if _unread(node) or files.get("error"):
                     words = "unknown now · " + words
-                rows.append(f"{node['hostname']} · {words}")
-            rows.extend(content)
+                content.append(f"{cluster.host(node['node_id'])} · {words}")
+        content.extend(page(cluster, width=width).splitlines()[1:])
+    return content, storage_choices(None if files.get("error") else cluster)
+
+
+def storage_key(screen):
+    """Accept both application arrows and the normal arrow sequences some terminals still send."""
+    key = screen.getch()
+    if key != 27:  # Escape or the first byte of an arrow sequence.
+        return key
+    screen.timeout(40)
+    try:
+        prefix = screen.getch()
+        if prefix in (ord("["), ord("O")):
+            return {ord("A"): curses.KEY_UP, ord("B"): curses.KEY_DOWN}.get(screen.getch(), -1)
+        if prefix != -1:
+            curses.ungetch(prefix)
+        return 27
+    finally:
+        screen.timeout(300)
+
+
+def view(screen, session, focus="disk", direct=None):
+    os.environ["PULSAR_COLOR"] = "never"  # curses owns the screen
+    cache = None
+    if direct is None:
+        try:
+            cache = StorageCache(ROOT)
+            # An unusable lock would leave this screen waiting for a collector
+            # that exits before publishing the first observation.
+            os.close(cache.open_refresh_lock())
+            if not cache.scope():
+                return 10
+            request = session / "storage-request"
+            request.touch()
+            unavailable = session / f"storage-unavailable-{request.stat().st_mtime_ns}"
+        except (ValueError, OSError, StorageError):
+            return 10  # Use the same screen with the menu's direct checks.
+    screen.keypad(True)
+    screen.timeout(300)
+    offset = 0
+    detail = False
+    rendered = None
+    while True:
+        height, width = screen.getmaxyx()
+        cols = max(1, width - 1)
+        if cache:
+            if unavailable.exists():
+                return 10
+            scope = cache.scope()
+            if not scope:
+                return 10
+            records = cache.snapshot(scope)
+            rows = [status(title, record, cache.generation(section), time.time())
+                    for section, title, record in zip(SECTIONS, ("Model files", "Storage budget"), records)]
         else:
-            rows.append("Storage observations unavailable. Check and manage reads the nodes.")
-        body = [part for line in rows for part in (textwrap.wrap(line, cols, replace_whitespace=False) or [""])]
-        header = ["Home › Storage", *textwrap.wrap("q Back   m Check and manage   Up/down Scroll", cols)]
-        room = max(0, height - len(header))
+            scope = None
+            records = direct
+            rows = [f"Direct check · {max(0, int(time.time() - records[0]['checked']))}s ago"]
+            if records[1].get("error"):
+                rows.append("Storage budget unavailable")
+        identity = (scope, *(record.get("attempt") for record in records), cols, detail)
+        if identity != rendered:
+            content, options = screen_rows(records, width=cols, detail=detail)
+            rendered = identity
+        actions = [action for action, _ in options]
+        if focus not in actions:
+            focus = "back"
+        header = ["Home › Storage" + (" › Disk usage by machine" if detail else "")]
+        if detail:
+            header.append("↑↓ scroll · Esc Back")
+            choices = []
+        else:
+            header.append("↑↓ move · Enter · Esc Back")
+            choices = [("> " if focus == action else "  ") + label for action, label in options]
+        header = [part for line in header for part in textwrap.wrap(line, cols)]
+        body = [part for line in [*rows, *content] for part in (textwrap.wrap(line, cols, replace_whitespace=False) or [""])]
+        space = max(1, height - len(header))
+        if len(choices) > space:
+            first = max(0, min(len(choices) - space, actions.index(focus) - space // 2))
+            choices = choices[first:first + space]
+        room = max(0, space - len(choices))
         offset = min(max(0, offset), max(0, len(body) - room))
         screen.erase()
-        for y, line in enumerate((header + body[offset:offset+room])[:height]):
+        layout = header + body[offset:offset + room] + choices
+        for y, line in enumerate(layout[:height]):
             if width > 1:
                 screen.addnstr(y, 0, "".join(c if c.isprintable() else " " for c in line), cols)
         screen.refresh()
-        key = screen.getch()
+        key = storage_key(screen)
+        if key == 3:
+            return 130
         if key in (27, ord("q"), ord("Q")):
-            return 0
-        if key == ord("m"):
-            return 10
-        if key in (curses.KEY_DOWN, ord("j")):
-            offset += 1
-        if key in (curses.KEY_UP, ord("k")):
-            offset -= 1
+            if not detail:
+                return 0
+            detail = False
+            offset = 0
+        elif key in (curses.KEY_DOWN, ord("j"), curses.KEY_UP, ord("k")):
+            step = 1 if key in (curses.KEY_DOWN, ord("j")) else -1
+            if detail:
+                offset += step
+            else:
+                focus = actions[(actions.index(focus) + step) % len(actions)]
+        elif not detail and key in (curses.KEY_ENTER, 10, 13):
+            if focus == "back":
+                return 0
+            if focus != "disk":
+                return focus
+            detail = True
+
+
+def landing(args):
+    os.environ.setdefault("ESCDELAY", "80")
+    work = Path(args[1]) if len(args) > 1 else None
+    session = os.environ.get("PULSAR_MENU_SESSION")
+    direct = direct_records(work) if args[0] == "direct" else None
+    if not session and not direct:
+        return 10
+    action = curses.wrapper(view, Path(session) if session else None, args[2] if len(args) > 2 else "disk", direct)
+    if not isinstance(action, str):
+        return action
+    if work is not None:
+        (work / "selection").write_text(action)
+        return 20
+    return 0
 
 
 if __name__ == "__main__":
@@ -312,6 +485,6 @@ if __name__ == "__main__":
                 print(exc, file=sys.stderr)
                 sys.exit(1)
         else:
-            sys.exit(curses.wrapper(view, Path(os.environ["PULSAR_MENU_SESSION"])))
+            sys.exit(landing(sys.argv[1:] or ["view"]))
     except KeyboardInterrupt:
         sys.exit(130)
