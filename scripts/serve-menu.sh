@@ -136,7 +136,7 @@ inventory_args() {
 # 1. The cluster change check
 # ---------------------------------------------------------------------------
 
-# entry_check: 0 to go on to the list, 1 to return home, 130 on Ctrl-C.
+# entry_check: 0 to go on to the list, 1 to go back, 90 for Home, 130 on Ctrl-C.
 entry_check() {
   local state rc=0 choice
   state=$(serve_plan entry) || state=not-checked
@@ -161,7 +161,7 @@ entry_check() {
         rc=0
         "$REPO_DIR/scripts/cluster-review.sh" "$REVIEW" || rc=$?
         case "$rc" in
-          130) return 130 ;;
+          90|130) return "$rc" ;;
           20) return 0 ;;
           # Get a model ready starts nothing, so it never stops a service to save a change.
           21) [ "$MODE" != ready ] || return 1; stop_save_continue; return $? ;;
@@ -691,6 +691,8 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
 # ---------------------------------------------------------------------------
 
 SPEC=""
+# A diagnosis can highlight its recipe. It cannot select or run a plan.
+if [[ -n $SERVE_PATH && $MODE = serve ]]; then SPEC=${PULSAR_MENU_FOCUS_SPEC:-}; fi
 rc=0
 if [ "$MODE" = restart ]; then
   if ! CATALOG=$("$REPO_DIR/pulsar" models list --json); then
@@ -703,7 +705,7 @@ if [ "$MODE" = restart ]; then
   exit 0
 fi
 entry_check || rc=$?
-[ "$rc" -ne 130 ] || exit 130
+[[ $rc != 90 && $rc != 130 ]] || exit "$rc"
 [ "$rc" -eq 0 ] || exit 0
 while true; do
   if ! CATALOG=$("$REPO_DIR/pulsar" models list --json); then

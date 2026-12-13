@@ -254,6 +254,15 @@ class ClusterMenu(Harness):
 
 
 class Review(Harness):
+    def test_back_from_a_review_returns_to_its_existing_check(self):
+        self.save(body(found=FOUND))
+        for answer, status in (("Back", 11), ("esc", 11), ("ctrl-c", 130)):
+            with self.subTest(answer=answer):
+                result = self.run_script("cluster-review.sh", [answer], PULSAR_MENU_PARENT="Home › Cluster › Cluster check",
+                                         _PULSAR_REVIEW_FROM_CHECK="1")
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(self.commands(), [])
+
     def test_a_new_machine_is_saved_then_identities_are_recorded_with_their_own_question(self):
         self.save(body(found=FOUND))
         new = self.root / "saved-topology.json"

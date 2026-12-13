@@ -137,6 +137,14 @@ class Screen(unittest.TestCase):
                 text = start_reasons.screen(document, 1, "Why will org/model not start?", width=width)
                 self.assertTrue(all(len(line) <= width for line in text.splitlines()), text)
 
+    def test_a_returned_diagnosis_is_labelled_as_a_previous_result(self):
+        document = start_blocked("port_in_use", checks=FILES_CHECKS)
+        text = start_reasons.screen(document, 1, "Why will org/model not start?", width=44, previous=True)
+        self.assertNotIn("just now", text)
+        self.assertIn("Previous result. Choose Check again", " ".join(text.split()))
+        self.assertIn("port is already in use", " ".join(text.split()))
+        self.assertTrue(all(len(line) <= 44 for line in text.splitlines()), text)
+
     def test_a_check_not_reached_is_never_shown_as_passed(self):
         lines = start_reasons.check_lines([check("image", "not_run"), check("memory", "pass"),
                                            check("memory", "fail", "spark-2 has 9 GiB free")])

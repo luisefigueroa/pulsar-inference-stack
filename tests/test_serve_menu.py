@@ -423,6 +423,22 @@ class Entry(Harness):
         self.assertEqual(self.commands(), ["inventory --json"])
         self.assertEqual(len(self.menus()), 1)
 
+    def test_home_from_a_cluster_check_leaves_the_serving_route(self):
+        self.save_changes(*changes(missing=["n2"]))
+        (self.root / "service-inventory.json").write_text(json.dumps({**OTHER_RUNNING, "generated_at": utc(NOW)}))
+        check = self.root / "scripts/cluster-overview.sh"
+        check.write_text(check.read_text() + "exit 90\n")
+        before = self.changes.read_bytes()
+        for args in ((), ("--ready",), ("--switch-from", OTHER)):
+            with self.subTest(args=args):
+                self.answers = self.root / (args[0] if args else "serve")
+                start = len(self.commands())
+                result = self.run_menu(["Check the cluster now"], *args,
+                                       PULSAR_MENU_PARENT="Home › Help and troubleshooting › Why will a model not start?")
+                self.assertEqual(result.returncode, 90, result.stderr)
+                self.assertEqual(self.commands()[start:], ["inventory --json", "cluster check"])
+                self.assertEqual(self.changes.read_bytes(), before)
+
     def test_an_inherited_cursor_cannot_approve_a_stop_to_save_membership(self):
         self.save_changes(*changes(missing=["n2"]))
         (self.root / "service-inventory.json").write_text(json.dumps({**OTHER_RUNNING, "generated_at": utc(NOW)}))

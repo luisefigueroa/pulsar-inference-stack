@@ -1190,6 +1190,33 @@ class BundledGumIntentHome(BundledGum):
                 # Nothing extra after the last Esc: the next line is the shell's own.
                 self.assertEqual([line for line in lines if line][-1], "HOME rc=0")
 
+    def test_archive_settings_return_to_their_caller_or_go_home_without_writing(self):
+        import shutil
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "scripts").mkdir()
+        for name in ("ui.sh", "cluster-menu.sh", "menu-settings.sh", "configure-archive.sh"):
+            shutil.copy2(ROOT / "scripts" / name, root / "scripts" / name)
+        pulsar = root / "pulsar"
+        pulsar.write_text('#!/usr/bin/env bash\necho "$*" >> "$REPO_DIR/log"\n'
+                          '[ "$*" = "configure archive-root menu" ] || exit 3\n'
+                          'exec "$REPO_DIR/scripts/configure-archive.sh" menu\n')
+        pulsar.chmod(0o755)
+        script = (self.fixture() + f'export PYTHONPATH={shlex.quote(str(ROOT))} PULSAR_MENU_PARENT=Home '
+                  f'REPO_DIR={root} PULSAR_SETUP_ROOT={root}\nexec "$REPO_DIR/scripts/cluster-menu.sh"\n')
+        for home in (False, True):
+            with self.subTest(home=home):
+                then = [(b"> Archive location", b"\r"), (b"> Set archive location", b"\x1b[A\r" if home else b"\x1b")]
+                if not home:
+                    then += [(b"> Archive location", b"\x1b"), (b"Start over: forget this cluster", b"\x03")]
+                code, output = self.drive(script, b"\x1b[B" * 2 + b"\r", ready=b"Start over: forget this cluster",
+                                          columns=110, rows=32, then=then)
+                self.assertEqual(code, 90 if home else 130, output)
+                self.assertIn("Home › Cluster › Settings › Archive storage", output)
+                if not home:
+                    self.assertIn("> Settings… (archive location, API key)", views(output, 32, 110)[-1])
+                self.assertFalse((root / ".env").exists())
+        self.assertEqual((root / "log").read_text().splitlines(), ["configure archive-root menu"] * 2)
+
     def test_the_cluster_menu_draws_its_frame_and_offers_review(self):
         code, output = self.drive(self.fixture() + 'exec "$REPO_DIR/scripts/cluster-menu.sh"\n', b"\x1b",
                                   ready=b"Start over: forget this cluster")
@@ -1216,7 +1243,7 @@ class BundledGumServe(BundledGum):
         from tests.test_catalog_menu import HOME, checked  # noqa: PLC0415
         from scripts import saved_observations as saved  # noqa: PLC0415
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        build_root(root, ("serve-menu.sh", "cluster-review.sh", "services-menu.sh"), gum=True)
+        build_root(root, ("serve-menu.sh", "cluster-review.sh", "services-menu.sh", "why-not-start.sh"), gum=True)
         fixtures = root / "fixtures"
         (root / "catalog.json").write_text(json.dumps({"entries": [
             checked(home=HOME, local_state="ready"),
@@ -1275,6 +1302,22 @@ class BundledGumServe(BundledGum):
         self.assertTrue(all(len(line) <= 80 for line in screen))
         # Only the inventory ran; nothing was approved.
         self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
+
+    def test_diagnosis_highlights_its_recipe_and_only_check_again_repeats_the_dry_run(self):
+        from tests.test_serve_plan import OTHER
+        root, script = self.fixture()
+        script = ('export PULSAR_MENU_PARENT="Home › Help and troubleshooting"\n'
+                  + script.replace("/serve-menu.sh", "/why-not-start.sh"))
+        code, output = self.drive(script, b"\x1b[B\r", ready=b"3 nodes", columns=110, rows=40, then=[
+            (b"> Back", b"\x1b[A" * 2 + b"\r"), (b"running on spark-1", b"\x1b"),
+            (b"> Back", b"\x1b[A\r"), (b"> Back", b"\r"), (b"3 nodes", b"\x03")])
+        self.assertEqual(code, 130, output)
+        self.assertIn("Home › Help and troubleshooting › Why will a model not start? › org/other › Serve a model", output)
+        self.assertIn("Previous result. Choose Check again", ANSI_TEXT.sub("", output))
+        self.assertEqual([line for screen in views(output, 40, 110) for line in screen if line.startswith("> ")],
+                         ["> org/model", "> Back", "> org/other", "> Back", "> Back", "> org/other"])
+        dry_run = f"start {OTHER} --dry-run --json"
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), [dry_run, "inventory --json", dry_run])
 
     def test_comparison_returns_to_details_then_cancel_then_the_selected_recipe(self):
         root, script = self.fixture()

@@ -706,6 +706,21 @@ class BundledGumCheck(test_ui_confirm.BundledGum):
             found.append(" ".join(line.group().split()) if line else None)
         return found
 
+    def test_back_from_review_reuses_the_report_without_another_check(self):
+        noticed = discovery(missing=[{"hostname": "rank-2", "node_id": "node-2", "position": 2, "answered": False}])
+        (self.root / "fixtures/topology detect").write_text(json.dumps(noticed))
+        review = self.root / "scripts/cluster-review.sh"
+        review.write_text('#!/usr/bin/env bash\n[ "$PULSAR_MENU_PARENT" = "Home › Cluster › Cluster check" ] || exit 1\n'
+                          'echo "Back from review"\nexit 11\n')
+        review.chmod(0o755)
+        script = 'export PULSAR_MENU_PARENT="Home › Cluster"\n' + self.script
+        code, output = self.drive(script, b"q", ready=b"Changes noticed", then=[
+            (b"> Review what changed", b"\r"), (b"> Review what changed", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        self.assertEqual(output.count("Back from review"), 1)
+        self.assertEqual(output.count(self.LEAVE_PAGER), 1)
+        self.assertEqual(output.count("Home › Cluster › Cluster check"), 2)
+
     def test_this_checks_line_stays_under_the_closed_pager_and_after_check_again(self):
         # The first check, Show the report again, Check again, then Esc.
         for columns in (80, 60):

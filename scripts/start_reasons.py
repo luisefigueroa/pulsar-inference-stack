@@ -167,16 +167,18 @@ def blockers(records: list[dict]) -> list[tuple[str, str | None]]:
     return found
 
 
-def screen(document: Any, rc: int, title: str, *, width: int | None = None) -> str:
+def screen(document: Any, rc: int, title: str, *, width: int | None = None, previous: bool = False) -> str:
     output = io.StringIO()
     out = TerminalWriter(width=width, stream=output)
     out.emit(title, role="heading")
+    if previous:
+        out.emit("Previous result. Choose **Check again** to see what changed.", markup=True)
     checks, records, failure = read(document, rc)
     if failure is not None and not checks:
         out.emit(f"{STATUS_WORDS['could-not-run']}: {failure}. **Run diagnostics** checks Docker, the GPUs and "
                  "every node's prerequisites.", "✗ ", "  ", prefix_role="fail", markup=True)
         return output.getvalue()
-    out.emit("Start's checks, run just now without starting:")
+    out.emit("Previous Start checks:" if previous else "Start's checks, run just now without starting:")
     for mark, text in compact(check_lines(checks)):
         if not mark:
             out.emit(text, "  ", "  ")
@@ -218,6 +220,8 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--rc", type=int, default=0)
         command.add_argument("--width", type=int)
     sub.choices["screen"].add_argument("--spec-id", required=True)
+    sub.choices["screen"].add_argument("--with-model", action="store_true")
+    sub.choices["screen"].add_argument("--previous", action="store_true")
     args = parser.parse_args(argv)
     try:
         document = json.loads(Path(args.document).read_text(encoding="utf-8"))
@@ -229,8 +233,10 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, AttributeError):
             entries = []
         model = next((clean(row["model_id"]) for row in entries if row.get("spec_id") == args.spec_id), "it")
+        if args.with_model:
+            print(model)
         sys.stdout.write(screen(document, args.rc, f"Why will {model} not start?",
-                                width=args.width or terminal_width()))
+                                width=args.width or terminal_width(), previous=args.previous))
     else:
         for action, label in choices(document, args.rc):
             print(f"{action}\t{label}")
