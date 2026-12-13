@@ -1919,7 +1919,7 @@ def blocked_choices(plan: dict, entries: list[dict]) -> list[tuple[str, str, str
     earlier saved cluster, which Stop refuses, gets no choice: its fix is to
     remove it (or its mount) with Docker, which the menu never does.
     Neither does a folder at a prepared copy's path that no record names: the
-    fix names Record model files found on the nodes…, which takes it
+    fix names Register existing model files…, which takes it
     over after checking every file (D7), or the operator removes it outside
     Pulsar.
     """
@@ -1949,7 +1949,7 @@ def _amount(size: object, count: object, unknown: str) -> str:
 # takes it over (D7), not Prepare's flag: no menu Prepare passes the flag
 # except that choice's own approved step.
 UNRECORDED_MENU_FIX = ("Pulsar has no record of this folder and never deletes files it did not record. "
-                       "Models… → Models on this cluster… → Record model files found on the nodes… "
+                       "Models… → Register existing model files… "
                        "checks every file and takes it over if all of them match. If you do not need the folder, "
                        "remove it outside Pulsar.")
 

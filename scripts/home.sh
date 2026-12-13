@@ -91,12 +91,14 @@ help_menu() {
   done
 }
 
-# Only an explicit request for models on this cluster opens the file scan.
+# File management opens the scan only after a model task is selected.
 # Browsing uses saved observations until an explicit operation asks for more.
 models_menu() {
   local choice rc selected=0
-  local -a actions=(browse local_models back)
-  local -a labels=("Browse catalog…" $'Models on this cluster…\n  Checks files and disk space\n' "Back")
+  local -a actions=(browse local download register refresh back)
+  local -a labels=("Browse catalog…" $'Models on this cluster…\n  Checks files and disk space\n'
+                   "Download a model without a recipe…" $'Register existing model files…\n'
+                   $'Refresh model information\n' "Back")
   while true; do
     choice=$(PULSAR_CHOOSE_DEFAULT=$selected choose_index "Home › Models" "${labels[@]}") \
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
@@ -104,7 +106,8 @@ models_menu() {
     rc=0
     case "${actions[$choice]}" in
       browse) PULSAR_MENU_PARENT="Home › Models" PULSAR_CATALOG_BROWSE=1 catalog_menu || rc=$? ;;
-      local_models) PULSAR_MENU_PARENT="Home › Models" "$REPO_DIR/scripts/models-menu.sh" || rc=$? ;;
+      local|download|register|refresh)
+        PULSAR_MENU_PARENT="Home › Models" "$REPO_DIR/scripts/models-menu.sh" "--${actions[$choice]}" || rc=$? ;;
       *) return 0 ;;
     esac
     [[ $rc != 90 && $rc != 130 ]] || return "$rc"

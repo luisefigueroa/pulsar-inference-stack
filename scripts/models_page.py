@@ -2,6 +2,7 @@
 """Models and disk space…: room on each node, the models on the cluster, and
 the plans that free space, keep a model, back it up and check its archives.
 
+    python3 -m scripts.models_page local [--selected KEY [--info]] --files FILE --catalog FILE
     python3 -m scripts.models_page page|choices --files FILE [--budget FILE] < CATALOG_JSON
     python3 -m scripts.models_page screen|options free|keep|backup|check --files FILE
             [--budget FILE] < CATALOG_JSON
@@ -70,6 +71,7 @@ from model_library.catalog import age_seconds, age_text, record_age  # noqa: E40
 from model_library.catalog_menu import (ARCHIVE_LOCATION, _plan_actions, _plan_document, clean,  # noqa: E402
                                         copy_route_sentences, members, plan_blocked, plan_effect, plan_summary)
 from model_library import menu_review  # noqa: E402
+from model_library.file_inventory import id_width  # noqa: E402
 from model_library.node_names import NodeNames  # noqa: E402
 from model_library.render import can_still_copy, short_size  # noqa: E402
 from scripts.serve_plan import _facts, _list, envelope_result, load_json, shown  # noqa: E402
@@ -179,7 +181,7 @@ def budget_observation(path: str | None) -> tuple[list[dict] | None, str | None]
     return [node for node in nodes if isinstance(node, dict)], document.get("observed_at")
 
 
-def saved_manifests(repo_root: Path) -> dict[str, str]:
+def saved_manifests(repo_root: Path, entries: dict[str, dict] | None = None) -> dict[str, str]:
     """The manifest files saved under `.pulsar/manifests` of the checkout, by manifest ID.
 
     Download a model that has no recipe yet… saves them there. Only a file the shared verifier
@@ -197,6 +199,11 @@ def saved_manifests(repo_root: Path) -> dict[str, str]:
             document = verify_manifest(load_json(str(path)))
         except (ValueError, OSError, TypeError, KeyError):
             continue
+        if entries is not None:
+            entry = entries.get(document["manifest_id"])
+            if (not entry or document["model_id"] != entry.get("model_id")
+                    or document["snapshot_revision"] != entry.get("model_commit")):
+                continue
         found.setdefault(document["manifest_id"], str(path))
     return found
 
@@ -424,6 +431,167 @@ SAVE_MANIFEST = (f"{DOWNLOAD_LABEL} saves it: choose it for the same model, comm
 
 def _model(entry: dict) -> str:
     return f"{clean(entry.get('model_id') or 'Unknown model')} @ {str(entry.get('model_commit') or '?')[:8]}"
+
+
+def model_key(entry: dict) -> str:
+    """Keep the same files selected across a rescan, even if the list changes order."""
+    return ":".join(clean(entry.get(key) or "") for key in ("snapshot_manifest_id", "model_commit", "model_id"))
+
+
+def model_recipes(cluster: Cluster, entry: dict) -> dict[str, list[str]] | None:
+    """Cross-check both documents. None means inconsistent evidence, not a recipe-free model."""
+    manifest = entry["snapshot_manifest_id"]
+    if not entry.get("model_commit") or not entry.get("model_id"):
+        return None
+    matches: dict[str, list[str]] = {}
+    for spec, row in cluster.catalog.items():
+        for name, member in members(row).items():
+            if member.get("snapshot_manifest_id") != manifest:
+                continue
+            if member["model_id"] != entry["model_id"] or member["model_commit"] != entry["model_commit"]:
+                return None
+            matches.setdefault(spec, []).append(name or "target")
+    recorded = {(item["spec_id"], item.get("snapshot") or "target") for item in entry.get("catalog_specs") or []}
+    if recorded != {(spec, name) for spec, names in matches.items() for name in names}:
+        return None
+    return matches
+
+
+def local_title(entry: dict, length: int) -> str:
+    return f"{_model(entry)} · files {entry['snapshot_manifest_id'][:length]}"
+
+
+def local_models(cluster: Cluster) -> list[tuple[str, str]]:
+    """One choice per file set. The same model revision may have several manifests."""
+    rows = []
+    length = id_width(cluster.by_manifest, minimum=8)
+    for entry in cluster.snapshots:
+        locations = entry.get("locations") or []
+        if not locations:
+            continue
+        manifest = entry["snapshot_manifest_id"]
+        facts = [local_title(entry, length)]
+        originals = [loc["node_id"] for loc in locations if loc.get("registered_home") and loc.get("state") == "present"]
+        copies = [loc["node_id"] for loc in locations if loc.get("bindings") and loc.get("state") == "present"]
+        if originals:
+            facts.append("Original files on " + cluster.hosts(originals))
+        if copies:
+            facts.append("Serving copies on " + cluster.hosts(copies))
+        if any(loc.get("state") != "present" for loc in locations):
+            facts.append("Some locations are missing or unknown")
+        if not originals and not copies:
+            facts.append("No registered files confirmed")
+        specs = model_recipes(cluster, entry)
+        if specs is None:
+            facts.append("File identity not confirmed")
+        elif not specs:
+            facts.append("No catalog recipe")
+        record = entry.get("archive") or {}
+        age = cluster.backup_age(record, manifest)
+        if cluster.archive_root and age is not None:
+            # The file scan can see a newer receipt than the catalog.
+            facts.append("Backup last verified " + age_text(age))
+        rows.append((model_key(entry), "\x1f  ".join(facts)))
+    return rows
+
+
+MODEL_ACTIONS = {
+    "info": "Files and locations", "catalog": "Open in catalog…", "serve": "Serve model…",
+    "ready": "Prepare without starting…", "move": "Move files…", "keep": "Protect serving copies…",
+    "unkeep": "Remove protection…", "backup": "Create backup…", "check": "Verify backup",
+    "free": "Free up space…",
+}
+
+
+def local_targets(cluster: Cluster, entry: dict) -> dict[str, list[tuple[str, str]]]:
+    """Each choice selects an existing planner. Only exact file and recipe identities can reach it."""
+    from model_library.catalog_menu import guided_recipe
+    manifest = entry["snapshot_manifest_id"]
+    specs = model_recipes(cluster, entry)
+    targets = {"info": [(manifest, MODEL_ACTIONS["info"])]}
+    if specs is None or (not specs and manifest not in cluster.saved):
+        return targets
+    if not any(loc.get("registered_home") or loc.get("bindings") for loc in entry["locations"]):
+        return targets
+    length = id_width(specs, minimum=8)
+    choices = {spec: f"{cluster.name(spec)} · {spec[:length]} · {', '.join(specs[spec])}" for spec in sorted(specs)}
+    if choices:
+        targets["catalog"] = list(choices.items())
+        guided = [(spec, label) for spec, label in choices.items() if guided_recipe(cluster.catalog[spec])]
+        if guided:
+            targets["serve"] = targets["ready"] = guided
+    if "pick:" + manifest in dict(move_page_options(cluster)[0]):
+        targets["move"] = [(manifest, MODEL_ACTIONS["move"])]
+    available = []
+    if not cluster.unread:
+        available.extend(keep_options(cluster)[0])
+    if cluster.archive_location == "configured":
+        available.extend(backup_options(cluster)[0])
+        available.extend(check_options(cluster)[0])
+    for target, label in available:
+        kind, _, identity = target.partition(":")
+        if kind in ("backup-files", "check-files") and identity == manifest and not specs:
+            targets[kind.removesuffix("-files")] = [(target, label)]
+        elif identity in choices:
+            targets.setdefault(kind, []).append((target, choices[identity]))
+    for item in free_options(cluster)[0]:
+        target = item["target"]
+        kind, _, identity = target.partition(":")
+        if kind == "files" and identity == manifest and not specs:
+            targets.setdefault("free", []).append((target, item["label"]))
+        elif kind in ("purge", "clear", "cluster") and identity in choices:
+            # Storage groups equivalent whole-model removals. Here the operator
+            # chooses the recipe, including when several use exactly the same sets.
+            applicable = [identity]
+            if kind == "cluster":
+                files = set(cluster.manifests(identity).values())
+                applicable = [spec for spec in choices if set(cluster.manifests(spec).values()) == files]
+            for spec in applicable:
+                targets.setdefault("free", []).append((f"{kind}:{spec}", f"{item['label']} · {spec[:length]}"))
+    return targets
+
+
+def local_menu(cluster: Cluster, selected: str | None, *, info: bool, width: int) -> None:
+    """The local list, one model's choices or its detailed inventory. Read only this capture."""
+    if not selected:
+        age = age_seconds(cluster.files.get("observed_at"), cluster.now)
+        print("note\tFile information " + (age_text(age) if age is not None else "of unknown age"))
+        if cluster.unread:
+            print(f"note\tFiles unknown on {cluster.hosts(cluster.unread)}. Refresh before changing files.")
+        rows = local_models(cluster)
+        if not rows and not cluster.unread:
+            print("note\tNo model file sets were identified. Registration can check unregistered files.")
+        for key, label in rows:
+            print(f"model\t{key}\t{label}")
+        return
+    matches = [item for item in cluster.snapshots if model_key(item) == selected and item.get("locations")]
+    if len(matches) != 1:
+        raise ValueError("the selected files changed or disappeared. Check the refreshed model list")
+    entry = matches[0]
+    manifest = entry["snapshot_manifest_id"]
+    if info:
+        from model_library.file_inventory import render
+        out = TerminalWriter(width=width)
+        out.field("Revision", clean(entry.get("model_commit") or "unknown"))
+        out.field("Manifest", clean(manifest))
+        render(cluster.files, writer=out, snapshot=manifest, management=True)
+        return
+    print("title\t" + local_title(entry, id_width(cluster.by_manifest, minimum=8)))
+    specs = model_recipes(cluster, entry)
+    if specs is None:
+        print("note\tThe catalog and files could not be matched. Refresh model information.")
+    elif not specs and manifest not in cluster.saved:
+        print("note\tManifest missing or inconsistent. Download the same revision to the same machine to reuse verified files.")
+    elif not any(loc.get("registered_home") or loc.get("bindings") for loc in entry["locations"]):
+        print("note\tChoose Register existing model files under Models to check these files.")
+    if cluster.unread:
+        print(f"note\tFiles unknown on {cluster.hosts(cluster.unread)}. Some actions are unavailable.")
+    targets = local_targets(cluster, entry)
+    for action, label in MODEL_ACTIONS.items():
+        if action in targets:
+            print(f"option\t{action}\t{label}")
+            for target, name in targets[action]:
+                print(f"target\t{action}\t{target}\t{clean(name).replace(KEEP, ' ')}")
 
 
 def loose_homes(cluster: Cluster) -> list[dict]:
@@ -2588,8 +2756,9 @@ def observed_cluster(repo_root, entries, files, budget, location=None, *, budget
     if names.ring:
         from scripts.serve_plan import _saved_topology, _topology_id, ring_pairs
         ring = {"pairs": ring_pairs(_saved_topology(repo_root)), "topology_id": _topology_id(repo_root)}
+    snapshots = {entry["snapshot_manifest_id"]: entry for entry in files.get("snapshots") or [] if isinstance(entry, dict)}
     return Cluster(entries, files, budget, names=names, archive_location=location, archive_root=archive_root,
-                   saved=saved_manifests(repo_root), budget_checked_at=budget_checked_at, **ring)
+                   saved=saved_manifests(repo_root, snapshots), budget_checked_at=budget_checked_at, **ring)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2602,6 +2771,10 @@ def main(argv: list[str] | None = None) -> int:
         command = sub.add_parser(name)
         command.add_argument("intent", choices=("free", "keep", "backup", "check", "move"))
         readers.append(command)
+    local = sub.add_parser("local")
+    local.add_argument("--selected")
+    local.add_argument("--info", action="store_true")
+    readers.append(local)
     destinations = sub.add_parser("destinations")
     destinations.add_argument("--manifest", required=True)
     readers.append(destinations)
@@ -2651,14 +2824,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     width = max(MIN_WIDTH, min(MAX_WIDTH, args.width or terminal_width()))
     try:
-        if args.command in ("page", "choices", "screen", "options", "previews", "compose", "destinations", "move-recipes", "after-backup"):
+        if args.command in ("page", "choices", "screen", "options", "previews", "compose", "destinations",
+                            "move-recipes", "after-backup", "local"):
             if args.catalog:
                 with open(args.catalog, encoding="utf-8") as stream:
                     entries = _entries(stream)
             else:
                 entries = _entries(sys.stdin)
             cluster = _cluster(args, entries)
-            if args.command == "after-backup":
+            if args.command == "local":
+                local_menu(cluster, args.selected, info=args.info, width=width)
+            elif args.command == "after-backup":
                 approved = load_json(args.plan)
                 if not isinstance(approved, dict) or approved.get("kind") != PLAN_KIND:
                     raise ValueError("the backup plan could not be read")

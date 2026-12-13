@@ -440,6 +440,12 @@ def placement(entry: dict, node: dict, *, compact: bool = False, codes: bool = F
     return "; ".join(_words(item) for item in locations)
 
 
+def id_width(ids, minimum: int = 12) -> int:
+    """Keep adjacent IDs distinct after sorting, even when the usual prefixes match."""
+    keys = sorted(set(ids))
+    return max([minimum, *(len(os.path.commonprefix([a, b])) + 1 for a, b in zip(keys, keys[1:]))])
+
+
 def _labels(entries: list[dict]) -> list[str]:
     """Row labels without the org, which every row of a table shares in practice; a label keeps it
     when another row would otherwise read the same."""
@@ -539,7 +545,7 @@ def _budget(out, budget: tuple[list | None, str | None], nodes: list[dict]) -> N
 
 
 def render(document: dict, *, writer=None, snapshot: str | None = None, menu: bool = False,
-           budget: tuple[list | None, str | None] | None = None) -> None:
+           budget: tuple[list | None, str | None] | None = None, management: bool = False) -> None:
     from scripts.terminal_format import TerminalWriter
     from .render import short_size
     from .catalog import age_seconds, age_text
@@ -632,11 +638,14 @@ def render(document: dict, *, writer=None, snapshot: str | None = None, menu: bo
         if snapshot is not None and archive and archive.get("root"):
             out.field("Archive location", archive["root"], label_width=width)
         if snapshot is not None and entry["cleanup_spec_ids"]:
-            out.emit("Cleanup opens a spec's own menu: Purge removes its prepared copies, and Remove home "
-                     "removes this snapshot's home.")
+            if management:
+                out.emit("Removing serving copies affects the entire recipe. Shared files stay until the last release.")
+            else:
+                out.emit("Cleanup opens a spec's own menu: Purge removes its prepared copies, and Remove home "
+                         "removes this snapshot's home.")
             for spec_id in sorted(entry["cleanup_spec_ids"]):
                 out.emit(purge_line(entry, spec_id, nodes, catalog, document["snapshots"]), subsequent_indent="  ")
-        if not entry["cleanup_spec_ids"]:
+        if not entry["cleanup_spec_ids"] and not management:
             out.emit("No catalog spec uses these files, so Pulsar has no cleanup for them. Nothing was changed.")
     out.blank()
     purge_shown = snapshot is not None and any(entry["cleanup_spec_ids"] for entry in entries)

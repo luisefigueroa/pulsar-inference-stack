@@ -61,9 +61,9 @@ REVIEW = "**Review what changed…**"
 SETTINGS = "**Settings…**"
 RUNNING = "**Running services…**"
 STORAGE = "**Storage…**"
-MODELS = "**Models…** → **Models on this cluster…**"
+MODELS = "**Models…**"
 FREE = "**Free up space…**"
-FIND = "**Record model files found on the nodes…**"
+FIND = "**Register existing model files…**"
 
 # The status words these screens print. Each has a row under Catalog labels
 # in docs/OPERATIONS.md; tests/test_help.py checks it.
@@ -483,7 +483,7 @@ def disk_text(records: Records, *, compact: bool = False) -> str:
 # ---------------------------------------------------------------------------
 
 def files_suggestion(entries: list[dict]) -> str | None:
-    """Record model files found on the nodes…, suggested when no catalog recipe has its files recorded on the cluster
+    """Register existing model files…, suggested when no catalog recipe has its files recorded on the cluster
     (no home in the catalog's saved records). Membership is saved wherever home shows this. An
     empty or unreadable catalog says nothing: unknown is not absent."""
     rows = [row for row in entries or [] if isinstance(row, dict) and not row.get("historical")]

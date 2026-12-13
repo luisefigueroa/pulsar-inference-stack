@@ -84,6 +84,86 @@ class Menu(Harness):
             count.unlink()
 
 
+class LocalModels(Menu):
+    def setUp(self):
+        super().setUp()
+        self.entries(recipe(snapshot_revision="c" * 40))
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text((ROOT / "scripts/ui.sh").read_text() + ui.read_text())
+
+    def walk(self, answers, flag="--local", rc=0, **extra):
+        result = self.run_menu(answers, flag, PULSAR_MENU_PARENT="Home › Models", **extra)
+        self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
+        self.assert_plain_choices()
+        self.assert_no_unapproved_authority()
+        return result
+
+    def test_one_scan_supplies_the_model_list_locations_and_actions(self):
+        result = self.walk(["enter", "Files and locations", "Back", "Back"], **self.with_archive())
+        listing, model, again, returned = self.menus()
+        self.assertEqual(listing, returned)
+        self.assertIn("org/model @ cccccccc · files 11111111", listing)
+        self.assertEqual(listing[-2:], ["Refresh model information", "Back"])
+        self.assertEqual(model, ["Manage model", "Files and locations", "Open in catalog…", "Serve model…",
+                                 "Prepare without starting…", "Protect serving copies…", "Create backup…",
+                                 "Free up space…", "Back"])
+        self.assertEqual(again, model)
+        self.assertIn("c" * 40, result.stdout)
+        self.assertIn(MODEL, result.stdout)
+        self.assertIn("/fixture/prepared/n1", result.stdout)
+        self.assertEqual(self.commands(), SCAN)
+
+    def test_a_shared_recipe_selection_passes_the_exact_spec_and_ready_mode(self):
+        shared = ready_model()
+        shared["catalog_specs"].append({"spec_id": OTHER, "snapshot": "target", "model_id": "org/model"})
+        self.fixture("files", envelope(files([shared])))
+        self.entries(recipe(spec=OTHER, snapshot_revision="c" * 40), recipe(snapshot_revision="c" * 40))
+        (self.root / "scripts/serve-menu.sh").write_text('#!/usr/bin/env bash\necho "plan $*" >> "$PULSAR_LOG"\n')
+        self.walk(["enter", "Serve model…", "Back", "Prepare without starting…", "1", "Serve model…", "0",
+                   "Back", "Back"])
+        self.assertEqual(self.commands(), SCAN + [f"plan --ready --selected-spec {OTHER}", f"plan --selected-spec {SPEC}"])
+        self.assertEqual(sum(menu[0] == "Select a recipe" for menu in self.menus()), 3)
+
+    def test_the_catalog_gets_the_selected_spec_and_the_caller(self):
+        pulsar = self.root / "pulsar"
+        pulsar.write_text(pulsar.read_text().replace("case ",
+            'if [ "$*" = "models menu" ]; then\n'
+            '  echo "$PULSAR_CATALOG_OPEN_SPEC $PULSAR_CATALOG_BROWSE $PULSAR_MENU_PARENT" >> "$PULSAR_LOG"\n'
+            '  exit 0\nfi\ncase ', 1))
+        self.walk(["0", "Open in catalog…", "Back", "Back"])
+        self.assertEqual(self.commands(), SCAN + [
+            f"{SPEC} 1 Home › Models › Models on this cluster › org/model @ cccccccc · files 11111111"] + SCAN)
+
+    def test_protection_refreshes_the_same_model_even_when_the_list_reorders(self):
+        extra = entry(OTHER_FILES, "other/model", [home("n1")])
+        self.fixture("files", envelope(files([extra, ready_model(pinned=True)])), nth=2)
+        self.walk(["enter", "Protect serving copies…", "Go ahead", "Continue", "Back", "Back"])
+        self.assertIn("Remove protection…", self.menus()[-2])
+        self.assertNotIn("Protect serving copies…", self.menus()[-2])
+        self.assertEqual(self.default_log.read_text().splitlines()[-1], "Models on this cluster\t1")
+        self.assertEqual(self.commands(), SCAN + [f"model pin {SPEC} --plan --json"] * 2
+                         + [f"model pin {SPEC} --yes"] + SCAN)
+
+    def test_a_removed_model_cannot_silently_select_another_model(self):
+        extra = entry(OTHER_FILES, "other/model", [home("n1")])
+        self.fixture("files", envelope(files([extra])), nth=2)
+        result = self.walk(["enter", "Protect serving copies…", "Go ahead", "Continue", "Back"])
+        self.assertIn("changed or disappeared", result.stderr)
+        self.assertEqual(sum(menu[0] == "Manage model" for menu in self.menus()), 1)
+        self.assertIn("other/model @ cccccccc · files 33333333", self.menus()[-1])
+
+    def test_manual_refresh_requests_new_evidence_and_keeps_unavailable_machines_unknown(self):
+        self.fixture("files", envelope(files([], nodes=[node("n0", "spark-1", unread=True)])), nth=2)
+        result = self.walk(["Refresh model information", "Back"], "--refresh")
+        self.assertIn("Files unknown on spark-1", self.text(result))
+        self.assertNotIn("No model file sets", self.text(result))
+        self.assertEqual(self.commands(), SCAN * 2)
+
+    def test_interrupt_in_the_selected_model_leaves_the_session(self):
+        self.walk(["enter", "ctrl-c"], rc=130)
+        self.assertEqual(self.commands(), SCAN)
+
+
 class ThePage(Menu):
     def test_entering_reads_the_files_and_the_budget_once_and_shows_room_and_models(self):
         result = self.run_menu(["Back"])
@@ -484,6 +564,30 @@ class FilesWithNoRecipe(Menu):
     def scan(self, archive=None):
         self.fixture("files", envelope(files([ready_model(), entry(self.files_id, "new/model", [home("n1")], 100 * G,
                                                                    archive=archive)])))
+
+    def test_local_list_limits_a_download_to_manifest_operations(self):
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text((ROOT / "scripts/ui.sh").read_text() + ui.read_text())
+        result = self.run_menu(["1", "Files and locations", "Free up space…", "0", "Cancel", "Back", "Back"],
+                               "--local", PULSAR_MENU_PARENT="Home › Models", **self.with_archive())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus()[1], ["Manage model", "Files and locations", "Move files…",
+                                           "Create backup…", "Free up space…", "Back"])
+        self.assertNotIn("Pulsar has no cleanup", result.stdout)
+        self.assertEqual(self.commands(), SCAN + [f"model remove --manifest {self.manifest} --plan --json"])
+        self.assertEqual(self.ran(), [])
+
+    def test_a_mismatched_revision_cannot_use_the_manifest(self):
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text((ROOT / "scripts/ui.sh").read_text() + ui.read_text())
+        data = entry(self.files_id, "new/model", [home("n1")])
+        data["model_commit"] = "c" * 39 + "d"
+        self.fixture("files", envelope(files([data])))
+        result = self.run_menu(["enter", "Back", "Back"], "--local", PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("same revision to the same machine", self.text(result))
+        self.assertEqual(self.menus()[1], ["Manage model", "Files and locations", "Back"])
+        self.assertEqual(self.commands(), SCAN)
 
     REMOVE = "Remove new/model @ cccccccc from the cluster: frees 100 GiB"
 

@@ -212,12 +212,12 @@ def workflow() -> list[tuple[str, str]]:
                          "*archives* are kept."),
         ("Back up",
          "Copy each *home* of a model into the *archive* "
-         "(**Models… → Models on this cluster… → Back up a model to the archive…**), so "
-         "a model removed from the cluster comes back without the internet; **Check the archive copies…** verifies "
+         "(**Storage… → Archives… → Back up a model…**), so "
+         "a model removed from the cluster comes back without the internet; **Verify backups…** verifies "
          "them."),
         (LABELS["purge"],
          "Remove the spec's *prepared copies* to free space, keeping the *home* and *archives*; pinned or "
-         "in-use copies are refused, and **Storage… → Check and manage → Free up space…** lists what can go, "
+         "in-use copies are refused, and **Storage… → Free up space…** lists what can go, "
          "largest gain first, with what each frees and what it costs to get back."),
     ]
 
@@ -274,8 +274,8 @@ def emit_workflow(writer: TerminalWriter) -> None:
                 "order; each step checks first, and Pulsar stops and asks again if one would do more than the "
                 "plan says. **Running services…** shows what runs and how to connect to it, and restarts, switches "
                 "or stops it, after a plan that starts on Cancel or a question that starts on No. **Cluster…** checks the nodes and "
-                "saves a change to the cluster. After Pulsar's records were lost, **Models… → Models on this "
-                "cluster… → Record model files found on the nodes…** checks each file before recording it. "
+                "saves a change to the cluster. If Pulsar lost its records, **Models… → Register existing "
+                "model files…** checks each file before recording it. "
                 "**Help and troubleshooting… → Why will a model not start?** runs "
                 "Start's checks without starting and offers each fix. **Help and troubleshooting… → Advanced: "
                 "single operations…** runs each step on its own.", markup=True)

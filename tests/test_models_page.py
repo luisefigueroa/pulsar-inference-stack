@@ -1208,6 +1208,113 @@ def new_model(*locations, archive=None):
     return entry(NEW, "new/model", list(locations) or [home("n1")], 100 * G, archive=archive)
 
 
+class LocalModels(unittest.TestCase):
+    def test_one_entry_per_manifest_even_when_two_recipes_share_it(self):
+        data = ready_model()
+        data["catalog_specs"].append({"spec_id": OTHER, "snapshot": "target", "model_id": "org/model"})
+        data["locations"][1]["bindings"].append(binding(OTHER))
+        rows = [recipe(spec=key, snapshot_revision="c" * 40) for key in (OTHER, SPEC)]
+        observed = cluster(rows, files([data]))
+        self.assertEqual(len(mp.local_models(observed)), 1)
+        key, label = mp.local_models(observed)[0]
+        self.assertEqual(key, mp.model_key(data))
+        self.assertIn("Original files on spark-1", label)
+        self.assertIsNone(FORBIDDEN.search(label))
+        self.assertIn("Serving copies on spark-1, spark-2 and spark-3", label)
+        targets = mp.local_targets(observed, data)
+        for action, options in targets.items():
+            self.assertIsNone(FORBIDDEN.search(mp.MODEL_ACTIONS[action]))
+            for _, option in options:
+                self.assertIsNone(FORBIDDEN.search(option), option)
+        self.assertNotIn("move", targets)
+        for action in ("serve", "ready", "catalog"):
+            self.assertEqual([target for target, _ in targets[action]], [SPEC, OTHER])
+        self.assertEqual({target for target, _ in targets["keep"]}, {"keep:" + SPEC, "keep:" + OTHER})
+        self.assertEqual({target for target, _ in targets["backup"]}, {"backup:" + SPEC, "backup:" + OTHER})
+        self.assertEqual({target for target, _ in targets["free"] if target.startswith("cluster:")},
+                         {"cluster:" + SPEC, "cluster:" + OTHER})
+
+    def test_short_manifest_and_recipe_prefixes_expand_when_needed(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        left = new_model()
+        right = dict(left, snapshot_manifest_id=NEW[:8] + "b" * 56)
+        observed = cluster([], files([right, left]))
+        rows = mp.local_models(observed)
+        self.assertEqual(len({label for _, label in rows}), 2)
+        for (key, label), entry_ in zip(rows, (right, left)):
+            self.assertEqual(key, mp.model_key(entry_))
+            with redirect_stdout(StringIO()) as output:
+                mp.local_menu(observed, key, info=False, width=44)
+            heading = label.split("\x1f")[0]
+            self.assertIn("files " + entry_["snapshot_manifest_id"][:9], heading)
+            self.assertIn("title\t" + heading + "\n", output.getvalue())
+
+        ids = [SPEC, SPEC[:8] + "f" * 56]
+        data = ready_model()
+        data["catalog_specs"].append({"spec_id": ids[1], "snapshot": "target", "model_id": "org/model"})
+        observed = cluster([recipe(spec=key, snapshot_revision="c" * 40) for key in ids], files([data]))
+        choices = dict(mp.local_targets(observed, data)["catalog"])
+        self.assertEqual(set(choices), set(ids))
+        for key in ids:
+            self.assertIn(key[:9], choices[key])
+
+    def test_revision_model_and_manifest_must_all_match(self):
+        data = ready_model()
+        for row in (recipe(snapshot_revision="c" * 39 + "e"),
+                    recipe(model="other/model", snapshot_revision="c" * 40),
+                    recipe(manifest=DRAFT, snapshot_revision="c" * 40)):
+            observed = cluster([row], files([data]), saved={MODEL: "other.json"})
+            self.assertEqual(list(mp.local_targets(observed, data)), ["info"])
+        data["catalog_specs"] = []
+        observed = cluster([recipe(snapshot_revision="c" * 40)], files([data]), saved={MODEL: "other.json"})
+        self.assertEqual(list(mp.local_targets(observed, data)), ["info"])
+
+    def test_draft_records_select_the_whole_recipe_for_protection(self):
+        data = entry(DRAFT, "org/draft", [home("n0", binding())], specs=[SPEC])
+        data["catalog_specs"][0]["snapshot"] = "draft"
+        row = recipe(snapshots={
+            "target": {"snapshot_manifest_id": MODEL, "model_id": "org/model", "model_commit": "d" * 40},
+            "draft": {"snapshot_manifest_id": DRAFT, "model_id": "org/draft", "model_commit": "c" * 40}})
+        observed = cluster([row], files([data]))
+        targets = mp.local_targets(observed, data)
+        self.assertEqual(targets["keep"][0][0], "keep:" + SPEC)
+        self.assertIn("draft", targets["catalog"][0][1])
+        self.assertNotIn("unkeep", targets)
+
+    def test_unregistered_and_unavailable_files_have_no_destructive_choices(self):
+        data = new_model(location("n1", "home"))
+        observed = cluster([], files([data]), saved={NEW: "new.json"})
+        self.assertEqual(list(mp.local_targets(observed, data)), ["info"])
+        observed = cluster([recipe(snapshot_revision="c" * 40)], files([ready_model()],
+                           nodes=[node("n0", "spark-1"), node("n1", "spark-2"), node("n2", "spark-3", unread=True)]))
+        targets = mp.local_targets(observed, ready_model())
+        self.assertTrue({"move", "keep", "unkeep", "free"}.isdisjoint(targets))
+        self.assertIn("catalog", targets)
+
+    def test_no_recipe_uses_the_saved_manifest_and_never_selects_a_spec(self):
+        data = new_model()
+        observed = cluster([], files([data]), saved={NEW: "new.json"})
+        targets = mp.local_targets(observed, data)
+        self.assertEqual(set(targets), {"info", "move", "backup", "free"})
+        self.assertEqual(targets["backup"][0][0], "backup-files:" + NEW)
+        self.assertEqual(targets["free"][0][0], "files:" + NEW)
+        data["archive"] = archived(manifest=NEW)
+        self.assertEqual(mp.local_targets(observed, data)["check"][0][0], "check-files:" + NEW)
+        observed.saved.clear()
+        self.assertEqual(list(mp.local_targets(observed, data)), ["info"])
+
+    def test_only_the_same_files_can_stay_selected_after_a_new_scan(self):
+        data = ready_model()
+        observed = cluster([recipe()], files([data]))
+        original = mp.model_key(data)
+        for key, value in (("snapshot_manifest_id", DRAFT), ("model_commit", "d" * 40), ("model_id", "other/name")):
+            self.assertNotEqual(mp.model_key(dict(data, **{key: value})), original)
+        observed.snapshots = [new_model()]
+        with self.assertRaisesRegex(ValueError, "changed or disappeared"):
+            mp.local_menu(observed, original, info=True, width=44)
+
+
 class FilesWithNoRecipe(unittest.TestCase):
     """A home no recipe in the catalog uses: every choice for it selects it with its saved manifest file."""
 
