@@ -994,6 +994,20 @@ class PageAuthority(unittest.TestCase):
 class Cli(unittest.TestCase):
     """The menu's protocol: compose writes the plan; steps, command and choices read it."""
 
+    def test_the_list_filters_locally_and_keeps_its_serving_restrictions(self):
+        rows = [checked(model_id="org/Model.A", geometry={"nodes": 1, "tp": 1, "pp": 1}),
+                checked(spec_id=OTHER, model_id="org/Model.A", review={"status": "withdrawn"}),
+                checked(spec_id="ef" * 32, model_id="org/modelXA"),
+                checked(spec_id="01" * 32, model_id="org/Model.A", historical=True)]
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("sys.stdin", io.StringIO(json.dumps({"entries": rows}))), \
+                mock.patch("sys.stdout", io.StringIO()) as output:
+            self.assertEqual(serve.main(["list", "--repo-root", tmp, "--search=MODEL.a", "--machines", "3"]), 0)
+        lines = output.getvalue().splitlines()
+        self.assertEqual(lines[:3], ["search\tMODEL.a", "machines\t1", "machines\t3"])
+        self.assertEqual([line.split("\t")[1] for line in lines if line.startswith("spec\t")], [OTHER])
+        self.assertIn("withdrawn", output.getvalue())
+
     def test_compose_then_read_steps_commands_and_choices(self):
         state = checked(home=HOME, local_state="ready")
         with tempfile.TemporaryDirectory() as tmp:

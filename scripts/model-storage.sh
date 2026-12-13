@@ -714,11 +714,13 @@ perform_action() {
 CARD_IDS=() CARD_OPTIONS=() CARD_OBSERVED=""
 read_cards() {
   local line kind text heading=""
-  CARD_IDS=() CARD_OPTIONS=() CARD_OBSERVED=""
+  CARD_IDS=() CARD_OPTIONS=() CARD_OBSERVED="" CARD_QUERY="" CARD_COUNTS=()
   while IFS= read -r line; do
     kind=${line%%$'\t'*} text=${line#*$'\t'}
     case "$kind" in
       observed) CARD_OBSERVED=$text ;;
+      search) CARD_QUERY=$text ;;
+      machines) CARD_COUNTS+=("$text") ;;
       heading) heading=$text ;;
       spec)
         CARD_IDS+=("${text%%$'\t'*}")
@@ -874,16 +876,20 @@ browse() {
     location=$path
     [ "$read_only" = 0 ] || location+=" (read-only)"
   fi
-  local -a ids=() labels=() keys=()
+  local FILTER_MODEL="" FILTER_MACHINES=0 RECIPE_INDEX=""
+  local -a ids=() labels=() keys=() filters=()
   while true; do
     result=$(catalog list --json) || return $?
     # A card per spec, grouped by model: the same saved state as models list,
     # plus services this session observed. The observed line dates that
     # observation.
     live_args
-    read_cards < <(printf '%s' "$result" | catalog_menu cards "${LIVE_ARGS[@]}")
+    if [[ -n $path && $read_only = 1 ]]; then
+      filters=("--search=$FILTER_MODEL" --machines "$FILTER_MACHINES")
+    fi
+    read_cards < <(printf '%s' "$result" | catalog_menu cards "${LIVE_ARGS[@]}" "${filters[@]}")
     ids=("${CARD_IDS[@]}") labels=("${CARD_OPTIONS[@]}") observed=$CARD_OBSERVED
-    if [ "${#ids[@]}" -eq 0 ]; then
+    if [[ ${#ids[@]} = 0 && -z $FILTER_MODEL && $FILTER_MACHINES = 0 ]]; then
       catalog list
       [ "$read_only" = 0 ] || return 0
     fi
@@ -904,8 +910,15 @@ browse() {
       if [ "${keys[$index]}" = "$focus" ]; then default=$index; break; fi
     done
     [ -z "$observed" ] || printf '\n%s\n' "$observed" | python3 -m scripts.terminal_format
-    index=$(_UI_MENU_PATH="$location" PULSAR_CHOOSE_DEFAULT="$default" choose_index "$title" "${labels[@]}") \
-      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    if [ "${#filters[@]}" -gt 0 ]; then
+      choose_recipe_index "$title" "$location" "${default:-0}" "$CARD_QUERY" "${labels[@]}" \
+        || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+      [ -n "$RECIPE_INDEX" ] || continue
+      index=$RECIPE_INDEX
+    else
+      index=$(_UI_MENU_PATH="$location" PULSAR_CHOOSE_DEFAULT="$default" choose_index "$title" "${labels[@]}") \
+        || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    fi
     if [ -n "$path" ]; then focus=${keys[$index]}; fi
     if [ "$index" -lt "${#ids[@]}" ]; then
       recipe_menu "${ids[$index]}" "$read_only" "$path" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }

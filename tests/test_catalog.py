@@ -820,10 +820,28 @@ raise SystemExit(rc)
         confirm_log = files["confirm.log"]
         return spec["spec_id"], result, actions, choices, confirm_log.read_text() if confirm_log.exists() else ""
 
+    def test_search_filter_and_clear_in_the_saved_catalog_make_no_machine_requests(self):
+        self.UI = ((ROOT / "scripts/ui.sh").read_text() + self.UI
+                   + '\nprompt_input() { _pop "$MENU_ANSWERS"; }\n')
+        spec, result, actions, choices, questions = self.run_menu(
+            ["Search by model name…", "EXAMPLE/", "Filter by machine count…", "1 machine", "<enter>",
+             "Show details", "Back", "Search by model name… (EXAMPLE/)", "--none", "<enter>", "Back"],
+            menu_args=("--read-only",), env_extra=lambda _: {"PULSAR_MENU_PARENT": "Home › Models"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"model_library.catalog show {spec}", choices)
+        self.assertEqual(choices.count("Search by model name… (EXAMPLE/)\nFilter by machine count… (1)"), 2)
+        self.assertIn("Clear filters — no matching recipes", choices)
+        self.assertEqual(self.cursor("Select a catalog spec (read-only)"), ["3", "3", "3", "3", "2", "3"])
+        self.assertIn("Search by model name…\nFilter by machine count…\nClear filters\n",
+                      choices.rsplit("Select a catalog spec (read-only)\n", 1)[1])
+        self.assertEqual((actions, questions), ([], ""))
+
     def test_return_from_a_recipe_selects_its_id_after_an_earlier_entry_arrives(self):
         from release_spec.tests.test_serving_guard import FIXTURES, guarded
         plain = json.loads((FIXTURES / "spec.json").read_text())
         first, chosen = sorted((plain, guarded(plain)), key=lambda spec: spec["spec_id"])
+        # The filter controls share the real UI. The double still answers the prompts.
+        self.UI = (ROOT / "scripts/ui.sh").read_text() + self.UI
         # Add another recipe for the same model while reading the selected recipe.
         addition = self.root / f"{first['spec_id']}.json"
         addition.write_bytes(pretty_json_bytes(first))
@@ -834,7 +852,7 @@ emit_frame() {
 }
 '''
         spec, result, actions, choices, questions = self.run_menu(
-            ["#0", "Published results", "<esc>", "<enter>", "Show details", "Back", "Back"],
+            ["<enter>", "Published results", "<esc>", "<enter>", "Show details", "Back", "Back"],
             menu_args=("--read-only",), guarded=chosen["spec_id"] != plain["spec_id"],
             env_extra=lambda _: {"PULSAR_MENU_PARENT": "Home › Models", "ADDITION": str(addition)})
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -842,7 +860,9 @@ emit_frame() {
         self.assertIn(f"model_library.catalog show {spec}", choices)
         self.assertNotIn(f"model_library.catalog show {first['spec_id']}", choices)
         defaults = (self.root / "choices.log.defaults").read_text().splitlines()
-        self.assertIn("Select a catalog spec (read-only)\t1", defaults)
+        # Three filter controls precede the recipes.
+        self.assertIn("Select a catalog spec (read-only)\t3", defaults)
+        self.assertIn("Select a catalog spec (read-only)\t4", defaults)
         self.assertIn("Catalog spec (read-only)\t1", defaults)
         self.assertEqual((actions, questions), ([], ""))
 

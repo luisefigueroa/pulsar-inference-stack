@@ -239,10 +239,12 @@ stop_save_continue() {
 CARD_IDS=() CARD_OPTIONS=()
 read_cards() {
   local line kind body heading=""
-  CARD_IDS=() CARD_OPTIONS=()
+  CARD_IDS=() CARD_OPTIONS=() CARD_QUERY="" CARD_COUNTS=()
   while IFS= read -r line; do
     kind=${line%%$'\t'*} body=${line#*$'\t'}
     case "$kind" in
+      search) CARD_QUERY=$body ;;
+      machines) CARD_COUNTS+=("$body") ;;
       heading) heading=$body ;;
       spec)
         CARD_IDS+=("${body%%$'\t'*}")
@@ -707,6 +709,7 @@ fi
 entry_check || rc=$?
 [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
 [ "$rc" -eq 0 ] || exit 0
+FILTER_MODEL="" FILTER_MACHINES=0
 while true; do
   if ! CATALOG=$("$REPO_DIR/pulsar" models list --json); then
     printf '\n✗ The catalog could not be read; the reason is above.\n'
@@ -716,19 +719,32 @@ while true; do
   capture_inventory || exit $?
   inventory=()
   [ -n "$INVENTORY_ERROR" ] || inventory=(--inventory "$INVENTORY")
-  read_cards < <(printf '%s' "$CATALOG" | serve_plan list "${inventory[@]}")
-  if [ "${#CARD_IDS[@]}" -eq 0 ]; then
-    printf '\nThe catalog has no recipe this menu can serve.\n'
-    wait_continue "Serve a model" || exit $?
-    exit 0
-  fi
-  start=0 keep_service=0
-  [ "$MODE" != switch ] || keep_service=1
-  if [[ -n $SERVE_PATH && -n $SPEC ]]; then start=$(menu_position "$SPEC" "${CARD_IDS[@]}"); fi
-  index=$(_UI_MENU_PATH="$SERVE_PATH" _UI_KEEP_PARENT="$keep_service" PULSAR_CHOOSE_DEFAULT="$start" \
-    choose_index "$TITLE" "${CARD_OPTIONS[@]}" "Back") \
-    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; exit 0; }
-  [ "$index" -lt "${#CARD_IDS[@]}" ] || exit 0
+  # Editing a filter reuses this capture, even if the operator pauses
+  # longer than the normal inventory refresh interval.
+  while true; do
+    filters=()
+    [ -z "$SERVE_PATH" ] || filters=("--search=$FILTER_MODEL" --machines "$FILTER_MACHINES")
+    read_cards < <(printf '%s' "$CATALOG" | serve_plan list "${inventory[@]}" "${filters[@]}")
+    if [[ ${#CARD_IDS[@]} = 0 && -z $FILTER_MODEL && $FILTER_MACHINES = 0 ]]; then
+      printf '\nThe catalog has no recipe this menu can serve.\n'
+      wait_continue "Serve a model" || exit $?
+      exit 0
+    fi
+    if [ -z "$SERVE_PATH" ]; then
+      index=$(choose_index "$TITLE" "${CARD_OPTIONS[@]}" "Back") \
+        || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
+    else
+      start=$(menu_position "$SPEC" "${CARD_IDS[@]}")
+      keep_service=0
+      [ "$MODE" != switch ] || keep_service=1
+      _UI_KEEP_PARENT="$keep_service" choose_recipe_index "$TITLE" "$SERVE_PATH" "$start" "$CARD_QUERY" "${CARD_OPTIONS[@]}" "Back" \
+        || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; exit 0; }
+      [ -n "$RECIPE_INDEX" ] || continue
+      index=$RECIPE_INDEX
+    fi
+    [ "$index" -lt "${#CARD_IDS[@]}" ] || exit 0
+    break
+  done
   rc=0
   serve_recipe "${CARD_IDS[$index]}" || rc=$?
   [[ $rc != 90 && $rc != 130 ]] || exit "$rc"

@@ -710,6 +710,38 @@ def card_lines(spec_id: str, parts: list[str], width: int) -> list[str]:
     return lines
 
 
+def add_filter_arguments(parser: argparse.ArgumentParser) -> None:
+    """Private selectors for the two interactive lists."""
+    parser.add_argument("--search", help="literal part of a model name, including the organization")
+    parser.add_argument("--machines", type=int, default=0, help="required machine count, or zero for any")
+
+
+def filter_cards(entries: list[dict], query: str | None, machines: int, *, serving: bool = False) -> set[str]:
+    """Emit local filter choices and return only the IDs to hide.
+
+    Keep the complete catalog for recipe differences, service identity and
+    planning. Machine counts describe recipes, not current machine availability.
+    """
+    if query is None:
+        return set()
+    name = clean("".join(char for char in query if char.isprintable()))
+    needle = name.casefold()
+    counts = set()
+    hidden = set()
+    for row in entries:
+        if serving and row.get("historical"):
+            continue
+        count = (row.get("geometry") or {}).get("nodes")
+        if type(count) is int and count > 0:
+            counts.add(count)
+        if needle not in clean(row["model_id"]).casefold() or (machines and count != machines):
+            hidden.add(row["spec_id"])
+    print(f"search\t{name}")
+    for count in sorted(counts):
+        print(f"machines\t{count}")
+    return hidden
+
+
 def list_cards(entries: list[dict], width: int, *, leave_out: frozenset[str] | set[str] = frozenset(),
                live: dict | None = None, outcomes: dict[str, tuple] | None = None,
                writer: TerminalWriter | None = None) -> list[Card]:
@@ -2040,6 +2072,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     cards = sub.add_parser("cards", help="the catalog list, a card per spec grouped by model, as KIND<TAB>TEXT "
                            "lines; catalog JSON on stdin")
+    add_filter_arguments(cards)
     cards.add_argument("--compare-with", help="only other catalog specs supported by spec compare")
     live_help = "service inventory JSON this menu session captured"
     outcome_help = "SPEC:ACTION:STATUS:EPOCH for a Live status, Start or Stop in this session"
@@ -2143,6 +2176,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"observed\t{clean(inventory_line(live))}")
             leave_out = ({entry["spec_id"] for entry in entries if entry.get("historical")} | {args.compare_with}
                          if args.compare_with else set())
+            leave_out.update(filter_cards(entries, args.search, args.machines))
             for card in list_cards(entries, width, leave_out=leave_out, live=live, outcomes=outcomes,
                                    writer=TerminalWriter(width=width)):
                 if card.heading is not None:

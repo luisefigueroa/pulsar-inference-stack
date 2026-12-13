@@ -2054,6 +2054,13 @@ operations… → Catalog and storage**.
 It checks files and disk space when fresh observations are unavailable.
 Back or Esc from either choice returns to Models. Back or Esc there returns to Home.
 
+**Browse catalog…** and **Serve a model…** share three controls above the recipes.
+**Search by model name…** matches part of the model or organization name, ignoring case.
+**Filter by machine count…** uses the number of machines the recipe requires.
+**Clear filters** removes both restrictions. These controls use the local catalog.
+They never check machines. Serving keeps its usual checks when you enter and when you select a recipe.
+Returning from a recipe keeps both filters. Clearing them keeps the selected recipe when it still exists.
+
 When you enter the catalog, file management, running services, serving,
 Cluster or Help from Home, the title shows your route. A narrow terminal shortens the
 beginning of the route. From the third submenu, **Home** follows **Back**.

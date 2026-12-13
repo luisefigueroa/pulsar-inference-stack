@@ -1391,6 +1391,36 @@ class SuggestedCommand(unittest.TestCase):
                          ["./pulsar", "models", "check", "abababababab"])
 
 
+class Filters(unittest.TestCase):
+    def test_literal_search_and_machine_count_keep_recipe_facts_and_withdrawal(self):
+        rows = [checked(model_id="org/Model.A", geometry={"nodes": 1, "tp": 1, "pp": 1}),
+                checked(spec_id="cd" * 32, model_id="org/Model.A", review={"status": "withdrawn"}),
+                checked(spec_id="ef" * 32, model_id="org/modelXA")]
+        output = io.StringIO()
+        with patch("sys.stdin", io.StringIO(json.dumps({"entries": rows}))), patch("sys.stdout", output):
+            self.assertEqual(menu.main(["cards", "--search=MODEL.a", "--machines", "3"]), 0)
+        lines = output.getvalue().splitlines()
+        self.assertEqual(lines[:3], ["search\tMODEL.a", "machines\t1", "machines\t3"])
+        self.assertEqual([line.split("\t")[1] for line in lines if line.startswith("spec\t")], ["cd" * 32])
+        self.assertIn("withdrawn", output.getvalue())
+        self.assertIn("org/Model.A", output.getvalue())
+
+    def test_historical_recipes_stay_in_browse_and_never_add_a_serving_count(self):
+        old = row(model_id="old/model", geometry={"nodes": 4}, historical=True)
+        current = row(spec_id="cd" * 32, model_id="new/model")
+        for serving in (False, True):
+            with self.subTest(serving=serving), patch("sys.stdout", io.StringIO()) as output:
+                hidden = menu.filter_cards([old, current], "old/", 0, serving=serving)
+                self.assertEqual(hidden, {current["spec_id"]})
+                self.assertEqual("machines\t4" in output.getvalue(), not serving)
+                self.assertIn("machines\t3", output.getvalue())
+
+    def test_a_search_cannot_add_terminal_controls_or_menu_rows(self):
+        with patch("sys.stdout", io.StringIO()) as output:
+            self.assertEqual(menu.filter_cards([row()], "--org\t\n\x1e\x1b", 0), {"ab" * 32})
+        self.assertEqual(output.getvalue().splitlines(), ["search\t--org", "machines\t3"])
+
+
 class Cards(CardChecks, unittest.TestCase):
     """The catalog list: a card per spec, grouped by model, with every part."""
 

@@ -440,6 +440,51 @@ menu_position() {
   printf '0\n'
 }
 
+# choose_recipe_index TITLE PATH DEFAULT QUERY LABEL...
+# Both recipe lists render the same local filters. Their read_cards functions
+# supply the printable query and distinct counts. An empty RECIPE_INDEX asks
+# the caller to redraw from its catalog. No inventory or plan runs here.
+choose_recipe_index() {
+  local title="$1" path="$2" start="$3" query="$4" choice rc count answer selected=0
+  local location="$path" search="Search by model name…" machines="Filter by machine count…" clear="Clear filters" rows
+  local -a counts=(0) labels=("Any machine count")
+  shift 4
+  RECIPE_INDEX=""
+  [ -z "$query" ] || search+=" ($query)"
+  [ "$FILTER_MACHINES" = 0 ] || machines+=" ($FILTER_MACHINES)"
+  if [ "${#CARD_IDS[@]}" = 0 ]; then
+    clear+=" — no matching recipes"
+    start=2
+  else
+    start=$((start + 3))
+  fi
+  # Short pages may put the controls above the first visible recipe.
+  if rows=$(_ui_terminal_rows) && ((rows <= 14 && start >= 3)); then
+    location+=" · ↑ to filters"
+  fi
+  choice=$(_UI_MENU_PATH="$location" PULSAR_CHOOSE_DEFAULT="$start" \
+    choose_index "$title" "$search" "$machines" "$clear" "$@") || return $?
+  case "$choice" in
+    0)
+      answer=$(prompt_input "Search by model name" "org/model") \
+        || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+      FILTER_MODEL=$answer ;;
+    1)
+      for count in "${CARD_COUNTS[@]}"; do
+        if [ "$count" = "$FILTER_MACHINES" ]; then selected=${#counts[@]}; fi
+        counts+=("$count")
+        if [ "$count" = 1 ]; then labels+=("1 machine"); else labels+=("$count machines"); fi
+      done
+      choice=$(_UI_MENU_PATH="$path › Filter by machine count" PULSAR_CHOOSE_DEFAULT="$selected" \
+        choose_index "Filter by machine count" "${labels[@]}" "Back") \
+        || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+      [ "$choice" -lt "${#counts[@]}" ] || return 0
+      FILTER_MACHINES=${counts[$choice]} ;;
+    2) FILTER_MODEL="" FILTER_MACHINES=0 ;;
+    *) RECIPE_INDEX=$((choice - 3)) ;;
+  esac
+}
+
 # choose_index HEADER OPTION...
 # Prints the selected zero-based option index. Gum shows each label and
 # returns its hidden index, so a label's whole row is available to its text.

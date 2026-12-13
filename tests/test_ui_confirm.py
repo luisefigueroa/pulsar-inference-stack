@@ -1303,6 +1303,39 @@ class BundledGumServe(BundledGum):
         # Only the inventory ran; nothing was approved.
         self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
 
+    def test_filter_editing_reuses_inventory_and_preserves_the_selected_spec(self):
+        from tests.test_serve_plan import OTHER
+        root, script = self.fixture()
+        code, output = self.drive("export PULSAR_MENU_PARENT=Home\n" + script,
+                                  b"\x1b[A" * 3 + b"\r", ready=b"running on spark-1", columns=100, rows=36, then=[
+            (b"esc cancel", b"OTHER\r"), (b"running on spark-1", b"\x1b[A" * 2 + b"\r"),
+            (b"Any machine count", b"\x1b[B\r"), (b"running on spark-1", b"\r"), (b"> Cancel", b"\x1b"),
+            (b"running on spark-1", b"\x1b[A\r"), (b"running on spark-1", b"\x03")])
+        self.assertEqual(code, 130, output)
+        screens = views(output, 36, 100)
+        filtered = [screen for screen in screens if "  Filter by machine count… (3)" in screen]
+        self.assertEqual(len(filtered), 2)
+        for screen in filtered:
+            self.assertIn("  Search by model name… (OTHER)", screen)
+            self.assertIn("> org/other", screen)
+            self.assertNotIn("  org/model", screen)
+        self.assertIn("  org/model", screens[-1])
+        self.assertIn("> org/other", screens[-1])
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), [
+            "inventory --json", f"model prepare {OTHER} --plan --json", f"image stage {OTHER} --plan --json",
+            f"start {OTHER} --dry-run --json"])
+
+    def test_an_empty_search_can_be_cleared_and_interrupted_without_a_plan(self):
+        root, script = self.fixture()
+        code, output = self.drive("export PULSAR_MENU_PARENT=Home\n" + script,
+                                  b"\x1b[A" * 3 + b"\r", ready=b"ready to start", rows=12, then=[
+            (b"esc cancel", b"--none\r"), (b"no matching recipes", b"\r"),
+            (b"ready to start", b"\x1b[A" * 3 + b"\r"), (b"esc cancel", b"\x03")])
+        self.assertEqual(code, 130, output)
+        self.assertIn("↑ to filters", output)
+        self.assertIn("> Clear filters — no matching recipes", output)
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
+
     def test_diagnosis_highlights_its_recipe_and_only_check_again_repeats_the_dry_run(self):
         from tests.test_serve_plan import OTHER
         root, script = self.fixture()

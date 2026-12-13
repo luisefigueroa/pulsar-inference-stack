@@ -60,7 +60,7 @@ from model_library.catalog import archive_facts  # noqa: E402
 from model_library.catalog_menu import (ARCHIVE_LOCATION, SERVICE_STATES, CARD_NAME_COLUMN,  # noqa: E402
                                         CARD_SPEC_COLUMN, CARD_WRAP_COLUMN, _fit_name, _plan_actions,
                                         _plan_document, clean, copy_route_sentences, distinguishing_facts,
-                                        found_files, members,
+                                        add_filter_arguments, filter_cards, found_files, members,
                                         node_count, plan_blocked, plan_effect, plan_summary, recorded_node,
                                         services_in_the_way, short_model_names, start_unsupported,
                                         taken_over_reason)
@@ -1824,6 +1824,7 @@ def main(argv: list[str] | None = None) -> int:
     save.add_argument("--remove-missing", action="store_true")
     save.add_argument("--brief", action="store_true")
     listing = sub.add_parser("list")
+    add_filter_arguments(listing)
     listing.add_argument("--inventory")
     listing.add_argument("--leave-out", action="append", default=[], help="a recipe not to list")
     nodes = sub.add_parser("nodes")
@@ -1921,10 +1922,11 @@ def main(argv: list[str] | None = None) -> int:
             # On a ring the phrases name their nodes and the placements whose files are ready.
             context = ({"host": names, "pairs": ring_pairs(_saved_topology(args.repo_root)),
                         "topology_id": _topology_id(args.repo_root)} if names.ring else {})
+            hidden = filter_cards(entries, args.search, args.machines, serving=True)
             for line in list_lines(entries, width=width - 2, inventory=inventory if isinstance(inventory, dict)
                                    else None, archive_location=location,
                                    order=names.order, repo=args.repo_root,
-                                   writer=TerminalWriter(width=width), leave_out=frozenset(args.leave_out),
+                                   writer=TerminalWriter(width=width), leave_out=frozenset(args.leave_out) | hidden,
                                    ring=names.ring, **context):
                 print(line)
             return 0
