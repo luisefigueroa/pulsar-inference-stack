@@ -387,7 +387,9 @@ preview_title() {
 }
 
 # build_plan SPEC: runs the previews that can run now and composes the plan.
+PLAN_START="" PLAN_START_RC=0
 build_plan() {
+  PLAN_START="" PLAN_START_RC=0
   local spec="$1" line name rest rc again=1 file
   local -a args=(--spec-id "$spec") previews=() hf=() command=() inventory=()
   [ -z "$NODE" ] || args+=(--node "$NODE")
@@ -443,6 +445,7 @@ build_plan() {
           spin "$(preview_title "$name")" bash -c '"$@" 2>"$0" </dev/null' "$WORK/preview.err" "${COMMAND[@]}" \
             >"$file" || rc=$?
           [ "$rc" -ne 130 ] || return 130
+          if [ "$name" = start ]; then PLAN_START=$file PLAN_START_RC=$rc; fi
           previews+=(--preview "$name=$file")
           if [[ -n $SERVE_PATH && $rc != 0 ]]; then previews+=(--failed-preview "$name"); fi ;;
       esac
@@ -587,6 +590,28 @@ reload_catalog() {
   CATALOG=$fresh
 }
 
+diagnose_plan() {
+  local path="$SERVE_PATH" rc=0 model
+  if [ -z "$SELECTED_SPEC" ]; then
+    model=$(serve_plan model --plan "$PLAN") || return $?
+    path+=" › $model"
+  fi
+  PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/why-not-start.sh" --selected-spec "$SPEC" \
+    "$1" "$PLAN" "$NODE" "$PLAN_START" "$PLAN_START_RC" || rc=$?
+  [[ $rc != 90 && $rc != 130 ]] || return "$rc"
+  if [ "$rc" = 4 ]; then
+    # No execution permission survives a correction or a new check.
+    DISCARD_CAPTURE=1
+    forget_inventory
+    NOT_FOUND=()
+    rm -f -- "$WORK/files.json"
+    reviewed_membership >/dev/null && reload_catalog || return $?
+    printf '%s' "$CATALOG" | serve_plan selected --spec-id "$SPEC" || return 1
+    return 5
+  fi
+  return "$rc"
+}
+
 serve_recipe() {
   SPEC="$1" NODE="" SOURCE="" FILES_NODE="" IMAGE_SOURCE="" NOT_FOUND=()
   local rc=0 action label PLAN_CHOICE rebuild=1 model="" rows
@@ -612,7 +637,7 @@ serve_recipe() {
     }
     while IFS=$'\t' read -r action label; do
       case "$action" in
-        change|details) browse+=(--browse "${#actions[@]}") ;;
+        change|details|diagnose) browse+=(--browse "${#actions[@]}") ;;
       esac
       actions+=("$action"); labels+=("$label")
     done <<<"$rows"
@@ -642,6 +667,14 @@ serve_recipe() {
         PLAN="$WORK/ready.json" run_plan || rc=$?
         [ "$rc" -eq 5 ] || return "$rc"
         reload_catalog || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }; continue ;;
+      diagnose)
+        diagnose_plan --from-plan || rc=$?
+        case "$rc" in
+          0) rebuild=0 ;;
+          5) continue ;;
+          90|130) return "$rc" ;;
+          *) return 0 ;;
+        esac ;;
       change|details)
         if [[ -n $SERVE_PATH && -z $model ]]; then
           model=$(serve_plan model --plan "$PLAN") || return $?
@@ -926,7 +959,9 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
       # Start records why it refused; only a refusal for nothing but its
       # memory warning offers starting anyway, on the outcome screen.
       : >"$WORK/blockers.jsonl"
+      : >"$WORK/checks.jsonl"
       start_command
+      [ -z "$SERVE_PATH" ] || COMMAND=(env PULSAR_START_CHECKS_FILE="$WORK/checks.jsonl" "${COMMAND[@]}")
       COMMAND=(env PULSAR_START_BLOCKERS_FILE="$WORK/blockers.jsonl" "${COMMAND[@]}")
     fi
     [ -z "$SERVE_PATH" ] || COMMAND=(env "_PULSAR_SERVE_TOPOLOGY=$membership" "${COMMAND[@]}")
@@ -998,6 +1033,7 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
   [ "${actions[0]}" != serve ] || path="$SERVE_PATH › Prepared"
   choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$back" choose_index "$TITLE" "${labels[@]}") \
     || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return "$RAN"; }
+  local start_rc=${rc:-0}
   rc=0
   action=${actions[$choice]}
   if [[ -n $SERVE_PATH && ( $action = memory || $action = restart:* ) ]]; then
@@ -1010,6 +1046,11 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
   fi
   case "$action" in
     again) return 5 ;;
+    diagnose)
+      python3 -m scripts.start_reasons failed --checks "$WORK/checks.jsonl" --blockers "$WORK/blockers.jsonl" \
+        >"$WORK/attempt.json" || return "$RAN"
+      PLAN_START="$WORK/attempt.json" PLAN_START_RC=$start_rc diagnose_plan --from-attempt || rc=$?
+      [[ $rc != 5 && $rc != 90 && $rc != 130 ]] || return "$rc" ;;
     serve|files)
       reviewed_membership >/dev/null || rc=$?
       if [ "$rc" != 0 ]; then

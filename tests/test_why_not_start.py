@@ -5,6 +5,7 @@ Docker, SSH, a GPU or the Hub."""
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +25,17 @@ def check(name, outcome, message=""):
 FILES_CHECKS = [check("recipe", "pass"), check("topology", "pass"),
                 check("model-files", "fail", "model files are not prepared on every serving rank"),
                 check("image", "not_run", "not checked: an earlier blocker ended the checks")]
+
+
+def passing_checks(nodes=3):
+    from scripts.container_runtime import service_identifier
+    from scripts.start_checks import CHECK_IDS
+    from tests.test_serve_menu import TOPOLOGY_ID
+    checks = [check(name, "pass") for name in CHECK_IDS if nodes > 1 or name not in ("fabric", "preflight")]
+    return {"spec_id": SPEC, "selected_spec_id": SPEC, "matches_selected_spec": True,
+            "service_id": service_identifier(SPEC, TOPOLOGY_ID, [f"n{i}" for i in range(nodes)]),
+            "effective_spec": {"recipe": {"geometry": {"nodes": nodes}}},
+            "lifecycle_action": "dry-run", "checks": checks}
 
 
 class WhyNotStart(Harness):
@@ -204,16 +216,32 @@ class WhyNotStart(Harness):
         self.assert_plain_choices()
 
     def test_nothing_blocking_is_said_and_serve_is_offered(self):
-        self.fixture("start-plan", envelope({"checks": [check("recipe", "pass"), check("memory", "info",
-                                                                                         "below the recommended "
-                                                                                         "headroom; accepted for the "
-                                                                                         "dry run")]}))
+        record = passing_checks()
+        next(item for item in record["checks"] if item["id"] == "memory").update(
+            outcome="info", message="below the recommended headroom; accepted for the dry run")
+        self.fixture("start-plan", envelope(record))
         result = self.run_menu(["0", "Back", "Back"])
         self.assertEqual(result.returncode, 0, result.stderr)
         text = self.text(result)
         self.assertIn("• free memory: below the recommended headroom; accepted for the dry run", text)
         self.assertIn("✓ Nothing blocks it: every check passed. Serve a model… starts it, after its plan.", text)
         self.assertEqual(self.menus()[1], [TITLE, "Serve a model…", "Check again", "Back"])
+
+    def test_one_machine_checks_cannot_pass_for_the_selected_three_machine_recipe(self):
+        self.fixture("start-plan", envelope({**passing_checks(1), "service_id": passing_checks()["service_id"]}))
+        result = self.run_menu(["enter"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Nothing blocks it", self.text(result))
+        self.assertIn("Run diagnostics", self.menus()[-1])
+        self.assertNotIn("Serve a model…", self.menus()[-1])
+
+    def test_another_placement_cannot_supply_a_successful_diagnosis(self):
+        self.fixture("start-plan", envelope({**passing_checks(), "service_id": "a" * 64}))
+        result = self.run_menu(["enter"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("selected recipe and machines were not confirmed", self.text(result))
+        self.assertNotIn("Nothing blocks it", self.text(result))
+        self.assertEqual(self.menus()[-1][1:], ["Run diagnostics", "Check again", "Back"])
 
     def test_checks_that_could_not_run_offer_diagnostics_and_check_again_runs_them_once_more(self):
         self.fixture("start-plan", rc=3)
@@ -314,6 +342,63 @@ class SelectedRecovery(Harness):
 
 
 class Screen(unittest.TestCase):
+    def test_rechecking_compares_the_selected_service_but_allows_a_new_timestamp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            capture, result = Path(directory) / "original.json", Path(directory) / "current.json"
+            valid = passing_checks()
+            capture.write_text(json.dumps(envelope(valid)))
+            for expected, changed in ((0, {"launched_at": "later"}), (1, {"service_id": "different"}),
+                                      (1, {"selected_spec_id": "different"}), (1, {"spec_id": "different"}),
+                                      (1, {"effective_spec": passing_checks(2)["effective_spec"]}),
+                                      (1, {"matches_selected_spec": False}), (1, {"checks": []})):
+                with self.subTest(change=changed):
+                    result.write_text(json.dumps(envelope({**valid, **changed})))
+                    self.assertEqual(start_reasons.main(["same", "--document", str(result), "--rc", "0",
+                                                         "--capture", str(capture)]), expected)
+
+    def test_plan_and_attempt_guidance_name_the_available_action(self):
+        for document, rc in ((envelope(passing_checks()), 0), (start_blocked("image_missing"), 1)):
+            with self.subTest(rc=rc):
+                choices = start_reasons.choices(document, rc, from_plan=True)
+                self.assertIn(("review", "Review serving plan…"), choices)
+                self.assertNotIn(("serve", "Serve a model…"), choices)
+                for width in (100, 80, 44, 32):
+                    text = start_reasons.screen(document, rc, "Startup checks", width=width, previous=True,
+                                                from_plan=True, attempt=bool(rc))
+                    if width == 100:
+                        self.assertIn("Review serving plan…", text)
+                    self.assertIn("Review serving plan…", " ".join(text.split()))
+                    self.assertNotIn("Serve a model…", " ".join(text.split()))
+
+    def test_a_successful_report_must_have_the_expected_envelope(self):
+        for extra in ({"schema_version": True}, {"schema_version": 1.0}, {"error": {"message": "failed"}}):
+            with self.subTest(extra=extra):
+                document = {**envelope(passing_checks()), **extra}
+                self.assertNotIn("Nothing blocks it", start_reasons.screen(document, 0, "Startup checks"))
+                self.assertEqual(start_reasons.choices(document, 0)[0], ("diagnostics", "Run diagnostics"))
+
+    def test_malformed_details_leave_diagnostics_available(self):
+        for details, checks in ((1, 123), ([{"blocker": []}], [{"id": {}, "outcome": "pass"}]),
+                                (None, [{"id": "image", "outcome": {}}])):
+            doc = {"ok": False, "error": {"details": details, "checks": checks}}
+            self.assertNotIn("Nothing blocks it", start_reasons.screen(doc, 1, "Startup checks"))
+            self.assertEqual(start_reasons.choices(doc, 1)[0], ("diagnostics", "Run diagnostics"))
+
+    def test_only_a_complete_dry_run_can_report_all_checks_passed(self):
+        for count in (1, 2):
+            valid = passing_checks(count)
+            self.assertIn(("serve", "Serve a model…"), start_reasons.choices(envelope(valid), 0))
+            checks = valid["checks"]
+            for rc, change in ((1, {}), (0, {"checks": checks[:-1]}), (0, {"checks": []}),
+                               (0, {"checks": checks + [None]}), (0, {"lifecycle_action": "start"}),
+                               (0, {"checks": checks + [check("recipe", "fail")]}),
+                               (0, {"checks": [check("spec-review", "not_run"), *checks[1:]]})):
+                with self.subTest(count=count, rc=rc, change=change):
+                    document = envelope({**valid, **change})
+                    self.assertNotIn("Nothing blocks it", start_reasons.screen(document, rc, "Startup checks"))
+                    self.assertEqual(start_reasons.choices(document, rc),
+                                     [("diagnostics", "Run diagnostics"), ("again", "Check again"), ("back", "Back")])
+
     def test_it_fits_80_60_and_44_columns(self):
         document = start_blocked("model_files_not_ready", "port_in_use", checks=FILES_CHECKS)
         for width in (80, 60, 44):

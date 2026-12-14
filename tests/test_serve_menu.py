@@ -221,6 +221,9 @@ fi
 # Start records its blockers where PULSAR_START_BLOCKERS_FILE says, as the real one does.
 blockers="$FIXTURES/$key.$n.blockers"; [ -e "$blockers" ] || blockers="$FIXTURES/$key.blockers"
 if [ -n "${PULSAR_START_BLOCKERS_FILE:-}" ] && [ -e "$blockers" ]; then cat "$blockers" >> "$PULSAR_START_BLOCKERS_FILE"; fi
+if [[ -n ${PULSAR_START_CHECKS_FILE:-} && -e "$FIXTURES/$key.checks" ]]; then
+  cat "$FIXTURES/$key.checks" >> "$PULSAR_START_CHECKS_FILE"
+fi
 if [ "$rc" = 0 ] && [ "$key" = configure ] && [ -n "${SAVED_TOPOLOGY:-}" ]; then
   cp "$SAVED_TOPOLOGY" "$CLUSTER_TOPOLOGY_FILE"
 fi
@@ -662,11 +665,92 @@ class Switch(Harness):
     def test_selected_recipe_reaches_only_its_plan_and_defaults_to_cancel(self):
         result = self.run_menu(["enter"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models › org/model")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.menus(), [["Serve model", "Cancel", "Switch model", "Recipe details…"]])
+        self.assertEqual(self.menus(), [["Serve model", "Cancel", "Switch model", "Recipe details…",
+                                         "Diagnose startup problems…"]])
         self.assertIn(f"Selected spec {SPEC[:12]}", " ".join(result.stdout.split()))
         self.assertIn("Original files spark-1", " ".join(result.stdout.split()))
         self.assertIn("Review the listed stops separately.", result.stdout)
         self.assertIn(f"start {SPEC} --dry-run --json", self.commands())
+        self.assertEqual(self.ran(), [])
+
+    def test_plan_diagnosis_reopens_captured_checks_and_returns_to_cancel(self):
+        shutil.copy2(ROOT / "scripts/why-not-start.sh", self.root / "scripts")
+        result = self.run_menu(["Diagnose startup problems…", "Review serving plan…", "enter"],
+                               "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Previous result", result.stdout)
+        self.assertIn("Review serving plan…", " ".join(result.stdout.split()))
+        self.assertNotIn("Serve a model…", result.stdout)
+        self.assertIn("Machines spark-1 → spark-2 → spark-3", " ".join(result.stdout.split()))
+        self.assertEqual(self.menus()[0], self.menus()[2])
+        self.assertEqual(self.menus()[1], ["Diagnose startup problems", "Review serving plan…", "Check again", "Back"])
+        self.assertEqual(self.commands().count("inventory --json"), 1)
+        self.assertEqual(self.commands().count(f"start {SPEC} --dry-run --json"), 1)
+        self.assertEqual(self.ran(), [])
+
+    def test_plan_diagnosis_reports_a_changed_order_before_reading_the_result(self):
+        shutil.copy2(ROOT / "scripts/why-not-start.sh", self.root / "scripts")
+        changed = topology()
+        changed["nodes"].reverse()
+        for rank, node in enumerate(changed["nodes"]):
+            node["rank"] = rank
+        self.fixture("after-review", changed)
+        result = self.run_menu(["Diagnose startup problems…", "Continue"], "--selected-spec", SPEC,
+                               PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("the selected plan changed", result.stderr)
+        self.assertEqual(self.menus()[1], ["Review recipe and machines", "Continue"])
+        self.assertNotIn("Previous result", result.stdout)
+        self.assertEqual(self.commands().count(f"start {SPEC} --dry-run --json"), 1)
+        self.assertEqual(self.ran(), [])
+
+    def test_restart_diagnosis_rejects_a_change_during_the_first_check(self):
+        shutil.copy2(ROOT / "scripts/why-not-start.sh", self.root / "scripts")
+        changed = topology()
+        changed["nodes"].reverse()
+        for rank, node in enumerate(changed["nodes"]):
+            node["rank"] = rank
+        self.fixture("changed", changed)
+        # The catalog is read for Restart, diagnosis and finally the first dry run.
+        script = self.root / "pulsar"
+        script.write_text(script.read_text().replace('case "${1:-} ${2:-}" in', '''
+if [[ $1 = models && $2 = list ]]; then
+  echo call >> "$TMPDIR/list.count"
+  if [ "$(wc -l < "$TMPDIR/list.count")" = 3 ]; then
+    cp "$FIXTURES/changed.json" "$CLUSTER_TOPOLOGY_FILE"
+  fi
+fi
+case "${1:-} ${2:-}" in'''))
+        result = self.run_menu(["Diagnose startup problems…", "enter", "enter"], "--restart", OTHER,
+                               PULSAR_MENU_PARENT="Home › Running services")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus()[1], ["Review selection", "Continue"])
+        self.assertIn("The recipe or machines could not be confirmed", " ".join(result.stdout.split()))
+        self.assertNotIn(f"start {OTHER} --dry-run --json", self.commands())
+        self.assertEqual(self.ran(), [])
+
+    def test_plan_rechecks_once_if_the_diagnosis_did_not_change(self):
+        shutil.copy2(ROOT / "scripts/why-not-start.sh", self.root / "scripts")
+        result = self.run_menu(["Diagnose startup problems…", "Check again", "Back", "enter"],
+                               "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.commands().count(f"start {SPEC} --dry-run --json"), 2)
+        self.assertEqual(self.commands().count("inventory --json"), 1)
+        self.assertEqual(self.menus()[-1], self.menus()[0])
+        self.assertEqual(self.ran(), [])
+
+    def test_changed_blockers_in_diagnosis_require_a_fresh_review(self):
+        shutil.copy2(ROOT / "scripts/why-not-start.sh", self.root / "scripts")
+        self.fixture("start-plan", start_blocked("fabric_incomplete"), rc=1)
+        self.fixture("start-plan", start_blocked("port_in_use"), rc=1, nth=1)
+        result = self.run_menu(["Diagnose startup problems…", "Check again", "Back", "enter"],
+                               "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertEqual(self.commands().count(f"start {SPEC} --dry-run --json"), 3)
+        self.assertEqual(self.commands().count("inventory --json"), 2)
+        self.assertEqual(self.menus()[-1][:2], ["Serve model", "Cancel"])
+        self.assertIn("Switch model", self.menus()[0])
+        self.assertNotIn("Switch model", self.menus()[-1])
         self.assertEqual(self.ran(), [])
 
     def test_a_failed_plan_read_never_executes_an_image_step_or_a_following_stop(self):
@@ -737,6 +821,19 @@ class Switch(Harness):
                 self.assertNotIn("Start model", self.menus()[-1])
                 self.assertIn("Running services could not be checked", " ".join(review.stdout.split()))
                 self.assertNotIn("files are ready", " ".join(review.stdout.split()))
+                self.assertEqual(self.ran(), [])
+
+    def test_a_start_preview_with_both_result_and_error_cannot_offer_start(self):
+        self.inventory(NOTHING_RUNNING)
+        for ok in (True, False):
+            with self.subTest(ok=ok):
+                self.answers = self.root / f"contradiction-{ok}"
+                self.fixture("start-plan", {**start_blocked("memory_insufficient"), "ok": ok, "result": {"checks": []}},
+                             rc=int(not ok))
+                review = self.run_menu(["Cancel"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home")
+                self.assertEqual(review.returncode, 0, review.stderr)
+                self.assertIn("Start preview did not finish successfully", " ".join(review.stdout.split()))
+                self.assertNotIn("Start model", self.menus()[-1])
                 self.assertEqual(self.ran(), [])
 
     def test_failed_preview_cannot_offer_start_or_claim_readiness_despite_printing_success(self):
@@ -1356,7 +1453,47 @@ else:"""))
         self.assertIn("Requested · org/model", result.stdout)
         self.assertIn("Previous · org/other", result.stdout)
         self.assertNotIn("Nothing is serving", result.stdout)
-        self.assertEqual(self.menus()[-1][1:], ["Back"])
+        self.assertEqual(self.menus()[-1][1:], ["Diagnose startup problems…", "Back"])
+        self.assertEqual(self.ran(), [f"start {SPEC}"])
+
+    def test_diagnosis_after_failed_start_uses_its_recorded_checks_without_retrying(self):
+        shutil.copy2(ROOT / "scripts/why-not-start.sh", self.root / "scripts")
+        self.reviewed_stops()
+        self.fixture("start", rc=1)
+        self.blockers("memory_warning")
+        (self.fixtures / "start.checks").write_text(
+            json.dumps({"expected": ["recipe", "memory", "plan"]}) + "\n" +
+            json.dumps({"id": "recipe", "outcome": "pass"}) + "\n" +
+            json.dumps({"id": "memory", "outcome": "fail", "message": "below headroom"}) + "\n")
+        self.recovery_inventory(2)
+        result = self.run_menu(["Switch model", "yes", "Diagnose startup problems…", "enter"],
+                               "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        text = " ".join(result.stdout.split())
+        self.assertIn("Recorded during the last Start attempt.", text)
+        self.assertIn("✗ free memory: below headroom", text)
+        self.assertIn("launch plan: not run", text)
+        self.assertIn("Machines spark-1 → spark-2 → spark-3", text)
+        self.assertEqual(self.menus()[-1], ["Diagnose startup problems", "Running services…", "Check again", "Back"])
+        # Preview and pre-stop check both precede the attempt. Diagnosis adds no command.
+        dry_run = f"start {SPEC} --dry-run --json"
+        self.assertEqual(self.commands()[-4:], [dry_run, dry_run, f"start {SPEC}", "inventory --json"])
+        self.assertEqual(self.commands().count("inventory --json"), 2)
+        self.assertEqual(self.ran(), [f"start {SPEC}"])
+
+    def test_failed_start_diagnosis_never_uses_the_earlier_dry_run_when_records_are_missing(self):
+        shutil.copy2(ROOT / "scripts/why-not-start.sh", self.root / "scripts")
+        self.reviewed_stops()
+        self.fixture("start", rc=1)
+        self.recovery_inventory(2, missing=True)
+        result = self.run_menu(["Switch model", "yes", "Diagnose startup problems…", "enter"],
+                               "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertIn("recorded no specific blocker", " ".join(result.stdout.split()))
+        self.assertEqual(self.menus()[-1], ["Diagnose startup problems", "Run diagnostics", "Check again", "Back"])
+        # Preview and pre-stop check both precede the attempt. Diagnosis adds no command.
+        dry_run = f"start {SPEC} --dry-run --json"
+        self.assertEqual(self.commands()[-4:], [dry_run, dry_run, f"start {SPEC}", "inventory --json"])
         self.assertEqual(self.ran(), [f"start {SPEC}"])
 
     def test_home_incomplete_inventory_after_a_switch_withholds_all_retries(self):
@@ -1369,7 +1506,7 @@ else:"""))
         self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
         self.assertEqual(result.stdout.count("current state unknown"), 2)
         self.assertNotIn("Nothing is serving", result.stdout)
-        self.assertEqual(self.menus()[-1][1:], ["Back"])
+        self.assertEqual(self.menus()[-1][1:], ["Diagnose startup problems…", "Back"])
         self.assertEqual(self.ran(), [f"start {SPEC}"])
 
     def test_a_failed_inventory_cannot_offer_recovery_even_if_it_printed_a_complete_document(self):
@@ -1382,7 +1519,7 @@ else:"""))
                                PULSAR_MENU_PARENT="Home › Models")
         self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
         self.assertEqual(result.stdout.count("current state unknown"), 2)
-        self.assertEqual(self.menus()[-1][1:], ["Back"])
+        self.assertEqual(self.menus()[-1][1:], ["Diagnose startup problems…", "Back"])
         self.assertEqual(self.ran(), [f"start {SPEC}"])
 
     def test_one_explicit_memory_retry_requires_another_complete_check(self):

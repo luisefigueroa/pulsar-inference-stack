@@ -2,7 +2,7 @@
 """Why will a model not start?: Start's own checks, without starting, in plain words.
 
     python3 -m scripts.start_reasons screen --document FILE --rc N --spec-id SPEC [--width N] < CATALOG_JSON
-    python3 -m scripts.start_reasons choices --document FILE --rc N
+    python3 -m scripts.start_reasons choices --document FILE --rc N --spec-id SPEC
 
 The document is what `./pulsar start SPEC --dry-run --json` printed: its
 `checks` (scripts/start_checks.py), and on a refusal the blocker records in
@@ -72,6 +72,7 @@ REASONS = {
 FIXES = {
     "serve": ("Serve a model…", "plans the files, the copies and the serving image it needs, and a Stop of a "
                                 "Pulsar service in its way"),
+    "review": ("Review serving plan…", "returns to the plan for these machines"),
     "services": ("Running services…", "shows what runs on the nodes, with Stop"),
     "cluster": ("Check the cluster now", "finds which node or link, with its fix"),
     "diagnostics": ("Run diagnostics", "checks Docker, the GPUs and every node's prerequisites"),
@@ -91,12 +92,20 @@ def read(document: Any, rc: int) -> tuple[list[dict], list[dict], str | None]:
     """(checks, blocker records, why the checks could not run) from the dry run's document."""
     if not isinstance(document, dict):
         return [], [], f"its answer was not readable (exit {rc})"
+    if "result" in document and "error" in document:
+        return [], [], "the dry run reported both a result and an error"
     if document.get("ok") is True and isinstance(document.get("result"), dict):
-        checks = document["result"].get("checks") or []
-        return [check for check in checks if isinstance(check, dict)], [], None
+        from scripts.start_checks import complete_dry_run
+        result = document["result"]
+        if (type(document.get("schema_version")) is not int or document["schema_version"] != 1
+                or rc != 0 or not complete_dry_run(result)):
+            return [], [], "the dry run did not confirm every required check"
+        return result["checks"], [], None
     error = document.get("error") if isinstance(document.get("error"), dict) else {}
-    records = [record for record in error.get("details") or [] if isinstance(record, dict) and record.get("blocker")]
-    checks = [check for check in error.get("checks") or [] if isinstance(check, dict)]
+    details, results = error.get("details"), error.get("checks")
+    records = [record for record in (details if isinstance(details, list) else [])
+               if isinstance(record, dict) and isinstance(record.get("blocker"), str) and record["blocker"]]
+    checks = [check for check in (results if isinstance(results, list) else []) if isinstance(check, dict)]
     if not records:
         return checks, [], clean(error.get("message") or f"exit {rc}")
     return checks, records, None
@@ -126,7 +135,7 @@ def check_lines(checks: list[dict]) -> list[tuple[str, str]]:
     for check in checks:
         name = check.get("id")
         outcome = check.get("outcome")
-        if name is None or outcome not in severity:
+        if not isinstance(name, str) or not isinstance(outcome, str) or outcome not in severity:
             continue
         if name not in worst or severity[outcome] > severity[worst[name]["outcome"]]:
             worst[name] = check
@@ -144,13 +153,15 @@ def check_lines(checks: list[dict]) -> list[tuple[str, str]]:
     return lines
 
 
-def blockers(records: list[dict]) -> list[tuple[str, str | None]]:
+def blockers(records: list[dict], *, from_plan: bool = False) -> list[tuple[str, str | None]]:
     """(sentence, fix action) per distinct blocker, in Start's order."""
     found, seen = [], set()
     for record in records:
         code = record.get("blocker")
         reason, action = REASONS.get(code, (f"Start reported: {clean(record.get('message') or code)}.",
                                             "diagnostics"))
+        if from_plan and action == "serve":
+            action = "review"
         where = clean(record.get("node") or "")
         detail = clean(record.get("detail") or "")
         if code == "fabric_incomplete" and record.get("fix") is None and record.get("note"):
@@ -169,13 +180,15 @@ def blockers(records: list[dict]) -> list[tuple[str, str | None]]:
 
 
 def screen(document: Any, rc: int, title: str, *, width: int | None = None, previous: bool = False,
-           machines: str = "") -> str:
+           machines: str = "", attempt: bool = False, from_plan: bool = False) -> str:
     output = io.StringIO()
     out = TerminalWriter(width=width, stream=output)
     out.emit(title, role="heading")
     if machines:
         out.field("Machines", clean(machines), label_width=10)
-    if previous:
+    if attempt:
+        out.emit("Recorded during the last Start attempt. **Check again** runs checks without starting.", markup=True)
+    elif previous:
         out.emit("Previous result. Choose **Check again** to see what changed.", markup=True)
     checks, records, failure = read(document, rc)
     if failure is not None and not checks:
@@ -192,27 +205,42 @@ def screen(document: Any, rc: int, title: str, *, width: int | None = None, prev
     if failure is not None:
         out.emit(f"{STATUS_WORDS['could-not-run']} to the end: {failure}.", "✗ ", "  ", prefix_role="fail")
     elif not records:
-        out.emit(f"{STATUS_WORDS['passed']}: every check passed. **Serve a model…** starts it, after its plan.",
-                 "✓ ", "  ", markup=True)
+        label, effect = FIXES["review" if from_plan else "serve"]
+        guidance = f"**{label}** {effect}." if from_plan else "**Serve a model…** starts it, after its plan."
+        out.emit(f"{STATUS_WORDS['passed']}: every check passed. {guidance}", "✓ ", "  ", markup=True)
     else:
-        for sentence, action in blockers(records):
+        for sentence, action in blockers(records, from_plan=from_plan):
             fix = (RING_NO_FIX if action == "ring" else
                    f"Fix: **{FIXES[action][0]}** {FIXES[action][1]}." if action else NO_FIX)
             out.emit(f"{sentence} {fix}", "Blocked: ", "  ", prefix_role="fail", markup=True)
     return output.getvalue().replace(KEEP, " ")
 
 
-def choices(document: Any, rc: int) -> list[tuple[str, str]]:
-    checks, records, failure = read(document, rc)
+def choices(document: Any, rc: int, *, from_plan: bool = False) -> list[tuple[str, str]]:
+    _, records, failure = read(document, rc)
     found: list[tuple[str, str]] = []
-    actions = [action for _, action in blockers(records) if action in FIXES]
+    actions = [action for _, action in blockers(records, from_plan=from_plan) if action in FIXES]
     if failure is not None:
         actions.append("diagnostics")
     elif not records:
-        actions.append("serve")
+        actions.append("review" if from_plan else "serve")
     for action in dict.fromkeys(actions):
         found.append((action, FIXES[action][0]))
     return found + [("again", "Check again"), ("back", "Back")]
+
+
+def failed_start(checks: str, blockers: str) -> dict:
+    """Use records from this attempt only, including any checks Start could not reach."""
+    from scripts.start_blockers import read as read_blockers
+    from scripts.start_checks import read as read_checks
+
+    try:
+        results = read_checks(checks)
+        reasons = read_blockers(blockers)
+    except (ValueError, OSError, KeyError, TypeError):
+        results, reasons = [], []
+    return {"ok": False, "error": {"checks": results, "details": reasons,
+                                   "message": "Start did not finish and recorded no specific blocker"}}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -223,28 +251,78 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--document", required=True)
         command.add_argument("--rc", type=int, default=0)
         command.add_argument("--width", type=int)
-    sub.choices["screen"].add_argument("--spec-id", required=True)
-    sub.choices["screen"].add_argument("--with-selection", action="store_true")
+        command.add_argument("--spec-id", required=True)
+        command.add_argument("--service")
+        command.add_argument("--machines", default="")
+        command.add_argument("--with-selection", action="store_true")
+        command.add_argument("--from-plan", action="store_true")
+    failed = sub.add_parser("failed")
+    failed.add_argument("--checks", required=True)
+    failed.add_argument("--blockers", required=True)
+    compare = sub.add_parser("same")
+    compare.add_argument("--document", required=True)
+    compare.add_argument("--rc", type=int, required=True)
+    compare.add_argument("--capture", required=True)
+    compare.add_argument("--width", type=int)
     sub.choices["screen"].add_argument("--previous", action="store_true")
-    sub.choices["screen"].add_argument("--machines", default="")
+    sub.choices["screen"].add_argument("--attempt", action="store_true")
     args = parser.parse_args(argv)
+    if args.command == "failed":
+        print(json.dumps(failed_start(args.checks, args.blockers)))
+        return 0
     try:
         document = json.loads(Path(args.document).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         document = None
-    if args.command == "screen":
+    if args.command == "same":
+        # Compare the recipe, ordered service, checks and blockers. Ignore unrelated report metadata.
         try:
-            entries = json.load(sys.stdin).get("entries") or []
+            captured = json.loads(Path(args.capture).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return 1
+        if not isinstance(document, dict) or not isinstance(captured, dict) or document.get("ok") != captured.get("ok"):
+            return 1
+        if document.get("ok") is True:
+            current, original = document.get("result"), captured.get("result")
+            if not isinstance(current, dict) or not isinstance(original, dict):
+                return 1
+            keys = ("spec_id", "selected_spec_id", "matches_selected_spec", "service_id")
+            if (any(current.get(key) != original.get(key) for key in keys)
+                    or read(document, args.rc)[2] or read(captured, args.rc)[2]
+                    or current["effective_spec"]["recipe"]["geometry"]["nodes"]
+                    != original["effective_spec"]["recipe"]["geometry"]["nodes"]):
+                return 1
+        return int(read(document, args.rc) != read(captured, args.rc))
+    entries = []
+    if args.command == "screen" or args.with_selection:
+        try:
+            rows = json.load(sys.stdin).get("entries")
         except (ValueError, AttributeError):
-            entries = []
-        model = next((clean(row["model_id"]) for row in entries if row.get("spec_id") == args.spec_id), "it")
+            rows = None
+        if isinstance(rows, list):
+            entries = [row for row in rows if isinstance(row, dict) and isinstance(row.get("spec_id"), str)]
+    recipe = next((row for row in entries if row["spec_id"] == args.spec_id), None)
+    if isinstance(document, dict) and document.get("ok") is True:
+        from scripts.start_checks import complete_dry_run
+        result = document.get("result")
+        geometry = (recipe or {}).get("geometry")
+        count = geometry.get("nodes") if isinstance(geometry, dict) else None
+        if (not isinstance(result, dict) or result.get("spec_id") != args.spec_id
+                or result.get("selected_spec_id") != args.spec_id or result.get("matches_selected_spec") is not True
+                or (args.service is not None and (args.service == "unavailable" or result.get("service_id") != args.service))
+                or (args.with_selection and (type(count) is not int or not complete_dry_run(result, expected_nodes=count)))):
+            document = {"ok": False, "error": {"message": "the selected recipe and machines were not confirmed"}}
+    if args.command == "screen":
+        model = clean(recipe.get("model_id") or "it") if recipe else "it"
         if args.with_selection:
             ref = human_reference(args.spec_id, (entry["spec_id"] for entry in entries))
             print(ref, model, sep="\t")
-        sys.stdout.write(screen(document, args.rc, f"Why will {model} not start?",
-                                width=args.width or terminal_width(), previous=args.previous, machines=args.machines))
+        title = f"Start did not finish for {model}" if args.attempt else f"Why will {model} not start?"
+        sys.stdout.write(screen(document, args.rc, title, width=args.width or terminal_width(),
+                                previous=args.previous, machines=args.machines, attempt=args.attempt,
+                                from_plan=args.from_plan))
     else:
-        for action, label in choices(document, args.rc):
+        for action, label in choices(document, args.rc, from_plan=args.from_plan):
             print(f"{action}\t{label}")
     return 0
 

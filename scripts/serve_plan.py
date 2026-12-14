@@ -751,7 +751,7 @@ def envelope_result(document: Any) -> tuple[dict | None, dict | None]:
 def reviewed_preview(name: str, document: Any, failed: bool) -> dict:
     """Keep a command's refusal. A failed command cannot establish readiness."""
     if (isinstance(document, dict) and type(document.get("schema_version")) is int
-            and document["schema_version"] == 1):
+            and document["schema_version"] == 1 and not ("result" in document and "error" in document)):
         if document.get("ok") is False and isinstance(document.get("error"), dict):
             return document
         if not failed and document.get("ok") is True and isinstance(document.get("result"), dict):
@@ -1359,6 +1359,7 @@ def review_membership(names: NodeNames, repo: Path) -> dict:
 def diagnosis_target(row: dict, names: NodeNames, repo: Path, node: str | None) -> str:
     """Bind a diagnostic result to the selected recipe and ordered machines."""
     import hashlib
+    from scripts.container_runtime import service_identifier
 
     membership = review_membership(names, repo)
     serving = serving_nodes(row, names.order, node)
@@ -1373,7 +1374,8 @@ def diagnosis_target(row: dict, names: NodeNames, repo: Path, node: str | None) 
     if len(set(hosts)) != len(hosts):
         hosts = [f"{names(item)} ({item})" for item in serving]
     label = " → ".join(hosts) if hosts else f"needs {row['geometry']['nodes']}, only {len(names.order)} saved"
-    return f"{membership['id']}\n{digest}\n{label}"
+    service = service_identifier(row["spec_id"], membership["id"], serving) if serving else "unavailable"
+    return f"{membership['id']}\n{digest}\n{service}\n{label}"
 
 
 def checked_membership(plan: dict, names: NodeNames, repo: Path) -> str:
@@ -1685,9 +1687,11 @@ def choices(plan: dict) -> list[tuple[str, str]]:
     """Keep Cancel first and offer execution only for runnable plans."""
     found = [("cancel", "Cancel")]
     home = bool(plan.get("review"))
-    details = ("details", "Recipe details…" if home else "Details")
+    browse = [("details", "Recipe details…" if home else "Details")]
+    if home and plan.get("membership") and plan.get("serving") and not plan.get("ready_only"):
+        browse.append(("diagnose", "Diagnose startup problems…"))
     if plan.get("already"):
-        return found + [details]
+        return found + browse
     runnable = plan["steps"] and not plan["blocked"]
     if runnable and not plan.get("ready_only"):
         if plan.get("restart"):
@@ -1696,7 +1700,7 @@ def choices(plan: dict) -> list[tuple[str, str]]:
             label = "Switch model" if plan.get("stopped") else "Start model"
         found.append(("go", label if home else "Go ahead"))
     if plan.get("restart"):
-        return found + [details]
+        return found + browse
     if runnable and any(step["kind"] not in ("stop", "start") for step in plan["steps"]):
         label = "Go ahead" if plan.get("ready_only") else "Get it ready, but do not start"
         found.append(("ready", "Prepare without starting" if home else label))
@@ -1706,8 +1710,7 @@ def choices(plan: dict) -> list[tuple[str, str]]:
     if (len(plan.get("serving") or []) == 1 or (home and plan.get("pair_choice")) or change_image
             or any(step["kind"] in ("restore", "download") for step in plan["steps"])):
         found.append(("change", "Change plan…" if home else "Change…"))
-    found.append(details)
-    return found
+    return found + browse
 
 
 # ---------------------------------------------------------------------------
@@ -1974,6 +1977,9 @@ def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ra
                     choices_.append((f"restart:{index}", f"Start {label} again on {where}"))
         if not eligible:
             out.emit("Check Running services before you try again.")
+    if (guided and failed is not None and not stop_result and halted is None
+            and steps[failed]["kind"] == "start"):
+        choices_.append(("diagnose", "Diagnose startup problems…"))
     if ran:
         out.blank()
         out.emit("Same as:")
@@ -2185,6 +2191,7 @@ def main(argv: list[str] | None = None) -> int:
     selected.add_argument("--node")
     selected.add_argument("--diagnosis", action="store_true")
     selected.add_argument("--expected")
+    selected.add_argument("--from-plan")
     listing = sub.add_parser("list")
     add_filter_arguments(listing)
     listing.add_argument("--inventory")
@@ -2295,6 +2302,12 @@ def main(argv: list[str] | None = None) -> int:
             row = _row(_entries(sys.stdin), checked_id(args.spec_id))
             if not guided_recipe(row):
                 raise ValueError(start_unsupported(row) or "this historical recipe cannot be started")
+            if args.from_plan:
+                plan = load_json(args.from_plan)
+                if (plan["spec_id"] != row["spec_id"] or plan.get("ready_only")
+                        or plan["serving"] != serving_nodes(row, names.order, args.node)):
+                    raise ValueError("the selected plan changed. Review the recipe and machines again")
+                checked_membership(plan, names, args.repo_root)
             if args.diagnosis or args.expected:
                 target = diagnosis_target(row, names, args.repo_root, args.node)
                 if args.expected and target != args.expected:
