@@ -71,6 +71,12 @@ class Scope(Scenario):
         with self.assertRaises(review.Refusal):
             self.scope()
 
+    def test_failed_probe_summary_refuses_the_stop_even_when_each_machine_answered(self):
+        self.doc["worker"]["status"] = "unreachable"
+        for action in ("stop", "stop-all"):
+            with self.subTest(action=action), self.assertRaisesRegex(review.Refusal, "inventory is incomplete"):
+                self.scope(action)
+
     def test_every_saved_machine_must_be_confirmed_for_both_stop_actions(self):
         for action in ("stop", "stop-all"):
             for name in ("head", self.ranks[0]["node"]):

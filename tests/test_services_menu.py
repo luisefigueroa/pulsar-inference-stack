@@ -329,6 +329,28 @@ fi
         labels.pop(SELECTED_SPEC_LABEL)
         self.assertNotIn("reference\tyes", result_lines())
 
+    def test_failed_probe_summary_withholds_stop_and_its_machine_hint(self):
+        from scripts import inventory_menu
+        cluster, conf, document = self.independent_launches(states=("running", "exited"))
+        document["worker"]["status"] = "unreachable"
+        names = NodeNames({node["node_id"]: node["hostname"] for node in cluster.nodes},
+                          [node["node_id"] for node in cluster.nodes], cluster.topology["validation"]["class"])
+        entry = checked(spec_id=conf, geometry={"nodes": 1, "tp": 1, "pp": 1})
+        key = inventory_menu.service_selection(document, document["services"][0])
+        for entries in ([entry], []):
+            page = services_page.Page(document, entries, names=names, topology=cluster.topology, from_home=True)
+            self.assertNotIn("stop", dict(page.choices(conf)))
+            self.assertNotIn("stop-all", dict(page.choices(None)))
+            rows = inventory_menu.view(document, page.catalog, conf, selected=key)
+            self.assertFalse(any(row.startswith("stop\t") for row in rows))
+            detail = " ".join(row.split("\t", 1)[1] for row in rows if row.startswith("header\t"))
+            for report in (page.summary(conf, 80), page.screen(conf, width=80), detail):
+                words = " ".join(report.split())
+                self.assertIn(f"{cluster.hostname(0)} (running)", words)
+                self.assertIn(f"{cluster.hostname(1)} (exited)", words)
+                self.assertIn("Stop unavailable", words)
+                self.assertNotIn("asks which machine", words)
+
     def test_both_service_reports_identify_independent_launches_even_after_exit(self):
         from scripts import inventory_menu
         cluster, conf, document = self.independent_launches(states=("exited", "exited"))

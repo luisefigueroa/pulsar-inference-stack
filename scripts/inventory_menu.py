@@ -101,12 +101,18 @@ def launch_label(machine, status):
     return f"{machine} ({status})"
 
 
-def launch_summary(inventory, service):
+def failed_probe_summary(inventory):
+    """A failed summary leaves the inventory incomplete even when every listed machine answered."""
+    return (inventory.get("worker") or {}).get("status") not in ("ok", "unset")
+
+
+def launch_summary(inventory, service, *, can_stop=True):
     launches = []
     for rank in service["ranks"]:
         node = inventory["nodes"].get(rank["node"]) or {}
         launches.append(launch_label(observed_name(inventory, node, rank["node"]), rank.get("status")))
-    return "Independent launches on " + ", ".join(launches) + ". Stop service… asks which machine."
+    note = "Stop service… asks which machine." if can_stop else "Stop unavailable. Refresh the inventory."
+    return "Independent launches on " + ", ".join(launches) + ". " + note
 
 
 def unobserved_hosts(inventory):
@@ -338,8 +344,10 @@ def view(inventory, catalog, spec_id=None, *, width=None, now=None, from_home=Fa
     others = project_others(inventory, catalog)
     selection = {}
     launches = None
+    incomplete = False
     if from_home or selected:
         from scripts.stop_review import separate_launches
+        incomplete = failed_probe_summary(inventory) or bool(unobserved_hosts(inventory))
         for row in inventory["services"]:
             key = row.get("conf")
             service = services.get(key) or others.get(key)
@@ -347,8 +355,13 @@ def view(inventory, catalog, spec_id=None, *, width=None, now=None, from_home=Fa
                 selection[key] = service_selection(inventory, row)
                 # The standalone projection can fall back to today's configuration.
                 service["port"] = observed_api_port(row)
-                if spec_id == key and separate_launches(row):
-                    launches = row
+                if spec_id == key:
+                    if incomplete:
+                        service["stop_reason"] = (launch_summary(inventory, row, can_stop=False)
+                                                  if separate_launches(row) else
+                                                  "Stop unavailable. Refresh the inventory.")
+                    elif separate_launches(row):
+                        launches = row
         if selected and spec_id in selection and selected != selection[spec_id]:
             raise ServiceNotObserved("The service changed. Select it again from the refreshed list.")
     output = io.StringIO()
@@ -396,7 +409,7 @@ def view(inventory, catalog, spec_id=None, *, width=None, now=None, from_home=Fa
             suffix = f"\t{selection[key]}" if from_home else ""
             commands.append(f"other\t{key}\t{label}{suffix}")
         question = stop_all_question(inventory, {row["spec_id"]: row for row in catalog})
-        if question:
+        if question and not incomplete:
             commands.append(f"stopall\t{clean(question)}")
     elif spec_id in others:
         service = others[spec_id]

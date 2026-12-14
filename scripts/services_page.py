@@ -49,8 +49,9 @@ from model_library.catalog_menu import OUTSIDE_CATALOG, SERVICE_STATES, start_un
 from model_library.node_names import NodeNames  # noqa: E402
 from model_library.render import short_size  # noqa: E402
 from scripts.cluster_status import ACTIVE_STATES, KEEP, service_name  # noqa: E402
-from scripts.inventory_menu import (SPEC_ID, gpu_process_parts, launch_summary, project, project_others,  # noqa: E402
-                                    read_only_line, service_selection, stop_all_question, unobserved_hosts)
+from scripts.inventory_menu import (SPEC_ID, failed_probe_summary, gpu_process_parts, launch_summary,  # noqa: E402
+                                    project, project_others, read_only_line, service_selection, stop_all_question,
+                                    unobserved_hosts)
 from scripts.terminal_format import MAX_WIDTH, MIN_WIDTH, TerminalWriter, terminal_width  # noqa: E402
 
 LABEL_WIDTH = 10
@@ -136,8 +137,7 @@ class Page:
         self.services = project(inventory, catalog)
         self.others = project_others(inventory, catalog)
         self.unobserved = unobserved_hosts(inventory)
-        worker = inventory.get("worker") or {}
-        self.blind = not self.unobserved and worker.get("status") not in ("ok", "unset")
+        self.blind = not self.unobserved and failed_probe_summary(inventory)
         self.from_home = from_home
         self.repo_root = repo_root
         self.incomplete = ""
@@ -266,10 +266,14 @@ class Page:
         ids = [(nodes.get(rank.get("node")) or {}).get("node_id") for rank in ranks]
         return ids if ids and all(isinstance(item, str) and item for item in ids) else []
 
+    @property
+    def partial(self) -> bool:
+        return bool(self.unobserved or self.blind)
+
     def choices(self, conf: str | None) -> list[tuple[str, str]]:
         """The page's choices: for one service, or for the list or nothing."""
         from_home = self.from_home
-        partial = bool(self.unobserved or self.blind)
+        partial = self.partial
         everything = []
         if conf is None or not from_home:
             if stop_all_question(self.inventory, {row["spec_id"]: row for row in self.catalog}):
@@ -489,7 +493,7 @@ class Page:
         out.emit(f"{state} · checked {self.age}")
         out.emit("Outside this catalog" if outside else self.recipe_identity(conf)[0])
         if conf in self.per_machine:
-            out.emit(launch_summary(self.inventory, self.raw(conf)))
+            out.emit(launch_summary(self.inventory, self.raw(conf), can_stop=not self.partial))
         if self.status and (health := self._api_health(self.endpoint(conf)[0])):
             out.emit(health)
         return _plain(output.getvalue())
@@ -552,7 +556,7 @@ class Page:
             if blocker and blocker != "Pulsar cannot stop it":
                 field("Restart", f"{STATUS_WORDS['not-offered']}: {blocker}")
         if conf in self.per_machine:
-            field("Stop", launch_summary(self.inventory, raw))
+            field("Stop", launch_summary(self.inventory, raw, can_stop=not self.partial))
         elif service["stop_reason"]:
             field("Stop", self.stop_words(conf))
 

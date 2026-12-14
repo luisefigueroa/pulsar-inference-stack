@@ -10,7 +10,7 @@ from model_library.catalog_menu import STOP_KEEPS
 from model_library.file_inventory import id_width
 from model_library.state import Store, checked_id
 from scripts.container_runtime import PLAN_LABEL, PREFIX, SELECTED_SPEC_LABEL, SPEC_LABEL
-from scripts.inventory_menu import SPEC_ID, launch_label, rank_order
+from scripts.inventory_menu import SPEC_ID, failed_probe_summary, launch_label, rank_order
 from scripts.service_state import recorded_bindings
 from scripts.service_status import StatusError, check_inventory
 
@@ -228,6 +228,7 @@ def scope(inventory, topology_id, node_ids, records, action, specs):
             "cannot read the inventory")
     check_inventory(inventory)
     machines = members(inventory, topology_id, node_ids)
+    require(not failed_probe_summary(inventory), "the inventory is incomplete. Check cluster health and refresh services")
     by_name = {m["key"]: m for m in machines}
     global_stop = action == "stop-all"
     wanted = {checked_id(spec) for spec in specs}
