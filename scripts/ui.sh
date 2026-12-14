@@ -528,8 +528,9 @@ choose_index() {
   local columns formatted=0 limit=0
   local -a parts=()
   columns=$(_ui_terminal_columns) || columns=""
-  if [[ $path == "Home › "* && ! -v _UI_DECISION_SIZE ]]; then
-    if [[ $path == "Home › "*" › "*" › "* ]]; then
+  if [[ $path == "Home › "* ]]; then
+    # Decisions can show the path. Only ordinary menus get a Home action.
+    if [[ ! -v _UI_DECISION_SIZE && $path == "Home › "*" › "*" › "* ]]; then
       set -- "$@" "Home"
       home=$#
       height=$#

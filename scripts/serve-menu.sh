@@ -64,6 +64,8 @@ require_gum "Serve a model…" \
 ui_keep_styles
 
 MODE=serve SWITCH_FROM="" RESTART_SPEC="" REQUESTED_NODE="" SHARED="" SHARED_AT=0 SELECTED_SPEC=""
+DIAGNOSIS_TARGET=${_PULSAR_DIAGNOSIS_TARGET:-}
+unset _PULSAR_DIAGNOSIS_TARGET
 usage() { printf 'error: %s\n' "$1" >&2; exit 2; }
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -618,7 +620,7 @@ serve_recipe() {
       printf 'Plan choices unavailable. Nothing changed.\n' >&2
       return 0
     fi
-    review_plan "$TITLE" "${#labels[@]}" "${labels[@]}" "${browse[@]}" \
+    _UI_MENU_PATH="$SERVE_PATH" review_plan "$TITLE" "${#labels[@]}" "${labels[@]}" "${browse[@]}" \
       python3 -m scripts.serve_plan render --plan "$PLAN" --repo-root "$REPO_DIR" \
       || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
     rc=0
@@ -1084,8 +1086,10 @@ fi
 # A catalog shortcut must still be eligible before discovery or live checks.
 # Re-read after membership review because the catalog may have changed meanwhile.
 selected_recipe() {
+  local -a check=()
+  [ -z "$DIAGNOSIS_TARGET" ] || check=(--expected "$DIAGNOSIS_TARGET" --node "$REQUESTED_NODE")
   reload_catalog || return $?
-  printf '%s' "$CATALOG" | serve_plan selected --spec-id "$SELECTED_SPEC" || {
+  printf '%s' "$CATALOG" | serve_plan selected --spec-id "$SELECTED_SPEC" "${check[@]}" || {
     [ "$?" != 130 ] || return 130
     wait_continue "Recipe unavailable" || return $?
     return 1

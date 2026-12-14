@@ -167,10 +167,13 @@ def blockers(records: list[dict]) -> list[tuple[str, str | None]]:
     return found
 
 
-def screen(document: Any, rc: int, title: str, *, width: int | None = None, previous: bool = False) -> str:
+def screen(document: Any, rc: int, title: str, *, width: int | None = None, previous: bool = False,
+           machines: str = "") -> str:
     output = io.StringIO()
     out = TerminalWriter(width=width, stream=output)
     out.emit(title, role="heading")
+    if machines:
+        out.field("Machines", clean(machines), label_width=10)
     if previous:
         out.emit("Previous result. Choose **Check again** to see what changed.", markup=True)
     checks, records, failure = read(document, rc)
@@ -222,6 +225,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.choices["screen"].add_argument("--spec-id", required=True)
     sub.choices["screen"].add_argument("--with-model", action="store_true")
     sub.choices["screen"].add_argument("--previous", action="store_true")
+    sub.choices["screen"].add_argument("--machines", default="")
     args = parser.parse_args(argv)
     try:
         document = json.loads(Path(args.document).read_text(encoding="utf-8"))
@@ -236,7 +240,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.with_model:
             print(model)
         sys.stdout.write(screen(document, args.rc, f"Why will {model} not start?",
-                                width=args.width or terminal_width(), previous=args.previous))
+                                width=args.width or terminal_width(), previous=args.previous, machines=args.machines))
     else:
         for action, label in choices(document, args.rc):
             print(f"{action}\t{label}")

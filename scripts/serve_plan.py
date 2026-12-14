@@ -1355,6 +1355,26 @@ def review_membership(names: NodeNames, repo: Path) -> dict:
     return {"id": identifier, "members": [[node["node_id"], node["hostname"]] for node in nodes]}
 
 
+def diagnosis_target(row: dict, names: NodeNames, repo: Path, node: str | None) -> str:
+    """Bind a diagnostic result to the selected recipe and ordered machines."""
+    import hashlib
+
+    membership = review_membership(names, repo)
+    serving = serving_nodes(row, names.order, node)
+    if node and (node.split(",") != serving or len(set(serving)) != row["geometry"]["nodes"]
+                 or not set(serving) <= set(names.order)):
+        raise ValueError("the machines selected for diagnosis are no longer available")
+    if not node and (row["geometry"]["nodes"] == 1 or asks_for_a_pair(row, names)):
+        raise ValueError("select the serving machines again")
+    identity = [row["spec_id"], membership, serving]
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    hosts = [names(item) for item in serving]
+    if len(set(hosts)) != len(hosts):
+        hosts = [f"{names(item)} ({item})" for item in serving]
+    label = " → ".join(hosts) if hosts else f"needs {row['geometry']['nodes']}, only {len(names.order)} saved"
+    return f"{membership['id']}\n{digest}\n{label}"
+
+
 def checked_membership(plan: dict, names: NodeNames, repo: Path) -> str:
     """A default placement must still mean the same ordered machines as at review."""
     current = review_membership(names, repo)
@@ -2163,6 +2183,9 @@ def main(argv: list[str] | None = None) -> int:
     save.add_argument("--brief", action="store_true")
     selected = sub.add_parser("selected", help="validate an exact selection before guided checks")
     selected.add_argument("--spec-id", required=True)
+    selected.add_argument("--node")
+    selected.add_argument("--diagnosis", action="store_true")
+    selected.add_argument("--expected")
     listing = sub.add_parser("list")
     add_filter_arguments(listing)
     listing.add_argument("--inventory")
@@ -2273,6 +2296,12 @@ def main(argv: list[str] | None = None) -> int:
             row = _row(_entries(sys.stdin), checked_id(args.spec_id))
             if not guided_recipe(row):
                 raise ValueError(start_unsupported(row) or "this historical recipe cannot be started")
+            if args.diagnosis or args.expected:
+                target = diagnosis_target(row, names, args.repo_root, args.node)
+                if args.expected and target != args.expected:
+                    raise ValueError("the machines changed since diagnosis. Select the recipe again")
+                if args.diagnosis:
+                    print(target)
             return 0
         if args.command == "list":
             entries = _entries(sys.stdin)
