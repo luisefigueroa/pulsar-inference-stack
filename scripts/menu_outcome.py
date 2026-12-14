@@ -159,6 +159,14 @@ def operator_command(argv: list[str], hostnames: dict[str, str] | NodeNames | No
     return shlex.join(displayed_command(["./pulsar", *command], catalog_ids(repo)))
 
 
+def _backup_check(argv: list[str], repo: Path) -> str | None:
+    """Check the same named set even if an earlier archive cannot be verified."""
+    match argv:
+        case [script, "archive", "create", spec, "--snapshot", name, "--yes"] if Path(script).name == "model-library.sh":
+            return operator_command([script, "archive", "verify", spec, "--snapshot", name], repo=repo)
+    return None
+
+
 def _preview(label: str, subject: str, status: int) -> tuple[str, str]:
     """A --plan preview changes nothing, whatever its status."""
     if status == 1:
@@ -221,6 +229,12 @@ def main(argv: list[str] | None = None) -> int:
                     tail = " \\" if number < len(lines) - 1 else ""
                     body = line[len(indent):len(line) - len(tail)]
                     print(indent + writer.paint(body, ["literal"] * len(body)) + tail, file=writer.stream)
+    if args.action == "archive" and not args.preview and (args.status or args.interrupted):
+        check = _backup_check(args.command, args.repo_root)
+        if check:
+            writer.blank()
+            writer.emit("Verify this file set (read-only)", initial_indent="  ", subsequent_indent="  ")
+            writer.emit_command(check, "    ", "      ")
     return 0
 
 

@@ -187,6 +187,7 @@ choose **What the labels mean**. JSON output keeps its own values
 | Cluster: … machines, all answered … ago | Home shows the number of machines and how many answered the last check or discovery. Use **Cluster… → Check cluster health** to check again. |
 | Cluster: … of … answered | Some machines did not answer the last check or discovery. When space permits, **Attention** names them. Use **Cluster… → Review detected changes…** to review a membership change. |
 | Cluster: not observed | The last check could not tell whether a machine answered. For example, the membership check might have failed to run. **Check cluster health** checks again. |
+| Cluster: Not checked | Home has no saved cluster check or discovery for this membership. Choose **Cluster… → Check cluster health**. |
 | Cluster: not checked yet | Pulsar has no saved check or discovery for this membership. Choose **Cluster… → Check cluster health** to check each machine. |
 | Cluster: not checked since membership was saved | The saved check describes the membership before its last save, so it is not shown as current. **Check cluster health** checks the membership as it is. |
 | Cluster: the last discovery did not finish | Discovery stopped before it could compare the machines with saved membership. The report gives the reason. Choose **Check cluster health** to try again. |
@@ -221,7 +222,7 @@ choose **What the labels mean**. JSON output keeps its own values
 | Serve: size unknown | The recipe's spec file could not be read, so how much would be copied or downloaded is not known. |
 | Services: issues, others unknown | A service ran only in part or had a problem. An incomplete inventory leaves other services unknown. Open **Running services…** for details. |
 | Services: containers remain | The last inventory found exited or stopped containers. Open **Running services…** to inspect them. |
-| Services: not observed yet | No *service inventory* is saved on this controller yet, so home cannot say what runs. It does not mean nothing runs. **Running services…** looks and saves what it sees. |
+| Services: Not checked | Home has no saved *service inventory*. Services can still be running. Choose **Running services…** to check the machines. |
 | Services: running on … · port … | Each Pulsar *service* in the last saved service inventory, in the words of the **Running?** rows, with the nodes it runs on and its port. The saved inventory holds no API URL; **Running services…** has the details. |
 | Services: outside the catalog | A Pulsar-managed service whose spec this checkout does not publish, for example one an experiment started or one started with `--spec-file`. **Running services…** shows it and offers Stop. |
 | Services: seen … ago | When the saved service inventory was taken. Past ten minutes the service may have started, stopped or changed since; **Running services…** looks again. |
@@ -229,45 +230,48 @@ choose **What the labels mean**. JSON output keeps its own values
 | Services: none running | Every node answered the last saved service inventory, and none ran a Pulsar service. Exited or stopped containers that remain are named after it. |
 | Services: unknown; … not observed | The inventory could not observe a machine or predates its membership. Services there are unknown. |
 | Services: saved inventory unreadable | The saved inventory could not be read, so it is left out. **Running services…** replaces it. |
-| Services: by the service inventory … ago | Where **Running services…** got the service's model, state, nodes, port and served model name, and how old that is. An API address marked `· seen` comes from it too. The page takes one inventory on entry and reuses it while it is under a minute old; a Stop or a Start makes it look again. |
-| Services: not checked here; choose Check it now | The service inventory holds no health, and for this service no API port either. **Check it now** asks the service (`./pulsar status`) and fills them in with its age; nothing is guessed before it. |
-| Services: from its launch record | Whether the service needs a key, read from the launch plan its containers name, as the Connect card reads it. **Check it now** confirms it with the service. |
+| Services: by the service inventory … ago | The inventory reports the model, state, machines, port and served model name. **Running services…** can reuse the observation for one minute. **Refresh services** requests a new inventory. |
+| Services: Not checked. Choose Check health. | From Home, open **Running services…** and select a service. Choose **Check health** to test its API. This requires a confirmed endpoint. |
+| Services: Healthy, Did not pass the API health check | The Home service card shows the last health result and its age. A service may still be loading. Select **View logs** to inspect its output. |
+| Services: not checked here; choose Check it now | The standalone service card uses **Check it now** to request current status and check the API. |
+| Services: from its launch record | The launch record states whether this service needs a key. Changing the key for a future launch leaves running services unchanged. |
 | Services: only from … | The API address is a loopback address (`127.0.0.1`), because the service's first node is this machine. It works from that node only; from another machine use an address that reaches it. |
-| Services: not in the service inventory; choose Check it now | The inventory did not record the name requests use for this service. **Check it now** asks the service. |
+| Services: not in the service inventory; choose Check it now | The inventory did not record the model name for requests. On the standalone card, choose **Check it now** to look for the name. |
 | Services: the model name requests use | The served model name: what a client puts in the request's `model` field. **How to connect** shows a first request with it. |
 | Services: none: the API accepts requests without a key | The service was started without an API key, according to its launch record. |
-| Services: required: requests send the key the service was started with | The service was started with an API key, according to its launch record. The key itself is never shown; **Cluster… → Settings…** says where it is set. |
+| Services: required: requests send the key the service was started with | The service requires the key from its launch. **Cluster… → Settings… → API key information** explains the source for future launches. Pulsar never shows the key. |
 | Services: not recorded: add the key header if the service was started with one | The service has no launch record that says whether it needs a key, for example one started before launch records existed. |
-| Services: answered /health, did not answer /health | What the service's API said to one health request at **Check it now**, with its age. A service that did not answer may still be loading; **Logs** shows its output. |
-| Services: running, with no API address to ask | Check it now found the service running but no API address to send the health request to. |
-| Services: Check it now found no service, Check it now could not tell | The check found no container of the service on any node, or a node did not answer, so whether it runs is unknown, not absent. |
+| Services: answered /health, did not answer /health | The standalone card shows the result and age of one API health request. Select **Logs** to inspect service output. |
+| Services: running, with no API address to ask | Pulsar found a running service but could not establish an API address for the health request. |
+| Services: Check it now found no service, Check it now could not tell | The standalone check found no matching service or could not check every machine. Use **Check it now** again before you act. |
 | Services: did not answer the service inventory | A node did not answer the inventory, so what runs there is unknown, not absent. Stop and Restart need every node to answer. |
 | Services: No Pulsar service is running, No Pulsar service was seen | Every node answered and none runs a Pulsar service; or none was seen on the nodes that answered, and the others are named as unknown. |
 | Services: processes Pulsar did not start, read-only | GPU work and containers on the nodes that Pulsar did not start. The page names them and offers nothing for them. |
 | Services: Started outside this catalog, for example by an experiment | A Pulsar-managed service whose spec this checkout does not publish. The page can show its logs and stop it; it has no recipe to check, restart or switch from. |
-| Services: not offered | **Restart…** or **Stop…** is left out for the reason given, for example a service started from a modified recipe, or on other nodes than Start would use. |
-| Services: Pulsar cannot see everything the service runs | **Stop…** is not offered while the named node does not answer the service inventory: Stop removes the service on every node, and Pulsar cannot see what runs on that one. Choose **Back**, then the page again once it answers. |
+| Services: not offered | The card explains each unavailable action. For example, **Restart…** requires a matching catalog recipe and serving machines. |
+| Services: Pulsar cannot see everything the service runs | A machine did not answer. **Stop service…** needs a complete inventory to identify every container. Choose **Refresh service information** when the machine answers. |
 | Why: not run: an earlier blocker ended the checks | **Diagnose startup problems…** lists the checks that Start skipped after a blocker. These checks have no result. Correct the problem and select **Check again**. |
 | Why: Nothing blocks it | Start's checks all passed without starting. **Serve a model…** starts it, after its plan. |
 | Why: Start's checks could not run | The dry run gave no answer Pulsar could read, for the reason given. **Run diagnostics** checks Docker, the GPUs and every node's prerequisites. |
 | Models: free, room for … of copies | Under **Storage…**, a node's free disk space from the model files scan, then what it can still copy from the storage budget: the smaller of disk free after the reserve and the copy budget left. |
 | Models: past its reserve | The node's disk is below its storage budget's reserve by that amount. **Free up space…** offers to move a home off it when another node has room. |
-| Models: not checked, so its files and room are unknown | The node did not answer the scan, so what is on it is unknown, not absent. Removing, moving or keeping files needs every node, so **Free up space…** offers nothing until it answers; choose **Look again**. |
+| Models: not checked, so its files and room are unknown | The machine did not answer the scan. Removing, moving or protecting copies requires a complete scan. Choose **Refresh storage information** when the machine answers. |
 | Models: home on, (also its copy there) | Where the model's *home* is: the copy Pulsar downloaded or restored and keeps, from which serving nodes are given copies. *also its copy there* means that node serves straight from the home. |
-| Models: copies on, no copies on serving nodes | The serving nodes that hold a *prepared copy* of the model, the files a service reads there; or none yet. **Get a model with a recipe ready to serve…** makes them. |
+| Models: copies on, no copies on serving nodes | The serving machines that hold prepared copies, or an indication that none exist. Select the recipe and choose **Prepare without starting…** to make copies. |
 | Models: ready to start (checked … ago) | **Serve a model…**'s *ready to start*, with the same age of the saved check it comes from. The scan on this page lists the files and does not repeat that check, so the age in the page's first line is the scan's, not the check's. `./pulsar models check SPEC` (**Check now** in the catalog menu) saves a new check. `check time unknown` stands for the age when the saved check's time cannot be read. |
-| Models: files not found on …, files could not be checked on … | The last saved check found the model ready to start, but the scan on this page is newer. It did not find a home or a copy that Pulsar's records name on that node; or it could not check one there, because the node did not answer or the folder could not be read as a complete copy. The page says so instead of *ready to start*. A record on a machine outside the saved membership does not count. Could not be checked is unknown, not absent: choose **Look again** once the node answers. **Serve a model…** and **Get a model with a recipe ready to serve…** check the files again when they make a plan, and the plan names what is in the way. |
-| Models: kept, not kept | Whether the model's copies are kept (pinned): **Free up space…** never offers a kept model and Purge refuses it. **Keep a model on the cluster…** keeps it or stops keeping it. |
-| Models: archived, verified … ago | Every required set of the model's files has an archive, with the age of its last verification. A removed model comes back from it without the internet. |
-| Models: partly archived, archive seen, not verified, no archive recorded | Only some of its files have a verified archive; an archive was seen at the last check but not verified; or Pulsar has no record of an archive. **Back up a model to the archive…** makes the missing ones; **Check the archive copies…** verifies them. |
+| Models: files not found on …, files could not be checked on … | The scan could not find or check the recorded files. A machine outside saved membership does not count. An unreadable folder leaves the result unknown. Choose **Refresh model information** when the machine answers. Serving and preparation check the files again before proceeding. |
+| Models: kept, not kept | **Protect serving copies…** pins the copies. **Free up space…** excludes them and Purge refuses them. Use **Remove protection…** to unpin the copies. |
+| Models: archived, verified … ago | Pulsar recorded a successful check for each required file set. The age shows the oldest of those checks. A backup can change later. Use **Storage… → Archives… → Verify backups…** to check it again. |
+| Models: partly archived, archive seen, not verified, no archive recorded | Only some sets have a verification record, verification is pending, or Pulsar has no record. Use **Storage… → Archives… → Back up a model…** or **Verify backups…**. |
 | Models: in use by a container | A container mounts the model's files, even a stopped one. **Free up space…** does not offer them; **Running services…** stops a Pulsar service, and Pulsar never removes a container it did not start. |
-| Models: no recipe in this catalog uses these files | Files on the nodes that no catalog recipe needs, such as a model downloaded before it has a recipe. The page names them read-only; with their manifest file, `./pulsar model remove --manifest FILE --plan` and `./pulsar model archive create --manifest FILE --plan` select them. |
+| Models: no recipe in this catalog uses these files | No catalog recipe needs the files. With a matching manifest, **Models on this cluster…** offers eligible file operations. Use `./pulsar model remove --manifest FILE --plan` or `./pulsar model archive create --manifest FILE --plan` for a preview. |
 | Models: size unknown | The size could not be read, for example of a copy that never finished. It is not zero. |
 | Storage: least room for copies | The smallest amount that any one machine could still copy at the last check. |
 | Storage: over limit, partial, room partly unknown, room unknown | Some machines exceeded their reserve or copy budget, or the budget did not cover every machine. Open **Storage…** to check the limits. |
 | Storage: room for … on … | What each node can still copy in the last saved storage budget, the smaller of disk free after the reserve and the copy budget left, with the budget's age. Nodes with the same room share a part. **Storage…** shows the whole table. |
 | Storage: past its reserve or copy budget by, headroom not observed | The node is past its reserve or its copy budget by that amount, or the budget could not tell what it can still copy. |
-| Storage: not observed yet, saved budget unreadable | No storage budget is saved yet, or it could not be read. **Storage…** reads one. |
+| Storage: Not checked | Home has no saved storage budget. Choose **Storage…** to check the machines. |
+| Storage: saved budget unreadable | Pulsar could not read the saved storage budget. Choose **Storage… → Refresh storage information**. |
 | Attention: the archive location setting could not be read | The archive location setting in `.env` or the environment is not a readable literal path. **Cluster…** → **Settings…** says where it is set. |
 | Attention: and … more | More items need attention than home shows; **Cluster…** shows them all. |
 | Attention: no model has files recorded yet | No recipe in the catalog has a *home* recorded, from Pulsar's saved records alone; the nodes may still hold model files, for example after the controller's records were lost. **Models… → Register existing model files…** scans the nodes and records what verifies. |
@@ -373,9 +377,9 @@ too. **Set up this cluster…**, **Complete SSH setup…** and the topology menu
 After discovery, review the machines found. From Home, choose **Look for a
 machine by address…**. The standalone setup command calls this **Add a machine
 by hostname or IP**. Enter one management address at a time. The review lists
-each added address once. **Remove an added address** drops one and reruns
-discovery without it. **Retry discovery** keeps the remaining addresses for
-this review.
+each added address once. Choose **Remove an added address…** to repeat
+discovery without that address. **Retry discovery** keeps the remaining
+addresses for this review.
 **Back** leaves setup without
 saving and exits with status 1; Escape from address entry returns to the review,
 and Ctrl-C exits setup.
@@ -1181,13 +1185,21 @@ node's hostname. A multi-node service's nodes are listed in role order, each
 with its rank, and the first is marked `serves the API`, as in
 `spark-3 · rank 0, serves the API`. `inventory --json` keeps its own order.
 
-In the menu, **Running services…** on home shows what runs and offers these
-commands by what they do: **Check it now** (`status`), **How to connect**,
-**Logs** (`logs`), **Restart…**, **Switch to another model…** and **Stop service…**.
-Only the [Running services…](#running-services) list offers **Stop all services…**. The service card
-states each fact with where it came from and its age: the service inventory
-holds the model, state, nodes, port and served model name, and **Check it
-now** adds the API address, whether a key is required and the health answer.
+Open [Running services…](#running-services) and select a service.
+The card gives the machines, model and observed port with the age of the inventory.
+Pulsar checks that the inventory matches the launch record before offering
+**Check health** and **How to connect**. The launch record states whether
+the service needs a key. **Check health** requests the API's current status.
+**View logs** opens the container output. **Verify running service** checks
+the running service and its files against the recorded launch.
+
+**Restart…**, **Switch to another model…** and **Stop service…** each require
+a separate review of the services and machines to stop.
+For independent launches of one recipe, **Stop service…** asks which machine.
+Check the container state beside each machine name. An exited container
+can still appear because Stop also removes it.
+The cursor starts on **Back**. The confirmation starts on **No**.
+Only the service list offers **Stop all services…**.
 
 **Running services… → Detailed inventory…** opens the inventory menu.
 Select a service and choose **Detailed status**, **View logs** or **Stop service**.
@@ -1377,14 +1389,19 @@ verifies existing bytes or a transfer before changing the home record.
 Archives and restoration run in the foreground; failures remain explicit.
 No background archive-job or receipt-recovery service is required.
 
-In the menu, **Storage… → Archives… → Back up a model…** covers every
-required snapshot of a model in one plan: one `archive create` step per
-snapshot that has no verified archive, each with its own preview at its turn.
-Snapshots already archived are named and left alone, since an existing archive
-is never replaced, and a snapshot with no home blocks the plan. **Check the
-archive copies…** is one plan of `archive verify` steps, one per archived
-snapshot.
-Both operations need an archive location.
+Choose **Storage… → Archives… → Back up a model…**. The plan skips sets
+with a verified backup on record at the active location. Each remaining
+set needs its original files. Pulsar checks each step again before it runs.
+If it finds an existing archive for that step, it verifies the archive
+and never replaces it.
+
+Choose **Verify backups…** to check the recorded backups against their
+expected hashes. The result names any sets without a recorded backup.
+
+Both operations require an archive location. If it is missing or
+unavailable, choose **Set archive location…**. The same editor opens from
+**Cluster… → Settings… → Archive location…**. Review the active location
+after you return. Saving a location alone never starts a backup or restore.
 Changing the location leaves the previous archives on disk.
 A receipt from a different location cannot confirm that the current one holds a backup.
 Use **Storage… → Move model files…** to move files between eligible machines.
@@ -1451,7 +1468,8 @@ node's records were lost with the controller's, Prepare stops at that folder;
 hashing every file, and never changes a folder that does not match (see
 [Prepare all serving nodes](#prepare-all-serving-nodes)).
 
-Choose **Models… → Register existing model files…** or **Storage… → Review unregistered files…**.
+Choose **Models… → Register existing model files…**.
+When the scan finds files to review, **Storage… → Review unregistered files…** opens the same review.
 Choose a recipe if several match. Review its expected files and machines.
 Pulsar lists the folders it cannot register and explains why.
 If the originals are on another recipe’s serving machine, choose the suggested recipe to register them.
@@ -1569,9 +1587,11 @@ The menu lists the largest estimated gains first. Options include removing a
 model from its serving nodes (Purge), removing it from the cluster (Purge, then
 Remove home, with its archive state said and an offer to back it up first),
 moving a home off a node past its reserve, and clearing unfinished copies.
-What cannot go is listed with its reason: a serving model, a kept model, a
-shared copy, or a container Pulsar did not start. **Keep a model on the cluster…** is
-Pin and Unpin by that name. See [Models and disk space…](#models-and-disk-space).
+The list explains why a model cannot be removed. For example, a service
+may still use its files or another recipe may share a copy.
+To pin or unpin copies, choose **Models… → Models on this cluster…**.
+Select a model and use **Protect serving copies…** or **Remove protection…**.
+See [Storage](#models-and-disk-space) for the full list of operations.
 
 The full preview identifies each affected spec and file set, the revision,
 the manifest and where the original files are. Protection and removal
@@ -1953,10 +1973,9 @@ from **Running services…**, **Models on this cluster…**, **Storage…** and
 **Check cluster health**, saves its observation on the controller in
 `.pulsar/service-inventory.json` and `.pulsar/storage-budget.json`; every
 discovery and cluster check saves `.pulsar/cluster-changes.json`. None is ever
-tracked. A record that is missing reads `not observed yet` or `not checked
-yet`, never as fine, and a saved file that cannot be read says so and is
-replaced by the next check. Saves of one record take turns under a
-lock file beside it, so an older inventory never replaces a newer one.
+tracked. Home shows `Not checked` when it has no saved observation.
+If a saved record is unreadable, run the indicated check to replace it.
+A lock beside each record prevents an older inventory from replacing a newer one.
 
 Without Gum the menu does not open; `./pulsar` names the commands behind its
 choices instead.
@@ -1970,11 +1989,12 @@ needs, which the operator approves once.
    topology detect --json`, which saves the changes noticed) unless the saved
    record is for the saved membership and under ten minutes old. With no
    change, or only nodes kept as only down, the list follows at once. A change
-   opens [Review detected changes…](#cluster) with two more choices: **Serve on
-   the cluster as saved**, and, while a Pulsar service runs and refuses the
-   save, **Stop the running service, save the change, then continue**. The
-   second lists the steps and starts on **Cancel**. Stop, saving membership
-   and recording SSH identities each require their own approval.
+   opens [Review detected changes…](#cluster). You can choose **Serve on
+   the cluster as saved**. If running services prevent an otherwise valid
+   save, the menu can offer to stop them, save the change and continue.
+   The plan starts on **Cancel**. **Stop services and save membership**
+   leads to separate confirmations for Stop, saving membership and
+   recording SSH identities. **Prepare without starting…** never offers a stop.
    If the stop is declined, refused or incomplete, the menu skips the save
    and enrollment. After a successful stop, those services stay down until
    you start a model. The next plan reuses each file copy that still verifies.
@@ -1990,9 +2010,9 @@ needs, which the operator approves once.
    checked on … · copies recorded on …`. The phrases come
    from saved records and one service inventory, which the menu reuses while
    it is under a minute old.
-3. **The machine.** A one-node recipe asks which machine serves it. **Serve a
-   model…**, **Switch to another model…** and **Get a model with a recipe ready
-   to serve…** ask the same question, and it offers the reachable machines with
+3. **The machine.** For a one-machine recipe, **Serve a model…**,
+   **Switch to another model…** and **Prepare without starting…** ask
+   which machine to use. The list includes reachable machines with
    working Docker and sufficient cold-start memory. If none pass, a machine can
    still appear, marked `stop required`, when stopping a running service the
    plan can stop would release memory. Start then rechecks memory. Switch
@@ -2051,10 +2071,9 @@ needs, which the operator approves once.
    the plan while any of its containers runs or the inventory could not say.
    Containers Pulsar did not start that have all exited hold no port and no
    GPU memory, so the plan names them in a note, leaves them alone and stays
-   runnable; Start checks the port and memory itself. GPU processes Pulsar did
-   not start are notes too. A plan that only gets the model ready (**Get it
-   ready, but do not start**, or **Get a model with a recipe ready to serve…**) starts
-   nothing, so none of these block it or are named in it.
+   runnable. Start checks the port and memory itself. Pulsar also reports
+   other GPU processes. **Prepare without starting** does not start or stop
+   services. It can prepare files while another service uses the API port.
    Steps whose preview cannot run yet (Prepare before a home exists, Start
    after a blocking check) are named as estimates. A memory warning that
    Start's dry run accepted is shown before approval: Start itself refuses on
@@ -2111,12 +2130,14 @@ needs, which the operator approves once.
    a service, select its previous recipe and machine order when offered.
    Pulsar needs a matching unmodified launch record and a current catalog recipe.
    It rechecks the machines and inventory after your choice.
-   A Start refused for nothing but its
-   memory warning says what the warning was and also offers **Start MODEL
-   with less free memory than recommended**, which runs `./pulsar start SPEC
-   --accept-memory-warn`; that choice appears on no other outcome and is never
-   part of a plan approved beforehand. After an interruption, inspect the result
-   before any retry. After an interrupted file operation, choose **Check model files**.
+   If only the memory warning prevented Start, review the warning.
+   Home can offer **Start MODEL with less free memory than recommended**
+   only after it confirms the recipe and obtains a complete inventory.
+   The recipe must have no remaining containers. The selected machines must
+   have no managed containers. The retry adds `--accept-memory-warn` to
+   `./pulsar start SPEC`. Approving the initial plan never approves this retry.
+   After an interruption, inspect the result before any retry.
+   After an interrupted file operation, choose **Check model files**.
    After interrupted image staging, choose **Check serving image**.
    Both checks use the reviewed machines in the same order. Neither repeats the transfer.
    After an interrupted Start, choose **Check the service now (read-only)**.
@@ -2129,9 +2150,10 @@ needs, which the operator approves once.
 
 Startup diagnostics, blocked catalog plans and cluster change reviews also
 start on **Back**. A plan to stop services before saving membership starts
-on **Cancel**. After a failed service or file check, select **Look again**
-to repeat it. **Try another path?** starts on **No** after an archive
-location error. Ctrl+C leaves a prompt with status 130.
+on **Cancel**. After a failed check, use **Refresh services** or
+**Refresh storage information** to check the affected machines again.
+**Try another path?** starts on **No** after an archive location error.
+Ctrl+C leaves a prompt with status 130.
 
 ### Running services…
 
@@ -2151,11 +2173,13 @@ returns to the same choices. Use **Refresh services** to check again or
 open **Detailed inventory…**.
 See the [Services labels](#catalog-labels).
 
-Each service has one name on every screen, as home's Serving line has it:
-`MODEL running on NODES · port PORT`, or `exited containers of MODEL remain on
-NODES`, with `· outside the catalog` for a service this checkout does not
-publish. A long model name keeps its end. The port appears only when
-Pulsar observed it on the serving machine that runs the API.
+The service list identifies a running service by its model and machines.
+For example, `MODEL running on NODES · port PORT` includes a port only if
+Pulsar observed it on the API machine. `exited containers of MODEL remain
+on NODES` identifies stopped containers. A long name keeps its end.
+When the catalog contains recipes, the list adds `· outside the catalog`
+to a service without a matching recipe. If the catalog is empty, open the
+service card to check for **Started outside this catalog**.
 
 ```
 <model> running on <node-1>, <node-2> · port 8000
@@ -2186,15 +2210,22 @@ The card also lists GPU work and containers outside Pulsar's control.
 | **Refresh service information** | Update the observed state and placement. | `./pulsar inventory --json` |
 | **Show report again** | When the service report does not fit above the choices, reopen it in the viewer. | Uses the captured report. |
 | **Open in catalog…** | Open the selected spec with the captured service information. | `./pulsar models show SPEC` |
-| **Restart…** | Stop then Start of the same recipe on the same nodes, as a two-step plan that starts on **Cancel** and runs as **Serve a model…**'s plans do. A pair Start ran on named nodes starts again on them, in the same order. Not offered for a modified recipe, or when Start would not run it on the nodes it runs on; the card says why. | `./pulsar stop SPEC`, then `./pulsar start SPEC` (with `--placement-nodes` for a pair on named nodes) |
+| **Restart…** | Review a Stop followed by a Start with the same recipe and machine order. The plan starts on **Cancel**. The card explains when Restart is unavailable. | For one machine, `./pulsar stop SPEC --node NODE`, then `./pulsar start SPEC --node NODE`. For a distributed service, see the plan for the machine order. |
 | **Switch to another model…** | The Serve list; the plan it builds stops this service directly before Start, even when the new recipe uses other nodes. | the plan's commands |
-| **Stop service…** | Review the selected service and its machines. Only the approved containers can be removed. | `./pulsar stop SPEC` with an additional identity check in the menu |
+| **Stop service…** | Review the selected service and its machines. Only the approved containers can be removed. | `./pulsar stop SPEC --node NODE` for one independent launch. Omit `--node` for a distributed service. The menu also checks container identities. |
 | **Stop all services…** (list only) | Review every managed service and machine together. | `./pulsar stop --all --yes` with the same additional check |
+
+Without `--node`, `./pulsar stop SPEC` can stop every independent launch of the same recipe.
+The direct command acts immediately. Check the machine before you run it.
 
 An override can change the recipe used at launch.
 **Modified recipe** shows the selected and effective spec IDs when the inventory records both.
 Published results apply to the selected spec. Use them only as a reference for a modified recipe.
-Returning from catalog inspection reuses the current inventory even after a minute. A catalog operation requests a fresh check.
+When you use **Open in catalog…**, reading a recipe or its results keeps the
+service inventory, even after a minute. Under **Advanced operations…**,
+**Service logs** reads only the selected containers. **Verify running service**
+and **Stop service…** check the original selection again, even after preparation.
+If the service changes, return to **Running services…** and select it again.
 
 For a service outside the catalog, you can refresh its information,
 read **View logs** and use **Stop service…** when eligible. Stop and
@@ -2203,8 +2234,9 @@ stop the service; the card says why, naming a node that did not answer:
 `Stop not offered while <node-3> does not answer, because Pulsar cannot see
 everything the service runs`.
 None of these choices passes `--replace`, `--pull-image` or
-`--accept-memory-warn`. With nothing running it offers **Serve a model…**,
-**Look again** and **Back**.
+`--accept-memory-warn`. When a complete inventory shows no services,
+the list offers **Serve a model…**, **Refresh services**,
+**Detailed inventory…** and **Back**.
 
 ### Models…
 
@@ -2217,6 +2249,8 @@ machines. **Check running services** reads the service inventory.
 Select a recipe. **View recipe** is the default and shows its saved configuration.
 For supported recipes, **Serve model…** and **Prepare without starting…** open
 the planner for that exact recipe. Preparation never stops or starts a service.
+**Published results** describe the selected catalog recipe. If the service
+uses a modified recipe, use these measurements for reference only.
 **Diagnose startup problems…** runs Start's checks without starting the model.
 Each shortcut checks the selected recipe before it contacts machines.
 
@@ -2224,6 +2258,22 @@ Each shortcut checks the selected recipe before it contacts machines.
 offers a file check, a full audit and backup verification where available.
 An audit hashes every required file and can take many minutes. Backup
 verification covers all declared archives.
+
+After an interrupted restore, choose **Verify files… → Check model files**
+before retrying. If **Create backup…** cannot save its record, the backup
+may already exist. Even an exit status of 2 can follow a completed copy.
+
+- To check every backup, use **Verify files… → Verify backup (all declared archives)**.
+  In the standalone catalog, use **Storage and archive… → Verify archive**.
+- To check one named file set, run `./pulsar model archive verify SPEC --snapshot NAME`.
+  The outcome shows this command under **Verify this file set** after a failed or
+  interrupted backup of a named set, below the command that ran.
+  The full check stops at the first failure.
+  For example, a missing target can prevent the check of the draft.
+
+Verification does not save a backup record. If the copy verifies, correct the
+recording error. Then review **Create backup…** again for that same file set.
+Pulsar verifies the existing copy before recording it. It never replaces the copy.
 
 **Advanced operations…** groups the eligible operations for this recipe.
 **Launch options…** checks prerequisites and serving images. It can also
@@ -2252,6 +2302,10 @@ Choose a model revision. **Files and locations** shows the full revision,
 manifest and locations. When several recipes use the same files, select the
 recipe for the operation. Review all affected file sets before confirmation.
 After a change, the menu looks for that model, revision and manifest again.
+**Protect serving copies…** pins copies. **Remove protection…** unpins them.
+Neither action deletes files. Use **Move files…** to change the machine
+that holds the originals. **Create backup…** and **Verify backup** use
+the same location and reviews as **Storage… → Archives…**.
 
 Files without a recipe can still move, receive a backup, have that backup
 verified or be removed when the saved manifest matches. If that manifest is
@@ -2280,7 +2334,12 @@ still listed, even when another item now occupies its old row. For example,
 leaving **Switch to another model…** without running a plan takes you back
 to the service that opened the list. A plan always starts on **Cancel**.
 
-### Models and disk space…
+Several catalog recipes can share one local model. In **Models on this cluster…**,
+choose **Open in catalog…** and select a recipe. After you read the recipe or
+its results, **Back** returns to the same recipe in the list. After an operation,
+Pulsar refreshes the model information.
+
+### Models and disk space
 
 **Storage…** shows the latest file scan and storage budget with their ages.
 Opening this overview starts background checks for the rest of the menu session.
@@ -2303,92 +2362,62 @@ A storage change makes both checks due. A service change makes the file scan due
 If another session is checking the same data, the menu shares its results.
 A slow check can finish even if the other result ages past a minute during the wait.
 If the shared cache is unavailable, the controls check the nodes directly.
-**Look again (checks nodes now)** and returning from a storage operation request fresh observations.
-Each operation still checks its plan against the nodes before changing storage.
+**Refresh storage information** requests new observations. Each operation
+checks its plan against the machines before changing storage.
 
-```
-Models and disk space
-Checked   2 minutes ago · 3 nodes
+Start in **Models…** to work with one model. Start in **Storage…** to
+compare disk usage, inspect files or work with backups. A file set can
+belong to more than one recipe. Check the list of affected recipes and
+machines before you approve any change.
 
-Room on each node
-  <node-1>  1.44 TiB free · 10.0 GiB past its reserve
-  <node-2>  1.99 TiB free · room for 1.80 TiB of copies
-  <node-3>  not checked, so its files and room are unknown
-
-Models on the cluster
-  <model>
-    212 GiB · home on <node-1> (also its copy there) · copies on <node-2>
-      ready to start (checked 2 hours ago) · kept · archived, verified 4 days ago
-```
-
-A model's recipes are told apart by what differs, as the Serve list does. Its
-facts come from the scan and the catalog's saved records: its size, where its
-*home* is (the copy Pulsar downloaded or restored and keeps) and its *copies*
-(what each serving node loads), Serve's readiness phrase, whether it is kept,
-and its archive state (see the [Models labels](#catalog-labels)). *ready to
-start* is the result of the last saved check, which the scan does not repeat,
-so it carries that check's own age. Where the scan, which is newer, did not
-find a home or a copy that the records name, or could not check one, the page
-says `files not found on NODE` or `files could not be checked on NODE`
-instead. Files no catalog recipe uses are named with their archive state; see
-[files that no recipe uses](#files-that-no-recipe-uses). A node that did not
-answer is unknown, not absent, and since Purge, Remove home, Move home and Pin
-need every node, nothing that changes files is offered while one does not
-answer. Without an archive location the page says that **Cluster… →
-Settings…** sets it instead of offering **Back up a model to the archive…** and
-**Check the archive copies…**.
-
-The choices follow a model's life on the cluster, in four groups with a blank
-line between them: bring its files, protect them, make room, then look at what
-is there. A choice whose label cannot say what it does has a second line under
-it, indented, in lower case: `files and hashes only, to one node` under
-**Download a model that has no recipe yet…**. A choice and its second line are
-one cursor stop. When the terminal is too short for the page and these lines
-together, the labels are shown alone, so the page stays above its choices; when
-it is too short for the labels too, the page opens in the pager first.
-
-| Choice | Does | Same as |
+| Choice | Effect | Command |
 | --- | --- | --- |
-| **Download a model that has no recipe yet…** | Asks for the model on Hugging Face, the commit, branch or tag, and the node; shows the command's own preview and starts on **Cancel**; then downloads and checks the files, or keeps files already on that node, and saves their manifest. The command refuses a second copy before it downloads; see [Download a model before it has a spec](#download-a-model-before-it-has-a-spec). | `./pulsar model acquire --model-id ORG/NAME --model-commit COMMIT --node NODE --manifest-out FILE --yes` |
-| **Get a model with a recipe ready to serve…** | **Serve a model…**'s change check, list and plan, composed without Stop and Start: the files, the copies and the serving image. A change found on entry opens Review with **Get it ready on the cluster as saved**, never a Stop to save it, since nothing would start after it. | `./pulsar model acquire`/`restore`/`prepare`, `image stage` |
-| **Move a model to another node…** | Lists each *home* on the cluster. One that nothing depends on is offered as **Move MODEL from NODE**; the menu then asks which node should keep the files, of the nodes that can take them, and shows the plan with the cursor on **Cancel**. A home with copies, a container that mounts it, or files that could not be checked is named with why it stays. No plan chooses the node. | `./pulsar model move SPEC --node NODE`, or `--manifest FILE` for files no recipe uses |
-| **Keep a model on the cluster…** | **Keep MODEL on the cluster** marks its copies as kept (pins them) so **Free up space…** never offers them; **Stop keeping MODEL** lifts it. Nothing is copied or deleted. | `./pulsar model pin SPEC`, `./pulsar model unpin SPEC` |
-| **Back up a model to the archive…** | One plan with a step for each required set of the model's files that has no verified archive; an archive already there is verified, never replaced. | `./pulsar model archive create SPEC --snapshot NAME`, or `--manifest FILE` |
-| **Check the archive copies…** | One plan with a step for each archived set of the model's files, read and compared with their expected hashes; nothing is changed. | `./pulsar model archive verify SPEC --snapshot NAME`, or `--manifest FILE` |
-| **Free up space…** | What can go, largest gain first, each with what it frees and what it costs to get back; then what cannot go and why. Each line opens its plan. | `./pulsar model purge SPEC`, `model remove SPEC`, `model move SPEC --node NODE`; with `--manifest FILE` in place of `SPEC` for files no recipe uses |
-| **Register existing model files…** | One plan from the same scan: record each home folder found through Download's own reuse, then take over each recipe's copies no record names after checking every file; what neither can record is listed with why. | `./pulsar model acquire SPEC --node NODE`, `./pulsar model prepare SPEC --adopt-unrecorded` |
-| **Look again (checks nodes now)** | A new scan and budget. | `./pulsar model files`, `./pulsar model budget` |
+| **Models… → Download a model without a recipe…** | Resolve the revision, review reusable files and save a manifest for the selected machine. | `./pulsar model acquire --model-id ORG/NAME --model-commit COMMIT --node NODE --manifest-out FILE --plan` |
+| **Models… → Browse catalog… → Prepare without starting…** | Review the original files, serving copies and image. Preparation never stops or starts a service. | `./pulsar model acquire`, `model restore`, `model prepare`, `image stage` as needed |
+| **Models on this cluster… → Protect serving copies…** or **Remove protection…** | Pin or unpin a recipe's copies. Its original files stay in place. | `./pulsar model pin SPEC --plan` or `./pulsar model unpin SPEC --plan` |
+| **Models… → Register existing model files…** or **Storage… → Review unregistered files…** when available | Check originals and serving copies before recording them for a selected recipe. | Use the menu for registration alone. Standalone commands can download or copy files. |
+| **Storage… → Move model files…** | Select the original files and a destination. A dependent copy, mounted folder or incomplete scan can block a move. | `./pulsar model move SPEC --snapshot NAME --node NODE --plan` |
+| **Archives… → Back up a model…** | Review the sets without a verified backup on record. Use **Verify backups…** to recheck existing backups. | `./pulsar model archive create SPEC --snapshot NAME --plan` |
+| **Archives… → Restore a model…** | Select the archived sets for a catalog recipe and the machine that will hold them. | `./pulsar model restore SPEC --snapshot NAME --node NODE --plan` |
+| **Archives… → Verify backups…** | Read each recorded archive and check its hashes. | `./pulsar model archive verify SPEC --snapshot NAME` |
+| **Storage… → Free up space…** | Review estimates, affected files and recovery options. Select one option to open its plan. | `./pulsar model purge SPEC --plan`, `./pulsar model remove SPEC --snapshot NAME --plan` or the move preview above |
+| **Refresh storage information** or **Refresh model information** | Request a new file scan and budget. | `./pulsar model files` and `./pulsar model budget` |
 
-For **Download a model that has no recipe yet…**, the menu shows the
-resolved commit and destination. Before it runs, it checks a second
-preview against the reviewed files, machine, manifest and archive state.
-If any of these change, review a new plan. **Show full plan** includes
-the manifest path when the short view omits it.
+Commands with `--plan` preview the change. Check the machines and files.
+Replace `--plan` with `--yes` only when you approve the change.
+Use `--snapshot NAME` for a named file set. Use `target` for the serving model.
+For files without a recipe, see [Files that no recipe uses](#files-that-no-recipe-uses).
 
-**Free up space…** lists outcomes, not operations:
+For [downloads without a recipe](#download-a-model-before-it-has-a-spec),
+review the resolved commit and destination. Before downloading, Pulsar
+compares the files, machine, manifest and archive state with the approved
+preview. Changes require a new review. **Show full plan** includes the
+manifest path when the short view omits it.
+
+**Free up space…** groups the choices by what they would remove or move.
 
 - `Remove MODEL from NODES: frees SIZE` deletes the copies only that recipe
-  uses (Purge). Its home stays, so serving it again copies from there with no
-  download. The size is the Model files page's estimate: copies another recipe
-  shares, and the home used as a copy, free nothing. Unfinished copies the
-  recipe recorded are cleared with them.
+  uses (Purge). Pulsar keeps the original files and any copies another recipe
+  still uses. The size estimate excludes those files. Purge also clears the
+  unfinished copies recorded for that recipe.
+
+  Check the original files and backups for each set, including the draft.
+  If a set has no usable originals or backup, you may need to download it again.
 - `Remove MODEL from the cluster: frees SIZE` deletes the copies of every
-  recipe that uses those files, then each home (Purge, then Remove home). It
-  says whether a verified archive brings the model back without the internet;
-  without one it says a download would be needed, and its plan offers **Back it
-  up first, then remove it**, which adds the archive steps before the others.
+  recipe that uses those files, then each home (Purge, then Remove home).
+  The plan identifies other recipes that need the same original files.
+  Review the last backup verification for each set before confirming removal.
   It is offered only when every recipe that uses the files can be purged and
   needs no other files. A copy two of those recipes share frees nothing
   through either one's estimate, though both Purges together delete it, so
   the figure then reads `frees at least`. A recipe served from its home only
-  releases it; its step says so. A verified archive is said to bring the
-  model back only while the archive location is set.
+  releases the reference to that home. The plan lists this step.
+  Restoring a backup requires an accessible archive location.
 - `Move the files of MODEL from NODE to NODE: frees SIZE on NODE` is offered
   only when a node is past its storage budget's reserve, another node's homes
   folder has room for the files after its reserve, and nothing depends on the
-  home: Move home refuses a home with copies. The move is a named step the
-  operator approves; no plan moves a home on its own. **Move a model to
-  another node…** moves a home at any time, to the node the operator names.
+   home. A move needs your approval. **Move model files…** lets you select
+   an eligible destination even when the current machine has enough space.
 - **Clear unfinished copies** names the model, machines and number of recorded
   copies that never finished. The scan does not measure their sizes.
 
@@ -2397,54 +2426,53 @@ the manifest path when the short view omits it.
 A plan can also clear unfinished copies or release the last reference to a
 shared file. Overlapping options are alternatives. Do not add their estimates.
 
-Under them, what cannot go, with its reason and the choice that lifts it: a
-serving model (stop it through **Running services…**), a kept model (**Stop
-keeping MODEL**, its own plan), copies another recipe shares (their files
-stay), a container Pulsar did not start that mounts the files (named,
-read-only), a model whose copies could not all be checked on a node that
-answered (what it would free there is unknown, so nothing is offered for it),
-unfinished downloads no record names, and files no catalog recipe uses when
-their home cannot go. Nothing that is kept stops being kept on its own, no
-archive is deleted, and no file Pulsar has no record of is deleted.
+**Free up space…** also explains why some files must stay.
+
+- For a serving model, check **Running services…** before considering a stop.
+- For protected serving copies, **Remove protection from MODEL** opens a separate
+  plan. Removing protection leaves the files in place.
+- Shared files stay while another recipe needs them. The report also names
+  containers outside Pulsar that use the files.
+- If Pulsar cannot check every copy, it cannot offer removal or estimate the space.
+  Refresh the storage information and review the result again.
+
+Unrecorded downloads and files without a recipe can also appear here.
+Pulsar keeps unrecorded files and never deletes an archive.
 
 #### Files that no recipe uses
 
-A model downloaded before it has a recipe, or one whose recipe left the
-catalog, has a home that no catalog recipe names. The page shows it as `MODEL @
-COMMIT`, with its size, its node and its archive state. Without a recipe a
-command selects these files with `--manifest FILE`, so the page offers a choice
-for them only when a valid manifest of the same files is saved under
-`.pulsar/manifests/` of the checkout, where **Download a model that has no
-recipe yet…** saves it:
+A download can have no recipe yet. A recipe can also leave the catalog.
+Pulsar identifies the remaining files by model, commit and manifest.
+**Models… → Download a model without a recipe…** saves a manifest under
+`.pulsar/manifests/` in this checkout. File operations require a valid
+manifest for those exact files. The commands use `--manifest FILE`
+in place of a spec.
 
-- **Free up space…** offers `Remove MODEL @ COMMIT from the cluster: frees
-  SIZE`, one Remove home step. It says whether a verified archive brings the
-  files back, and without one its plan offers **Back it up first, then remove
-  it**. A node past its reserve also gets `Move the files of MODEL @ COMMIT
-  from NODE to NODE`; with no recipe, any node with room can keep them.
-- **Move a model to another node…** offers `Move MODEL @ COMMIT from NODE` at
-  any time, for a download that went to the wrong node.
-- **Back up a model to the archive…** offers `Back up MODEL @ COMMIT` while no
-  archive is recorded, and **Check the archive copies…** offers `Check the
-  archive of MODEL @ COMMIT` once one is.
+- **Free up space…** shows the estimated space you can recover and the
+  last recorded backup check. **Back up first, then remove…** opens a
+  new review. It can recheck a recorded backup or create a missing one.
+- **Move model files…** lets you select a machine with enough room.
+- **Archives… → Back up a model…** offers eligible originals.
+  **Verify backups…** checks the recorded archive.
 
-Each step runs its own preview when its turn comes. The manifest file is read
-again then, and a step stops before it changes anything when the file names
-other files than when the plan was made. The home stays, with the reason said,
-while copies made for a recipe outside the catalog use it, a container mounts
-it, or its files or containers could not be checked. Without the saved file
-the page says so and offers nothing for these files. **Download a model that
-has no recipe yet…** saves the file: chosen for the same model, commit and
-node, it keeps the files that are there and downloads nothing. The saved
-manifest file is never deleted. To get removed files back from their archive,
-choose **Download a model that has no recipe yet…** for the same model and
-commit: the command refuses the download and names the restore command.
+Each step checks its manifest again. A change to the selected files stops
+the plan. Pulsar preserves originals that a serving copy or container uses.
+It also preserves them when the file or container checks are incomplete.
 
-**Models… → Register existing model files…** is for files the nodes hold
-that Pulsar's records do not name, for example after the controller's records,
-or a node's, were lost. When space permits, Home suggests this action
-if membership is saved and no catalog recipe has a home recorded. It reads the same scan as
-the page, and the page itself says on which nodes it found such files. Its plan:
+If the manifest is missing, select the same model, commit and machine in
+**Download a model without a recipe…**. Check that the preview will reuse
+the files. The saved manifest survives removal of the model files.
+To recover removed files, select the same model and commit. When Pulsar
+finds an existing backup, it refuses the download and shows the restore preview command.
+
+#### Register existing files
+
+Use **Models… → Register existing model files…** if records are missing
+on the controller or a serving machine. Home may suggest registration
+when the catalog has recipes but no recorded originals. **Storage… →
+Review unregistered files…** opens the same review from the file scan.
+Select a recipe when several match. Check the folders and machines for
+each step.
 
 - `Record the files of MODEL found on NODE (SIZE) as its home`, one step per
   home folder of a required snapshot that no record names: Download's own
@@ -2457,23 +2485,22 @@ the page, and the page itself says on which nodes it found such files. Its plan:
   step per recipe: `model prepare SPEC --adopt-unrecorded` (see [Prepare all
   serving nodes](#prepare-all-serving-nodes)), the only place the menu passes
   that flag. It comes after any step that records the model's home, since
-  Prepare needs one, and is an estimate until then. When Prepare's preview
-  also copies the files to a serving node that has none, the step says so.
+   Prepare needs a registered original. The plan marks the step as an
+   estimate until it can check the new record. Registration rejects a
+   preview that would copy files to another machine.
 
-Every file is hashed when no record names the folder, so each step can take a
-while. Each step checks first when its turn comes and stops the run when it is
-blocked or would do more than it says, for example download or copy to a node
-the plan did not name. Under the steps, what it found but cannot record, each
-with why and what gets the model back: the same files found on two nodes
-(Download records one home), files that could not be read as a complete copy,
-a copy whose model has no home to record it against, a copy on a node that
-does not serve its recipe, files and copies of recipes outside this catalog,
-and unfinished downloads or copies. **Get a model with a recipe ready to
-serve…** restores or downloads a model instead. A node that did not answer is
-named: its files are unknown, not absent, and nothing is offered there. Nothing
-is downloaded, deleted or moved. When **Serve a model…** or **Get a model with
-a recipe ready to serve…** meets such a copy, its plan stops and names this
-choice.
+Registration checks the files against their expected hashes. Large sets
+can take time. An interrupted step leaves completed registrations intact.
+Review these files before you try again. Registration does not download,
+copy, move or delete model files.
+
+The plan explains incomplete folders, duplicate originals and copies that
+do not match a serving machine. A missing response leaves the files on
+that machine unknown. Inspect **Storage… → File inventory…** and refresh
+the scan when all machines answer. If a recipe needs new files, choose
+**Prepare without starting…** and review the separate transfer plan.
+
+#### Review a storage plan
 
 Each storage plan shows its steps, what changes, what stays, and what
 happens if a step fails. The cursor starts on **Cancel**.
@@ -2484,18 +2511,34 @@ together. **Show full plan** opens the same plan again. Resizing the
 terminal restores **Cancel**. If the changes still cannot fit with the
 choices, enlarge the terminal before approving the operation.
 
-From Home, each approval names its operation. **Back up first, then remove…**
-shows a revised plan and returns the cursor to **Cancel**. Confirm the
-combined operation separately. If the files or their use change after
-backup, review the new removal plan before proceeding.
+From Home, each approval names its operation. **Backup recorded** shows
+when a previous verification succeeded. A failed check can leave that
+record in place. Recovery may still require a download.
+
+To check the backups before removing originals, choose **Back up first, then remove…**.
+You can choose it even if every set has a record. This choice opens
+the archive settings if the location needs attention. After setup,
+Pulsar checks the selected files again. If a cleanup step would now delete
+more copies, review the files again.
+The revised plan starts on **Cancel**. Confirm the combined operation
+separately. Pulsar checks every required set, including
+sets with saved backup records. It verifies existing backups and creates
+missing ones. If any required backup fails or remains incomplete, Pulsar
+reports progress and removes nothing.
+
+After backup, Pulsar scans the files again. If the files or their use change,
+review the new removal plan before proceeding. If you interrupt the first
+cleanup preview, the completed backups remain. No removal has run.
 
 Pulsar runs the available previews before showing the plan. The preview
 for removing the home must wait for Purge, so the plan marks it as an
-estimate. At its turn each step runs its own `--plan --json` again and
-stops the run before it changes anything when it is blocked or would do more
-than the plan said, for example delete copies on another node. The outcome
-names the commands that ran under `Same as:`, and the page then reads the
-files again.
+estimate. Before each change, Pulsar checks the step again with
+`--plan --json`. It stops if the step is blocked or would exceed the
+approved changes. Backup verification reads files without a preview.
+
+The outcome lists the commands that ran under `Same as:` when an equivalent
+command exists. Registration omits this list. On their own, `model acquire`
+can download files and `model prepare --adopt-unrecorded` can copy files.
 
 Without Gum the page does not open; it names the commands behind its choices.
 
@@ -2552,14 +2595,15 @@ when a saved record changed. Its choices:
   view. **Check again** prints a new line; **Show report again** does
   not, because the line is still on screen when the pager closes. Its findings are
   saved beside the changes noticed, so home and this frame show them later.
-  Under the report: **Review detected changes…** when
-  discovery noticed a change, **Show report again**, **Check again** and
-  **Back**. It replaces the earlier home menu's **Cluster overview**.
+  The report offers **Show report again**, **Check again** and **Back**.
+  **Review detected changes…** also appears if discovery found changes
+  or did not finish.
 - **Run diagnostics** checks the machines with `./pulsar doctor`.
-- **Review detected changes…** appears when discovery found differences. It shows
-  saved membership against what the last discovery saw, printed above its
-  choices when both fit the terminal and in the pager when they do not, then
-  one question:
+- **Review detected changes…** appears when discovery found changes or
+  did not finish. If discovery did not finish, choose **Check cluster health**
+  to try again. Pulsar cannot save membership from an incomplete discovery.
+  When discovery finds changes, compare the saved machines with the results.
+  A long report opens in the pager. The choices depend on which machines answered.
   - every member answered: **Save the cluster as it is now** (`./pulsar
     topology configure`);
   - a member did not answer: **Keep NODE; it is only down**, which records
@@ -2767,12 +2811,13 @@ node runs it, so starting it won't conflict; a refused Start, a failed check or
 a blocked launch check is marked `✗` and its reasons are in the output above.
 `?` marks an outcome Stack could not establish (exit 3). After Live status it
 means a node could not be observed, so do not start the model yet; after an
-action it names the inspection to run before retrying. A request rejected before
-it ran (exit 2) changed nothing. A refused `--plan` preview says the operation
-is not possible now. In the catalog menu, a command ended by a signal
+action it names the inspection to run before retrying. A request rejected
+before it ran changed nothing. Backup creation can also return exit 2 after
+copying the files if Pulsar cannot record the backup. Verify the copy before
+retrying. A refused `--plan` preview changes nothing. In the catalog menu, a command ended by a signal
 (128+signal) is reported as an interruption, as described next.
 
-Every outcome ends with the command that does the same, such as `Same as:
+Each outcome shows the command that ran, such as `Same as:
 ./pulsar model restore 139908cf23bb --node spark-1 --yes`, so it can be
 repeated or scripted. It is the command the menu ran, in its operator form:
 the spec as a 12-character prefix where the command accepts one, and nodes by
@@ -2794,9 +2839,11 @@ During a catalog operation, Ctrl-C requests interruption from the existing
 command; the menu resumes when that command exits. The menu does not infer
 confirmed cleanup, absence of a service, or unchanged files from the exit code.
 It labels the interruption even when a concurrent command completion returned
-zero, retains the command's output, and gives an explicit next inspection:
-**Check now** for storage, **Live status** for Start/Stop, or **Check serving image**
-for image staging. These are suggestions, not automatic actions. Existing
+zero and retains the command's output. After backup creation, verify the
+backup. For a named set, use the command under **Verify this file set**.
+The standalone catalog suggests **Check now** for other storage changes,
+**Live status** for Start or Stop, and **Check serving image** for image staging.
+You decide when to run the check. Existing
 backend cleanup and retry behavior continues to own retained staging and service
 resources. Other command menus retain their command's interrupt exit status.
 
@@ -2826,9 +2873,9 @@ now does), the suggestion is the next required snapshot without a home, then
 the suggestion is **Start**, which rechecks its prerequisites. Prepare saves no
 observation, so the frame's Files field reads `prepared in this session (…);
 saved check: …` until the next Check now. Other storage changes still suggest
-**Check now**, and so does any storage change that fails, since it may have
-partial effects; one rejected before it ran (exit 2) changes nothing. Each
-operation keeps its own preview and confirmation.
+**Check now**. A failed storage change can have partial effects.
+After a backup fails, verify the files in the archive before retrying.
+Each operation keeps its own preview and confirmation.
 
 ### Launch options
 

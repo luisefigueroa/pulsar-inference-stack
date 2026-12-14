@@ -185,6 +185,37 @@ class Help(unittest.TestCase):
                 self.assertNotIn("Check the cluster now", text)
                 self.assertNotIn("Review what changed…", text)
 
+    def test_status_help_points_to_current_service_and_file_actions(self):
+        text = " ".join(self.run_help(("help", "labels"), 80).split())
+        for action in ("Check health", "View logs", "Refresh service information", "Stop service…",
+                       "Refresh storage information", "Refresh model information", "Protect serving copies…",
+                       "Remove protection…", "Prepare without starting…", "Verify backups…"):
+            with self.subTest(action=action):
+                self.assertIn(action, text)
+        for old in ("Get a model with a recipe ready to serve…", "Check the archive copies…",
+                    "Back up a model to the archive…", "Keep a model on the cluster…"):
+            with self.subTest(old=old):
+                self.assertNotIn(old, text)
+
+    def test_service_status_help_distinguishes_home_from_the_standalone_card(self):
+        labels = dict(help_pages.labels())
+        for field, action in (("Cluster", "Check cluster health"), ("Services", "Running services…"),
+                              ("Storage", "Storage…")):
+            with self.subTest(field=field):
+                self.assertIn(action, labels[field + ": Not checked"])
+        home = labels["Services: Not checked. Choose Check health."]
+        self.assertIn("Running services…", home)
+        self.assertIn("Check health", home)
+        self.assertIn("View logs", labels["Services: Healthy, Did not pass the API health check"])
+        for status in ("not checked here; choose Check it now", "not in the service inventory; choose Check it now",
+                       "Check it now found no service, Check it now could not tell"):
+            with self.subTest(status=status):
+                meaning = labels["Services: " + status]
+                self.assertIn("standalone", meaning)
+                self.assertIn("Check it now", meaning)
+                self.assertNotIn("Refresh service information", meaning)
+        self.assertIn("**Logs**", labels["Services: answered /health, did not answer /health"])
+
     def test_labels_page_shows_every_row_of_the_docs_table_under_its_field(self):
         lines = (ROOT / "docs/OPERATIONS.md").read_text().split("## Catalog labels\n", 1)[1].split("\n## ", 1)[0]
         rows = [line.strip("|").split(" | ") for line in lines.splitlines() if line.startswith("| ")][2:]

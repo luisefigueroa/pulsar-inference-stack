@@ -211,6 +211,41 @@ class SameAs(unittest.TestCase):
                 self.assertEqual(menu_outcome.operator_command(argv, names), expected)
         self.assertIsNone(menu_outcome.operator_command(["/repo/scripts/unknown.sh", spec]))
 
+    def test_failed_named_backup_shows_a_separate_read_only_check_for_that_set(self):
+        import shlex
+
+        for status, options, name in (("2", ["--browse"], "draft"), ("1", [], "target"),
+                                      ("130", ["--interrupted"], "draft"), ("0", ["--browse", "--interrupted"], "draft")):
+            with self.subTest(status=status, options=options, name=name):
+                output = io.StringIO()
+                with redirect_stdout(output), unittest.mock.patch.dict(os.environ, {"COLUMNS": "32"}):
+                    menu_outcome.main(["--action", "archive", "--label", "Create backup", "--subject", "M",
+                                       "--status", status, "--elapsed", "1s", *options, "--command",
+                                       "/repo/scripts/model-library.sh", "archive", "create", self.SPEC,
+                                       "--snapshot", name, "--yes"])
+                report = output.getvalue().replace("\\\n", "")
+                self.assertIn("Verify this file set", report)
+                attempt, check = report.split("Verify this file set")
+                _, ran = attempt.split("Same as:")
+                self.assertIn("(read-only)", check)
+                self.assertEqual(shlex.split(check[check.index("./pulsar"):]),
+                                 ["./pulsar", "model", "archive", "verify", self.SPEC[:12], "--snapshot", name])
+                self.assertEqual(shlex.split(ran), ["./pulsar", "model", "archive", "create", self.SPEC[:12],
+                                                    "--snapshot", name, "--yes"])
+
+    def test_named_backup_check_is_only_for_an_unsuccessful_copy_attempt(self):
+        for options, selection in ((["--status", "0"], ["--snapshot", "draft", "--yes"]),
+                                   (["--status", "2", "--preview"], ["--snapshot", "draft", "--plan"]),
+                                   (["--status", "2"], ["--yes"])):
+            with self.subTest(options=options, selection=selection):
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    menu_outcome.main(["--action", "archive", "--label", "Create backup", "--subject", "M",
+                                       *options, "--command", "model-library.sh", "archive", "create",
+                                       self.SPEC, *selection])
+                self.assertNotIn("Verify this file set", output.getvalue())
+                self.assertEqual(output.getvalue().count("./pulsar"), 1)
+
     def test_the_card_ends_with_the_command(self):
         output = io.StringIO()
         with redirect_stdout(output):

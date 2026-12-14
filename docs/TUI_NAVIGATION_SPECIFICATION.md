@@ -3,8 +3,8 @@
 **Approved navigation baseline · 2026-12-12**
 
 This document specifies the interactive terminal user interface (TUI), its
-navigation, and its workflows. It describes the target design. Implementation
-and acceptance testing remain pending.
+navigation, and its workflows. The examples illustrate the approved design.
+Section 16 defines acceptance criteria. Operator assessment remains pending.
 
 The action map uses [commit `bd05750`](https://github.com/luisefigueroa/pulsar-inference-stack/commit/bd057502001356176f3496f36b8d81731b569392).
 For the current interface, see the [menu reference](OPERATIONS.md#menu-reference)
@@ -2063,8 +2063,8 @@ Keep each previous route until its replacement passes the applicable checks.
 ## 18. Verification of the specification
 
 The following counts come from static inspection of the reviewed commit.
-They describe the source inventory and migration coverage. Runtime testing
-of the redesigned interface remains pending.
+They describe the source inventory and migration coverage at that commit.
+These counts measure neither runtime behavior nor operator task completion.
 
 | Verification | Result |
 | --- | --- |
