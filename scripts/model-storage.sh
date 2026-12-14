@@ -989,8 +989,8 @@ compare_catalog_spec() {
   local spec="$1" result rows index rc caption="Compare catalog specs" details="Show details"
   if [ "$BROWSE_PAGE" = 1 ]; then caption="Compare recipes"; details="View recipe"; fi
   local -a ids=() labels=()
-  result=$(catalog list --json) || return 0
-  rows=$(printf '%s' "$result" | catalog_menu cards --compare-with "$spec") || return 0
+  result=$(catalog list --json) || { [ "$?" != 130 ] || return 130; return 0; }
+  rows=$(printf '%s' "$result" | catalog_menu cards --compare-with "$spec") || { [ "$?" != 130 ] || return 130; return 0; }
   read_cards <<<"$rows"
   ids=("${CARD_IDS[@]}") labels=("${CARD_OPTIONS[@]}")
   if [ "${#ids[@]}" -eq 0 ]; then
@@ -1190,7 +1190,7 @@ browse() {
   require_gum "the catalog menu" "./pulsar models list" "browse the catalog" \
     "./pulsar models show SPEC" "one spec's saved details" "./pulsar models check SPEC" "refresh its saved file records"
   ui_keep_styles
-  local read_only="${1:-0}" result index rc observed title="Select a catalog spec"
+  local read_only="${1:-0}" result index rc observed cards title="Select a catalog spec"
   [ "$read_only" = 0 ] || title+=" (read-only)"
   local path="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Browse catalog}" location="" focus="" default
   if [ -n "$path" ]; then
@@ -1208,7 +1208,8 @@ browse() {
     if [[ -n $path && ( $read_only = 1 || $BROWSE_PAGE = 1 ) ]]; then
       filters=("--search=$FILTER_MODEL" --machines "$FILTER_MACHINES")
     fi
-    read_cards < <(printf '%s' "$result" | catalog_menu cards "${LIVE_ARGS[@]}" "${filters[@]}")
+    cards=$(printf '%s' "$result" | catalog_menu cards "${LIVE_ARGS[@]}" "${filters[@]}") || return $?
+    read_cards <<<"$cards"
     ids=("${CARD_IDS[@]}") labels=("${CARD_OPTIONS[@]}") observed=$CARD_OBSERVED
     if [[ ${#ids[@]} = 0 && -z $FILTER_MODEL && $FILTER_MACHINES = 0 ]]; then
       catalog list
@@ -1324,14 +1325,15 @@ file_inventory() {
 
 FILES_REFRESH=0
 files_snapshot_menu() {
-  local snapshot="$1" index rc spec label prefix path="$2" start=""
+  local snapshot="$1" index rc spec label prefix path="$2" start="" records
   local -a specs=() labels=() prefixes=()
   page_output "" python3 -m model_library.file_inventory render "${file_options[@]}" --file "$CATALOG_WORK/files.json" --snapshot "$snapshot" \
     || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+  records=$(file_inventory recipes "${file_options[@]}" --file "$CATALOG_WORK/files.json" --snapshot "$snapshot") || return $?
   while IFS=$'\t' read -r spec label prefix; do
     [ -n "$spec" ] || continue
     specs+=("$spec"); labels+=("$label"); prefixes+=("${prefix:-${spec:0:12}}")
-  done < <(file_inventory recipes "${file_options[@]}" --file "$CATALOG_WORK/files.json" --snapshot "$snapshot")
+  done <<<"$records"
   # Files no catalog spec uses have no cleanup here: the page above is the whole answer.
   [ "${#specs[@]}" -gt 0 ] || return 0
   # Standalone file management has always refreshed after the recipe.
@@ -1358,7 +1360,7 @@ files_snapshot_menu() {
 }
 
 free_disk_space() {
-  local rc index snapshot label prefix focus="" start=""
+  local rc index snapshot label prefix focus="" start="" records
   local title="Model files and disk space" refresh="Refresh (checks nodes now)"
   local -a ids=() labels=() prefixes=() file_options=()
   if [ "$BROWSE_PAGE" = 1 ]; then
@@ -1391,10 +1393,11 @@ free_disk_space() {
         --budget "$CATALOG_WORK/budget.json" \
         || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
       ids=(); labels=(); prefixes=()
+      records=$(file_inventory choices "${file_options[@]}" --file "$CATALOG_WORK/files.json") || return $?
       while IFS=$'\t' read -r snapshot label prefix; do
         [ -n "$snapshot" ] || continue
         ids+=("$snapshot"); labels+=("$label"); prefixes+=("${prefix:-${snapshot:0:12}}")
-      done < <(file_inventory choices "${file_options[@]}" --file "$CATALOG_WORK/files.json")
+      done <<<"$records"
       if [ -n "$path" ]; then
         start=0
         [ -z "$focus" ] || start=$(menu_position --or-back "$focus" "${ids[@]}" refresh back)

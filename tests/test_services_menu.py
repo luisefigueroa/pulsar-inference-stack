@@ -114,6 +114,15 @@ fi
 case """, 1))
         (self.root / "catalog-rc").write_text("0")
 
+    def test_interrupted_service_list_never_offers_stop(self):
+        log = stop_runner(self.root)
+        result = self.run_menu([], PULSAR_MENU_PARENT="Home", FAIL_READ="names", FAIL_READ_RC="130",
+                               FAIL_OUTPUT="partial", **self.fail_plan_read())
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(self.menus(), [])
+        self.assertEqual(self.inventories(), 1)
+        self.assertFalse(log.exists())
+
     def test_return_from_local_catalog_inspection_reuses_the_capture_even_after_a_minute(self):
         self.catalog_entry()
         ui = self.root / "scripts/ui.sh"
@@ -654,6 +663,56 @@ date() {
 
 
 class OneService(Page):
+    def test_interrupted_inventory_reader_does_not_open_a_recovery_menu(self):
+        result = self.run_menu(["Back"], FAIL_READ="services", FAIL_READ_RC="130",
+                               FAIL_OUTPUT="partial", **self.fail_plan_read())
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(self.menus(), [])
+        self.assertEqual(self.commands(), ["inventory --json"])
+
+    def test_interrupted_stop_outcome_does_not_refresh_or_repeat_the_stop(self):
+        extra = self.fail_plan_read()
+        for action, command in (("Stop…", f"stop {SPEC}"), ("Stop every service…", "stop --all --yes")):
+            with self.subTest(action=action):
+                for path in (self.choose_log, self.answers.with_suffix(".n"), self.log):
+                    path.unlink(missing_ok=True)
+                result = self.run_menu([action, "yes", "Continue", "Back"], FAIL_READ="outcome",
+                                       FAIL_READ_RC="130", FAIL_OUTPUT="partial", **extra)
+                self.assertEqual(result.returncode, 130, result.stderr)
+                self.assertEqual(self.commands(), ["inventory --json", command])
+                self.assertEqual(self.menus(), [CARD_CHOICES])
+
+    def test_interrupted_connection_card_cannot_report_a_missing_api(self):
+        (self.fixtures / "status.result").write_text(json.dumps(STATUS_OK))
+        (self.root / "scripts/connect_card.py").write_text("print('partial card')\nraise SystemExit(130)\n")
+        result = self.run_menu(["How to connect (a first request to copy)", "Continue", "Back"])
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(self.commands(), ["inventory --json", f"status {SPEC}"])
+        self.assertEqual(self.menus(), [CARD_CHOICES])
+        self.assertNotIn("partial card", result.stdout)
+        self.assertNotIn("did not find its API", result.stdout)
+
+    def test_interrupted_log_command_display_does_not_reopen_the_service(self):
+        result = self.run_menu(["Logs", "Back"], FAIL_READ="--same-as", FAIL_READ_RC="130",
+                               FAIL_OUTPUT="partial", **self.fail_plan_read())
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(self.commands(), ["inventory --json", f"logs {SPEC}"])
+        self.assertEqual(self.menus(), [CARD_CHOICES])
+
+    def test_failed_service_display_readers_cannot_run_the_command(self):
+        extra = self.fail_plan_read()
+        for action, reader, rc in (("Stop…", "service-name", 130), ("Stop…", "service-shown", 130),
+                                   ("Stop…", "service-shown", 2),
+                                   ("Check it now", "service-shown", 2), ("Logs", "service-shown", 130)):
+            with self.subTest(action=action, reader=reader, rc=rc):
+                for path in (self.choose_log, self.answers.with_suffix(".n"), self.log):
+                    path.unlink(missing_ok=True)
+                answers = [action, "yes", "esc", "Back"] if action == "Stop…" else [action, "Back"]
+                result = self.run_menu(answers, FAIL_READ=reader, FAIL_READ_RC=str(rc), FAIL_OUTPUT="partial", **extra)
+                self.assertEqual(result.returncode, 130 if rc == 130 else 0, result.stderr)
+                self.assertEqual(self.commands(), ["inventory --json"])
+                self.assertNotIn("Same as:", result.stdout)
+
     def test_it_opens_on_the_service_with_what_the_inventory_holds_and_one_capture(self):
         result = self.run_menu(["Back"])
         self.assertEqual(result.returncode, 0, result.stderr)

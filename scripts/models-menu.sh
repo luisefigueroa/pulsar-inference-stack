@@ -171,7 +171,7 @@ view() { models "$@" "${READ[@]}"; }
 show() {
   local count="$1" screen
   shift
-  screen=$(models "$@") || return 1
+  screen=$(models "$@") || return $?
   show_screen "$count" "$screen" "$@"
 }
 # show_screen CHOICE_ROWS SCREEN ARGS...: SCREEN, which ARGS printed, shown as show does.
@@ -389,7 +389,8 @@ completed_storage() {
   local -a actions=() keys=() labels=()
   local MODELS_PATH="$MODELS_PATH › $title"
   capture "after-$2" || return $?
-  if [ -z "$FILES_ERROR" ] && menu=$(view completed --plan "$PLAN"); then
+  if [ -z "$FILES_ERROR" ]; then
+    menu=$(view completed --plan "$PLAN") || { [ "$?" != 130 ] || return 130; menu=""; }
     while IFS=$'\t' read -r action key label; do
       [ -n "$action" ] || continue
       actions+=("$action"); keys+=("$key"); labels+=("$label")
@@ -459,11 +460,14 @@ plan_page() {
 # Ask for the recipe only when several choices fit this destination.
 # Return 1 for Back to the destination picker, 0 for a closed plan.
 move_recipe_page() {
-  local title="$1" target="$2" path="$3" entry label choice=0 rc
+  local title="$1" target="$2" path="$3" entry label choice=0 rc rows
   local -a recipes=() labels=()
   if [[ $target = move-files:* ]]; then plan_page "$title" "$target"; return $?; fi
-  while IFS=$'\t' read -r entry label; do recipes+=("$entry"); labels+=("${label//$'\x1f'/$'\n'}"); done \
-    < <(view move-recipes --target "$target")
+  rows=$(view move-recipes --target "$target") || return $?
+  while IFS=$'\t' read -r entry label; do
+    [ -n "$entry" ] || continue
+    recipes+=("$entry"); labels+=("${label//$'\x1f'/$'\n'}")
+  done <<<"$rows"
   if (( ${#recipes[@]} == 0 )); then
     printf '\nNo recipe can move those files there. Check the files again.\n' | text
     return 0
@@ -481,10 +485,13 @@ move_recipe_page() {
 }
 
 move_page() {
-  local title="$1" manifest="$2" path="$3" target label choice=0 rc
+  local title="$1" manifest="$2" path="$3" target label choice=0 rc rows
   local -a places=() hosts=()
-  while IFS=$'\t' read -r target label; do places+=("$target"); hosts+=("${label//$'\x1f'/$'\n'}"); done \
-    < <(view destinations --manifest "$manifest")
+  rows=$(view destinations --manifest "$manifest") || return $?
+  while IFS=$'\t' read -r target label; do
+    [ -n "$target" ] || continue
+    places+=("$target"); hosts+=("${label//$'\x1f'/$'\n'}")
+  done <<<"$rows"
   (( ${#places[@]} > 0 )) || return 0
   while true; do
     choice=$(_UI_MENU_PATH="${path:+$path › Which node should keep the files?}" PULSAR_CHOOSE_DEFAULT="$choice" \
@@ -500,7 +507,7 @@ move_page() {
 # intent_page INTENT TITLE: its screen and choices until Back; a plan that ran
 # returns CHANGED, so the page looks again.
 intent_page() {
-  local intent="$1" title="$2" choice rc target label
+  local intent="$1" title="$2" choice rc target label rows
   local path="${MODELS_PATH:+$MODELS_PATH › $2}" focus="" start=0
   local -a targets=() labels=()
   while true; do
@@ -508,8 +515,12 @@ intent_page() {
     [ -z "$FILES_ERROR" ] || return "$CHANGED"
     targets=() labels=()
     # A label too long for the row is a card of lines at their screen columns.
-    while IFS=$'\t' read -r target label; do targets+=("$target"); labels+=("${label//$'\x1f'/$'\n'}"); done \
-      < <(view options "$intent")
+    rows=$(view options "$intent") || return $?
+    while IFS=$'\t' read -r target label; do
+      [ -n "$target" ] || continue
+      targets+=("$target"); labels+=("${label//$'\x1f'/$'\n'}")
+    done <<<"$rows"
+    (( ${#targets[@]} )) || return 1
     show "$(choice_rows "${labels[@]}")" screen "$intent" "${READ[@]}" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
     [ -z "$focus" ] || start=$(menu_position "$focus" "${targets[@]}")
     choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$start" choose_index "$title" "${labels[@]}") \
@@ -841,15 +852,19 @@ model_operation() {
       if [ -n "$FILES_ERROR" ]; then
         printf '\nModel files are unknown because %s.\n' "$FILES_ERROR" | text
         printf 'Refresh model information before continuing. No backup or verification ran.\n' | text
-      else
+      elif menu=$(view local --selected "$selected"); then
         while IFS=$'\t' read -r kind key candidate label; do
           if [[ $kind = target && $key = "$action" && $candidate = "$target" ]]; then
             plan_page "$title" "$target" || rc=$?
             [[ $rc != 90 && $rc != 130 ]] || return "$rc"
             return 0
           fi
-        done < <(view local --selected "$selected")
+        done <<<"$menu"
         printf '\nThe model or backup choices changed. Refresh model information before continuing.\n' | text
+      else
+        [ "$?" != 130 ] || return 130
+        printf '\nCould not recheck the model or backup choices.\n' | text
+        printf 'Refresh model information before continuing. No backup or verification ran.\n' | text
       fi
       wait_continue "$title" || return $? ;;
     keep|unkeep|free) plan_page "$title" "$target" || rc=$? ;;
@@ -864,7 +879,7 @@ selected_model() {
   while true; do
     capture || return $?
     [ -z "$FILES_ERROR" ] || return 0
-    menu=$(view local --selected "$selected") || return 0
+    menu=$(view local --selected "$selected") || { [ "$?" != 130 ] || return 130; return 0; }
     labels=() actions=()
     while IFS=$'\t' read -r kind key label; do
       case "$kind" in
@@ -894,7 +909,8 @@ local_models() {
     models_found=() labels=()
     if [ -n "$FILES_ERROR" ]; then
       printf '\nModel files are unknown. %s\n' "$FILES_ERROR" | text
-    elif menu=$(view local); then
+    else
+      menu=$(view local) || { [ "$?" != 130 ] || return 130; menu=""; }
       while IFS=$'\t' read -r kind key label; do
         case "$kind" in
           note) printf '%s\n' "$key" | text ;;
@@ -945,7 +961,8 @@ review_registered() {
     || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
   [ "$choice" = 0 ] || return 0
   capture after-registration || return $?
-  if [ -z "$FILES_ERROR" ] && menu=$(view registration --plan "$PLAN"); then
+  if [ -z "$FILES_ERROR" ]; then
+    menu=$(view registration --plan "$PLAN") || { [ "$?" != 130 ] || return 130; menu=""; }
     while IFS=$'\t' read -r key label; do
       [ -n "$key" ] || continue
       keys+=("$key"); labels+=("${label//$'\x1f'/$'\n'}")
@@ -1179,10 +1196,12 @@ while true; do
   # terminal's rows together but the page and the labels alone do, the labels alone are shown,
   # so the page stays on screen above its choices.
   actions=() labels=() cards=()
+  menu_rows=$(view choices) || exit $?
+  [ -n "$menu_rows" ] || exit 1
   while IFS=$'\t' read -r action label card; do
     actions+=("$action"); labels+=("$label"); cards+=("${card//$'\x1f'/$'\n'}")
-  done < <(view choices)
-  screen=$(view page) || screen=""
+  done <<<"$menu_rows"
+  screen=$(view page) || { [ "$?" != 130 ] || exit 130; screen=""; }
   lines=$(printf '%s\n' "$screen" | wc -l)
   card_rows=$(choice_rows "${cards[@]}")
   if ! rows=$(_ui_terminal_rows) || [ $((lines + 1 + card_rows + 5)) -le "$rows" ] \
