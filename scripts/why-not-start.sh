@@ -126,7 +126,6 @@ check() {
     cp -- "$CAPTURE" "$WORK/start.json" || return $?
     check_rc=$CAPTURE_RC
     previous=(--previous)
-    [ "$FROM_ATTEMPT" = 0 ] || previous+=(--attempt)
   fi
   while true; do
     if [ "${#previous[@]}" -eq 0 ]; then
@@ -158,7 +157,6 @@ check() {
         [ "$rc" -ne 130 ] || return 130
         verbose=0 DISCARD_CAPTURE=1
         previous=(--previous)
-        [ "$FROM_ATTEMPT" = 0 ] || previous+=(--attempt)
         continue
       fi
       check_rc=0
@@ -177,6 +175,7 @@ check() {
       fi
     fi
     if [ -n "$target" ]; then report=("--machines=${selection[3]}" --service "${selection[2]}"); fi
+    [ "$FROM_ATTEMPT" = 0 ] || report+=(--attempt)
     actions=() labels=() back=""
     rows=$(printf '%s' "$CATALOG" | reasons choices --document "$WORK/start.json" --rc "$check_rc" \
       --spec-id "$spec" --with-selection "${report[@]}" "${PLAN_OPTIONS[@]}") || return $?
@@ -221,6 +220,10 @@ check() {
         else
           "$REPO_DIR/scripts/serve-menu.sh" || rc=$?
         fi ;;
+      logs:*)
+        [[ $FROM_ATTEMPT = 1 && ${action#logs:} =~ ^[a-f0-9]{64}(,[a-f0-9]{64})*$ ]] || return 1
+        _UI_PAGER_LINES=0 page_output "Reading service logs…" env "_PULSAR_LOG_CONTAINERS=${action#logs:}" \
+          "_PULSAR_SERVE_TOPOLOGY=${selection[0]}" "$REPO_DIR/pulsar" logs "$spec" || rc=$? ;;
       # Status finds the actual recorded machines, including a service
       # blocking a different placement of this same recipe.
       inspect) _UI_PAGER_LINES=0 page_output "Checking this service…" \
@@ -247,7 +250,6 @@ check() {
       services|inventory|cluster|health|machines|enroll) DISCARD_CAPTURE=1 ;;
     esac
     previous=(--previous)
-    [ "$FROM_ATTEMPT" = 0 ] || previous+=(--attempt)
   done
 }
 

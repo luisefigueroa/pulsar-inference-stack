@@ -1048,6 +1048,7 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
     again) return 5 ;;
     diagnose)
       python3 -m scripts.start_reasons failed --checks "$WORK/checks.jsonl" --blockers "$WORK/blockers.jsonl" \
+        --launch "$STARTED_PLAN" --containers "$STARTED_IDS" --recovery "$WORK/recovery.json" \
         >"$WORK/attempt.json" || return "$RAN"
       PLAN_START="$WORK/attempt.json" PLAN_START_RC=$start_rc diagnose_plan --from-attempt || rc=$?
       [[ $rc != 5 && $rc != 90 && $rc != 130 ]] || return "$rc" ;;

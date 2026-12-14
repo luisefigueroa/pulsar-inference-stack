@@ -107,6 +107,34 @@ def unavailable(plan):
                       for conf, role, model in targets(plan)], "eligible": []}
 
 
+def log_evidence(plan, ranks, machines):
+    """Match observed containers to the requested recipe and ordered machines."""
+    from scripts.container_runtime import PLAN_LABEL, PREFIX, SELECTED_SPEC_LABEL, SPEC_LABEL
+
+    serving = plan.get("serving") or []
+    roles = ["single"] if len(serving) == 1 else [str(i) for i in range(len(serving))]
+    expected = dict(zip(roles, serving))
+    nodes = {item["key"]: item["node_id"] for item in machines}
+    launches, containers = set(), {}
+    for rank in ranks:
+        role = rank.get("rank")
+        node = nodes.get(rank.get("node"))
+        if not node or expected.pop(role, None) != node:
+            return None
+        labels = rank.get("labels") or {}
+        required = {PREFIX + "conf": plan["spec_id"], PREFIX + "node-id": node,
+                    PREFIX + "rank": role, PREFIX + "managed": "true",
+                    PREFIX + "topology": plan["membership"]["id"],
+                    SPEC_LABEL: plan["spec_id"], SELECTED_SPEC_LABEL: plan["spec_id"]}
+        if not isinstance(labels, dict) or any(labels.get(k) != value for k, value in required.items()):
+            return None
+        launches.add(labels.get(PLAN_LABEL))
+        containers[role] = checked_id(rank["container_id"])
+    if len(launches) != 1 or len(set(containers.values())) != len(containers):
+        return None
+    return {"plan_id": launches.pop(), "containers": containers}
+
+
 def inspection(plan, document, catalog):
     """Require complete inventory for absence and an unoccupied placement for a retry."""
     check_inventory(document)
@@ -120,6 +148,7 @@ def inspection(plan, document, catalog):
     if any(nodes[m["key"]].get("confirmed") is not True for m in machines):
         raise ValueError("unconfirmed machine")
     observed = {}
+    logs = None
     managed = set()
     for machine in machines:
         for container in nodes[machine["key"]]["containers"]:
@@ -140,6 +169,8 @@ def inspection(plan, document, catalog):
         if conf in observed or not service["ranks"]:
             raise ValueError("uncertain service identity")
         observed[conf] = service["state"]
+        if conf == plan["spec_id"]:
+            logs = log_evidence(plan, service["ranks"], machines)
         for rank in service["ranks"]:
             key = rank["node"], checked_id(rank["container_id"])
             if key in classified:
@@ -171,7 +202,7 @@ def inspection(plan, document, catalog):
         for index, item in enumerate(plan["stopped"]):
             if item.get("restart") and available(item["conf"], item.get("previous_nodes")):
                 eligible.append(f"restart:{index}")
-    return {"lines": lines, "eligible": eligible}
+    return {"lines": lines, "eligible": eligible, "logs": logs}
 
 
 def refresh(plan, current, catalog):

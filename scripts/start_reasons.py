@@ -66,6 +66,16 @@ REASONS = {
 }
 # Home has dedicated routes to the relevant checks and preparation review.
 # Standalone callers keep their existing actions.
+LAUNCH_FAILURES = {
+    "container_start_failed": "The service container could not start.",
+    "start_incomplete": "Start ended before it confirmed the service.",
+    "health_probe_failed": "The health check could not finish.",
+    "health_timeout": "The service did not become healthy in time.",
+    "smoke_test_failed": "The first test request failed.",
+    "container_exited": "A service container exited before it became healthy.",
+    "start_interrupted": "Start was interrupted.",
+    "service_stopped": "The service was removed before it became healthy.",
+}
 HOME_REASONS = {
     "service_recorded_elsewhere": ("A service record conflicts with this placement.", "inspect"),
     "start_in_progress": ("Another Start is in progress. Wait for it to finish.", "inspect"),
@@ -91,6 +101,7 @@ ALSO_OFFER = {
     "ssh": ("network", "enroll", "health"),
     "verbose": ("diagnostics",),
     "inspect": ("services", "inventory"),
+    "logs": ("inspect", "services", "inventory"),
 }
 
 # Each fix: its choice and what it does, said where the blocker is.
@@ -99,6 +110,7 @@ FIXES = {
                                 "Pulsar service in its way"),
     "services": ("Running services…", "shows what runs on the nodes, with Stop"),
     "inspect": ("Inspect this service", "checks the service recorded for this recipe"),
+    "logs": ("View logs", "reads only the containers observed after this attempt"),
     "inventory": ("Detailed inventory…", "shows services and other processes on the machines"),
     "cluster": ("Check the cluster now", "finds which node or link, with its fix"),
     "health": ("Check cluster health", "checks the saved machines and their connections"),
@@ -193,7 +205,8 @@ def check_lines(checks: list[dict], *, home: bool = False) -> list[tuple[str, st
     return lines
 
 
-def blockers(records: list[dict], *, home: bool = False, from_plan: bool = False) -> list[tuple[str, str | None]]:
+def blockers(records: list[dict], *, home: bool = False, from_plan: bool = False,
+             logs: bool = False) -> list[tuple[str, str | None]]:
     """(sentence, fix action) per distinct blocker, in Start's order."""
     found, seen = [], set()
     for record in records:
@@ -201,7 +214,17 @@ def blockers(records: list[dict], *, home: bool = False, from_plan: bool = False
         reason, action = REASONS.get(code, (f"Start reported: {clean(record.get('message') or code)}.",
                                             "diagnostics"))
         if home:
-            if code in HOME_REASONS:
+            if code in LAUNCH_FAILURES:
+                reason = LAUNCH_FAILURES[code]
+                if record.get("cleanup") == "removed" or code == "service_stopped":
+                    if code != "service_stopped":
+                        reason += " Start confirmed removal."
+                    action = "diagnostics"
+                else:
+                    action = "logs" if logs else "inspect"
+                    if record.get("cleanup") == "unconfirmed":
+                        reason += " Removal could not be confirmed."
+            elif code in HOME_REASONS:
                 reason, action = HOME_REASONS[code]
             else:
                 action = "verbose"
@@ -245,7 +268,7 @@ def preparation_advice(records: list[dict], row: dict | None) -> list[str]:
 
 def screen(document: Any, rc: int, title: str, *, width: int | None = None, previous: bool = False,
            machines: str = "", attempt: bool = False, home: bool = False, from_plan: bool = False,
-           recipe: dict | None = None) -> str:
+           recipe: dict | None = None, logs: bool = False) -> str:
     output = io.StringIO()
     out = TerminalWriter(width=width, stream=output, minimum=PAGER_MIN_WIDTH)
     out.emit(title, role="heading")
@@ -276,7 +299,7 @@ def screen(document: Any, rc: int, title: str, *, width: int | None = None, prev
         out.emit(f"{STATUS_WORDS['passed']}: every check passed. {guidance}", "✓ ", "  ", markup=True)
     else:
         fixes = HOME_FIXES if home else FIXES
-        for sentence, action in blockers(records, home=home, from_plan=from_plan):
+        for sentence, action in blockers(records, home=home, from_plan=from_plan, logs=logs):
             fix = (RING_NO_FIX if action == "ring" else
                    f"Fix: **{fixes[action][0]}** {fixes[action][1]}." if action else NO_FIX)
             out.emit(f"{sentence} {fix}", "Blocked: ", "  ", prefix_role="fail", markup=True)
@@ -289,11 +312,12 @@ def screen(document: Any, rc: int, title: str, *, width: int | None = None, prev
     return output.getvalue().replace(KEEP, " ")
 
 
-def choices(document: Any, rc: int, *, home: bool = False, from_plan: bool = False) -> list[tuple[str, str]]:
+def choices(document: Any, rc: int, *, home: bool = False, from_plan: bool = False,
+            logs: bool = False) -> list[tuple[str, str]]:
     _, records, failure = read(document, rc)
     found: list[tuple[str, str]] = []
     actions = []
-    for _, action in blockers(records, home=home, from_plan=from_plan):
+    for _, action in blockers(records, home=home, from_plan=from_plan, logs=logs):
         if action in FIXES:
             actions.append(action)
             actions.extend(ALSO_OFFER.get(action, ()))
@@ -308,6 +332,40 @@ def choices(document: Any, rc: int, *, home: bool = False, from_plan: bool = Fal
     for action in dict.fromkeys(actions):
         found.append((action, FIXES[action][0]))
     return found + [("again", "Check again"), ("back", "Back")]
+
+
+def permits_logs(records: list[dict], service: str) -> bool:
+    """A failure can lack a service ID. A conflicting ID or confirmed cleanup rules out the shortcut."""
+    return (any(item.get("stage") == "launch" for item in records)
+            and all(item.get("service_id") in (None, service) and item.get("cleanup") != "removed"
+                    and item["blocker"] != "service_stopped" for item in records))
+
+
+def failed_logs(recovery: str, launch: str, containers: str) -> dict | None:
+    """Only the observed containers of this Start can supply the shortcut."""
+    from model_library.state import checked_id
+    from scripts.container_runtime import validate_plan
+
+    try:
+        evidence = json.loads(Path(recovery).read_text())["logs"]
+        plan = validate_plan(json.loads(Path(launch).read_text()))
+        if (plan["lifecycle_action"] != "start" or not plan["matches_selected_spec"]
+                or plan["plan_id"] != evidence["plan_id"] or not evidence["containers"]):
+            return None
+        # A second Start can use the same plan. Only offer the original
+        # containers that remain on their recorded machines after cleanup.
+        ids = [checked_id(item) for item in Path(containers).read_text().splitlines()]
+        if len(ids) != len(plan["ranks"]) or len(set(ids)) != len(ids):
+            return None
+        roles = ["single"] if len(ids) == 1 else [str(i) for i in range(len(ids))]
+        original = dict(zip(roles, ids))
+        observed = evidence["containers"]
+        if any(role not in original or original[role] != item for role, item in observed.items()):
+            return None
+        return {"spec": plan["selected_spec_id"], "service": plan["service_id"],
+                "ids": [original[role] for role in roles if role in observed]}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
 
 
 def failed_start(checks: str, blockers: str) -> dict:
@@ -337,19 +395,28 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--machines", default="")
         command.add_argument("--with-selection", action="store_true")
         command.add_argument("--from-plan", action="store_true")
+        command.add_argument("--attempt", action="store_true")
     failed = sub.add_parser("failed")
     failed.add_argument("--checks", required=True)
     failed.add_argument("--blockers", required=True)
+    failed.add_argument("--launch")
+    failed.add_argument("--containers")
+    failed.add_argument("--recovery")
     compare = sub.add_parser("same")
     compare.add_argument("--document", required=True)
     compare.add_argument("--rc", type=int, required=True)
     compare.add_argument("--capture", required=True)
     compare.add_argument("--width", type=int)
     sub.choices["screen"].add_argument("--previous", action="store_true")
-    sub.choices["screen"].add_argument("--attempt", action="store_true")
     args = parser.parse_args(argv)
     if args.command == "failed":
-        print(json.dumps(failed_start(args.checks, args.blockers)))
+        document = failed_start(args.checks, args.blockers)
+        _, records, _ = read(document, 1)
+        if args.recovery and args.launch and args.containers:
+            logs = failed_logs(args.recovery, args.launch, args.containers)
+            if logs and permits_logs(records, logs["service"]):
+                document["logs"] = logs
+        print(json.dumps(document))
         return 0
     try:
         document = json.loads(Path(args.document).read_text(encoding="utf-8"))
@@ -393,6 +460,17 @@ def main(argv: list[str] | None = None) -> int:
                 or (args.service is not None and (args.service == "unavailable" or result.get("service_id") != args.service))
                 or (args.with_selection and (type(count) is not int or not complete_dry_run(result, expected_nodes=count)))):
             document = {"ok": False, "error": {"message": "the selected recipe and machines were not confirmed"}}
+    log_ids = ""
+    if args.attempt and args.service and isinstance(document, dict):
+        logs = document.get("logs")
+        _, records, _ = read(document, args.rc)
+        if (isinstance(logs, dict) and logs.get("spec") == args.spec_id and logs.get("service") == args.service
+                and permits_logs(records, args.service)):
+            from model_library.state import checked_id
+            try:
+                log_ids = ",".join(checked_id(item) for item in logs["ids"])
+            except (TypeError, KeyError, ValueError):
+                log_ids = ""
     if args.command == "screen":
         model = clean(recipe.get("model_id") or "it") if recipe else "it"
         if args.with_selection:
@@ -401,9 +479,12 @@ def main(argv: list[str] | None = None) -> int:
         title = f"Start did not finish for {model}" if args.attempt else f"Why will {model} not start?"
         sys.stdout.write(screen(document, args.rc, title, width=args.width or terminal_width(),
                                 previous=args.previous, machines=args.machines, attempt=args.attempt,
-                                home=args.service is not None, from_plan=args.from_plan, recipe=recipe))
+                                home=args.service is not None, from_plan=args.from_plan, recipe=recipe, logs=bool(log_ids)))
     else:
-        for action, label in choices(document, args.rc, home=args.service is not None, from_plan=args.from_plan):
+        for action, label in choices(document, args.rc, home=args.service is not None,
+                                     from_plan=args.from_plan, logs=bool(log_ids)):
+            if action == "logs":
+                action += ":" + log_ids
             print(f"{action}\t{label}")
     return 0
 
