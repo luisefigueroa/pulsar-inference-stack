@@ -297,7 +297,7 @@ run_plan() {
       resolve_preview "${kinds[$index]}" "${COMMAND[@]}"
       spin "Checking step $((index + 1)) of $total before it runs…" bash -c '"$@" 2>"$0"' "$WORK/step.err" \
         "${COMMAND[@]}" >"$WORK/step.json" || rc=$?
-      [ "$rc" -ne 130 ] || { failed=$index; break; }
+      [ "$rc" -ne 130 ] || { failed=$index halted="the preview was interrupted"; break; }
       checked=$(models check-step --plan "$PLAN" --step "$index" \
         --preview-file "$WORK/step.json" --preview-rc "$rc") || {
         rc=$? failed=$index halted="the plan check did not finish"

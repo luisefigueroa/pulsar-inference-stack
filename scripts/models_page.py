@@ -224,6 +224,8 @@ class Cluster:
         # A saved ring's neighbouring pairs (serve_plan.ring_pairs) and the saved
         # cluster's topology_id: with them, readiness names a ring's placements.
         self.pairs, self.topology_id = list(pairs), topology_id
+        # Historical specs can depend on originals, but cannot select storage operations.
+        self.all_catalog = {row["spec_id"]: row for row in entries}
         self.entries = [row for row in entries if not row.get("historical")]
         self.catalog = {row["spec_id"]: row for row in self.entries}
         self.files = files
@@ -254,6 +256,11 @@ class Cluster:
             BACKUP_LABEL: "Back up a model…",
             MOVE_LABEL: "Move model files…",
         }.get(label, label)
+
+    def verify_label(self, name: str, *, single: bool = False) -> str:
+        if self.caller:
+            return f"Verify backup of {name}" if single else f"Verify backups of {name}"
+        return f"Check the archive of {name}" if single else f"Check the archives of {name}"
 
     def hostname(self, node_id: str | None) -> str:
         for node in self.nodes:
@@ -309,6 +316,15 @@ class Cluster:
         """Each required snapshot's manifest id, by its name (None for schema 2)."""
         return {name: member.get("snapshot_manifest_id") for name, member in members(self.catalog[spec]).items()}
 
+    def file_sets(self, spec: str) -> dict:
+        """One command selector per manifest, retaining every role that uses the files."""
+        groups = {}
+        for role, manifest in self.manifests(spec).items():
+            groups.setdefault(manifest or (role,), []).append(role)
+        for roles in groups.values():
+            roles.sort(key=lambda role: (role != "target", role))
+        return {roles[0]: roles for roles in groups.values()}
+
     def entry(self, manifest: str | None) -> dict | None:
         return self.by_manifest.get(manifest) if manifest else None
 
@@ -340,7 +356,8 @@ class Cluster:
 
     def size(self, spec: str) -> int | None:
         """The listed size of every required snapshot, once."""
-        return _sum([(self.entry(manifest) or {}).get("payload_bytes") for manifest in self.manifests(spec).values()])
+        manifests = set(self.manifests(spec).values())
+        return _sum([(self.entry(manifest) or {}).get("payload_bytes") for manifest in manifests])
 
     def on_cluster(self, spec: str) -> bool:
         return bool(any(self.homes(spec).values()) or self.bound(spec) or self.unfinished(spec))
@@ -479,21 +496,23 @@ def model_key(entry: dict) -> str:
     return ":".join(clean(entry.get(key) or "") for key in ("snapshot_manifest_id", "model_commit", "model_id"))
 
 
-def model_recipes(cluster: Cluster, entry: dict) -> dict[str, list[str]] | None:
+def model_recipes(cluster: Cluster, entry: dict, *, include_historical: bool = False) -> dict[str, list[str]] | None:
     """Cross-check both documents. None means inconsistent evidence, not a recipe-free model."""
     manifest = entry["snapshot_manifest_id"]
     if not entry.get("model_commit") or not entry.get("model_id"):
         return None
     matches: dict[str, list[str]] = {}
-    for spec, row in cluster.catalog.items():
+    catalog = cluster.all_catalog if include_historical else cluster.catalog
+    for spec, row in catalog.items():
         for name, member in members(row).items():
             if member.get("snapshot_manifest_id") != manifest:
                 continue
-            if member["model_id"] != entry["model_id"] or member["model_commit"] != entry["model_commit"]:
+            if member.get("model_id") != entry["model_id"] or member.get("model_commit") != entry["model_commit"]:
                 return None
             matches.setdefault(spec, []).append(name or "target")
-    recorded = {(item["spec_id"], item.get("snapshot") or "target") for item in entry.get("catalog_specs") or []}
-    if recorded != {(spec, name) for spec, names in matches.items() for name in names}:
+    recorded = {(item.get("spec_id"), item.get("snapshot") or "target", item.get("model_id"))
+                for item in entry.get("catalog_specs") or []}
+    if recorded != {(spec, name, entry["model_id"]) for spec, names in matches.items() for name in names}:
         return None
     return matches
 
@@ -891,12 +910,11 @@ def purge_facts(cluster: Cluster, spec: str) -> dict | None:
         others = {binding.get("spec_id") for binding in location.get("bindings") or []} - {spec}
         if others and location.get("kind") == "prepared":
             shared.setdefault(location["node_id"], set()).update(others)
-    homes = [location["node_id"] for location in cluster.homes(spec).values() if location]
     return {"spec": spec, "freed": {node: freed[node] for node in cluster.ordered(freed)},
             "total": _sum(list(freed.values())) if freed else 0,
             "pinned_on": cluster.ordered(blockers["pinned_on"]), "in_use_on": cluster.ordered(blockers["in_use_on"]),
             "unknown_on": cluster.ordered(blockers["unknown_on"]), "unfinished": unfinished,
-            "shared": shared, "homes": cluster.ordered(homes),
+            "shared": shared,
             "users": cluster.users([location for _, location in bound] + unfinished)}
 
 
@@ -941,6 +959,40 @@ def recovery_amount(size, *, minimum=False):
     return f"frees {'at least ' if minimum else ''}{_size(size)}"
 
 
+def _original_files(cluster: Cluster, location: dict | None, *, retained: bool = False) -> str:
+    if not location:
+        return "No registered original files"
+    host = cluster.host(location["node_id"])
+    if location.get("state") == "missing":
+        return f"Original files missing on {host}"
+    if location.get("state") != "present":
+        return f"Original files unconfirmed on {host}"
+    return f"Original files stay on {host}" if retained else f"Original files on {host}"
+
+
+def _after_copy_removal(cluster: Cluster, spec: str, *, plan: bool) -> str:
+    homes = cluster.homes(spec)
+    # Each required set needs its own source after the serving copies go.
+    if (homes.get(None) or {}).get("state") != "present":
+        archives = cluster.archives(spec)
+        lines = []
+        for role, location in homes.items():
+            prefix = f"{clean(role)} · " if role else ""
+            text = prefix + _original_files(cluster, location, retained=True) + "."
+            kind, age = archives[role]
+            if kind == "verified":
+                text += f" Backup last verified {age_text(age)}."
+            elif not location or location.get("state") != "present":
+                text += " No verified backup. A download may be needed."
+            lines.append(text)
+        return " ".join(lines)
+    hosts = cluster.host(homes[None]["node_id"])
+    if cluster.caller:
+        return f"The original files stay on {hosts}. Pulsar can copy them again without a download."
+    detail = ", the copy Pulsar keeps," if plan else ""
+    return f"Its home on {hosts}{detail} stays, so serving it again copies from there, with no download."
+
+
 def free_options(cluster: Cluster) -> tuple[list[dict], list[tuple[str, tuple[str, str] | None]]]:
     """(what can go, largest gain first; what cannot, each with the choice that lifts it or None).
 
@@ -950,6 +1002,9 @@ def free_options(cluster: Cluster) -> tuple[list[dict], list[tuple[str, tuple[st
     if cluster.unread:
         hosts = cluster.hosts(cluster.unread)
         verb = "does" if len(cluster.unread) == 1 else "do"
+        if cluster.caller:
+            return [], [(f"Could not check {hosts}. Removing, moving or protecting files needs an answer from "
+                         f"every machine. Choose {cluster.action('Look again')}.", None)]
         blocked.append((f"{hosts} could not be checked, so the files and room there are unknown, not absent. "
                         f"Removing, moving or keeping files needs every node to answer, so nothing is offered "
                         f"until {hosts} {verb}. Choose {cluster.action('Look again')}.", None))
@@ -962,8 +1017,11 @@ def free_options(cluster: Cluster) -> tuple[list[dict], list[tuple[str, tuple[st
         if fact["in_use_on"]:
             blocked += _users_text(cluster, spec, fact["users"])
         if fact["pinned_on"]:
-            blocked.append((f"{name} is kept on {cluster.hosts(fact['pinned_on'])}, so Free up space… does not "
-                            "offer it.", ("unkeep:" + spec, f"Stop keeping {name}")))
+            hosts = cluster.hosts(fact["pinned_on"])
+            reason = (f"Serving copies of {name} are protected on {hosts}." if cluster.caller else
+                      f"{name} is kept on {hosts}, so Free up space… does not offer it.")
+            label = f"Remove protection from {name}" if cluster.caller else f"Stop keeping {name}"
+            blocked.append((reason, ("unkeep:" + spec, label)))
         if fact["in_use_on"] or fact["pinned_on"]:
             continue
         if fact["unknown_on"]:
@@ -977,9 +1035,7 @@ def free_options(cluster: Cluster) -> tuple[list[dict], list[tuple[str, tuple[st
             where = cluster.hosts(fact["freed"])
             amount = None if unfinished and not fact["total"] else fact["total"]
             label = f"Remove {name} from {where}: {recovery_amount(amount, minimum=bool(unfinished))}"
-            home = (f"Its home on {cluster.hosts(fact['homes'])} stays, so serving it again copies from there, with "
-                    "no download." if fact["homes"] else
-                    "It has no home on the cluster, so getting it back needs its archive or a download.")
+            home = _after_copy_removal(cluster, spec, plan=False)
             tail = (f" It also clears {_count(len(unfinished), 'unfinished copy', 'unfinished copies')} on "
                     f"{cluster.hosts(item['node_id'] for item in unfinished)} (size unknown)." if unfinished else "")
             removable.append({"target": "purge:" + spec, "label": label, "size": amount,
@@ -1015,7 +1071,8 @@ def free_options(cluster: Cluster) -> tuple[list[dict], list[tuple[str, tuple[st
         what = f"{_model(entry)} on {where} ({_size(entry.get('payload_bytes'))}): {STATUS_WORDS['unused']}"
         if item is None:
             # Copies with no home recorded: no command of this page selects them.
-            blocked.append((f"{what}, and they have no home recorded, so this page does not remove them.", None))
+            reason = "the original files have no recorded location" if cluster.caller else "they have no home recorded"
+            blocked.append((f"{what}, and {reason}, so this page does not remove them.", None))
         elif item["stays"] == NO_MANIFEST:
             blocked.append((f"{what}, and {NO_MANIFEST}, so this page does not remove them. {save_manifest_hint(cluster)}",
                             None))
@@ -1023,10 +1080,12 @@ def free_options(cluster: Cluster) -> tuple[list[dict], list[tuple[str, tuple[st
             blocked.append((f"{what}. They stay: {item['stays']}.", None))
         else:
             label = f"Remove {item['name']} from the cluster: {recovery_amount(item['size'])}"
+            host = cluster.host(item["node"])
+            effect = (f"It deletes the original files on {host}." if cluster.caller else
+                      f"It deletes its home on {host}, the copy Pulsar keeps.")
             removable.append({"target": "files:" + item["id"], "label": label, "size": item["size"],
                               "text": f"{label}. {STATUS_WORDS['unused'][0].upper() + STATUS_WORDS['unused'][1:]}. "
-                                      f"It deletes its home on {cluster.host(item['node'])}, the copy Pulsar keeps. "
-                                      f"{files_archive_after(cluster, item, plan=False)}"})
+                                      f"{effect} {files_archive_after(cluster, item, plan=False)}"})
     removable.sort(key=lambda option: (option["size"] is None, -(option["size"] or 0)))
     return removable, blocked
 
@@ -1070,14 +1129,16 @@ def cluster_options(cluster: Cluster, facts: dict, blocked: list) -> list[dict]:
         purged, why = cluster_set(cluster, spec, facts)
         if purged is None:
             if why:
-                blocked.append((f"The home of {cluster.name(spec)} stays: {why}.", None))
+                subject = (f"The original files of {cluster.name(spec)} stay" if cluster.caller else
+                           f"The home of {cluster.name(spec)} stays")
+                blocked.append((f"{subject}: {why}.", None))
             continue
         recipes = sorted(set(purged) | {other for other in cluster.catalog
                                         if frozenset(cluster.manifests(other).values()) == manifests})
         name = cluster.model_name(recipes)
         sizes = [facts[other]["total"] if facts.get(other) else 0 for other in purged]
         # A home frees its listed size, as the Model files page sizes it.
-        sizes += [cluster.snapshot_size(spec, snapshot) for snapshot in homes]
+        sizes.append(cluster.size(spec))
         total = _sum(sizes)
         # A copy these recipes share frees nothing through either one's estimate, though both Purges
         # together delete it: the figure is then a minimum, as the Model files page says of its own.
@@ -1091,9 +1152,10 @@ def cluster_options(cluster: Cluster, facts: dict, blocked: list) -> list[dict]:
                 f"{cluster.hosts(item['node_id'] for item in pending)} (size unknown)." if pending else "")
         deletes = least or any(facts[other]["freed"] for other in purged if facts.get(other))
         copies = " its copies, then" if deletes else ""
+        what = (f"the original files on {hosts}" if cluster.caller else
+                f"its home on {hosts}, the copy Pulsar keeps")
         found.append({"target": "cluster:" + spec, "label": label, "size": total,
-                      "text": f"{label}. It deletes{copies} its home on {hosts}, the copy Pulsar keeps.{tail} "
-                              f"{archive_after(cluster, spec, plan=False)}"})
+                      "text": f"{label}. It deletes{copies} {what}.{tail} {archive_after(cluster, spec, plan=False)}"})
     return found
 
 
@@ -1101,8 +1163,18 @@ def archive_after(cluster: Cluster, spec: str, *, plan: bool, archive_first: boo
     """What getting SPEC back after it leaves the cluster takes: its archive, when every required
     snapshot has a verified one and the archive location is set, or a download."""
     archives = cluster.archives(spec)
+    verified = [kind == "verified" for kind, _ in archives.values()]
+    if not archive_first and any(verified) and not all(verified):
+        # Only the sets without a verified backup count towards another download.
+        lines = []
+        for role, roles in cluster.file_sets(spec).items():
+            kind, age = next((archives[name] for name in roles if archives[name][0] != "verified"), archives[role])
+            recovery = _archive_after(cluster, kind == "verified", age, cluster.snapshot_size(spec, role),
+                                      plan=plan, archive_first=False)
+            lines.append(f"{clean(_list(roles))} · {recovery}")
+        return " ".join(lines)
     ages = [age for _, age in archives.values()]
-    return _archive_after(cluster, all(kind == "verified" for kind, _ in archives.values()),
+    return _archive_after(cluster, all(verified),
                           None if None in ages else max(ages), cluster.size(spec), plan=plan,
                           archive_first=archive_first)
 
@@ -1119,12 +1191,17 @@ def _archive_after(cluster: Cluster, archived: bool, age, size, *, plan: bool, a
         return "Removal needs verified backups. They stay for offline recovery."
     if archived:
         verified = f"verified {age_text(age)}" if age is not None else "verified (age unknown)"
+        if cluster.caller:
+            if configured:
+                return f"Backup recorded ({verified}). Recheck before removal. Recovery may need a download."
+            return f"Backup recorded ({verified}). Set the archive location before restoring it."
         if configured:
             return (f"Its archive stays, {verified}, so it can be restored without the internet." if plan else
                     f"Its archive was {verified}, so it can be restored without the internet.")
         return (f"Its archive was {verified}, but the archive location is not set, so restoring it first needs "
                 "Cluster… → Settings….")
-    text = f"It has no verified archive, so getting it back means downloading it again ({_size(size)})."
+    text = (f"No verified backup. Recovery needs another download ({_size(size)})." if cluster.caller else
+            f"It has no verified archive, so getting it back means downloading it again ({_size(size)}).")
     if plan:
         return text
     if cluster.caller and not configured:
@@ -1189,10 +1266,11 @@ def move_options(cluster: Cluster) -> list[dict]:
                 label = (f"Move the files of {name} from {cluster.host(short)} to {cluster.host(node)}: frees "
                          f"{_size(size)} on {cluster.host(short)}")
                 left = can_still_copy(cluster.budget[short])
+                effect = ("Pulsar moves the original files after verification." if cluster.caller else
+                          "Its home, the copy Pulsar keeps, moves; nothing is lost.")
                 found.append({"target": f"{kind}:{entry['snapshot_manifest_id']}:{node}", "label": label, "size": size,
                               "text": f"{label}. {cluster.host(short)} is {_size(-left)} past its reserve and "
-                                      f"{cluster.host(node)} has room. Its home, the copy Pulsar keeps, moves; "
-                                      "nothing is lost."})
+                                      f"{cluster.host(node)} has room. {effect}"})
                 break
     return found
 
@@ -1280,7 +1358,8 @@ def move_page_options(cluster: Cluster) -> tuple[list[tuple[str, str]], list[str
     choices, lines = [], []
     if cluster.unread:
         hosts = cluster.hosts(cluster.unread)
-        lines.append(f"{hosts} could not be checked, and a move needs every node to answer, so nothing is offered. "
+        unit = "machine" if cluster.caller else "node"
+        lines.append(f"{hosts} could not be checked, and a move needs every {unit} to answer, so nothing is offered. "
                      f"Choose {cluster.action('Look again')} on the previous page.")
         return [("back", "Back")], lines
     for entry in cluster.snapshots:
@@ -1312,7 +1391,8 @@ def move_page_options(cluster: Cluster) -> tuple[list[tuple[str, str]], list[str
         elif not entry.get("catalog_specs") and entry["snapshot_manifest_id"] not in cluster.saved:
             stays = f"{STATUS_WORDS['unused']}, and {NO_MANIFEST}. {save_manifest_hint(cluster).rstrip('.')}"
         elif not move_destinations(cluster, entry["snapshot_manifest_id"]):
-            stays = "no other node can take it: none has room for it, or none serves its recipe"
+            unit = "machine" if cluster.caller else "node"
+            stays = f"no other {unit} can take it: none has room for it, or none serves its recipe"
         else:
             stays = None
         if stays:
@@ -1342,8 +1422,11 @@ def free_screen(cluster: Cluster, *, width: int | None = None) -> str:
         for text, _ in blocked:
             out.emit(text, "  • ", "    ")
     out.blank()
-    out.emit("Nothing that is kept stops being kept, no archive is deleted, and no file Pulsar has no record of is "
-             "deleted.")
+    if cluster.caller:
+        out.emit("Protected copies, backups and files without records stay in place.")
+    else:
+        out.emit("Nothing that is kept stops being kept, no archive is deleted, and no file Pulsar has no record of is "
+                 "deleted.")
     return output.getvalue().replace(KEEP, " ")
 
 
@@ -1426,13 +1509,13 @@ def check_options(cluster: Cluster) -> tuple[list[tuple[str, str]], list[str]]:
             continue
         name = cluster.name(spec)
         lines.append(f"{name}: {cluster.archive_words(spec)}.")
-        choices.append(("check:" + spec, f"Check the archives of {name}"))
+        choices.append(("check:" + spec, cluster.verify_label(name)))
     for item in loose_homes(cluster):
         if not item["archived"]:
             continue
         line = f"{item['name']} ({STATUS_WORDS['unused']}): {_archive_words(item)}."
         if item["file"]:
-            choices.append(("check-files:" + item["id"], f"Check the archive of {item['name']}"))
+            choices.append(("check-files:" + item["id"], cluster.verify_label(item["name"], single=True)))
         else:
             line += f" This page cannot check it: {NO_MANIFEST}. {save_manifest_hint(cluster)}"
         lines.append(line)
@@ -1443,8 +1526,7 @@ INTENTS = {"keep": (KEEP_LABEL,
                     "Pulsar marks a model's copies as kept (pinned), so Free up space… never offers them and "
                     "Purge refuses them until you stop keeping it."),
            "backup": (BACKUP_LABEL,
-                      "Pulsar copies every required set of a model's files from its home into the archive. An "
-                      "archive already there is verified, never replaced."),
+                      "Pulsar backs up the original files. It skips file sets with a verified backup record."),
            "move": (MOVE_LABEL,
                     "Pulsar copies a model's home, the copy it keeps, to the node you choose, checks every file "
                     "there, then deletes it on the old node. Nothing is lost if the move stops."),
@@ -1463,6 +1545,16 @@ def intent_screen(cluster: Cluster, intent: str, *, width: int | None = None) ->
     output = io.StringIO()
     out = TerminalWriter(width=width, stream=output)
     title, explain = INTENTS[intent]
+    if cluster.caller:
+        explain = {
+            "keep": "Protected serving copies cannot be removed until you remove protection.",
+            "backup": explain,
+            "move": "Pulsar copies the original files to the machine you choose. It deletes the old files only "
+                    "after it verifies the new copies.",
+            "check": "Pulsar compares each backup with the expected file hashes. No files change.",
+        }[intent]
+    if intent == "backup":
+        explain += f" Use {cluster.action(CHECK_LABEL)} to check those backups again."
     title = cluster.action(title).rstrip("…")
     _, lines = INTENT_OPTIONS[intent](cluster)
     out.emit(title, role="heading")
@@ -1475,9 +1567,11 @@ def intent_screen(cluster: Cluster, intent: str, *, width: int | None = None) ->
     out.blank()
     if not lines:
         out.emit({"keep": "No model has copies on the cluster to keep.",
-                  "move": "No model has a home on the cluster to move.",
+                  "move": ("No original files to move." if cluster.caller else
+                           "No model has a home on the cluster to move."),
                   "backup": "No model has files on the cluster to back up.",
-                  "check": f"No model has an archive recorded. {cluster.action(BACKUP_LABEL)} makes one."}[intent])
+                  "check": ("No model has a backup recorded. " if cluster.caller else
+                            "No model has an archive recorded. ") + f"{cluster.action(BACKUP_LABEL)} makes one."}[intent])
     for line in lines:
         out.emit(line, "  ", "    ")
     return output.getvalue().replace(KEEP, " ")
@@ -1730,6 +1824,15 @@ def _bind_original(cluster: Cluster, plan: dict, step: dict) -> None:
     if step["kind"] == "archive" and cluster.archive_root is not None:
         facts["archive_root"] = cluster.archive_root
     entry = cluster.entry(facts["manifest"]) or {}
+    if step["kind"] == "remove":
+        # The CLI checks serving copies. Even recipes without copies can need these originals.
+        recipes = model_recipes(cluster, entry, include_historical=True) if entry else None
+        if cluster.files.get("issues") != [] or recipes is None:
+            plan["blocked"].append("Could not confirm which catalog recipes need these original files. "
+                                   "Check the files again.")
+        elif "spec" in facts:
+            facts["also_used_by"] = sorted([other, role] for other, roles in recipes.items()
+                                           if other != facts["spec"] for role in roles)
     homes = [item for item in entry.get("locations") or [] if item.get("registered_home")]
     if (len(homes) != 1 or homes[0].get("node_id") != facts["node"] or homes[0].get("state") != "present"
             or not all(isinstance(homes[0].get(key), str) and homes[0][key] for key in ("hub_path", "path"))):
@@ -1787,7 +1890,7 @@ def compose(cluster: Cluster, target: str, *, previews: dict | None = None, arch
 
 
 def _serving_changes(cluster: Cluster, spec: str, entry: dict, manifest: str, kind: str, label: str,
-                     released: set[str]) -> tuple[list[str], list[str], dict[str, list[str]]]:
+                     released: set[str], length: int) -> tuple[list[str], list[str], dict[str, list[str]]]:
     """Describe this file set after the earlier steps have released their references."""
     changes, shared, grouped = [], [], {}
     for location in entry.get("locations") or []:
@@ -1799,10 +1902,11 @@ def _serving_changes(cluster: Cluster, spec: str, entry: dict, manifest: str, ki
         others = sorted({binding["spec_id"] for binding in bindings if binding.get("spec_id")} -
                         {spec, *released})
         if others:
-            shared.append(f"{host} shares files with " + _list([f"[{other[:12]}]" for other in others]))
+            shared.append(f"{host} shares files with " + _list([f"[{other[:length]}]" for other in others]))
         if kind == "purge":
             if location["kind"] == "home":
-                changes.append(f"Release on {host}. Original files stay in this step")
+                retained = ". Original files stay in this step" if location.get("state") == "present" else ""
+                changes.append(f"Release on {host}{retained}")
                 grouped.setdefault("Release on", []).append(host)
             elif others:
                 changes.append(f"Release on {host}. Shared files stay")
@@ -1838,7 +1942,15 @@ def describe_files(cluster: Cluster, plan: dict) -> None:
               "move": "Move originals", "pin": "Protect", "unpin": "Remove protection", "purge": "Release"}
     details, brief, released = [], [], set()
     specs = list(dict.fromkeys(step["facts"]["spec"] for step in plan["steps"] if "spec" in step["facts"]))
+    others = {other for step in plan["steps"] for other, _ in step["facts"].get("also_used_by", [])}
+    for step in plan["steps"]:
+        if step["kind"] in ("purge", "pin", "unpin"):
+            others.update(binding["spec_id"] for _, location in cluster.bound(step["facts"]["spec"])
+                          for binding in location["bindings"] if binding.get("spec_id"))
+    length = id_width(set(specs) | others)
+    plan["spec_width"] = length
     plan["specs"] = specs
+    dependencies = []
     compact = len(specs) == 1 and len(members(cluster.catalog[specs[0]])) > 1
     if compact and any(step["kind"] == "purge" for step in plan["steps"]):
         # Keep the conditional deletion warning and exclude missing copies
@@ -1860,14 +1972,17 @@ def describe_files(cluster: Cluster, plan: dict) -> None:
                              f"on {destination} verifies.")
             plan["move_help"] = [condition, "If interrupted, check both machines before retrying."]
         whole = kind in ("purge", "pin", "unpin")
+        groups = {}
         if spec:
             row = cluster.catalog[spec]
             files = members(row)
             role = facts.get("snapshot")
             if not whole and role not in files:
                 raise ValueError("the file set is no longer part of this spec")
+            if plan["intent"] in ("backup", "cluster"):
+                groups = cluster.file_sets(spec)
             selected = files if whole else {role: files[role]}
-            heading = f"Step {number} · Spec [{spec[:12]}]" + (" · all required file sets" if whole else "")
+            heading = f"Step {number} · Spec [{spec[:length]}]" + (" · all required file sets" if whole else "")
         else:
             manifest = facts["manifest"]
             selected = {None: cluster.entry(manifest) or {"snapshot_manifest_id": manifest}}
@@ -1883,14 +1998,20 @@ def describe_files(cluster: Cluster, plan: dict) -> None:
             if location not in brief:
                 brief.append(location)
         for role, member in selected.items():
+            if groups and role not in groups:
+                continue  # The command for these files lists all their roles together.
             manifest = member.get("snapshot_manifest_id")
             entry = cluster.entry(manifest) or {}
             revision = member.get("model_commit") or entry.get("model_commit")
             model = clean(member.get("model_id") or entry.get("model_id") or "Unknown model")
-            label = f"{clean(role)} · {model}" if role else model
-            original = next((item["node_id"] for item in entry.get("locations") or []
-                             if item.get("registered_home")), None)
-            where = cluster.host(original) if original else "not confirmed"
+            roles = groups.get(role, [role])
+            label = f"{clean(_list(roles))} · {model}" if role else model
+            if not whole and len(roles) > 1:
+                facts["roles"] = roles
+                if not _same_original(cluster, spec, roles, entry):
+                    plan["blocked"].append(f"Could not confirm the same original files for {label}. Check the files again.")
+            original = next((item for item in entry.get("locations") or [] if item.get("registered_home")), None)
+            where = cluster.host(original["node_id"]) if original else "not confirmed"
             if kind == "archive" and facts.get("archive_action") == "verify":
                 step["sentence"] = (f"Verify the originals of {label} on {where} and the existing backup. "
                                     "No files are copied or replaced.")
@@ -1902,14 +2023,16 @@ def describe_files(cluster: Cluster, plan: dict) -> None:
                 details.append(label)
             else:
                 named.add((spec, role))
-                if kind == "restore":
-                    original = None  # A saved location is not evidence that files still exist.
-                details.extend([f"{label} · Original files on {where}" if original else f"{label} · Original files unknown",
+                placement = f"Original files on {where}" if original and kind != "restore" else "Original files unknown"
+                if kind == "purge":
+                    placement = _original_files(cluster, original)
+                details.extend([f"{label} · {placement}",
                                 f"Revision {clean(revision) if revision else 'unknown'}",
                                 f"Manifest {clean(manifest) if manifest else 'unknown'}"])
             size = _size(entry.get("payload_bytes"))
             if whole:
-                changes, shared, grouped = _serving_changes(cluster, spec, entry, manifest, kind, labels[kind], released)
+                changes, shared, grouped = _serving_changes(cluster, spec, entry, manifest, kind, labels[kind],
+                                                             released, length)
             else:
                 action = "Verify existing backup" if facts.get("archive_action") == "verify" else labels[kind]
                 changes, shared, grouped = [action], [], {}
@@ -1937,13 +2060,21 @@ def describe_files(cluster: Cluster, plan: dict) -> None:
                 else:
                     brief.append(f"{label} · Remove originals on {where} ({size})")
             elif role or len(specs) > 1 or shared:
-                prefix = f"[{spec[:12]}] " if len(specs) > 1 else ""
+                prefix = f"[{spec[:length]}] " if len(specs) > 1 else ""
                 brief.append(prefix + label + " · " + ". ".join(changes + shared))
+            if facts.get("also_used_by"):
+                users = [f"[{other[:length]}] ({clean(name)})" for other, name in facts["also_used_by"]]
+                line = f"{label} · Originals also needed by " + _list(users)
+                details.append(line)
+                brief.append(line)
+                dependencies.append(line)
         if kind == "purge":
             released.add(spec)
     plan["file_details"], plan["file_summary"] = details, brief
     if compact and plan["intent"] == "cluster":
         plan["compact_removal"] = _compact_removal(cluster, plan, specs[0])
+        if plan["compact_removal"]:
+            plan["compact_removal"].extend(dependencies)
 
 
 def _compact_removal(cluster: Cluster, plan: dict, spec: str) -> list[str] | None:
@@ -1955,7 +2086,8 @@ def _compact_removal(cluster: Cluster, plan: dict, spec: str) -> list[str] | Non
         return None
     lines = []
     deletes_copies = False
-    for role, member in members(cluster.catalog[spec]).items():
+    for role, roles in cluster.file_sets(spec).items():
+        member = members(cluster.catalog[spec])[role]
         manifest = member.get("snapshot_manifest_id")
         originals = [step["facts"]["node"] for step in plan["steps"]
                      if step["kind"] == "remove" and step["facts"]["manifest"] == manifest]
@@ -1976,12 +2108,12 @@ def _compact_removal(cluster: Cluster, plan: dict, spec: str) -> list[str] | Non
             deletes_copies = True
             where += " · copies " + ", ".join(cluster.host(node) for node in cluster.ordered(deleted))
         size = _size(cluster.snapshot_size(spec, role))
-        lines.append(f"{clean(role)} · {clean(member['model_id'])} · {size} each · {where}")
+        lines.append(f"{clean(_list(roles))} · {clean(member['model_id'])} · {size} each · {where}")
     if deletes_copies:
         lines.append("Release references. Delete listed serving copies, then originals. Keep backups.")
     else:
         lines.append("Release references. Delete originals only. Keep backups.")
-    if all(kind == "verified" for kind, _ in cluster.archives(spec).values()):
+    if any(kind == "verified" for kind, _ in cluster.archives(spec).values()):
         lines.append(plan["footer"][0])
     else:
         lines.append(f"No complete backup confirmed. Recovery needs a download ({_size(cluster.size(spec))}).")
@@ -1990,9 +2122,9 @@ def _compact_removal(cluster: Cluster, plan: dict, spec: str) -> list[str] | Non
 
 
 def _offer_backup(cluster: Cluster, plan: dict, *, verified: bool) -> None:
-    # A receipt cannot confirm a backup at a location the operator has yet to select.
-    needs_setup = bool(cluster.caller) and cluster.archive_location != "configured"
-    if plan["archive_first"] or (verified and not needs_setup):
+    # A failed verification can leave the old receipt intact. From Home,
+    # always offer a fresh check of each backup before removing the originals.
+    if plan["archive_first"] or (verified and not cluster.caller):
         return
     if cluster.caller or cluster.archive_location == "configured":
         plan["choices"].append(("archive-first", "Back it up first, then remove it"))
@@ -2167,7 +2299,7 @@ def _missing_stages(cluster: Cluster, unfinished: list[dict]) -> str:
 
 def _purge_plan(cluster: Cluster, plan: dict, spec: str) -> None:
     _spec(cluster, spec)
-    fact = purge_facts(cluster, spec) or {"freed": {}, "total": 0, "unfinished": [], "homes": [],
+    fact = purge_facts(cluster, spec) or {"freed": {}, "total": 0, "unfinished": [],
                                           "pinned_on": [], "in_use_on": []}
     name = cluster.name(spec)
     clear = plan["intent"] == "clear"
@@ -2178,8 +2310,9 @@ def _purge_plan(cluster: Cluster, plan: dict, spec: str) -> None:
         where = cluster.hosts(item["node_id"] for item in unfinished)
         plan["title"] = f"Clear unfinished copies of {name}"
         sentence = (f"Clear {_count(len(unfinished), 'unfinished copy', 'unfinished copies')} of {name} on {where} "
-                    f"({STATUS_WORDS['size-unknown']}). Pulsar does not serve from a copy that never finished, and "
-                    "Purge, which clears it, deletes nothing else for this recipe.")
+                    f"({STATUS_WORDS['size-unknown']}). Pulsar does not serve from a copy that never finished")
+        sentence += (". This step deletes nothing else for this recipe." if cluster.caller else
+                     ", and Purge, which clears it, deletes nothing else for this recipe.")
         changes = f"deletes unfinished copies on {where}"
     else:
         where = cluster.hosts(fact["freed"])
@@ -2196,17 +2329,18 @@ def _purge_plan(cluster: Cluster, plan: dict, spec: str) -> None:
                                 "pending": _pending_copies(unfinished, spec, scan=True)},
                                authority=True, entries=cluster.entries))
     if fact["pinned_on"]:
-        plan["blocked"].append(f"{name} is kept on {cluster.hosts(fact['pinned_on'])}. Stop keeping it "
-                               "first; this plan never does that on its own.")
+        hosts = cluster.hosts(fact["pinned_on"])
+        reason = (f"Serving copies of {name} are protected on {hosts}. Remove protection first." if cluster.caller else
+                  f"{name} is kept on {hosts}. Stop keeping it first; this plan never does that on its own.")
+        plan["blocked"].append(reason)
     if fact.get("unknown_on") and not cluster.unread:
         plan["blocked"].append(f"Its files on {cluster.hosts(fact['unknown_on'])} could not be fully checked, so what "
                                f"this would delete there is unknown. Choose {cluster.action('Look again')}.")
     for text, _ in _users_text(cluster, spec, [item for item in fact.get("users") or []]):
         plan["blocked"].append(text)
-    home = (f"Its home on {cluster.hosts(fact['homes'])}, the copy Pulsar keeps, stays, so serving it again copies "
-            "from there, with no download." if fact["homes"] else
-            "It has no home on the cluster, so serving it again needs its archive or a download.")
-    plan["footer"] = [("Nothing else is deleted. " if clear else home + " ") + "Its archive is kept."]
+    kept = "Backups stay in place." if cluster.caller else "Its archive is kept."
+    effect = "Nothing else is deleted." if clear else _after_copy_removal(cluster, spec, plan=True)
+    plan["footer"] = [f"{effect} {kept}"]
     plan["done"] = (f"the unfinished copies of {name} are cleared" if clear else f"{name} is removed from {where}")
 
 
@@ -2232,21 +2366,40 @@ def _after_purges(cluster: Cluster, specs: list[str]) -> Cluster:
     return later
 
 
+def _same_original(cluster: Cluster, spec: str, roles: list[str], entry: dict) -> bool:
+    """Shared roles can use a single command only for the same registered originals."""
+    homes = [item for item in entry.get("locations") or [] if item.get("registered_home")]
+    if (len(homes) != 1 or homes[0].get("state") != "present" or not cluster.current_machine(homes[0]["node_id"])
+            or not model_recipes(cluster, entry, include_historical=True)):
+        return False
+    for name in roles:
+        recorded = cluster.catalog[spec]["snapshots"][name].get("home") or {}
+        if any(key in recorded and recorded[key] != homes[0].get(key) for key in ("node_id", "hub_path", "path")):
+            return False
+    return True
+
+
 def _cluster_plan(cluster: Cluster, plan: dict, spec: str) -> None:
     row = _spec(cluster, spec)
     facts = {other: purge_facts(cluster, other) for other in cluster.catalog}
     purged, why = cluster_set(cluster, spec, facts)
-    homes = cluster.homes(spec)
+    locations = cluster.homes(spec)
+    homes = {role: locations[role] for role in cluster.file_sets(spec)}
     manifests = frozenset(cluster.manifests(spec).values())
     recipes = sorted(set(purged or []) | {other for other in cluster.catalog
                                           if frozenset(cluster.manifests(other).values()) == manifests})
     name = cluster.model_name(recipes)
     plan["title"] = f"Remove {name} from the cluster"
     if purged is None:
-        plan["blocked"].append(f"Its home cannot go: {why or 'a recipe that uses these files is kept or in use'}.")
+        if cluster.caller:
+            reason = why or "a recipe that uses these files is protected or in use"
+            plan["blocked"].append(f"Cannot remove the original files because {reason}.")
+        else:
+            plan["blocked"].append(f"Its home cannot go: {why or 'a recipe that uses these files is kept or in use'}.")
         purged = []
     if not all(homes.values()):
-        plan["blocked"].append("Not every set of its files has a home on the cluster.")
+        plan["blocked"].append("Some original files have no recorded location." if cluster.caller else
+                               "Not every set of its files has a home on the cluster.")
     archives = cluster.archives(spec)
     unarchived = [snapshot for snapshot, (kind, _) in archives.items() if kind != "verified"]
     if archive_first := plan["archive_first"]:
@@ -2260,8 +2413,7 @@ def _cluster_plan(cluster: Cluster, plan: dict, spec: str) -> None:
             size = _size(cluster.snapshot_size(spec, snapshot))
             args = _snapshot_args(row, snapshot)
             plan["steps"].append(_step(
-                "archive", f"Copy {_what(row, snapshot)} from its home on {cluster.host(location['node_id'])} into the "
-                           f"archive ({size}). An archive already there is verified, never replaced.",
+                "archive", _backup_sentence(cluster, _what(row, snapshot), location["node_id"], size),
                 ["./pulsar", "model", "archive", "create", spec, *args, "--yes"],
                 ["./pulsar", "model", "archive", "create", spec, *args, "--plan", "--json"],
                 {"spec": spec, "snapshot": snapshot, "node": location["node_id"], "changes": "writes the archive",
@@ -2302,15 +2454,14 @@ def _cluster_plan(cluster: Cluster, plan: dict, spec: str) -> None:
         size = _size(cluster.snapshot_size(spec, snapshot))
         args = _snapshot_args(row, snapshot)
         what = _what(row, snapshot)
+        summary, sentence = _remove_originals(cluster, what, cluster.host(location["node_id"]), size)
         plan["steps"].append(_step(
-            "remove", f"Delete the home of {what} on {cluster.host(location['node_id'])} ({size}), the copy Pulsar "
-                      "downloaded or restored and keeps.",
+            "remove", sentence,
             ["./pulsar", "model", "remove", spec, *args, "--yes"],
             ["./pulsar", "model", "remove", spec, *args, "--plan", "--json"],
             {"spec": spec, "snapshot": snapshot, "node": location["node_id"], "changes": "deletes the home",
              "manifest": cluster.manifests(spec)[snapshot]},
-            authority=True, now=not later, entries=cluster.entries,
-            summary=f"Delete the home of {what} on {cluster.host(location['node_id'])} ({size})"))
+            authority=True, now=not later, entries=cluster.entries, summary=summary))
     plan["footer"].append(archive_after(cluster, spec, plan=True, archive_first=archive_first))
     _offer_backup(cluster, plan, verified=not unarchived)
     plan["footer"].append("No archive is deleted. If a step fails, the steps before it stay done and the plan "
@@ -2370,11 +2521,26 @@ def _files_command(action: list[str], item: dict, *extra: str) -> tuple[list[str
     return [*command, "--yes"], [*command, "--plan", "--json"]
 
 
+def _remove_originals(cluster: Cluster, what: str, host: str, size: str) -> tuple[str, str]:
+    if cluster.caller:
+        summary = f"Delete original files on {host} ({size}) for {what}"
+        return summary, summary + "."
+    summary = f"Delete the home of {what} on {host} ({size})"
+    return summary, summary + ", the copy Pulsar downloaded or restored and keeps."
+
+
+def _backup_sentence(cluster: Cluster, what: str, node: str, size: str) -> str:
+    if cluster.caller:
+        return (f"Back up {what} from {cluster.host(node)} ({size}). "
+                "Pulsar verifies an existing backup without replacing it.")
+    return (f"Copy {what} from its home on {cluster.host(node)} into the archive ({size}). "
+            "An archive already there is verified, never replaced.")
+
+
 def _files_archive_step(cluster: Cluster, item: dict) -> dict:
     command, preview = _files_command(["archive", "create"], item)
-    return _step("archive", f"Copy the files of {item['name']} from its home on {cluster.host(item['node'])} into "
-                            f"the archive ({_size(item['size'])}). An archive already there is verified, never "
-                            "replaced.", command, preview,
+    sentence = _backup_sentence(cluster, f"the files of {item['name']}", item["node"], _size(item["size"]))
+    return _step("archive", sentence, command, preview,
                  {"manifest": item["id"], "node": item["node"], "changes": "writes the archive"},
                  authority=False, entries=cluster.entries)
 
@@ -2385,18 +2551,19 @@ def _files_plan(cluster: Cluster, plan: dict, manifest: str) -> None:
     host, size = cluster.host(item["node"]), _size(item["size"])
     plan["title"] = f"Remove {item['name']} from the cluster"
     if item["stays"]:
-        plan["blocked"].append(f"Its home cannot go: {item['stays']}.")
+        what = "Cannot remove the original files" if cluster.caller else "Its home cannot go"
+        plan["blocked"].append(f"{what}: {item['stays']}.")
     archive_first = plan["archive_first"] and (not item["archived"] or bool(cluster.caller))
     if archive_first:
         if cluster.archive_location != "configured":
             plan["blocked"].append("Backing it up needs the archive location; Cluster… → Settings… sets it.")
         plan["steps"].append(_files_archive_step(cluster, item))
     command, preview = _files_command(["remove"], item)
+    summary, sentence = _remove_originals(cluster, item["name"], host, size)
     plan["steps"].append(_step(
-        "remove", f"Delete the home of {item['name']} on {host} ({size}), the copy Pulsar downloaded or restored "
-                  "and keeps.", command, preview,
+        "remove", sentence, command, preview,
         {"manifest": item["id"], "node": item["node"], "changes": "deletes the home"},
-        authority=True, entries=cluster.entries, summary=f"Delete the home of {item['name']} on {host} ({size})"))
+        authority=True, entries=cluster.entries, summary=summary))
     plan["footer"].append(files_archive_after(cluster, item, plan=True, archive_first=archive_first))
     _offer_backup(cluster, plan, verified=item["archived"])
     plan["footer"].append("No archive is deleted, and the saved manifest file stays. If a step fails, the steps "
@@ -2427,25 +2594,33 @@ def _files_backup_plan(cluster: Cluster, plan: dict, manifest: str) -> None:
         plan["notes"].append(f"Archived already; {_archive_words(item)}. {cluster.action(CHECK_LABEL)} checks it again.")
     else:
         plan["steps"].append(_files_archive_step(cluster, item))
-    plan["footer"] = ["Nothing on the nodes changes. No archive is replaced or deleted."]
+    plan["footer"] = ["Original files stay in place. No backup is replaced or deleted." if cluster.caller else
+                      "Nothing on the nodes changes. No archive is replaced or deleted."]
     plan["done"] = f"{item['name']} is backed up"
+
+
+def _verify_sentence(cluster: Cluster, what: str, size: str) -> str:
+    if cluster.caller:
+        return f"Verify the backup of {what} ({size}) against the expected file hashes. This can take a while."
+    return (f"Read the archive of {what} ({size}) and compare it with its expected file hashes. This can take "
+            "a while; nothing is changed.")
 
 
 def _files_check_plan(cluster: Cluster, plan: dict, manifest: str) -> None:
     item = loose_home(cluster, manifest)
-    plan["title"] = f"Check the archive of {item['name']}"
+    plan["title"] = cluster.verify_label(item["name"], single=True)
     if cluster.archive_location != "configured":
         plan["blocked"].append("Checking archives needs the archive location; Cluster… → Settings… sets it.")
     if not item["archived"]:
         plan["notes"].append(f"No archive recorded; {cluster.action(BACKUP_LABEL)} makes one.")
     else:
         plan["steps"].append(_step(
-            "verify", f"Read the archive of {item['name']} ({_size(item['size'])}) and compare it with its expected "
-                      "file hashes. This can take a while; nothing is changed.",
+            "verify", _verify_sentence(cluster, item["name"], _size(item["size"])),
             ["./pulsar", "model", "archive", "verify", "--manifest", item["file"]], None,
             {"manifest": item["id"], "changes": "nothing"}, authority=False, entries=cluster.entries))
-    plan["footer"] = ["Nothing is changed. If the archive does not match, Pulsar says so and the plan stops there."]
-    plan["done"] = f"the archive of {item['name']} matched its expected file hashes"
+    noun = "backup" if cluster.caller else "archive"
+    plan["footer"] = [f"Nothing is changed. If the {noun} does not match, Pulsar says so and the plan stops there."]
+    plan["done"] = f"the {noun} of {item['name']} matched its expected file hashes"
 
 
 def _pin_plan(cluster: Cluster, plan: dict, spec: str) -> None:
@@ -2454,8 +2629,17 @@ def _pin_plan(cluster: Cluster, plan: dict, spec: str) -> None:
     pin = plan["intent"] == "keep"
     pinned, loose = cluster.kept(spec)
     nodes = loose if pin else pinned
-    where = cluster.hosts(nodes) or "its serving nodes"
-    if pin:
+    where = cluster.hosts(nodes) or ("its serving machines" if cluster.caller else "its serving nodes")
+    if cluster.caller:
+        if pin:
+            plan["title"] = f"Protect serving copies of {name}"
+            sentence = (f"Check and protect the serving copies of {name} on {where}. "
+                        "Free up space… cannot remove these copies while they are protected.")
+        else:
+            plan["title"] = f"Remove protection from {name}"
+            sentence = (f"Remove protection from the serving copies of {name} on {where}. "
+                        "Free up space… can then offer to remove them.")
+    elif pin:
         plan["title"] = f"Keep {name} on the cluster"
         sentence = (f"Keep the copies of {name} on {where}: Pulsar marks them as kept (pins them), so Free up "
                     "space… never offers them and Purge refuses them until you stop keeping it. It checks them "
@@ -2470,11 +2654,16 @@ def _pin_plan(cluster: Cluster, plan: dict, spec: str) -> None:
                                {"spec": spec, "nodes": nodes, "changes": f"marks copies on {where}",
                                 "copies": _copy_scope(cluster, spec, purge=False)},
                                authority=False, entries=cluster.entries))
-    if not pinned and not loose:
+    if not pinned and not loose and cluster.caller:
+        plan["blocked"].append(f"{name} has no serving copies. {cluster.action(READY_LABEL)} makes them.")
+    elif not pinned and not loose:
         plan["blocked"].append(f"{name} has no copies on its serving nodes to keep; {cluster.action(READY_LABEL)} "
                                "makes them.")
     plan["footer"] = ["Nothing is copied or deleted."]
-    plan["done"] = f"{name} is kept on the cluster" if pin else f"{name} is no longer kept"
+    if cluster.caller:
+        plan["done"] = f"serving copies of {name} are protected" if pin else f"removed protection from {name}"
+    else:
+        plan["done"] = f"{name} is kept on the cluster" if pin else f"{name} is no longer kept"
 
 
 def _restore_plan(cluster: Cluster, plan: dict, target: str) -> None:
@@ -2512,37 +2701,48 @@ def _backup_plan(cluster: Cluster, plan: dict, spec: str) -> None:
     if cluster.archive_location != "configured":
         plan["blocked"].append("Backups need the archive location; Cluster… → Settings… sets it.")
     homes = cluster.homes(spec)
-    for snapshot, (kind, age) in cluster.archives(spec).items():
+    archives = cluster.archives(spec)
+    copied, skipped = [], []
+    for snapshot, roles in cluster.file_sets(spec).items():
         what = _what(row, snapshot)
-        if kind == "verified":
+        if all(archives[role][0] == "verified" for role in roles):
+            skipped.extend(clean(role) for role in roles if role)
+            age = archives[snapshot][1]
             plan["notes"].append(f"{what[0].upper() + what[1:]}: archived already, verified "
                                  f"{age_text(age) if age is not None else '(age unknown)'}; {cluster.action(CHECK_LABEL)} checks "
                                  "it again.")
             continue
         location = homes.get(snapshot)
         if not location:
-            plan["blocked"].append(f"{what[0].upper() + what[1:]}: no home on the cluster to copy from, so this "
-                                   "model cannot be backed up whole.")
+            if cluster.caller:
+                plan["blocked"].append(f"Missing original files for {what}. A complete backup needs all file sets.")
+            else:
+                plan["blocked"].append(f"{what[0].upper() + what[1:]}: no home on the cluster to copy from, so this "
+                                       "model cannot be backed up whole.")
             continue
+        copied.extend(clean(role) for role in roles if role)
         size = _size(cluster.snapshot_size(spec, snapshot))
         args = _snapshot_args(row, snapshot)
         plan["steps"].append(_step(
-            "archive", f"Copy {what} from its home on {cluster.host(location['node_id'])} into the archive "
-                       f"({size}). An archive already there is verified, never replaced.",
+            "archive", _backup_sentence(cluster, what, location["node_id"], size),
             ["./pulsar", "model", "archive", "create", spec, *args, "--yes"],
             ["./pulsar", "model", "archive", "create", spec, *args, "--plan", "--json"],
             {"spec": spec, "snapshot": snapshot, "node": location["node_id"], "changes": "writes the archive",
              "manifest": cluster.manifests(spec)[snapshot]},
             authority=False, entries=cluster.entries))
-    plan["footer"] = ["Nothing on the nodes changes. No archive is replaced or deleted. If a step fails, the steps "
-                      "before it stay done and the plan stops there."]
+    effect = ("Original files stay in place. No backup is replaced or deleted." if cluster.caller else
+              "Nothing on the nodes changes. No archive is replaced or deleted.")
+    plan["footer"] = [effect + " If a step fails, the steps before it stay done and the plan stops there."]
     plan["done"] = f"{name} is backed up"
+    if copied and skipped:
+        plan["done"] = (f"backed up {_list(copied)} for {name}. "
+                        f"Pulsar did not recheck the backup for {_list(skipped)}")
 
 
 def _check_plan(cluster: Cluster, plan: dict, spec: str) -> None:
     row = _spec(cluster, spec)
     name = cluster.name(spec)
-    plan["title"] = f"Check the archives of {name}"
+    plan["title"] = cluster.verify_label(name)
     if cluster.archive_location != "configured":
         plan["blocked"].append("Checking archives needs the archive location; Cluster… → Settings… sets it.")
     for snapshot, (kind, _) in cluster.archives(spec).items():
@@ -2553,12 +2753,13 @@ def _check_plan(cluster: Cluster, plan: dict, spec: str) -> None:
         size = _size(cluster.snapshot_size(spec, snapshot))
         args = _snapshot_args(row, snapshot)
         plan["steps"].append(_step(
-            "verify", f"Read the archive of {what} ({size}) and compare it with its expected file hashes. This can take "
-                      "a while; nothing is changed.",
+            "verify", _verify_sentence(cluster, what, size),
             ["./pulsar", "model", "archive", "verify", spec, *args], None,
             {"spec": spec, "snapshot": snapshot, "changes": "nothing"}, authority=False, entries=cluster.entries))
-    plan["footer"] = ["Nothing is changed. If an archive does not match, Pulsar says so and the plan stops there."]
-    plan["done"] = f"every archive of {name} matched its expected file hashes"
+    noun = "backup" if cluster.caller else "archive"
+    article = "a" if cluster.caller else "an"
+    plan["footer"] = [f"Nothing is changed. If {article} {noun} does not match, Pulsar says so and the plan stops there."]
+    plan["done"] = f"every {noun} of {name} matched its expected file hashes"
     if isinstance(row.get("snapshots"), dict) and plan["steps"]:
         checked = [step["facts"]["snapshot"] for step in plan["steps"]]
         skipped = [role for role in row["snapshots"] if role not in checked]
@@ -3059,7 +3260,8 @@ def decision(plan: dict, *, width: int | None = None) -> str:
     output = io.StringIO()
     out = TerminalWriter(width=width, stream=output)
     specs = plan.get("specs") or []
-    suffix = f" [{specs[0][:12]}]" if len(specs) == 1 else ""
+    length = plan.get("spec_width", 12)
+    suffix = f" [{specs[0][:length]}]" if len(specs) == 1 else ""
     out.emit(plan["title"] + suffix, role="heading")
     if plan.get("compact_removal"):
         for line in plan["compact_removal"]:
@@ -3139,8 +3341,12 @@ def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ra
             out.emit(f"Step {failed + 1} was interrupted: {what}. Its outcome is not confirmed; this page looks at "
                      "the files again before it offers anything.", "✗ ", "  ", prefix_role="fail")
         elif rc == 2:
-            out.emit(f"Step {failed + 1} was refused before it changed anything: {what}.", "✗ ", "  ",
-                     prefix_role="fail")
+            # Recording a verified backup can fail after its files have been published.
+            out.emit(f"Step {failed + 1} did not finish: {what}.", "✗ ", "  ", prefix_role="fail")
+            if steps[failed]["kind"] == "archive":
+                out.emit("The backup may already exist. Check it before retrying.")
+            else:
+                out.emit("Check the files again before retrying.")
         else:
             out.emit(f"Step {failed + 1} did not finish: {what}. The reason is above.", "✗ ", "  ",
                      prefix_role="fail")

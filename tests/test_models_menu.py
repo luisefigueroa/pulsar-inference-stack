@@ -932,7 +932,11 @@ class FreeUpSpace(Menu):
 
     def test_storage_removes_protection_without_removing_the_files(self):
         self.fixture("files", envelope(files([ready_model(pinned=True)])))
-        self.storage("free", "Stop keeping org/model", "Remove protection", "Continue", "Back")
+        text = self.storage("free", "Remove protection from org/model", "Remove protection", "Continue", "Back")
+        self.assertIn("Serving copies of org/model are protected on spark-1, spark-2 and spark-3.", text)
+        self.assertIn("Nothing is copied or deleted.", text)
+        self.assertIn("removed protection from org/model", text)
+        self.assertNotIn("Stop keeping", text)
         self.assertEqual(self.menus()[1], ["Free up space", "Cancel", "Remove protection"])
         self.assert_storage_step(f"model unpin {SPEC}")
 
@@ -956,7 +960,8 @@ class FreeUpSpace(Menu):
                                                              "Remove org/model from spark-2 and spark-3: frees 428 GiB"])
                 else:
                     self.assertIn("spark-3", text)
-                    self.assertEqual(self.menus()[0][1:-1], ["Stop keeping org/model"] if state == "protected" else [])
+                    expected = ["Remove protection from org/model"] if state == "protected" else []
+                    self.assertEqual(self.menus()[0][1:-1], expected)
                 self.assertEqual(self.commands(), SCAN)
 
     def test_removing_from_serving_nodes_is_a_purge_plan_that_starts_on_cancel_then_looks_again(self):
@@ -1019,6 +1024,38 @@ class FreeUpSpace(Menu):
         self.assertIn("No removal ran", text)
         self.assertNotIn("Completed backup step", text)
 
+    def test_a_backup_record_failure_can_leave_a_copy_but_cannot_start_removal(self):
+        # Archive creation can exit 2 after publishing the files, when recording them fails.
+        self.fixture("archive", rc=2)
+        text = self.backup_before_removal()
+        self.assertIn("No removal ran", text)
+        self.assertIn("The backup may already exist", text)
+        self.assertNotIn("before it changed anything", text)
+        self.assertNotIn("Completed backup step", text)
+
+    def test_interrupting_the_purge_preview_after_backup_reports_that_no_removal_ran(self):
+        from tests.test_serve_menu import UI_DOUBLE
+        self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": home("n0"),
+                                               "archive_root": str(self.archive), "snapshot_manifest_id": MODEL,
+                                               "archive_action": "copy"}))
+        record = dict(archived(0), root=str(self.archive))
+        self.fixture("files", envelope(files([ready_model(archive=record)])), nth=3)
+        # The first two previews build the original and combined plans.
+        self.fixture("purge-plan", rc=130, nth=3)
+        (self.root / "scripts/ui.sh").write_text((ROOT / "scripts/ui.sh").read_text() + UI_DOUBLE)
+        self.storage_destination("free")
+        result = self.run_menu(["0", "Back up first, then remove…", "Back up, then remove model files",
+                                "Continue", "Back"],
+                               "--storage", PULSAR_MENU_PARENT="Home › Storage", **self.with_archive())
+        self.assertEqual(self.ran(), [f"model archive create {SPEC} --yes"])
+        text = self.text(result)
+        self.assertIn("the preview was interrupted", text)
+        self.assertIn("Completed backup step", text)
+        self.assertIn("No removal ran", text)
+        self.assertNotIn("Its outcome is not confirmed", text)
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertNotIn(["Free up space", "Continue"], self.menus())
+
     def test_backup_before_removal_rechecks_a_recorded_second_set_before_any_purge(self):
         receipt = dict(archived(manifest=DRAFT), root=str(self.archive))
         self.entries(recipe(snapshots={
@@ -1042,6 +1079,49 @@ class FreeUpSpace(Menu):
         self.assertIn("Verify the originals of draft · org/draft on spark-2 and the existing backup", text)
         self.assertIn("Completed backup step: target · org/model", text)
         self.assertIn("No removal ran", text)
+
+        # Failed verification leaves the old receipt. The first step saved a new one.
+        self.again()
+        target = ready_model(archive=dict(archived(0), root=str(self.archive)))
+        self.fixture("files", envelope(files([target, draft])))
+        reopened = self.storage("free", "0", "Cancel", "Back")
+        self.assertIn("Backup recorded (verified 4 days ago)", reopened)
+        self.assertIn("Recovery may need a download", reopened)
+        self.assertIn(["Free up space", "Cancel", "Remove model from cluster",
+                       "Back up first, then remove…"], self.menus())
+        self.assertEqual(self.ran(), [])
+
+    def test_backup_and_removal_run_once_for_two_roles_of_one_manifest(self):
+        from model_library.catalog import project
+        from model_library.state import Store
+        from release_spec.serving import freeze
+        contracts = ROOT / "tests/fixtures/contracts"
+        draft = json.loads((contracts / "draft.json").read_text())
+        manifest = json.loads((contracts / "manifest.json").read_text())
+        draft["schema_version"] = 2
+        draft["recipe"]["required_snapshots"] = {"draft": dict(draft["recipe"]["model"])}
+        draft["recipe"]["engine_args"] += ["--speculative_config.model", "pulsar-snapshot:draft"]
+        frozen = freeze(draft, {"target": manifest, "draft": manifest})
+        spec, key = frozen["spec_id"], manifest["manifest_id"]
+        self.entries(project(frozen, Store(self.root / "model-library")))
+        original = home("n0")
+        model = entry(key, manifest["model_id"], [original], manifest["total_bytes"], specs=[spec])
+        model["model_commit"] = manifest["snapshot_revision"]
+        model["catalog_specs"].append(dict(model["catalog_specs"][0], snapshot="draft"))
+        self.fixture("files", envelope(files([model])))
+        receipt = dict(archived(0, manifest=key), root=str(self.archive))
+        self.fixture("files", envelope(files([dict(model, archive=receipt)])), nth=3)
+        preview = {"kind": "pulsar-archive-plan", "snapshot_manifest_id": key, "home": original,
+                   "archive_root": str(self.archive), "archive_action": "copy"}
+        self.fixture("archive-plan", envelope(preview))
+        self.fixture("remove-plan", envelope({"kind": "pulsar-home-removal-plan", "eligible": True,
+                                              "snapshot_manifest_id": key, "home": original, "blockers": []}))
+        text = self.storage("free", "0", "Back up first, then remove…", "Back up, then remove model files",
+                            "Continue", "Back")
+        self.assertEqual(self.ran(), [f"model archive create {spec} --snapshot target --yes",
+                                      f"model remove {spec} --snapshot target --yes"])
+        self.assertIn("target and draft · example/model", text)
+        self.assertIn("✓ Done", text)
 
     def test_a_verified_backup_in_a_different_location_cannot_start_removal(self):
         text = self.backup_before_removal(extra=lambda entry: entry["archive"].update(root="/fixture/other"))
@@ -1311,7 +1391,7 @@ class FilesWithNoRecipe(Menu):
         self.scan(archive={"verified": True, "verified_at": "2020-01-01T00:00:00Z", "root": str(self.archive),
                            "snapshot_manifest_id": self.files_id})
         self.again()
-        self.storage("archives", "Verify backups…", "Check the archive of new/model @ cccccccc", "Verify backup",
+        self.storage("archives", "Verify backups…", "Verify backup of new/model @ cccccccc", "Verify backup",
                      "Continue", "Back", "Back")
         self.assertEqual(self.commands(), SCAN + [f"model archive verify --manifest {self.manifest}"] + SCAN)
 
@@ -1531,8 +1611,9 @@ class Intents(Menu):
         self.assert_storage_step(f"model archive create {SPEC}")
         self.entries(recipe(archive=dict(archived(), root=str(self.archive))))
         self.again()
-        self.storage("archives", "Verify backups…", "Check the archives of org/model", "Verify backup",
-                     "Continue", "Back", "Back")
+        text = self.storage("archives", "Verify backups…", "Verify backups of org/model", "Verify backup",
+                            "Continue", "Back", "Back")
+        self.assertIn("every backup of org/model matched its expected file hashes", text)
         self.assertEqual(self.commands(), SCAN + [f"model archive verify {SPEC}"] + SCAN)
 
     def test_storage_opens_the_shared_archive_editor_and_back_saves_nothing(self):
