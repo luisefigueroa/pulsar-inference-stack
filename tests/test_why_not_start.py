@@ -227,6 +227,14 @@ class WhyNotStart(Harness):
         self.assertIn("✓ Nothing blocks it: every check passed. Serve a model… starts it, after its plan.", text)
         self.assertEqual(self.menus()[1], [TITLE, "Serve a model…", "Check again", "Back"])
 
+    def test_one_machine_checks_cannot_pass_for_the_selected_three_machine_recipe(self):
+        self.fixture("start-plan", envelope({**passing_checks(1), "service_id": passing_checks()["service_id"]}))
+        result = self.run_menu(["enter"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Nothing blocks it", self.text(result))
+        self.assertIn("Run diagnostics", self.menus()[-1])
+        self.assertNotIn("Serve a model…", self.menus()[-1])
+
     def test_another_placement_cannot_supply_a_successful_diagnosis(self):
         self.fixture("start-plan", envelope({**passing_checks(), "service_id": "a" * 64}))
         result = self.run_menu(["enter"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
@@ -341,11 +349,33 @@ class Screen(unittest.TestCase):
             capture.write_text(json.dumps(envelope(valid)))
             for expected, changed in ((0, {"launched_at": "later"}), (1, {"service_id": "different"}),
                                       (1, {"selected_spec_id": "different"}), (1, {"spec_id": "different"}),
+                                      (1, {"effective_spec": passing_checks(2)["effective_spec"]}),
                                       (1, {"matches_selected_spec": False}), (1, {"checks": []})):
                 with self.subTest(change=changed):
                     result.write_text(json.dumps(envelope({**valid, **changed})))
                     self.assertEqual(start_reasons.main(["same", "--document", str(result), "--rc", "0",
                                                          "--capture", str(capture)]), expected)
+
+    def test_plan_and_attempt_guidance_name_the_available_action(self):
+        for document, rc in ((envelope(passing_checks()), 0), (start_blocked("image_missing"), 1)):
+            with self.subTest(rc=rc):
+                choices = start_reasons.choices(document, rc, from_plan=True)
+                self.assertIn(("review", "Review serving plan…"), choices)
+                self.assertNotIn(("serve", "Serve a model…"), choices)
+                for width in (100, 80, 44, 32):
+                    text = start_reasons.screen(document, rc, "Startup checks", width=width, previous=True,
+                                                from_plan=True, attempt=bool(rc))
+                    if width == 100:
+                        self.assertIn("Review serving plan…", text)
+                    self.assertIn("Review serving plan…", " ".join(text.split()))
+                    self.assertNotIn("Serve a model…", " ".join(text.split()))
+
+    def test_a_successful_report_must_have_the_expected_envelope(self):
+        for extra in ({"schema_version": True}, {"schema_version": 1.0}, {"error": {"message": "failed"}}):
+            with self.subTest(extra=extra):
+                document = {**envelope(passing_checks()), **extra}
+                self.assertNotIn("Nothing blocks it", start_reasons.screen(document, 0, "Startup checks"))
+                self.assertEqual(start_reasons.choices(document, 0)[0], ("diagnostics", "Run diagnostics"))
 
     def test_malformed_details_leave_diagnostics_available(self):
         for details, checks in ((1, 123), ([{"blocker": []}], [{"id": {}, "outcome": "pass"}]),

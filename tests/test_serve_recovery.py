@@ -41,6 +41,8 @@ class PreviousService(Scenario):
         for rc, result, allowed in (
                 (0, envelope(launch), True), (0, envelope(dict(launch, selected_spec_id="b" * 64)), False),
                 (0, envelope(dict(launch, lifecycle_action="start")), False),
+                (0, dict(envelope(launch), error=start_blocked("image_missing")["error"]), False),
+                (1, dict(start_blocked("memory_insufficient"), result=launch), False),
                 (0, envelope(dict(launch, service_id=other)), False),
                 (0, envelope(dict(launch, matches_selected_spec=False)), False),
                 (0, envelope(dict(launch, checks=checks[:-1])), False),

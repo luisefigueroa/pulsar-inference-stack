@@ -25,7 +25,7 @@ def before_stop(plan, placement, document, rc):
     spec = reviewed_start(plan, placement)[0]
     refused = "Start could not confirm the serving requirements. Review the plan again."
     if (not isinstance(document, dict) or type(document.get("schema_version")) is not int
-            or document["schema_version"] != 1):
+            or document["schema_version"] != 1 or ("result" in document and "error" in document)):
         raise ValueError(refused)
     if rc == 0 and document.get("ok") is True:
         from scripts.container_runtime import service_identifier

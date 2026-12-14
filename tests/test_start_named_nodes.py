@@ -557,6 +557,20 @@ class StartOnNamedNodes(Cluster):
                 self.assertEqual([rank['node_id'] for rank in plan['ranks']], [c.node_id(p) for p in positions])
                 self.assertEqual(c.pulsar('stop', self.spec['spec_id']).returncode, 0)
 
+    def test_menu_receives_checks_and_blockers_from_a_refused_human_start(self):
+        from scripts.start_reasons import failed_start
+        checks = self.cluster.root / "attempt-checks.jsonl"
+        blockers = self.cluster.root / "attempt-blockers.jsonl"
+        # The menu runs Start without --json. The two selected machines have no direct link.
+        result = self.start((0, 2), PULSAR_START_CHECKS_FILE=str(checks), PULSAR_START_BLOCKERS_FILE=str(blockers))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        report = failed_start(str(checks), str(blockers))["error"]
+        outcomes = {item["id"]: item["outcome"] for item in report["checks"]}
+        self.assertEqual(outcomes["fabric"], "fail")
+        self.assertEqual(outcomes["plan"], "not_run")
+        self.assertEqual([item["blocker"] for item in report["details"]], ["fabric_incomplete"])
+        self.assertFalse(any("docker run" in line for line in self.trace()))
+
     def test_menu_receives_container_ids_in_role_order_after_a_reversed_pair_start(self):
         c = self.cluster
         receipt = c.root / "started.ids"

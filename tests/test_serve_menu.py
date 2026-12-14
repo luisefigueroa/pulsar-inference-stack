@@ -679,6 +679,8 @@ class Switch(Harness):
                                "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Previous result", result.stdout)
+        self.assertIn("Review serving plan…", " ".join(result.stdout.split()))
+        self.assertNotIn("Serve a model…", result.stdout)
         self.assertIn("Machines spark-1 → spark-2 → spark-3", " ".join(result.stdout.split()))
         self.assertEqual(self.menus()[0], self.menus()[2])
         self.assertEqual(self.menus()[1], ["Diagnose startup problems", "Review serving plan…", "Check again", "Back"])
@@ -819,6 +821,19 @@ case "${1:-} ${2:-}" in'''))
                 self.assertNotIn("Start model", self.menus()[-1])
                 self.assertIn("Running services could not be checked", " ".join(review.stdout.split()))
                 self.assertNotIn("files are ready", " ".join(review.stdout.split()))
+                self.assertEqual(self.ran(), [])
+
+    def test_a_start_preview_with_both_result_and_error_cannot_offer_start(self):
+        self.inventory(NOTHING_RUNNING)
+        for ok in (True, False):
+            with self.subTest(ok=ok):
+                self.answers = self.root / f"contradiction-{ok}"
+                self.fixture("start-plan", {**start_blocked("memory_insufficient"), "ok": ok, "result": {"checks": []}},
+                             rc=int(not ok))
+                review = self.run_menu(["Cancel"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home")
+                self.assertEqual(review.returncode, 0, review.stderr)
+                self.assertIn("Start preview did not finish successfully", " ".join(review.stdout.split()))
+                self.assertNotIn("Start model", self.menus()[-1])
                 self.assertEqual(self.ran(), [])
 
     def test_failed_preview_cannot_offer_start_or_claim_readiness_despite_printing_success(self):

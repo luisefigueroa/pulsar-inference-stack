@@ -751,7 +751,7 @@ def envelope_result(document: Any) -> tuple[dict | None, dict | None]:
 def reviewed_preview(name: str, document: Any, failed: bool) -> dict:
     """Keep a command's refusal. A failed command cannot establish readiness."""
     if (isinstance(document, dict) and type(document.get("schema_version")) is int
-            and document["schema_version"] == 1):
+            and document["schema_version"] == 1 and not ("result" in document and "error" in document)):
         if document.get("ok") is False and isinstance(document.get("error"), dict):
             return document
         if not failed and document.get("ok") is True and isinstance(document.get("result"), dict):

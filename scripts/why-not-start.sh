@@ -167,15 +167,15 @@ check() {
     fi
     if [ -n "$target" ]; then report=("--machines=${selection[3]}" --service "${selection[2]}"); fi
     actions=() labels=() back=""
-    rows=$(reasons choices --document "$WORK/start.json" --rc "$check_rc" --spec-id "$spec" \
-      "${report[@]}" "${PLAN_OPTIONS[@]}") || return $?
+    rows=$(printf '%s' "$CATALOG" | reasons choices --document "$WORK/start.json" --rc "$check_rc" \
+      --spec-id "$spec" --with-selection "${report[@]}" "${PLAN_OPTIONS[@]}") || return $?
     while IFS=$'\t' read -r action label; do
       if [ "$action" = back ]; then back=${#actions[@]}; fi
       actions+=("$action")
       labels+=("$label")
     done <<<"$rows"
     screen=$(printf '%s' "$CATALOG" | reasons screen --document "$WORK/start.json" --rc "$check_rc" \
-      --spec-id "$spec" --with-selection "${report[@]}" "${previous[@]}") || return $?
+      --spec-id "$spec" --with-selection "${report[@]}" "${PLAN_OPTIONS[@]}" "${previous[@]}") || return $?
     IFS=$'\t' read -r ref model <<<"${screen%%$'\n'*}"
     screen=${screen#*$'\n'}
     if [ -n "$WHY_PATH" ]; then path="$WHY_PATH › $model"; home_rows=1; fi
