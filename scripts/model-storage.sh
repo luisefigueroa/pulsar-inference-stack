@@ -309,11 +309,19 @@ confirm_catalog_start() {
 }
 
 start_catalog_spec() {
-  local label="$1" spec="$2" blockers checks allow=0 rc
+  local label="$1" spec="$2" blockers checks allow=0 rc receipt=""
+  local -a receipt_env=()
   shift 2
+  # The launcher writes only to a new path. Never reuse an earlier attempt.
+  if [ "$BROWSE_PAGE" = 1 ]; then
+    catalog_work || return 1
+    receipt=$(mktemp -d "$CATALOG_WORK/start.XXXXXX") || return 1
+    receipt+=/ids
+    receipt_env=("_PULSAR_START_IDS_OUT=$receipt")
+  fi
   blockers=$(mktemp) || return 1
   checks=$(mktemp) || { rm -f "$blockers"; return 1; }
-  run_operation start "$label" "$spec" "$RECIPE_MODEL" env PULSAR_START_BLOCKERS_FILE="$blockers" \
+  run_operation start "$label" "$spec" "$RECIPE_MODEL" env "${receipt_env[@]}" PULSAR_START_BLOCKERS_FILE="$blockers" \
     PULSAR_START_CHECKS_FILE="$checks" "$REPO_DIR/pulsar" start "$spec" "$@"
   [ "$OPERATION_INTERRUPTED" -ne 0 ] || print_start_checks "$checks"
   rm -f "$checks"
@@ -328,7 +336,7 @@ start_catalog_spec() {
   fi
   if [ "$allow" = 0 ] && [ "$OPERATION_RC" -ne 0 ] && [ "$OPERATION_INTERRUPTED" -eq 0 ]; then
     rc=0
-    start_choices "$spec" "$blockers" "" "$@" || rc=$?
+    start_choices "$spec" "$blockers" "" "$receipt" "$@" || rc=$?
     rm -f "$blockers"
     return "$rc"
   fi
@@ -396,14 +404,32 @@ check_launch_prerequisites() {
   [ "$OPERATION_INTERRUPTED" -ne 0 ] || print_start_checks "$checks"
   rm -f "$checks"
   if [ "$OPERATION_RC" -ne 0 ] && [ "$OPERATION_INTERRUPTED" -eq 0 ]; then
-    start_choices "$spec" "$blockers" --dry-run "$@" || rc=$?
+    start_choices "$spec" "$blockers" --dry-run "" "$@" || rc=$?
   fi
   rm -f "$blockers"
   # Start now leads to Start's own question, never straight to a launch.
   start_until_done "$rc" "$node" "$snapshot" Start "$spec" "$@"
 }
 
-# start_choices SPEC BLOCKERS_FILE [--dry-run] START_ARGS...
+# Recovery concerns the failed attempt. A new service can use the same spec.
+catalog_recovery_logs() {
+  local spec="$1" receipt="$2" containers
+  if [ "$BROWSE_PAGE" != 1 ]; then
+    page_output "Reading service logs…" "$REPO_DIR/pulsar" logs "$spec"
+    return $?
+  fi
+  containers=$(python3 -c 'import sys
+from scripts.serve_recovery import started_containers
+print(",".join(started_containers(sys.argv[1], int(sys.argv[2])).values()))' "$receipt" "$RECIPE_NODES") || return $?
+  if [ -z "$containers" ]; then
+    _UI_PAGER_LINES=0 page_output "" python3 -m scripts.terminal_format --status fail "Service logs unavailable" \
+      "Pulsar could not identify the containers from this Start. Open Running services to inspect the current service."
+    return $?
+  fi
+  selected_service_logs "" "$spec" "$containers"
+}
+
+# start_choices SPEC BLOCKERS_FILE DRY_RUN RECEIPT START_ARGS...
 # After a refused or failed Start (or dry run), offers the menu operations that
 # address its recorded blockers, from the codes rather than the printed text.
 # Each runs with its own selection, preview and confirmation, and none passes
@@ -419,8 +445,8 @@ check_launch_prerequisites() {
 # START_AGAIN for it, 130 on Ctrl-C, else 0.
 start_choices() {
   local spec="$1" blockers="$2" dry_run="$3" title="" line kind label choice rc conf name
-  local refresh=1 wants_live=0 node="$MENU_NODE" snapshot="$MENU_SNAPSHOT" rows
-  shift 3
+  local refresh=1 wants_live=0 node="$MENU_NODE" snapshot="$MENU_SNAPSHOT" rows receipt="$4"
+  shift 4
   local -a kinds=() labels=() confs=() names=() notes=() live=() again=() browse=()
   local path="$PICKER_PATH"
   if [ "$BROWSE_PAGE" = 1 ]; then browse=(--browse); path+=" › Recovery"; fi
@@ -491,7 +517,7 @@ start_choices() {
       topology-check) page_output "Checking saved nodes and fabric…" "$REPO_DIR/pulsar" topology check || rc=$? ;;
       doctor) page_output "Running host diagnostics…" "$REPO_DIR/pulsar" doctor || rc=$? ;;
       # Read-only like the diagnostics: whatever it finds, the choices return.
-      logs) page_output "Reading service logs…" "$REPO_DIR/pulsar" logs "$spec" || rc=$? ;;
+      logs) catalog_recovery_logs "$spec" "$receipt" || rc=$? ;;
       verbose)
         # A fresh dry run replaces the recorded blockers, and the choices follow it.
         : >"$blockers"
@@ -499,7 +525,7 @@ start_choices() {
           env PULSAR_START_BLOCKERS_FILE="$blockers" "$REPO_DIR/pulsar" start "$spec" "$@" --dry-run --verbose
         [ "$OPERATION_INTERRUPTED" -eq 0 ] || return 0
         [ "$OPERATION_RC" -ne 0 ] || return 0
-        dry_run=--dry-run ;;
+        dry_run=--dry-run receipt="" ;;
       *)
         OPERATION_RC=-1 OPERATION_INTERRUPTED=0
         perform_action "${kinds[$choice]}" "${labels[$choice]}" "$spec" || rc=$?

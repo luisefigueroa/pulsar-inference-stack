@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -65,6 +66,15 @@ def api_port(service, ranks):
         if isinstance(rank.get("observed_api_port"), int):
             return rank["observed_api_port"]
     return port_number(service.get("api_port"))
+
+
+def observed_api_port(service):
+    """Only one active API role can establish a service's port from Home."""
+    roles = [rank for rank in service["ranks"] if str(rank.get("rank")) in ("single", "0")]
+    if len(roles) != 1 or service["state"] in ("stale", "stopped") or roles[0].get("running") is False:
+        return None
+    port = roles[0].get("observed_api_port")
+    return port if type(port) is int and 1 <= port <= 65535 else None
 
 
 # How a container Pulsar cannot stop is owned, for its read-only line.
@@ -276,9 +286,36 @@ def gpu_process_text(inventory):
     return " · ".join(parts) + (" · read-only" if count else "")
 
 
-def view(inventory, catalog, spec_id=None, *, width=None, now=None):
+def service_selection(inventory, service):
+    """Track the observed launch across refreshes. This key never authorizes an operation."""
+    nodes = inventory.get("nodes") or {}
+    identity = [inventory.get("topology_id"), service.get("conf"), service.get("service_id"),
+                service.get("selected_spec_id"), service.get("spec_id"), service.get("served_name")]
+    # The inventory can reorder rows or change health, status and timestamps
+    # without changing the launch. Older containers may lack launch labels.
+    for rank in sorted(service.get("ranks") or [], key=rank_order):
+        node = rank.get("node")
+        machine = nodes.get(node) or {}
+        identity.append([rank.get("rank"), machine.get("node_id") or node, machine.get("control_ip"),
+                         rank.get("observed_api_port"),
+                         rank.get("container_id"), rank.get("container_name"), rank.get("labels") or {}])
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def view(inventory, catalog, spec_id=None, *, width=None, now=None, from_home=False, selected=None):
     services = project(inventory, catalog)
     others = project_others(inventory, catalog)
+    selection = {}
+    if from_home or selected:
+        for row in inventory["services"]:
+            key = row.get("conf")
+            service = services.get(key) or others.get(key)
+            if service is not None:
+                selection[key] = service_selection(inventory, row)
+                # The standalone projection can fall back to today's configuration.
+                service["port"] = observed_api_port(row)
+        if selected and spec_id in selection and selected != selection[spec_id]:
+            raise ServiceNotObserved("The service changed. Select it again from the refreshed list.")
     output = io.StringIO()
     writer = TerminalWriter(width=width, stream=output)
     writer.emit("Live service inventory")
@@ -310,7 +347,8 @@ def view(inventory, catalog, spec_id=None, *, width=None, now=None):
             count = node_count(service)
             label = service_label(service["state"], key, service["model_id"],
                                   (f" · {count}{port}", f" · {count}"), budget)
-            commands.append(f"service\t{key}\t{label}")
+            suffix = f"\t{selection[key]}" if from_home else ""
+            commands.append(f"service\t{key}\t{label}{suffix}")
         for key, service in others.items():
             port = f" · port {service['port']}" if service["port"] else ""
             count = node_count(service)
@@ -320,7 +358,8 @@ def view(inventory, catalog, spec_id=None, *, width=None, now=None):
             label = service_label(service["state"], key, service["model_id"],
                                   (f" · {count}{port}{outside}", f" · {count}{outside}", outside), budget,
                                   rooms=(24, 24, 12))
-            commands.append(f"other\t{key}\t{label}")
+            suffix = f"\t{selection[key]}" if from_home else ""
+            commands.append(f"other\t{key}\t{label}{suffix}")
         question = stop_all_question(inventory, {row["spec_id"]: row for row in catalog})
         if question:
             commands.append(f"stopall\t{clean(question)}")
@@ -374,16 +413,36 @@ def view(inventory, catalog, spec_id=None, *, width=None, now=None):
     return ["header\t" + line for line in output.getvalue().splitlines()] + commands
 
 
+def log_containers(inventory, spec_id):
+    """Restrict a service log request to the containers in the selected group."""
+    matches = [service for service in inventory["services"]
+               if isinstance(service, dict) and service.get("conf") == spec_id]
+    if len(matches) != 1 or not spec_id or not SPEC_ID.fullmatch(spec_id):
+        raise ValueError("Select a service again from Running services.")
+    ids = [row.get("container_id") if isinstance(row, dict) else None for row in matches[0]["ranks"]]
+    if (not ids or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in ids)
+            or len(set(ids)) != len(ids)):
+        raise ValueError("The inventory did not identify each container. Refresh service information.")
+    return ",".join(ids)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inventory", required=True)
     parser.add_argument("--repo-root", type=Path, default=ROOT)
     parser.add_argument("--spec-id")
+    parser.add_argument("--log-containers", action="store_true")
+    parser.add_argument("--from-home", action="store_true")
+    parser.add_argument("--selected")
     args = parser.parse_args(argv)
     try:
         with open(args.inventory, encoding="utf-8") as handle:
             inventory = json.load(handle)
-        print("\n".join(view(inventory, list_releases(args.repo_root), args.spec_id)))
+        if args.log_containers:
+            print(log_containers(inventory, args.spec_id))
+        else:
+            print("\n".join(view(inventory, list_releases(args.repo_root), args.spec_id,
+                                 from_home=args.from_home, selected=args.selected)))
         return 0
     except ServiceNotObserved as exc:
         print(str(exc), file=sys.stderr)

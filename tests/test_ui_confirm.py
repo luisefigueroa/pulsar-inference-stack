@@ -1587,6 +1587,22 @@ class BundledGumServe(BundledGum):
                                      json.loads((root / "fixtures/inventory.json").read_text()))
                 self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
 
+    def test_one_line_of_logs_stays_visible_until_the_operator_returns(self):
+        from tests.test_services_menu import inventory, service
+        from tests.test_serve_plan import SPEC
+        root, script = self.fixture()
+        selected = service(SPEC, keys=("head",))
+        selected["ranks"][0].update(rank="single", container_id="d" * 64)
+        (root / "fixtures/inventory.json").write_text(json.dumps(inventory(selected)))
+        (root / "fixtures/logs.json").write_text("One line of output\n")
+        script = "export PULSAR_MENU_PARENT=Home\n" + script.replace("/serve-menu.sh", "/services-menu.sh")
+        code, out = self.drive(script, b"\r", ready=b"esc back", columns=80, rows=12, then=[
+            (b"esc back", b"\r"), (b"navigate", b"q"), (b"esc back", b"\x03")])
+        self.assertEqual(code, 130, out)
+        self.assertIn("One line of output", ANSI_TEXT.sub("", out))
+        self.assertIn("> View logs", views(out, 12, 80)[-1])
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json", f"logs {SPEC}"])
+
     def test_a_short_service_screen_keeps_both_recipe_ids_and_can_reopen_the_report(self):
         from tests.test_services_menu import inventory, service
         from tests.test_serve_plan import SPEC

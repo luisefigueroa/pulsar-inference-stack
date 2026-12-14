@@ -32,7 +32,6 @@ question.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import io
 import json
 from pathlib import Path
@@ -50,8 +49,8 @@ from model_library.catalog_menu import OUTSIDE_CATALOG, SERVICE_STATES, start_un
 from model_library.node_names import NodeNames  # noqa: E402
 from model_library.render import short_size  # noqa: E402
 from scripts.cluster_status import ACTIVE_STATES, KEEP, service_name  # noqa: E402
-from scripts.inventory_menu import (SPEC_ID, gpu_process_parts, project, project_others, rank_order,  # noqa: E402
-                                    read_only_line, stop_all_question, unobserved_hosts)
+from scripts.inventory_menu import (SPEC_ID, gpu_process_parts, project, project_others,  # noqa: E402
+                                    read_only_line, service_selection, stop_all_question, unobserved_hosts)
 from scripts.terminal_format import MAX_WIDTH, MIN_WIDTH, TerminalWriter, terminal_width  # noqa: E402
 
 LABEL_WIDTH = 10
@@ -177,20 +176,7 @@ class Page:
                      and item.get("conf") == conf), {})
 
     def selection(self, conf: str) -> str:
-        """Track the observed launch across refreshes. This key never authorizes an operation."""
-        service = self.raw(conf)
-        nodes = self.inventory.get("nodes") or {}
-        identity = [self.inventory.get("topology_id"), conf, service.get("service_id"),
-                    service.get("selected_spec_id"), service.get("spec_id"), service.get("served_name")]
-        # The inventory can reorder rows or change health, status and timestamps
-        # without changing the launch. Older containers may lack launch labels.
-        for rank in sorted(service.get("ranks") or [], key=rank_order):
-            node = rank.get("node")
-            machine = nodes.get(node) or {}
-            identity.append([rank.get("rank"), machine.get("node_id") or node, machine.get("control_ip"),
-                             rank.get("observed_api_port"),
-                             rank.get("container_id"), rank.get("container_name"), rank.get("labels") or {}])
-        return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+        return service_selection(self.inventory, self.raw(conf))
 
     def row(self, conf: str) -> dict | None:
         return next((row for row in self.entries if row["spec_id"] == conf), None)

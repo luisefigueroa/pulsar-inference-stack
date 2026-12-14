@@ -172,12 +172,30 @@ date() {
         self.assertEqual(reviews, ["preview"])
         self.assertEqual(self.ran(), [])
 
+    def test_view_logs_requires_an_id_for_every_selected_container(self):
+        selected = service(SPEC)
+        selected["ranks"][0]["container_id"] = "f" * 64
+        self.inventory(inventory(selected))
+        result = self.run_menu(["enter", "View logs", "Continue", "Back", "Back"], PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("did not identify each container", " ".join(result.stderr.split()))
+        self.assertEqual(self.commands(), ["inventory --json", "inventory --json"])
+
     def test_view_logs_targets_only_the_selected_service_and_returns_to_its_details(self):
-        self.inventory(inventory(service(SPEC), service(OTHER)))
+        selected = service(OTHER)
+        ids = ["a" * 64, "b" * 64, "c" * 64]
+        for rank, value in zip(selected["ranks"], ids):
+            rank["container_id"] = value
+        self.inventory(inventory(service(SPEC), selected))
+        launcher = self.root / "pulsar"
+        launcher.write_text(launcher.read_text().replace(
+            '"logs "*) key=logs', '"logs "*) printf %s "$_PULSAR_LOG_CONTAINERS" > log-ids; key=logs'))
         result = self.run_menu(["1", "View logs", "Back", "Back"], PULSAR_MENU_PARENT="Home")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         listing, detail, again, returned = self.menus()
         self.assertEqual(self.commands(), ["inventory --json", f"logs {OTHER}"])
+        self.assertEqual((self.root / "log-ids").read_text(), ",".join(ids))
+        self.assertNotIn("Same as: ./pulsar logs", self.text(result))
         self.assertEqual(self.questions(), [])
         self.assertEqual(detail, again)
         self.assertEqual(listing, returned)
@@ -301,7 +319,8 @@ date() {
         launcher = self.root / "pulsar"
         launcher.write_text(launcher.read_text().replace(
             '"logs "*) key=logs', '"logs "*) printf %s "$_PULSAR_LOG_CONTAINERS" > log-ids; key=logs'))
-        plan, _ = self.from_start(action, answers)
+        plan, text = self.from_start(action, answers)
+        self.assertNotIn("Same as: ./pulsar logs", text)
         self.assertEqual(self.commands(), ["inventory --json", f"logs {plan['selected_spec_id']}"])
         doc = json.loads((self.fixtures / "inventory.json").read_text())
         ordered = sorted(doc["services"][0]["ranks"], key=lambda rank: rank["rank"])

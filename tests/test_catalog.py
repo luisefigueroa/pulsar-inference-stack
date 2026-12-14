@@ -881,6 +881,40 @@ raise SystemExit(rc)
         self.assertEqual(result.stdout.count("Checked reviewed membership"), len(actions))
         return spec, result, actions, questions
 
+    def catalog_failure_logs(self, receipt):
+        self.ACTION = self.ACTION.replace("raise SystemExit(rc)", """
+if sys.argv[1] == "start" and os.environ.get("_PULSAR_START_IDS_OUT") and fixture.get("receipt"):
+    with open(os.environ["_PULSAR_START_IDS_OUT"], "x") as stream:
+        print(fixture["receipt"], file=stream)
+if sys.argv[1] == "logs":
+    print("Log targets", os.environ.get("_PULSAR_LOG_CONTAINERS", "none"))
+raise SystemExit(rc)
+""")
+        spec, result, actions, _, _ = self.browse(
+            ["<enter>", "Advanced operations…", "Start only…", "fixture-host", "Service logs",
+             "Back", "Back", "Back", "Back"],
+            confirms=["yes"], env_extra=self.start_membership,
+            launch={"start_rc": 1, "receipt": receipt,
+                    "blockers": [{"blocker": "container_exited", "stage": "launch"}]})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(actions[0], ["pulsar", "start", spec, "--node", "fixture-node"])
+        return spec, result, actions[1:]
+
+    def test_catalog_recovery_logs_keep_the_ids_of_the_failed_start(self):
+        spec, result, reads = self.catalog_failure_logs("a" * 64)
+        self.assertEqual(reads, [["pulsar", "logs", spec]])
+        self.assertIn("Log targets " + "a" * 64, result.stdout)
+
+    def test_catalog_recovery_without_a_receipt_never_reads_spec_wide_logs(self):
+        _, result, reads = self.catalog_failure_logs(None)
+        self.assertEqual(reads, [])
+        self.assertIn("Running services", " ".join(result.stdout.split()))
+
+    def test_catalog_recovery_refuses_a_receipt_with_an_extra_container(self):
+        _, result, reads = self.catalog_failure_logs("a" * 64 + "\n" + "b" * 64)
+        self.assertEqual(reads, [])
+        self.assertIn("Running services", " ".join(result.stdout.split()))
+
     def test_catalog_start_checks_the_same_membership_for_the_memory_retry(self):
         spec, _, actions, questions = self.browse_start()
         command = ["pulsar", "start", spec, "--node", "fixture-node"]

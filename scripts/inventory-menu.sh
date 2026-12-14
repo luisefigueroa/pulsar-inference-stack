@@ -32,7 +32,8 @@ inventory_view() {
 
 load_service() {
   local spec="$1" result kind first second
-  result=$(inventory_view --spec-id "$spec") || return 1
+  shift
+  result=$(inventory_view --spec-id "$spec" "$@") || return 1
   STATUS_ARGS=() LOGS_ARGS=() STOP_ARGS=() STOP_QUESTION="" SERVICE_MODEL="" CATALOG_CONFLICT=0
   while IFS=$'\t' read -r kind first second; do
     case "$kind" in
@@ -55,7 +56,12 @@ service_actions() {
   local -a actions=() options=() STATUS_ARGS=() LOGS_ARGS=() STOP_ARGS=()
   local STOP_QUESTION="" SERVICE_MODEL="" CATALOG_CONFLICT started subject
   [ "$kind" = service ] || title="Selected service outside the catalog"
-  while load_service "$spec"; do
+  local -a selection=()
+  if [ -n "$INVENTORY_PATH" ]; then
+    [[ ${3:-} =~ ^[0-9a-f]{64}$ ]] || return 1
+    selection=(--selected "$3")
+  fi
+  while load_service "$spec" "${selection[@]}"; do
     subject="${SERVICE_MODEL:+$SERVICE_MODEL }[${spec:0:12}]"
     # Detailed status needs a catalog spec; the view leaves it out otherwise.
     options=() actions=()
@@ -95,7 +101,11 @@ service_actions() {
       logs)
         # Read-only; a failed read is held on screen until Continue.
         rc=0
-        page_output "Reading service logs…" "$REPO_DIR/pulsar" logs "${LOGS_ARGS[@]}" || rc=$?
+        if [ -n "$INVENTORY_PATH" ]; then
+          selected_service_logs "$work/inventory.json" "$spec" || rc=$?
+        else
+          page_output "Reading service logs…" "$REPO_DIR/pulsar" logs "${LOGS_ARGS[@]}" || rc=$?
+        fi
         [ "$rc" -ne 130 ] || return 130
         [ "$rc" -eq 0 ] || wait_continue || return $?
         ;;
@@ -164,14 +174,16 @@ stop_every_service() {
 }
 
 focus="" start=""
+home_args=()
+[ -z "$INVENTORY_PATH" ] || home_args=(--from-home)
 while true; do
   ids=() kinds=() labels=() keys=() stop_all=0
-  if refresh_inventory && result=$(inventory_view); then
-    while IFS=$'\t' read -r kind first second; do
+  if refresh_inventory && result=$(inventory_view "${home_args[@]}"); then
+    while IFS=$'\t' read -r kind first second selection; do
       case "$kind" in
         header) printf '%s\n' "$first" ;;
         # Catalog services first, then Pulsar services outside the catalog.
-        service|other) ids+=("$first"); kinds+=("$kind"); labels+=("$second"); keys+=("service:$first") ;;
+        service|other) ids+=("$first"); kinds+=("$kind"); labels+=("$second"); keys+=("service:${selection:-$first}") ;;
         stopall) stop_all=1 ;;
       esac
     done <<<"$result"
@@ -179,13 +191,16 @@ while true; do
   labels+=("Refresh inventory" "Show full inventory"); keys+=(refresh full)
   if [[ $stop_all = 1 && -z $INVENTORY_PATH ]]; then labels+=("Stop every Pulsar service…"); keys+=(stop_all); fi
   labels+=("Back"); keys+=(back)
-  [ -z "$INVENTORY_PATH" ] || start=$(menu_position "$focus" "${keys[@]}")
+  if [[ -n $INVENTORY_PATH && -n $focus ]]; then
+    start=$(menu_position --or-back "$focus" "${keys[@]}")
+  fi
   index=$(_UI_MENU_PATH="$INVENTORY_PATH" PULSAR_CHOOSE_DEFAULT="$start" \
     choose_index "Select a service" "${labels[@]}") \
     || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; exit 0; }
   focus=${keys[$index]}
   if [ "$index" -lt "${#ids[@]}" ]; then
-    service_actions "${ids[$index]}" "${kinds[$index]}" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; }
+    service_actions "${ids[$index]}" "${kinds[$index]}" "${focus#service:}" \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; }
     continue
   fi
   case "$focus" in

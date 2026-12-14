@@ -168,6 +168,55 @@ class Projection(unittest.TestCase):
         self.assertEqual(labels(data, CATALOG, 50), [f"RUNNING [{SPEC[:12]}] example/model · 1 node"])
         self.assertEqual(labels(data, CATALOG, 44), [f"RUNNING [{SPEC[:12]}] example/model"])
 
+    def assert_home_port(self, data, expected):
+        rows = inventory_menu.view(data, CATALOG, width=120, from_home=True)
+        row = next(line for line in rows if line.startswith(("service\t", "other\t")))
+        _, spec, label, selection = row.split("\t")
+        details = "\n".join(inventory_menu.view(data, CATALOG, spec, selected=selection, width=120))
+        if expected is None:
+            self.assertNotIn(" · port ", label)
+            self.assertNotIn("API port", details)
+        else:
+            self.assertIn(f" · port {expected}", label)
+            self.assertIn(f"API port  {expected}\n", details)
+
+    def test_home_inventory_never_substitutes_the_configured_port(self):
+        for spec in (SPEC, OUTSIDE):
+            with self.subTest(spec=spec):
+                data = snapshot(spec)
+                service = data["services"][0]
+                service["api_port"] = 9123
+                self.assert_home_port(data, None)
+                service["ranks"][0]["observed_api_port"] = 8123
+                self.assert_home_port(data, 8123)
+
+    def test_home_inventory_requires_one_observed_api_role(self):
+        data = snapshot(count=2)
+        service = data["services"][0]
+        first, second = service["ranks"]
+        first["observed_api_port"] = 8123
+        second["observed_api_port"] = 8234
+        service["ranks"].reverse()
+        self.assert_home_port(data, 8123)
+        with self.subTest("missing API rank"):
+            service["ranks"] = [second]
+            self.assert_home_port(data, None)
+        with self.subTest("independent launches"):
+            service["ranks"] = [first, second]
+            first["rank"] = second["rank"] = "single"
+            self.assert_home_port(data, None)
+
+    def test_home_inventory_omits_invalid_ports_and_exited_api_containers(self):
+        data = snapshot()
+        rank = data["services"][0]["ranks"][0]
+        for port in (True, -1, 65536, "8123"):
+            with self.subTest(port=port):
+                rank["observed_api_port"] = port
+                self.assert_home_port(data, None)
+        rank.update(observed_api_port=8123, running=False)
+        data["services"][0]["state"] = "stale"
+        self.assert_home_port(data, None)
+
     # R4: the header names only what the menu cannot act on, by what it serves and its state.
     def test_containers_pulsar_cannot_stop_each_get_a_read_only_line(self):
         data = snapshot()
@@ -347,6 +396,8 @@ elif sys.argv[1:] == ["models", "menu"]:
         "inventory": json.loads(pathlib.Path(captured).read_text()) if captured else None}))
     sys.exit(config.get("catalog_rc", 0))
 elif sys.argv[1] in ("status", "stop", "logs"):
+    if sys.argv[1] == "logs":
+        (root / "log-ids").write_text(os.environ.get("_PULSAR_LOG_CONTAINERS", ""))
     rc = config.get(sys.argv[1] + "_rc", 0)
     print("Existing command " + sys.argv[1] + (" refused" if rc else " completed"))
     sys.exit(rc)
@@ -563,9 +614,12 @@ else: sys.exit(99)
 
     def test_detailed_inventory_keeps_stop_below_inspection_and_uses_plain_actions(self):
         from tests.test_cluster_menu import FORBIDDEN
+        data = self.with_outside()
+        data["services"][0]["ranks"][0]["container_id"] = "b" * 64
         result, calls, choices, questions = self.run_menu(
             ["#0", "View logs", "Back", "#1", "Back", "Back"],
-            snapshots=[self.with_outside()], parent="Home › Running services")
+            snapshots=[data], parent="Home › Running services")
+        self.assertEqual((self.root / "log-ids").read_text(), "b" * 64)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([c for c in calls if c[0] != "inventory"], [["logs", self.spec["spec_id"]]])
         self.assertEqual(questions, "")
@@ -599,6 +653,19 @@ else: sys.exit(99)
         service = inventory_menu.project(first, CATALOG)[SPEC]
         self.assertFalse(service["catalog_conflict"])
         self.assertTrue(service["modified"])
+
+    def test_view_logs_cannot_reopen_a_replacement_service_with_the_same_spec(self):
+        first = snapshot(self.spec["spec_id"])
+        first["services"][0]["ranks"][0]["container_id"] = "b" * 64
+        replacement = copy.deepcopy(first)
+        replacement["services"][0]["ranks"][0]["container_id"] = "c" * 64
+        result, _, choices, questions = self.run_menu(
+            ["#0", "View logs", "Back"], snapshots=[first, replacement], parent="Home › Running services")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("service changed", result.stdout + result.stderr)
+        self.assertEqual(choices.count("Selected catalog service\n"), 1)
+        self.assertEqual((self.root / "log-ids").read_text(), "b" * 64)
+        self.assertEqual(questions, "")
 
     def test_detailed_inventory_reports_a_service_lost_during_a_catalog_operation(self):
         first = snapshot(self.spec["spec_id"])
@@ -694,6 +761,16 @@ else: sys.exit(99)
         self.assertRegex(outcome, rf"✓ Stop finished for experiment-model \[{OUTSIDE[:12]}\] in \d+s ")
         self.assertIn(f"Same as: ./pulsar stop {OUTSIDE[:12]}", outcome)
         self.assertIn("[continue]", choices)
+
+    def test_view_logs_can_read_an_observed_container_outside_the_catalog(self):
+        data = self.with_outside()
+        data["services"][1]["ranks"][0]["container_id"] = "d" * 64
+        result, calls, _, questions = self.run_menu(
+            ["#1", "View logs", "Back", "Back"], snapshots=[data], parent="Home › Running services")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "log-ids").read_text(), "d" * 64)
+        self.assertEqual([c for c in calls if c[0] != "inventory"], [["logs", OUTSIDE]])
+        self.assertEqual(questions, "")
 
     def test_service_outside_the_catalog_reads_logs_and_declines_stop(self):
         result, calls, choices, questions = self.run_menu(
