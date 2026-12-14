@@ -566,8 +566,8 @@ MENUS = {
     ("topology.sh", '"Manage machines"'): ["tests.test_topology_commands"],
     ("topology.sh", '"Cluster topology"'): ADVANCED,
     ("topology.sh", '"Change membership"'): ADVANCED,
-    ("inventory-menu.sh", '"$title"'): ADVANCED,
-    ("inventory-menu.sh", '"Select a service"'): ADVANCED,
+    ("inventory-menu.sh", '"$title"'): ["tests.test_inventory_menu.Navigation"],
+    ("inventory-menu.sh", '"Select a service"'): ["tests.test_inventory_menu.Navigation"],
     # The published menu and the configured recipe share action IDs.
     # The dynamic checks cover Home choices and omit recipe and machine data.
     **{("model-storage.sh", title): ["tests.test_catalog.Catalog"] for title in (

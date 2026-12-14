@@ -1189,11 +1189,18 @@ holds the model, state, nodes, port and served model name, and **Check it
 now** adds the API address, whether a key is required and the health answer.
 
 **Running services… → Detailed inventory…** opens the inventory menu.
-The standalone command is `./pulsar inventory menu`. Select an
-observed service whose spec is published in the catalog, then choose
-**Detailed status**, **Service logs** or **Stop service**. These invoke the
-existing status, logs and stop commands. One-node services use the node ID recorded in the inventory;
-multi-node services retain the commands' participating-node resolution.
+Select a service and choose **Detailed status**, **View logs** or **Stop service**.
+**Open in catalog…** shows the selected recipe with this inventory.
+After local browsing, **Back** returns to the same service without another check.
+After a catalog operation, Pulsar refreshes the inventory. If the service
+has disappeared, Pulsar returns to the list.
+
+If the selected spec ID conflicts with the service record, choose
+**Refresh inventory**. Detailed inventory withholds service actions until
+the IDs agree.
+
+The standalone command `./pulsar inventory menu` uses the label **Service logs**.
+It refreshes the inventory on return from the catalog.
 The frame shows how long ago the inventory was taken and its UTC time, and
 **Refresh inventory** obtains a new observation. Each service row names its
 observed node count and the API port its rank 0 container runs with; nodes are
@@ -1201,9 +1208,9 @@ listed in rank order.
 
 Catalog services come first. A Pulsar-managed service whose spec is not in
 this catalog, for example one an experiment started, follows as its own row
-ending `outside the catalog`. Selecting it offers **Service logs** and **Stop
-service**, but no **Detailed status** (status needs a catalog spec) and no
-**Open in catalog**. Its Stop runs `./pulsar stop` with the full spec ID,
+ending `outside the catalog`. You can view logs and stop that service.
+**Detailed status** and **Open in catalog…** require a catalog spec.
+The standalone Stop runs `./pulsar stop` with the full spec ID,
 which finds the containers by their Pulsar labels on every node, and its
 question adds `This service was started outside this catalog.` It is offered
 only when the inventory established safe ownership and every confirmed node

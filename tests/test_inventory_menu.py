@@ -329,6 +329,8 @@ elif sys.argv[1] == "inventory": print("Full inventory fixture")
 elif sys.argv[1:] == ["models", "menu"]:
     # Record what the catalog menu would open, and the inventory it was given.
     captured = os.environ.get("PULSAR_CATALOG_INVENTORY")
+    if os.environ.get("PULSAR_CATALOG_BROWSE"):
+        (root / "browse").write_text(os.environ["PULSAR_CATALOG_BROWSE"] + " " + os.environ["PULSAR_MENU_PARENT"])
     (root / "opened.json").write_text(json.dumps({
         "spec": os.environ.get("PULSAR_CATALOG_OPEN_SPEC"),
         "inventory": json.loads(pathlib.Path(captured).read_text()) if captured else None}))
@@ -528,16 +530,82 @@ else: sys.exit(99)
         self.assertEqual([call for call in calls if call[0] != "inventory"], [["models", "menu"]])
         opened = json.loads((self.root / "opened.json").read_text())
         self.assertEqual(opened, {"spec": self.spec["spec_id"], "inventory": first})
+        self.assertFalse((self.root / "browse").exists())
         # Back from the catalog returns to the same service with a fresh
         # inventory; the service list refreshes again after that.
         self.assertEqual(calls.count(["inventory", "--json"]), 3)
         self.assertEqual(choices.count("Selected catalog service\n"), 2)
 
+    def test_detailed_inventory_opens_the_shared_recipe_and_keeps_the_capture_on_back(self):
+        spec = self.spec["spec_id"]
+        first = snapshot(spec)
+        result, calls, choices, questions = self.run_menu(
+            ["#0", "Open in catalog…", "<enter>", "Back", "Back"],
+            snapshots=[first, snapshot(spec, safe=False)], parent="Home › Running services")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, [["inventory", "--json"], ["models", "menu"], ["models", "menu"], ["inventory", "--json"]])
+        self.assertEqual((self.root / "browse").read_text(),
+                         f"1 Home › Running services › Detailed inventory › example/model [{spec[:12]}]")
+        self.assertEqual(json.loads((self.root / "opened.json").read_text()), {"spec": spec, "inventory": first})
+        self.assertEqual(choices.count("Selected catalog service\n"), 3)
+        self.assertEqual(questions, "")
+
+    def test_detailed_inventory_keeps_stop_below_inspection_and_uses_plain_actions(self):
+        from tests.test_cluster_menu import FORBIDDEN
+        result, calls, choices, questions = self.run_menu(
+            ["#0", "View logs", "Back", "#1", "Back", "Back"],
+            snapshots=[self.with_outside()], parent="Home › Running services")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([c for c in calls if c[0] != "inventory"], [["logs", self.spec["spec_id"]]])
+        self.assertEqual(questions, "")
+        self.assertNotIn("Stop every", choices)
+        for title, actions in (
+            ("Selected catalog service", ["Detailed status", "View logs", "Open in catalog…"]),
+            ("Selected service outside the catalog", ["View logs"]),
+        ):
+            block = choices.split(title + "\n", 1)[1].split("\nBack\n", 1)[0].splitlines()
+            self.assertEqual([s for s in block if s], [*actions, "Refresh inventory", "Stop service"])
+            for label in block:
+                self.assertIsNone(FORBIDDEN.search(label), label)
+        for label in ("Refresh inventory", "Show full inventory", "Back"):
+            self.assertIn("\n" + label + "\n", choices)
+            self.assertIsNone(FORBIDDEN.search(label))
+
+    def test_detailed_inventory_withholds_targeted_actions_when_the_selected_id_conflicts(self):
+        first = snapshot(self.spec["spec_id"])
+        first["services"][0].update(selected_spec_id=OUTSIDE, spec_id=self.spec["spec_id"])
+        result, calls, choices, questions = self.run_menu(
+            ["#0", "Back", "Back"], snapshots=[first], parent="Home › Running services")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("conflicts with the inventory", " ".join(result.stdout.split()))
+        self.assertIn("Selected catalog service\nRefresh inventory\nBack\n", choices)
+        self.assertEqual(calls, [["inventory", "--json"]] * 2)
+        self.assertEqual(questions, "")
+
+    def test_effective_spec_changes_mark_the_selected_recipe_as_modified_without_a_match_flag(self):
+        first = snapshot()
+        first["services"][0].update(selected_spec_id=SPEC, spec_id=OUTSIDE)
+        service = inventory_menu.project(first, CATALOG)[SPEC]
+        self.assertFalse(service["catalog_conflict"])
+        self.assertTrue(service["modified"])
+
+    def test_detailed_inventory_reports_a_service_lost_during_a_catalog_operation(self):
+        first = snapshot(self.spec["spec_id"])
+        gone = {**first, "services": []}
+        result, calls, choices, questions = self.run_menu(
+            ["#0", "Open in catalog…", "Back"], snapshots=[first, gone], catalog_rc=4,
+            parent="Home › Running services")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("no longer observed", result.stdout + result.stderr)
+        self.assertEqual(choices.count("Selected catalog service\n"), 1)
+        self.assertEqual(calls, [["inventory", "--json"], ["models", "menu"]] + [["inventory", "--json"]] * 2)
+        self.assertEqual(questions, "")
+
     def test_catalog_focus_follows_the_action_when_stop_is_no_longer_offered(self):
         spec = self.spec["spec_id"]
         result, calls, _, questions = self.run_menu(
-            ["#0", "Open in catalog", "<enter>", "Back", "Back"],
-            snapshots=[snapshot(spec), snapshot(spec, safe=False)], parent="Home › Advanced")
+            ["#0", "Open in catalog…", "<enter>", "Back", "Back"], catalog_rc=4,
+            snapshots=[snapshot(spec), snapshot(spec, safe=False)], parent="Home › Running services")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([call for call in calls if call[0] != "inventory"], [["models", "menu"]] * 2)
         defaults = (self.root / "choices.defaults").read_text().splitlines()
@@ -545,7 +613,8 @@ else: sys.exit(99)
         self.assertEqual(questions, "")
 
     def test_home_in_the_opened_catalog_skips_the_inventory_refresh(self):
-        result, calls, _, questions = self.run_menu(["#0", "Open in catalog"], catalog_rc=90, parent="Home › Advanced")
+        result, calls, _, questions = self.run_menu(["#0", "Open in catalog…"], catalog_rc=90,
+                                                    parent="Home › Running services")
         self.assertEqual(result.returncode, 90, result.stderr)
         self.assertEqual(calls, [["inventory", "--json"], ["models", "menu"]])
         self.assertEqual(questions, "")
