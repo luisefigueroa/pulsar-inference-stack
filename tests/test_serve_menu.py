@@ -333,6 +333,8 @@ if [[ $1 = -m && ( $2 = scripts.serve_plan || $2 = scripts.models_page || $2 = s
           ( $FAIL_READ = service-shown && $3 = command && " $* " = *" --shown "* ) ||
           ( $FAIL_READ = service-name && $3 = command && " $* " = *" --action model "* ) ||
           ( $FAIL_READ = selected-model && $3 = local && " $* " = *" --selected "* ) ||
+          ( $FAIL_READ = archive-recheck && $3 = local && " $* " = *" --selected "* &&
+            -f $FIXTURES/files.count && $(wc -l <"$FIXTURES/files.count") -gt 1 ) ||
           ( $FAIL_READ = registered-files && $3 = registration && " $* " = *" --plan "* ) ||
           ( $FAIL_READ = save-flags && $3 = entry && $4 = --save-flags ) ||
           ( $3 = "$FAIL_READ" && " $* " != *" --preview "* ) ]]; then

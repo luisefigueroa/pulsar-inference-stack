@@ -852,8 +852,7 @@ model_operation() {
       if [ -n "$FILES_ERROR" ]; then
         printf '\nModel files are unknown because %s.\n' "$FILES_ERROR" | text
         printf 'Refresh model information before continuing. No backup or verification ran.\n' | text
-      else
-        menu=$(view local --selected "$selected") || return $?
+      elif menu=$(view local --selected "$selected"); then
         while IFS=$'\t' read -r kind key candidate label; do
           if [[ $kind = target && $key = "$action" && $candidate = "$target" ]]; then
             plan_page "$title" "$target" || rc=$?
@@ -862,6 +861,10 @@ model_operation() {
           fi
         done <<<"$menu"
         printf '\nThe model or backup choices changed. Refresh model information before continuing.\n' | text
+      else
+        [ "$?" != 130 ] || return 130
+        printf '\nCould not recheck the model or backup choices.\n' | text
+        printf 'Refresh model information before continuing. No backup or verification ran.\n' | text
       fi
       wait_continue "$title" || return $? ;;
     keep|unkeep|free) plan_page "$title" "$target" || rc=$? ;;

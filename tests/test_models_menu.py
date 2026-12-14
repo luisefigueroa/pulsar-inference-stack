@@ -417,6 +417,42 @@ class LocalModels(Menu):
         self.assertEqual([row[0] for row in self.menus()], ["Models on this cluster"])
         self.assertEqual(self.commands(), SCAN)
 
+    def check_archive_recheck_error(self, action, status):
+        editor = self.use_archive_editor()
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text("unset PULSAR_COLD_ROOT\n" + ui.read_text())
+        answers = ["0", action, "Set archive location…", "Set archive location", str(self.archive), "yes", "Back"]
+        if status != 130:
+            answers.extend(["Continue", "Back"])
+        result = self.walk(answers, rc=130 if status == 130 else 0, FAIL_READ="archive-recheck",
+                           FAIL_READ_RC=str(status), FAIL_OUTPUT="partial", **editor, **self.fail_plan_read())
+        self.assertEqual(self.commands(), SCAN * 2)
+        self.assertEqual(self.ran(), [])
+        text = self.text(result)
+        if status == 130:
+            self.assertNotIn("Could not recheck", text)
+            self.assertEqual(self.menus()[-1][0], "Archive storage")
+        else:
+            self.assertIn("Could not recheck the model or backup choices", text)
+            self.assertIn("Refresh model information", text)
+            self.assertIn("No backup or verification ran", text)
+            self.assertNotIn("backup choices changed", text)
+            expected = self.menus()[0].copy()
+            if action == "Verify backup":
+                expected.insert(-2, "  Backup last verified 4 days ago")
+            self.assertEqual(self.menus()[-2:], [[action.rstrip("…"), "Continue"], expected])
+
+    def test_failed_backup_recheck_reports_the_problem_and_returns_to_models(self):
+        self.check_archive_recheck_error("Create backup…", 2)
+
+    def test_failed_verification_recheck_reports_the_problem_and_returns_to_models(self):
+        receipt = dict(archived(), root=str(self.archive))
+        self.fixture("files", envelope(files([ready_model(archive=receipt)])))
+        self.check_archive_recheck_error("Verify backup", 2)
+
+    def test_interrupted_backup_recheck_exits_without_another_menu(self):
+        self.check_archive_recheck_error("Create backup…", 130)
+
     def test_interrupted_backup_result_keeps_the_backup_and_exits(self):
         self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "snapshot_manifest_id": MODEL,
                                                "home": home("n0"), "archive_root": str(self.archive)}))
