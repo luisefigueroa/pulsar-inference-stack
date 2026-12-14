@@ -145,6 +145,27 @@ class Readiness(unittest.TestCase):
         self.assertIn("recipe 2 of 2", flat)
         self.assertEqual([line.split("\t")[0] for line in lines].count("heading"), 3)
 
+    def test_historical_recipes_do_not_change_serve_cards_or_plan_titles(self):
+        past, first, second = [checked(spec_id=letter * 64, model_id="org/twin-image",
+                                      image={"digest": "sha256:" + "1" * 8 + digit * 56})
+                               for letter, digit in zip("abc", "345")]
+        past["historical"] = True
+        other = checked(spec_id="d" * 64, model_id="org/twin-image", image={"digest": "sha256:" + "6" * 64})
+
+        def cards(entries):
+            return serve.list_lines(entries, width=44, inventory=None, archive_location="disabled",
+                                    order=NAMES.order, repo=Path(repo))
+
+        def title(row, entries):
+            return serve.compose(row, entries, names=NAMES, node=None, sizes=SIZES, inventory=inventory())["title"]
+
+        with tempfile.TemporaryDirectory() as repo:
+            for current in ([first], [first, second], [first, other]):
+                with self.subTest(specs=[row["spec_id"][:1] for row in current]):
+                    self.assertEqual(cards([past, *current]), cards(current))
+                    for row in current:
+                        self.assertEqual(title(row, [past, *current]), title(row, current))
+
     def test_recipes_with_matching_short_image_names_keep_their_numbers_when_filtered(self):
         for shared in (8, 12, 63):
             rows = [checked(spec_id=letter * 64, model_id="org/twin-image",

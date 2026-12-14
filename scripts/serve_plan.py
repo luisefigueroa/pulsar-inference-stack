@@ -502,6 +502,11 @@ def copies_needed(row: dict, serving: list[str]) -> int:
     return len(nodes_needing_copies(row, serving))
 
 
+def _listed_recipes(entries: list[dict]) -> list[dict]:
+    """The Serve catalog before temporary search, comparison and machine filters."""
+    return [row for row in entries if not row.get("historical")]
+
+
 def _facts(rows: list[dict]) -> dict[str, list[str]]:
     """What tells each recipe apart from others of its model, without a digest or
     spec ID long enough to read as one (FORBIDDEN in the vocabulary test): an
@@ -539,8 +544,9 @@ def list_lines(entries: list[dict], *, width: int, inventory: dict | None, archi
     phrases name their nodes (see readiness); on a ring each part of the
     phrase is a card part of its own, so a line breaks only between them."""
     width = max(MIN_WIDTH, min(MAX_WIDTH, width))
-    facts, names = _facts(entries), short_model_names(entries)
-    shown = [row for row in entries if not row.get("historical") and row["spec_id"] not in leave_out]
+    recipes = _listed_recipes(entries)
+    facts, names = _facts(recipes), short_model_names(recipes)
+    shown = [row for row in recipes if row["spec_id"] not in leave_out]
     lines = []
     for index, row in enumerate(shown):
         if index == 0 or shown[index - 1].get("model_id") != row.get("model_id"):
@@ -869,7 +875,8 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
     # Named nodes (the pair question, or Restart of a service Start ran on
     # them): Prepare, the image and Start name them, in the same order.
     placement = placement_args(row, names, serving, node)
-    told = [part for part in (_facts(entries).get(spec) or []) if part != machine_count(nodes)]
+    facts = _facts(_listed_recipes(entries)).get(spec, [])
+    told = [part for part in facts if part != machine_count(nodes)]
     plan: dict = {"kind": PLAN_KIND, "spec_id": spec, "model_id": model, "ready_only": ready_only,
                   "restart": restart, "pair_choice": bool(node and "," in node and asks_for_a_pair(row, names)),
                   "title": (f"{'Get' if ready_only else 'Restart' if restart else 'Serve'} {model}"
