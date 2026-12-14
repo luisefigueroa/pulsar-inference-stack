@@ -155,7 +155,7 @@ def project(inventory, catalog):
             "ownership": clean(service.get("ownership") or "unknown"),
             "where": ", ".join(where) or "unknown", "hosts": where, "node_id": node_id,
             "port": api_port(service, ranks),
-            "stop_reason": reason,
+            "stop_reason": reason, "catalog_conflict": service.get("selected_spec_id") not in (None, spec_id),
             "modified": service.get("matches_selected_spec") is False or service.get("spec_id") not in (None, spec_id),
         }
     return result
@@ -346,6 +346,8 @@ def view(inventory, catalog, spec_id=None, *, width=None, now=None):
         writer.field("Nodes observed", service["where"])
         if service["port"]:
             writer.field("API port", service["port"])
+        if service["catalog_conflict"]:
+            commands.append("conflict\tyes")
         if service["modified"]:
             writer.emit("The observed recipe differs from the selected catalog spec.")
         writer.emit("Detailed status uses the existing service and file checks.")

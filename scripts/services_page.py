@@ -230,7 +230,7 @@ class Page:
             return "Pulsar cannot stop it"
         if service.get("modified"):
             return "it was started from a modified recipe"
-        if self.from_home and self.raw(conf).get("selected_spec_id") not in (None, conf):
+        if self.from_home and service["catalog_conflict"]:
             return "the selected spec conflicts with the inventory"
         if start_unsupported(row):
             return "this Stack cannot start its recipe"
@@ -299,7 +299,7 @@ class Page:
         if from_home:
             if not outside and service["ownership"] == "managed" and service["state"] == "running" and not partial:
                 found.append(("verify", "Verify running service"))
-            if not outside and self.raw(conf).get("selected_spec_id") in (None, conf):
+            if not outside and not service["catalog_conflict"]:
                 found.append(("catalog", "Open in catalog…"))
             found.append(("again", "Refresh service information"))
         if not (from_home and partial):

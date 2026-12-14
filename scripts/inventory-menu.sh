@@ -10,7 +10,7 @@ require_gum "the inventory menu" "./pulsar inventory" "see what runs on each nod
   "./pulsar status SPEC" "check one service now" "./pulsar logs SPEC" "read its containers' output" \
   "./pulsar stop SPEC" "stop it; files are kept" "./pulsar stop --all --yes" "stop every Pulsar service; files are kept"
 ui_keep_styles
-INVENTORY_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Live service inventory}"
+INVENTORY_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Detailed inventory}"
 work=$(mktemp -d "${TMPDIR:-/tmp}/pulsar-inventory-menu.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
@@ -33,13 +33,14 @@ inventory_view() {
 load_service() {
   local spec="$1" result kind first second
   result=$(inventory_view --spec-id "$spec") || return 1
-  STATUS_ARGS=() LOGS_ARGS=() STOP_ARGS=() STOP_QUESTION="" SERVICE_MODEL=""
+  STATUS_ARGS=() LOGS_ARGS=() STOP_ARGS=() STOP_QUESTION="" SERVICE_MODEL="" CATALOG_CONFLICT=0
   while IFS=$'\t' read -r kind first second; do
     case "$kind" in
       header) printf '%s\n' "$first" ;;
       status) STATUS_ARGS=("$first"); [ "$second" = - ] || STATUS_ARGS+=(--node "$second") ;;
       logs) LOGS_ARGS=("$first") ;;
       model) SERVICE_MODEL="$first" ;;
+      conflict) CATALOG_CONFLICT=1 ;;
       stop) STOP_ARGS=("$first"); [ "$second" = - ] || STOP_ARGS+=(--node "$second") ;;
       confirm) STOP_QUESTION="$first" ;;
     esac
@@ -49,19 +50,31 @@ load_service() {
 service_actions() {
   # KIND is service for a catalog spec, other for a Pulsar service outside the catalog.
   local spec="$1" kind="${2:-service}" index choice rc title="Selected catalog service"
-  local path="" focus="" start=""
+  local path="" focus="" start="" logs_label="Service logs" catalog_label="Open in catalog"
+  if [ -n "$INVENTORY_PATH" ]; then logs_label="View logs"; catalog_label="Open in catalog…"; fi
   local -a actions=() options=() STATUS_ARGS=() LOGS_ARGS=() STOP_ARGS=()
-  local STOP_QUESTION="" SERVICE_MODEL="" started subject
+  local STOP_QUESTION="" SERVICE_MODEL="" CATALOG_CONFLICT started subject
   [ "$kind" = service ] || title="Selected service outside the catalog"
   while load_service "$spec"; do
     subject="${SERVICE_MODEL:+$SERVICE_MODEL }[${spec:0:12}]"
     # Detailed status needs a catalog spec; the view leaves it out otherwise.
     options=() actions=()
+    if [[ -n $INVENTORY_PATH && $CATALOG_CONFLICT = 1 ]]; then
+      printf '%s\n' "The selected spec conflicts with the inventory. Refresh inventory." | python3 -m scripts.terminal_format --text
+      STATUS_ARGS=() LOGS_ARGS=() STOP_ARGS=()
+    fi
     if [ "${#STATUS_ARGS[@]}" -ne 0 ]; then options+=("Detailed status"); actions+=(status); fi
-    if [ "${#LOGS_ARGS[@]}" -ne 0 ]; then options+=("Service logs"); actions+=(logs); fi
-    if [ "${#STOP_ARGS[@]}" -ne 0 ]; then options+=("Stop service"); actions+=(stop); fi
-    if [ "$kind" = service ]; then options+=("Open in catalog"); actions+=(catalog); fi
-    options+=("Refresh inventory" "Back"); actions+=(refresh back)
+    if [ "${#LOGS_ARGS[@]}" -ne 0 ]; then options+=("$logs_label"); actions+=(logs); fi
+    if [[ -z $INVENTORY_PATH && ${#STOP_ARGS[@]} != 0 ]]; then options+=("Stop service"); actions+=(stop); fi
+    if [[ $kind = service && ( -z $INVENTORY_PATH || $CATALOG_CONFLICT = 0 ) ]]; then
+      options+=("$catalog_label"); actions+=(catalog)
+    fi
+    options+=("Refresh inventory"); actions+=(refresh)
+    if [[ -n $INVENTORY_PATH && ${#STOP_ARGS[@]} != 0 ]]; then
+      options[-1]+=$'\n'
+      options+=("Stop service"); actions+=(stop)
+    fi
+    options+=("Back"); actions+=(back)
     if [ -n "$INVENTORY_PATH" ]; then
       path="$INVENTORY_PATH › $subject"
       start=$(menu_position "$focus" "${actions[@]}")
@@ -112,13 +125,14 @@ service_actions() {
         wait_continue || return $?
         ;;
       catalog)
-        # The recipe opens with this inventory, so its labels and suggestion
-        # know the service; Back returns here with a fresh inventory.
+        # A local Browse visit returns to this captured service. A command
+        # in the recipe marks the capture stale and requires a fresh view.
         rc=0
-        PULSAR_MENU_PARENT="${path:+$path › Catalog}" \
+        PULSAR_MENU_PARENT="$path" PULSAR_CATALOG_BROWSE="${path:+1}" \
           PULSAR_CATALOG_OPEN_SPEC="$spec" PULSAR_CATALOG_INVENTORY="$work/inventory.json" \
           "$REPO_DIR/pulsar" models menu || rc=$?
         [[ $rc != 90 && $rc != 130 ]] || return "$rc"
+        if [[ -n $path && $rc = 0 ]]; then continue; fi
         ;;
       refresh) ;;
       *) return 0 ;;
