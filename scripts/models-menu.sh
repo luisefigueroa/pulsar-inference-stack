@@ -517,12 +517,12 @@ move_page() {
   done <<<"$rows"
   (( ${#places[@]} > 0 )) || return 0
   while true; do
-    choice=$(_UI_MENU_PATH="${path:+$path › Which node should keep the files?}" PULSAR_CHOOSE_DEFAULT="$choice" \
-      choose_index "Which node should keep the files?" "${hosts[@]}" "Back") \
+    choice=$(_UI_MENU_PATH="${path:+$path › Which machine should keep the files?}" PULSAR_CHOOSE_DEFAULT="$choice" \
+      choose_index "Which machine should keep the files?" "${hosts[@]}" "Back") \
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
     (( choice < ${#places[@]} )) || return 0
     rc=0
-    move_recipe_page "$title" "${places[$choice]}" "${path:+$path › Which node should keep the files?}" || rc=$?
+    move_recipe_page "$title" "${places[$choice]}" "${path:+$path › Which machine should keep the files?}" || rc=$?
     [ "$rc" = 1 ] || return "$rc"
   done
 }
@@ -606,12 +606,12 @@ download_page() {
   fi
   download_destinations || return $?
   if [ "${#hosts[@]}" -eq 0 ]; then
-    printf '\n✗ No node answered the check, so there is nowhere to download to. Look again first.\n' | text
+    printf '\n✗ No machine answered the check, so there is nowhere to download to. Look again first.\n' | text
     wait_continue "$title" || return $?
     return 0
   fi
-  choice=$(_UI_MENU_PATH="${MODELS_PATH:+$MODELS_PATH › Download $model › Which node should keep the files?}" \
-    _UI_KEEP_PARENT=1 choose_index "Which node should keep the files?" "${hosts[@]}" "Back") \
+  choice=$(_UI_MENU_PATH="${MODELS_PATH:+$MODELS_PATH › Download $model › Which machine should keep the files?}" \
+    _UI_KEEP_PARENT=1 choose_index "Which machine should keep the files?" "${hosts[@]}" "Back") \
     || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
   [ "$choice" -lt "${#hosts[@]}" ] || return 0
   host=${hosts[$choice]}

@@ -1503,9 +1503,9 @@ class BundledGumServe(BundledGum):
         self.assertIn("Serve a model", screen)
         self.assertIn("↑/↓ move · enter choose · esc back", screen)
         self.assertIn("> org/model", screen)
-        self.assertIn("    3 nodes · ready to start (checked 2 hours ago)", screen)
+        self.assertIn("    3 machines · ready to start (checked 2 hours ago)", screen)
         self.assertIn("  org/other", screen)
-        self.assertIn("    3 nodes · running on spark-1, spark-2, spark-3", screen)
+        self.assertIn("    3 machines · running on spark-1, spark-2, spark-3", screen)
         self.assertTrue(all(len(line) <= 80 for line in screen))
         # Only the inventory ran; nothing was approved.
         self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
@@ -1576,9 +1576,9 @@ class BundledGumServe(BundledGum):
         root, script = self.fixture()
         script = ('export PULSAR_MENU_PARENT="Home › Help and troubleshooting"\n'
                   + script.replace("/serve-menu.sh", "/why-not-start.sh"))
-        code, output = self.drive(script, b"\x1b[B\r", ready=b"3 nodes", columns=110, rows=40, then=[
+        code, output = self.drive(script, b"\x1b[B\r", ready=b"3 machines", columns=110, rows=40, then=[
             (b"> Back", b"\x1b[A" * 2 + b"\r"), (b"> Cancel", b"\x1b"),
-            (b"> Back", b"\x1b[A\r"), (b"> Back", b"\r"), (b"3 nodes", b"\x03")])
+            (b"> Back", b"\x1b[A\r"), (b"> Back", b"\r"), (b"3 machines", b"\x03")])
         self.assertEqual(code, 130, output)
         self.assertIn("Home › Help and troubleshooting › Diagnose startup problems › org/other › Serve model", output)
         self.assertIn("Previous result. Choose Check again", ANSI_TEXT.sub("", output))
@@ -1595,7 +1595,7 @@ class BundledGumServe(BundledGum):
         code, output = self.drive("export PULSAR_MENU_PARENT=Home\n" + script,
                                   b"\x1b[B\r", ready=b"running on spark-1", columns=100, rows=36, then=[
             (b"> Cancel", b"\x1b[A" * 2 + b"\r"), (b"> Recipe details", b"\x1b[B" * 2 + b"\r"),
-            (b"3 nodes", b"\x1b"), (b"> Compare with another recipe", b"\x1b"),
+            (b"3 machines", b"\x1b"), (b"> Compare with another recipe", b"\x1b"),
             (b"> Cancel", b"\x1b"), (b"running on spark-1", b"\x03")])
         self.assertEqual(code, 130, output)
         screens = views(output, 36, 100)
@@ -1693,7 +1693,7 @@ class BundledGumServe(BundledGum):
         (root / "fixtures/inventory.json").write_text(json.dumps(inventory(service(SPEC), service(OTHER, port=8010))))
         script = "export PULSAR_MENU_PARENT=Home\n" + script.replace("/serve-menu.sh", "/services-menu.sh")
         code, output = self.drive(script, b"\x1b[B\r", ready=b"Stop all services", columns=100, rows=36, then=[
-            (b"> View logs", b"\x1b[B" * 5 + b"\r"), (b"3 nodes", b"\x1b"),
+            (b"> View logs", b"\x1b[B" * 5 + b"\r"), (b"3 machines", b"\x1b"),
             (b"> Switch to another model", b"\x1b"), (b"Stop all services", b"\x03")])
         self.assertEqual(code, 130, output)
         self.assertIn("Home › Running services › org/other › Switch to another model", output)
@@ -1804,7 +1804,7 @@ class BundledGumServe(BundledGum):
         self.assertEqual(code, 0, output)
         screen = "\n".join(views(output.rsplit("\x1b[?1049l", 1)[1], 12, 80)[0])
         for label in ("Stop org/other on spark-1, spark-2, spark-3", "model files are kept",
-                      "without the missing nodes", "SSH fingerprints", "Stopped services stay down",
+                      "without the missing machines", "SSH fingerprints", "Stopped services stay down",
                       "> Cancel", "Show full plan"):
             self.assertIn(label, screen)
         commands = (root / "pulsar.log").read_text().splitlines()
@@ -2109,7 +2109,7 @@ class BundledGumModels(BundledGum):
                 (root / "pulsar.log").unlink(missing_ok=True)
                 code, output = self.drive(script, b"\x1b[B\x1b[B\r", ready=b"Look again", columns=columns, rows=30,
                                           then=[(b"> Move org/other from spark-1", b"\r"),
-                                                (b"Which node should keep the files?", b"\r"),
+                                                (b"Which machine should keep the files?", b"\r"),
                                                 (b"> Cancel", b"\x1b"), (b"> Move org/other from spark-1", b"\x1b"),
                                                 (b"Look again", b"\x1b")])
                 self.assertEqual(code, 0, output)
@@ -2118,7 +2118,7 @@ class BundledGumModels(BundledGum):
                 self.assertIn("Move a model to another node", page)
                 self.assertTrue(any(line.startswith("  org/model (212 GiB) stays on spark-1: its copies") for line in page),
                                 "\n".join(page))
-                asked = next(shot for shot in shots if "Which node should keep the files?" in shot)
+                asked = next(shot for shot in shots if "Which machine should keep the files?" in shot)
                 self.assertIn("> spark-2 (1.80 TiB free after its reserve)", asked, "\n".join(asked))
                 self.assertIn("  spark-3 (1.80 TiB free after its reserve)", asked)
                 plan = next(shot for shot in shots if "> Cancel" in shot)
@@ -2140,7 +2140,7 @@ class BundledGumModels(BundledGum):
         code, output = self.drive(script, b"\r", ready=b"Look again", columns=columns, rows=30,
                                   then=[(b"Which model on Hugging Face?", NEW.encode() + b"\r"),
                                         (b"Which commit, branch or tag", b"main\r"),
-                                        (b"Which node should keep the files?", b"\x1b[B\r"),
+                                        (b"Which machine should keep the files?", b"\x1b[B\r"),
                                         (b"> Cancel", b"\x1b"), (b"Look again", b"\x1b")])
         return root, code, output
 
@@ -2176,7 +2176,7 @@ echo "CHOICE=$PLAN_CHOICE"
         (root / "fixtures" / "acquire-plan.json").write_text(json.dumps(acquire_plan()))
         code, output = self.drive(script, b"q", ready=b"navigate", columns=80, rows=12, then=[
             (b"Download a model", b"\r"), (b"Which model on Hugging Face?", NEW.encode() + b"\r"),
-            (b"Which commit, branch or tag", b"main\r"), (b"Which node should keep the files?", b"\x1b[B\r"),
+            (b"Which commit, branch or tag", b"main\r"), (b"Which machine should keep the files?", b"\x1b[B\r"),
             (b"Pulsar will:", b"q"), (b"> Cancel", b"\r"), (b"navigate", b"\x03")])
         self.assertEqual(code, 130, output)
         screen = next(view for view in views(output, 12, 80) if "> Cancel" in view)
@@ -2198,7 +2198,7 @@ echo "CHOICE=$PLAN_CHOICE"
                 asked = "\n".join(line for shot in shots for line in shot)
                 # Without colour the example is said above the field, never drawn in it.
                 for line in ("Which model on Hugging Face?", "Example: ORG/NAME", "Example: main",
-                             "Which node should keep the files?", "> spark-1"):
+                             "Which machine should keep the files?", "> spark-1"):
                     self.assertIn(line, asked)
                 plan = next(shot for shot in shots if "> Cancel" in shot)
                 text = "\n".join(plan)

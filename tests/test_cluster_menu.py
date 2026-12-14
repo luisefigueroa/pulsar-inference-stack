@@ -19,8 +19,14 @@ from tests.test_inventory_menu import snapshot  # noqa: E402
 
 # Words a choice outside Advanced must not use (design rule 1): the operator
 # chooses by what they want; low-level nouns appear only in consequence lines.
-FORBIDDEN = re.compile(r"\bhomes?\b|\bpin|\bpurge|prepared cop|\branks?\b|\bsnapshots?\b|\benrol|[0-9a-f]{12,}",
-                       re.IGNORECASE)
+# Keep the original check for standalone command menus. Home also replaces
+# vague action names and the implementation terms in the navigation guide.
+STANDALONE_FORBIDDEN = re.compile(
+    r"\bhomes?\b|\bpin|\bpurge|prepared cop|\branks?\b|\bsnapshots?\b|\benrol|[0-9a-f]{12,}", re.IGNORECASE)
+OLD_LABELS = re.compile(
+    r"\b(?:nodes?|topology|fabric|acquire|unpin|observe)\b"
+    r"|\b(?:go ahead|look again|check it now|what the (?:words|labels) mean)\b", re.IGNORECASE)
+FORBIDDEN = re.compile(STANDALONE_FORBIDDEN.pattern + "|" + OLD_LABELS.pattern, re.IGNORECASE)
 
 
 def utc(moment):
@@ -536,7 +542,7 @@ MENUS = {
     ("serve-menu.sh", '"$title"'): ["tests.test_serve_menu", "tests.test_serve_pair_question"],
     ("serve-menu.sh", '"Stop, save, then continue"'): ["tests.test_serve_menu"],
     ("serve-menu.sh", '"Change the plan"'): ["tests.test_serve_menu"],
-    ("serve-menu.sh", '"Which node should keep the files?"'): ["tests.test_serve_menu"],
+    ("serve-menu.sh", '"Which machine should keep the files?"'): ["tests.test_serve_menu"],
     ("serve-menu.sh", '"Compare with another recipe"'): ["tests.test_serve_menu"],
     ("serve-menu.sh", '"Details"'): ["tests.test_serve_menu"],
     ("serve-menu.sh", '"Started"'): ["tests.test_serve_menu", "tests.test_services_menu.FromHome"],
@@ -549,7 +555,7 @@ MENUS = {
     ("models-menu.sh", '"Manage model"'): ["tests.test_models_menu.LocalModels"],
     ("models-menu.sh", '"Models and disk space"'): ["tests.test_models_page", "tests.test_models_menu"],
     ("models-menu.sh", '"$title"'): ["tests.test_models_page", "tests.test_models_menu"],
-    ("models-menu.sh", '"Which node should keep the files?"'): ["tests.test_models_menu"],
+    ("models-menu.sh", '"Which machine should keep the files?"'): ["tests.test_models_menu"],
     ("models-menu.sh", '"Destination machine"'): ["tests.test_models_menu.DownloadWithoutARecipe"],
     ("models-menu.sh", '"Download complete"'): ["tests.test_models_menu.DownloadWithoutARecipe"],
     ("models-menu.sh", '"Download recovery"'): ["tests.test_models_menu.DownloadWithoutARecipe"],
@@ -621,9 +627,14 @@ class EveryMenu(unittest.TestCase):
         for script, title, literals in menu_calls():
             if MENUS.get((script, title)) == ADVANCED:
                 continue
+            # Only the standalone models command draws this entry screen.
+            standalone = (script, title) == ("models-menu.sh", '"Models and disk space"')
+            rule = STANDALONE_FORBIDDEN if standalone else FORBIDDEN
+            if not standalone:
+                self.assertNotRegex(title, OLD_LABELS)
             for label in literals:
                 checked.append(label)
-                self.assertIsNone(FORBIDDEN.search(label), f"{script}: {label}")
+                self.assertIsNone(rule.search(label), f"{script}: {label}")
         # Settings and the archive location menu have only literal labels.
         for label in ("Archive location…", "API key information", "Set archive location", "Disable archives",
                       "Serve a model…", "Help and troubleshooting…", "Recipe details", "Cancel"):
@@ -649,7 +660,9 @@ class EveryMenu(unittest.TestCase):
 
     def test_the_rule_catches_each_forbidden_term(self):
         for label in ("Enroll SSH trust", "Remove home", "Purge prepared copies", "Pin prepared copies",
-                      "rank 1", "Select a required snapshot", "Show 5e5e5e5e5e5e"):
+                      "rank 1", "Select a required snapshot", "Show 5e5e5e5e5e5e", "Node", "2 nodes",
+                      "Topology", "Check fabric", "Acquire", "Unpin", "Observe", "Go ahead", "Look again",
+                      "Check it now", "What the words mean", "What the labels mean"):
             self.assertRegex(label, FORBIDDEN)
 
 

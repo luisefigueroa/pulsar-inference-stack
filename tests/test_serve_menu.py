@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts import saved_observations as saved  # noqa: E402
 from tests.test_catalog_menu import HOME, checked, inventory, row  # noqa: E402
-from tests.test_cluster_menu import FORBIDDEN  # noqa: E402
+from tests.test_cluster_menu import OLD_LABELS, STANDALONE_FORBIDDEN  # noqa: E402
 from tests.test_serve_plan import (HF_OK, IMAGE, OTHER, SPEC, envelope, hf, image_plan, prepare_plan,  # noqa: E402
                                    start_blocked)
 
@@ -386,10 +386,19 @@ fi
         env.update(CHOOSE_LOG=str(self.choose_log), CONFIRM_LOG=str(self.confirm_log),
                    DEFAULT_LOG=str(self.default_log), ANSWERS=str(self.answers))
         env.update(extra)
+        first = len(self.menus())
         result = subprocess.run(["bash", str(self.root / "scripts" / self.MENU), *arguments], env=env,
                                 cwd=str(self.root), text=True, capture_output=True, timeout=120)
         self.assertNotIn("UNEXPECTED MENU", self.choose_log.read_text() if self.choose_log.exists() else "",
                          result.stdout + result.stderr)
+        if extra.get("PULSAR_MENU_PARENT"):
+            for menu in self.menus()[first:]:
+                for line in menu:
+                    # A fixture can supply a literal hostname such as this-node.
+                    # Its test checks the complete name and ID separately.
+                    for value in getattr(self, "machine_labels", ()):
+                        line = line.replace(value, "MACHINE")
+                    self.assertNotRegex(line, OLD_LABELS, menu)
         return result
 
     def menus(self):
@@ -409,7 +418,7 @@ fi
         """No choice outside Advanced names a low-level noun or a spec ID (design rule 1)."""
         for menu in self.menus():
             for label in menu[1:]:
-                self.assertIsNone(FORBIDDEN.search(label), label)
+                self.assertIsNone(STANDALONE_FORBIDDEN.search(label), label)
 
     def assert_no_unapproved_authority(self):
         for line in self.commands():
@@ -1764,7 +1773,7 @@ else:"""))
         self.assertEqual(self.ran(), [f"stop {SPEC}"])
         self.assertEqual(self.commands().count("inventory --json"), 2)
         text = " ".join(result.stdout.split())
-        self.assertIn("✗ Step 2 did not run: served name not recorded now runs on a serving node too, and the plan "
+        self.assertIn("✗ Step 2 did not run: served name not recorded now runs on a serving machine too, and the plan "
                       "did not say to stop it.", text)
         self.assertIn("Still serving: org/other.", text)
 
@@ -1881,7 +1890,7 @@ class NeedsEverything(Harness):
         result = self.run_menu(["0", "Change…", "Back", "Details", "Recipe details", "Published results", "Back",
                                 "Go ahead", "Back"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.menus()[2], ["Change the plan", "Keep the files on another node…", "Back"])
+        self.assertEqual(self.menus()[2], ["Change the plan", "Original file location…", "Back"])
         self.assertEqual(self.menus()[4], ["Details", "Recipe details", "Published results",
                                            "Compare with another recipe", "Back"])
         self.assert_plain_choices()
@@ -2107,11 +2116,11 @@ class NeedsEverything(Harness):
 
     def test_without_a_usable_hf_cli_the_download_node_blocks_and_change_offers_another(self):
         (self.fixtures / "hf.json").write_text(json.dumps(hf(state="missing", login="unknown")))
-        result = self.run_menu(["0", "Change…", "Keep the files on another node…", "spark-2", "Cancel", "Back"])
+        result = self.run_menu(["0", "Change…", "Original file location…", "spark-2", "Cancel", "Back"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.menus()[1], ["Serve a model", "Cancel", "Change…", "Details"])
         self.assertIn("Downloads to spark-1 need the hf CLI", " ".join(result.stdout.split()))
-        self.assertEqual(self.menus()[3], ["Which node should keep the files?", "spark-1 (now)", "spark-2", "spark-3",
+        self.assertEqual(self.menus()[3], ["Which machine should keep the files?", "spark-1 (now)", "spark-2", "spark-3",
                                            "Back"])
         self.assertIn("prerequisites n1", self.commands())
         self.assertEqual(self.ran(), [])
@@ -2186,7 +2195,7 @@ class Sources(Harness):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Running services could not be checked: the service inventory exited 1 without a readable "
                       "result", result.stderr)
-        self.assertNotIn("No confirmed node passed", result.stderr)
+        self.assertNotIn("No confirmed machine passed", result.stderr)
         self.assertIn(["Machine selection", "Continue"], self.menus())
         # No memory check runs without an inventory to say which machines answer.
         self.assertEqual(self.ran(), [])
@@ -2199,7 +2208,7 @@ class Sources(Harness):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("No eligible machine was established. Could not check: spark-1, spark-2, spark-3.",
                       result.stderr)
-        self.assertNotIn("No confirmed node passed", result.stderr)
+        self.assertNotIn("No confirmed machine passed", result.stderr)
         self.assertEqual(self.ran(), [])
 
     def test_interrupt_during_machine_eligibility_exits_the_menu(self):
@@ -2219,7 +2228,7 @@ class Sources(Harness):
         for node in ("n0", "n1", "n2"):
             (self.fixtures / f"low-memory-{node}").touch()
         result = self.run_menu(["0", "Continue", "Back"])
-        self.assertIn("No confirmed node passed", result.stderr)
+        self.assertIn("No confirmed machine passed", result.stderr)
         self.assertEqual(self.ran(), [])
 
     def test_eligible_idle_machine_is_recommended_and_other_service_is_never_stopped(self):

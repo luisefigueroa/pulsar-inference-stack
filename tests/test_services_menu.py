@@ -13,7 +13,7 @@ from model_library.node_names import NodeNames  # noqa: E402
 from scripts import services_page  # noqa: E402
 from tests.test_catalog import stop_runner  # noqa: E402
 from tests.test_catalog_menu import HOME, checked  # noqa: E402
-from tests.test_cluster_menu import FORBIDDEN  # noqa: E402
+from tests.test_cluster_menu import FORBIDDEN, STANDALONE_FORBIDDEN  # noqa: E402
 from tests.test_serve_menu import Harness, TOPOLOGY_ID  # noqa: E402
 from tests.test_serve_plan import OTHER, SPEC, envelope, image_plan, prepare_plan, start_blocked  # noqa: E402
 
@@ -1031,7 +1031,7 @@ date() {
         text = self.text(result)
         self.assertIn("Restart org/model on spark-1, spark-2 and spark-3", text)
         self.assertIn("1. Stop org/model on spark-1, spark-2 and spark-3. Its model files are kept.", text)
-        self.assertIn("2. Start it again on the same nodes and wait until it answers.", text)
+        self.assertIn("2. Start it again on the same machines and wait until it answers.", text)
         self.assertIn("org/model keeps serving until step 1. If step 2 fails, nothing is serving", text)
         # The page's capture serves the plan and Stop's own check; Start runs its own checks.
         self.assertEqual(self.commands(), ["inventory --json", f"stop {SPEC}", f"start {SPEC}", "inventory --json"])
@@ -1308,13 +1308,14 @@ class Widths(unittest.TestCase):
 
     def test_every_choice_uses_plain_words(self):
         entries = [checked(home=HOME, local_state="ready")]
-        page = self.page(inventory(service(SPEC), service(THIRD)), entries)
-        for conf in (SPEC, THIRD, None):
-            for _, label in page.choices(conf):
-                self.assertIsNone(FORBIDDEN.search(label), label)
-        empty = self.page(inventory(), entries)
-        for _, label in empty.choices(None):
-            self.assertIsNone(FORBIDDEN.search(label), label)
+        for home, rule in ((False, STANDALONE_FORBIDDEN), (True, FORBIDDEN)):
+            for document, targets in ((inventory(service(SPEC), service(THIRD)), (SPEC, THIRD, None)),
+                                      (inventory(), (None,))):
+                page = services_page.Page(document, entries, names=self.NAMES, from_home=home)
+                for target in targets:
+                    with self.subTest(home=home, target=target):
+                        for _, label in page.choices(target):
+                            self.assertIsNone(rule.search(label), label)
 
 
 if __name__ == "__main__":
