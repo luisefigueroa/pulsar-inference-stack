@@ -161,10 +161,8 @@ service_access() {
 
 logs() {
   local conf="$1" rc=0
-  if [ -n "$STARTED_CONTAINERS" ]; then
-    # The service can change while the operator chooses an action.
-    _UI_PAGER_LINES=0 _PULSAR_LOG_CONTAINERS="$STARTED_CONTAINERS" \
-      page_output "Reading service logs…" "$REPO_DIR/pulsar" logs "$conf" || rc=$?
+  if [ -n "$SERVICES_PATH" ]; then
+    selected_service_logs "$INVENTORY" "$conf" "$STARTED_CONTAINERS" || rc=$?
     [ "$rc" = 0 ] || forget
   else
     mapfile -t COMMAND < <(view command --conf "$conf" --action logs)
@@ -172,7 +170,10 @@ logs() {
     page_output "Reading its logs…" "${COMMAND[@]}" || rc=$?
   fi
   [ "$rc" -ne 130 ] || return 130
-  same_as "$(view command --conf "$conf" --action logs --shown)"
+  # The public command can also read a replacement under the same spec.
+  if [ -z "$SERVICES_PATH" ]; then
+    same_as "$(view command --conf "$conf" --action logs --shown)"
+  fi
   # A failed read is held on screen until Continue.
   [ "$rc" -eq 0 ] || wait_continue "Logs" || return $?
 }

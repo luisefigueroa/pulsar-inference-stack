@@ -2177,7 +2177,7 @@ The card also lists GPU work and containers outside Pulsar's control.
 | --- | --- | --- |
 | **Check health** | Check the API and show the age of the response. | The `/health` request used by `./pulsar status SPEC` |
 | **How to connect** | Confirm the launch and show a first request. | Recorded service and current inventory |
-| **View logs** | Show the output of its containers. | `./pulsar logs SPEC` |
+| **View logs** | Show output from the listed containers. Press **q** to return. | Only the selected container IDs. The command `./pulsar logs SPEC` can also show a replacement. |
 | **Verify running service** | Check the recorded effective recipe, containers and model files on every serving machine. | `./pulsar observe --service-id ID --json` with inventory checks before and after |
 | **Refresh service information** | Update the observed state and placement. | `./pulsar inventory --json` |
 | **Show report again** | When the service report does not fit above the choices, reopen it in the viewer. | Uses the captured report. |
@@ -2894,6 +2894,11 @@ not start are named above the choices, read-only, with no choice. Containers
 Pulsar did not start that have all exited are named with `they hold no port
 or GPU memory`, since they cannot be what refused the start. When the
 inventory cannot be taken or read, the choices are the ones in the table.
+
+In **Browse catalog…**, a failed **Start only…** can offer **Service logs**.
+This recovery action reads only the containers from that attempt.
+If Pulsar cannot identify them, open **Running services…** to inspect the current service.
+The separate **Service logs** action in **Advanced operations…** reads the current containers for the spec.
 
 Each choice runs the existing operation with its own selections, preview and
 confirmation, and none adds `--replace` or `--pull-image`. A failed

@@ -264,6 +264,20 @@ class UiFrame(unittest.TestCase):
         return self.run_ui(f'rc=0; page_output "{title}" "{self.emit}" {lines} {status} || rc=$?; echo "rc=$rc"',
                            GUM_PAGER_INPUT=str(self.pager_input), **extra)
 
+    def test_selected_service_log_options_end_with_the_log_viewer(self):
+        stub = self.root / "pulsar"
+        stub.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "${_PULSAR_LOG_CONTAINERS:-all}"\n')
+        stub.chmod(0o700)
+        result = self.run_ui("""
+unset _PULSAR_LOG_CONTAINERS
+selected_service_logs "" first "$SELECTED" || exit $?
+page_output "Other service" "$REPO_DIR/pulsar" logs second || exit $?
+echo "in place $PAGE_OUTPUT_IN_PLACE"
+""", REPO_DIR=str(self.root), SELECTED="a" * 64, GUM_PAGER_INPUT=str(self.pager_input))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.pager_input.read_text(), "a" * 64 + "\n")
+        self.assertEqual(result.stdout, "all\nin place 1\n")
+
     def test_short_output_prints_in_place_with_its_status(self):
         for status in (0, 3):
             with self.subTest(status=status):
