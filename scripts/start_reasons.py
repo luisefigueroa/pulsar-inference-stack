@@ -4,17 +4,11 @@
     python3 -m scripts.start_reasons screen --document FILE --rc N --spec-id SPEC [--width N] < CATALOG_JSON
     python3 -m scripts.start_reasons choices --document FILE --rc N --spec-id SPEC
 
-The document is what `./pulsar start SPEC --dry-run --json` printed: its
-`checks` (scripts/start_checks.py), and on a refusal the blocker records in
-`error.details` (scripts/start_blockers.py). Each check shows its outcome; a
-check the dry run did not reach reads "not run", never as passed. Each
-blocker is said in plain words with its fix, and the fix is an intent the
-menu offers, not a single operation: **Serve a model…** (it plans the files,
-the copies and the serving image, and stops what is in the way), **Running
-services…**, **Check the cluster now** or **Run diagnostics**. The records'
-own `fix` and `note` texts are not shown here: they name command flags that
-only an explicit choice may add. `choices` prints `ACTION<TAB>LABEL` lines,
-one per fix, then Check again and Back. Nothing here contacts a node.
+Read the checks and blockers from Start. Use the result of a dry run or
+the records from a failed launch. Each recommendation uses a known menu
+action. Never run the command text in a blocker record. Both the report
+and the menu use the same action names. Check again and Back come last.
+Nothing here contacts a machine.
 """
 from __future__ import annotations
 
@@ -30,12 +24,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.spec_selector import human_reference  # noqa: E402
-from scripts.terminal_format import TerminalWriter, terminal_width  # noqa: E402
+from scripts.terminal_format import PAGER_MIN_WIDTH, TerminalWriter, terminal_width  # noqa: E402
 
 # Start's checks by what they look at, in its order (scripts/start_checks.py CHECK_IDS).
 CHECKS = {"spec-review": "recipe review", "recipe": "recipe", "topology": "nodes", "fabric": "links between nodes",
           "image": "serving image", "service": "existing service", "model-files": "model files",
           "memory": "free memory", "port": "port", "preflight": "multi-node preflight", "plan": "launch plan"}
+HOME_CHECKS = {**CHECKS, "topology": "machines", "fabric": "links between machines",
+               "preflight": "multi-machine preflight"}
 MARKS = {"pass": "✓", "fail": "✗", "info": "•", "not_run": "–"}
 
 # The words this screen prints about a check or the whole answer. Each has a
@@ -68,14 +64,57 @@ REASONS = {
     "guard_unsupported": ("This recipe needs a serving guard, which ordinary Start cannot enforce.", None),
     "historical_spec": ("This is a historical recipe that this Stack reads but cannot start.", None),
 }
+# Home has dedicated routes to the relevant checks and preparation review.
+# Standalone callers keep their existing actions.
+HOME_REASONS = {
+    "service_recorded_elsewhere": ("A service record conflicts with this placement.", "inspect"),
+    "start_in_progress": ("Another Start is in progress. Wait for it to finish.", "inspect"),
+}
+HOME_ACTIONS = {
+    "port_in_use": "inventory",
+    "service_exists": "inspect",
+    "model_files_not_ready": "prepare",
+    "image_missing": "prepare",
+    "memory_check_failed": "verbose",
+    "image_check_failed": "verbose",
+    "model_files_check_failed": "verbose",
+    "preflight_failed": "verbose",
+    "topology_incomplete": "machines",
+    "fabric_incomplete": "network",
+    "port_check_failed": "network",
+    "node_unreachable": "ssh",
+}
+# Change only built-in wording. Keep machine names, file paths and messages from Start intact.
+HOME_REASONS.update({code: (reason.replace("node", "machine"), HOME_ACTIONS.get(code, action))
+                     for code, (reason, action) in REASONS.items()})
+ALSO_OFFER = {
+    "ssh": ("network", "enroll", "health"),
+    "verbose": ("diagnostics",),
+    "inspect": ("services", "inventory"),
+}
+
 # Each fix: its choice and what it does, said where the blocker is.
 FIXES = {
     "serve": ("Serve a model…", "plans the files, the copies and the serving image it needs, and a Stop of a "
                                 "Pulsar service in its way"),
-    "review": ("Review serving plan…", "returns to the plan for these machines"),
     "services": ("Running services…", "shows what runs on the nodes, with Stop"),
+    "inspect": ("Inspect this service", "checks the service recorded for this recipe"),
+    "inventory": ("Detailed inventory…", "shows services and other processes on the machines"),
     "cluster": ("Check the cluster now", "finds which node or link, with its fix"),
+    "health": ("Check cluster health", "checks the saved machines and their connections"),
+    "machines": ("Manage machines…", "lets you review the machines in this cluster"),
+    "network": ("Check machines and network", "checks the saved machines and their links"),
+    "ssh": ("Check SSH identities", "compares the recorded identities with the machines that answer"),
+    "enroll": ("Record SSH identities…", "asks you to verify each identity before saving"),
+    "review": ("Review serving plan…", "returns to the plan for these machines"),
+    "prepare": ("Prepare without starting…", "reviews the files and image without a Stop or Start"),
     "diagnostics": ("Run diagnostics", "checks Docker, the GPUs and every node's prerequisites"),
+    "verbose": ("Repeat startup checks with full diagnostics", "shows more detail without starting a service"),
+}
+HOME_FIXES = {
+    **FIXES,
+    "services": (FIXES["services"][0], "shows running services and lets you choose one to stop"),
+    "diagnostics": (FIXES["diagnostics"][0], "checks Docker, GPUs and prerequisites on each machine"),
 }
 NO_FIX = "No menu choice resolves it: this Stack cannot start this recipe."
 # A cabling refusal: the launch check found two chosen nodes of a ring that
@@ -128,7 +167,7 @@ def compact(lines: list[tuple[str, str]]) -> list[tuple[str, str]]:
     return found
 
 
-def check_lines(checks: list[dict]) -> list[tuple[str, str]]:
+def check_lines(checks: list[dict], *, home: bool = False) -> list[tuple[str, str]]:
     """(mark, text) per check, its worst outcome across nodes, in Start's order."""
     severity = {"not_run": 0, "pass": 1, "info": 2, "fail": 3}
     worst: dict[str, dict] = {}
@@ -140,8 +179,9 @@ def check_lines(checks: list[dict]) -> list[tuple[str, str]]:
         if name not in worst or severity[outcome] > severity[worst[name]["outcome"]]:
             worst[name] = check
     lines = []
+    labels = HOME_CHECKS if home else CHECKS
     for name, check in worst.items():
-        words = CHECKS.get(name, clean(name))
+        words = labels.get(name, clean(name))
         outcome = check["outcome"]
         if outcome == "pass":
             lines.append((MARKS[outcome], words))
@@ -153,13 +193,18 @@ def check_lines(checks: list[dict]) -> list[tuple[str, str]]:
     return lines
 
 
-def blockers(records: list[dict], *, from_plan: bool = False) -> list[tuple[str, str | None]]:
+def blockers(records: list[dict], *, home: bool = False, from_plan: bool = False) -> list[tuple[str, str | None]]:
     """(sentence, fix action) per distinct blocker, in Start's order."""
     found, seen = [], set()
     for record in records:
         code = record.get("blocker")
         reason, action = REASONS.get(code, (f"Start reported: {clean(record.get('message') or code)}.",
                                             "diagnostics"))
+        if home:
+            if code in HOME_REASONS:
+                reason, action = HOME_REASONS[code]
+            else:
+                action = "verbose"
         if from_plan and action == "serve":
             action = "review"
         where = clean(record.get("node") or "")
@@ -179,10 +224,30 @@ def blockers(records: list[dict], *, from_plan: bool = False) -> list[tuple[str,
     return found
 
 
+def preparation_advice(records: list[dict], row: dict | None) -> list[str]:
+    """Use saved locations to explain what the preparation planner will check."""
+    from scripts.serve_plan import without_home
+
+    codes = {item["blocker"] for item in records}
+    steps = []
+    if "model_files_not_ready" in codes:
+        if row is None:
+            steps.append("Check the original files and the serving copies.")
+        elif without_home(row):
+            steps.append("Some original files have no recorded location. Check for existing files, "
+                         "a verified backup to restore or a download.")
+        else:
+            steps.append("Check the recorded originals and prepare the missing serving copies.")
+    if "image_missing" in codes:
+        steps.append("Review the source and machines before staging the serving image.")
+    return steps
+
+
 def screen(document: Any, rc: int, title: str, *, width: int | None = None, previous: bool = False,
-           machines: str = "", attempt: bool = False, from_plan: bool = False) -> str:
+           machines: str = "", attempt: bool = False, home: bool = False, from_plan: bool = False,
+           recipe: dict | None = None) -> str:
     output = io.StringIO()
-    out = TerminalWriter(width=width, stream=output)
+    out = TerminalWriter(width=width, stream=output, minimum=PAGER_MIN_WIDTH)
     out.emit(title, role="heading")
     if machines:
         out.field("Machines", clean(machines), label_width=10)
@@ -192,11 +257,12 @@ def screen(document: Any, rc: int, title: str, *, width: int | None = None, prev
         out.emit("Previous result. Choose **Check again** to see what changed.", markup=True)
     checks, records, failure = read(document, rc)
     if failure is not None and not checks:
-        out.emit(f"{STATUS_WORDS['could-not-run']}: {failure}. **Run diagnostics** checks Docker, the GPUs and "
-                 "every node's prerequisites.", "✗ ", "  ", prefix_role="fail", markup=True)
+        label, effect = FIXES["verbose" if home else "diagnostics"]
+        out.emit(f"{STATUS_WORDS['could-not-run']}: {failure}. **{label}** {effect}.",
+                 "✗ ", "  ", prefix_role="fail", markup=True)
         return output.getvalue()
     out.emit("Previous Start checks:" if previous else "Start's checks, run just now without starting:")
-    for mark, text in compact(check_lines(checks)):
+    for mark, text in compact(check_lines(checks, home=home)):
         if not mark:
             out.emit(text, "  ", "  ")
             continue
@@ -209,18 +275,33 @@ def screen(document: Any, rc: int, title: str, *, width: int | None = None, prev
         guidance = f"**{label}** {effect}." if from_plan else "**Serve a model…** starts it, after its plan."
         out.emit(f"{STATUS_WORDS['passed']}: every check passed. {guidance}", "✓ ", "  ", markup=True)
     else:
-        for sentence, action in blockers(records, from_plan=from_plan):
+        fixes = HOME_FIXES if home else FIXES
+        for sentence, action in blockers(records, home=home, from_plan=from_plan):
             fix = (RING_NO_FIX if action == "ring" else
-                   f"Fix: **{FIXES[action][0]}** {FIXES[action][1]}." if action else NO_FIX)
+                   f"Fix: **{fixes[action][0]}** {fixes[action][1]}." if action else NO_FIX)
             out.emit(f"{sentence} {fix}", "Blocked: ", "  ", prefix_role="fail", markup=True)
+        if home:
+            if any(item["blocker"] == "port_in_use" for item in records):
+                label = FIXES["review" if from_plan else "serve"][0]
+                out.emit(f"**{label}** reviews any service that would need to stop.", "  ", "  ", markup=True)
+            for step in preparation_advice(records, recipe):
+                out.emit(step, "  ", "  ")
     return output.getvalue().replace(KEEP, " ")
 
 
-def choices(document: Any, rc: int, *, from_plan: bool = False) -> list[tuple[str, str]]:
+def choices(document: Any, rc: int, *, home: bool = False, from_plan: bool = False) -> list[tuple[str, str]]:
     _, records, failure = read(document, rc)
     found: list[tuple[str, str]] = []
-    actions = [action for _, action in blockers(records, from_plan=from_plan) if action in FIXES]
+    actions = []
+    for _, action in blockers(records, home=home, from_plan=from_plan):
+        if action in FIXES:
+            actions.append(action)
+            actions.extend(ALSO_OFFER.get(action, ()))
+            if action in ("prepare", "inventory"):
+                actions.append("review" if from_plan else "serve")
     if failure is not None:
+        if home:
+            actions.append("verbose")
         actions.append("diagnostics")
     elif not records:
         actions.append("review" if from_plan else "serve")
@@ -320,9 +401,9 @@ def main(argv: list[str] | None = None) -> int:
         title = f"Start did not finish for {model}" if args.attempt else f"Why will {model} not start?"
         sys.stdout.write(screen(document, args.rc, title, width=args.width or terminal_width(),
                                 previous=args.previous, machines=args.machines, attempt=args.attempt,
-                                from_plan=args.from_plan))
+                                home=args.service is not None, from_plan=args.from_plan, recipe=recipe))
     else:
-        for action, label in choices(document, args.rc, from_plan=args.from_plan):
+        for action, label in choices(document, args.rc, home=args.service is not None, from_plan=args.from_plan):
             print(f"{action}\t{label}")
     return 0
 

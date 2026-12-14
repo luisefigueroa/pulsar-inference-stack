@@ -683,7 +683,8 @@ class Switch(Harness):
         self.assertNotIn("Serve a model…", result.stdout)
         self.assertIn("Machines spark-1 → spark-2 → spark-3", " ".join(result.stdout.split()))
         self.assertEqual(self.menus()[0], self.menus()[2])
-        self.assertEqual(self.menus()[1], ["Diagnose startup problems", "Review serving plan…", "Check again", "Back"])
+        self.assertEqual(self.menus()[1], ["Diagnose startup problems", "Detailed inventory…",
+                                           "Review serving plan…", "Check again", "Back"])
         self.assertEqual(self.commands().count("inventory --json"), 1)
         self.assertEqual(self.commands().count(f"start {SPEC} --dry-run --json"), 1)
         self.assertEqual(self.ran(), [])
@@ -1490,7 +1491,8 @@ else:"""))
                                "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
         self.assertEqual(result.returncode, 4, result.stderr)
         self.assertIn("recorded no specific blocker", " ".join(result.stdout.split()))
-        self.assertEqual(self.menus()[-1], ["Diagnose startup problems", "Run diagnostics", "Check again", "Back"])
+        self.assertEqual(self.menus()[-1], ["Diagnose startup problems", "Repeat startup checks with full diagnostics",
+                                            "Run diagnostics", "Check again", "Back"])
         # Preview and pre-stop check both precede the attempt. Diagnosis adds no command.
         dry_run = f"start {SPEC} --dry-run --json"
         self.assertEqual(self.commands()[-4:], [dry_run, dry_run, f"start {SPEC}", "inventory --json"])
