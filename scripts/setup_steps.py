@@ -16,7 +16,8 @@ GPU and links to every machine it is cabled to), then each prerequisite from
 fix and never blocks saving: only the platform facts decide whether a machine
 can be a member, as discovery decides it. Each warning and blocking issue is
 appended to FILE, and `summary` lists them at the end. `machines` prints
-`SSH_HOST<TAB>HOSTNAME` for each machine discovery found other than this one.
+`SSH_HOST<TAB>LABEL` for each remote machine. The label matches the membership
+review and includes the machine ID when hostnames repeat.
 """
 from __future__ import annotations
 
@@ -214,8 +215,9 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, KeyError, TypeError, AttributeError):
             print("Cannot verify the discovered machines. Run discovery again before saving.", file=sys.stderr)
             return 1
-        for node in topology["nodes"][1:]:
-            print(f"{node['ssh_host']}\t{node['hostname']}")
+        nodes = topology["nodes"]
+        for node in nodes[1:]:
+            print(f"{node['ssh_host']}\t{machine_label(node, nodes)}")
     elif args.command == "membership":
         membership(json.loads(args.verified.read_text(encoding="utf-8")))
     elif args.command == "trust-state":

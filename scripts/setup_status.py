@@ -128,12 +128,14 @@ def render_text(
     *,
     writer: TerminalWriter | None = None,
     width: int | None = None,
+    home: bool = False,
 ) -> None:
     out = writer or TerminalWriter(width=width)
     topology = document["topology"]["status"]
     if topology == "confirmed":
         nodes = document["topology"]["nodes"]
-        topology_text = f"{nodes} node" if nodes == 1 else f"{nodes} nodes"
+        unit = "machine" if home else "node"
+        topology_text = f"{nodes} {unit}{'' if nodes == 1 else 's'}"
     elif topology == "invalid":
         topology_text = "invalid"
     else:
@@ -174,13 +176,20 @@ def render_text(
         out.emit(catalog, initial_indent="  ", subsequent_indent="  ")
         return
     out.emit("Setup", role="heading")
-    out.field("Topology", topology_text, indent=2)
-    out.field("SSH trust", trust, indent=2)
+    if home:
+        out.field("Cluster", topology_text, indent=2)
+        out.field("SSH", "setup incomplete" if topology == "confirmed" else "after membership", indent=2)
+    else:
+        out.field("Topology", topology_text, indent=2)
+        out.field("SSH trust", trust, indent=2)
     out.field("Archives", archives, indent=2)
     out.field("Catalog", catalog, indent=2)
     out.blank()
     if topology == "confirmed":
-        out.emit("Cluster membership is confirmed; SSH trust is not enrolled.")
+        if home:
+            out.emit("Membership is saved. Review and record the SSH identities to finish setup.")
+        else:
+            out.emit("Cluster membership is confirmed; SSH trust is not enrolled.")
     elif topology == "invalid":
         out.emit("Saved cluster membership is invalid, and setup cannot replace it. Starting over keeps a "
                  "private backup copy, and model files, archives and records stay.")

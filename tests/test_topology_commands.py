@@ -283,11 +283,11 @@ class TopologyCommands(unittest.TestCase):
         self.assertEqual(f.calls(), [])
         self.assertEqual(f.run('topology', 'validate', str(f.path)).returncode, 0)
 
-    def interactive(self, args, responses, expected_prompt):
+    def interactive(self, args, responses, expected_prompt, *, rows=24):
         f = self.fixture
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, int(f.env['COLUMNS']), 0, 0))
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, int(f.env['COLUMNS']), 0, 0))
         process = subprocess.Popen([str(ROOT/'pulsar'), *args], env=f.env, stdin=slave, stdout=slave, stderr=slave)
         os.close(slave)
         # A loaded CI runner takes several times longer than a workstation.
@@ -792,6 +792,30 @@ class TopologyCommands(unittest.TestCase):
         self.assertEqual(len(asked), 1)
         self.assertIn('StrictHostKeyChecking=yes', asked[0])
         self.assertNotIn('StrictHostKeyChecking=accept-new', asked[0])
+
+    def test_setup_distinguishes_remote_machines_with_the_same_hostname_in_checks_and_summary(self):
+        probes = [node_probe(0), dict(node_probe(1), hostname="shared"), dict(node_probe(2), hostname="shared")]
+        f = self.fixture = Fixture(Path(self.enterContext(tempfile.TemporaryDirectory())), probes=probes, enrolled=False)
+        f.path.unlink()
+        for rank in (1, 2):
+            answer = dict(prerequisites_answer(rank, rsync=rank == 2), hostname="shared")
+            (f.root / f"prerequisites-{rank}.json").write_text(json.dumps(answer))
+        self.use_gum(TOPOLOGY_CONFIRM_RC="0", TOPOLOGY_GUM_COMPLETE="esc", COLUMNS="80",
+                     PULSAR_MENU_PARENT="Home › Set up this cluster")
+        result, output = self.interactive(["topology", "setup", "--candidate", "alias-1", "--candidate", "alias-2"],
+                                          "", "", rows=12)
+        self.assertEqual(result, 0, output)
+        text = " ".join(re.sub(r'\x1b\[[0-9;]*m', '', output).split())
+        step3 = text.split("Step 3 of 5", 1)[1].split("Step 4 of 5", 1)[0]
+        first, second = "shared (fixture-node-1)", "shared (fixture-node-2)"
+        self.assertLess(step3.index(first), step3.index(second))
+        self.assertIn("FAIL rsync not found", step3.split(first, 1)[1].split(second, 1)[0])
+        self.assertIn("rsync ✓", step3.split(second, 1)[1])
+        self.assertIn(f"FAIL {first}: rsync not found", text.split("Still to fix", 1)[1])
+        membership, identities = self.gum_prompts("confirm")
+        for question in (membership, identities):
+            self.assertIn(first, question)
+            self.assertIn(second, question)
 
     def test_a_machine_that_cannot_be_a_member_or_did_not_answer_says_so_with_its_fix(self):
         import io

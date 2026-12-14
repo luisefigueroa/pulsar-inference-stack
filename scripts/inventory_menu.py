@@ -64,6 +64,8 @@ def port_number(value):
 def api_port(service, ranks):
     """The port rank 0 runs with, or today's configured port."""
     for rank in ranks[:1]:
+        if rank.get("running") is False:
+            return None
         if isinstance(rank.get("observed_api_port"), int):
             return rank["observed_api_port"]
     return port_number(service.get("api_port"))
@@ -163,6 +165,18 @@ def modified_recipe(service, spec_id):
     return False
 
 
+def display_state(service):
+    """A missing or duplicate role can mark a group partial or degraded
+    even after every observed container exited. Keep the inventory state
+    when older records lack running flags. Ownership and placement checks
+    still use the original group and all its roles."""
+    state = clean(service.get("state") or "unknown")
+    ranks = service["ranks"]
+    if state in ("partial", "degraded") and ranks and all(rank.get("running") is False for rank in ranks):
+        return "stale"
+    return state
+
+
 def project(inventory, catalog):
     """Join by exact catalog spec ID; inventory remains the ownership authority."""
     if (not isinstance(inventory, dict) or type(inventory.get("schema_version")) is not int
@@ -207,7 +221,7 @@ def project(inventory, catalog):
             reason = "A single service node cannot be identified; inspect the inventory before stopping."
         result[spec_id] = {
             "spec_id": spec_id, "model_id": spec["model_id"], "nodes": spec["nodes"],
-            "state": clean(service.get("state") or "unknown"),
+            "state": display_state(service),
             "ownership": clean(service.get("ownership") or "unknown"),
             "where": ", ".join(where) or "unknown", "hosts": where, "node_id": node_id,
             "port": api_port(service, ranks),
@@ -256,7 +270,7 @@ def project_others(inventory, catalog):
         result[conf] = {
             "spec_id": conf, "model_id": clean(name) if name else "served name not recorded",
             "nodes": expected if type(expected) is int and expected > 0 else len(where),
-            "state": clean(service.get("state") or "unknown"), "ownership": "managed",
+            "state": display_state(service), "ownership": "managed",
             "where": ", ".join(where) or "unknown", "hosts": where,
             "port": api_port(service, ranks), "stop_reason": reason,
         }
