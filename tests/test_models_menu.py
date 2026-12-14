@@ -76,6 +76,36 @@ class Menu(Harness):
     def with_archive(self):
         return {"PULSAR_COLD_ROOT": str(self.archive)}
 
+    def use_archive_editor(self):
+        # Run the shared editor and its configuration lock against this fixture checkout.
+        pulsar = self.root / "pulsar"
+        pulsar.write_text(pulsar.read_text().replace("case ",
+            'if [ "$*" = "configure archive-root menu" ]; then\n'
+            '  exec bash "$ARCHIVE_EDITOR" menu\nfi\ncase ', 1))
+        return dict(ARCHIVE_EDITOR=str(ROOT / "scripts/configure-archive.sh"),
+                    PULSAR_SETUP_ROOT=str(self.root), PULSAR_HOME_UI=str(self.root / "scripts/ui.sh"))
+
+    def storage_destination(self, name):
+        # The real Storage screen writes one selection and exits with 20.
+        (self.root / "scripts/storage_overview.py").write_text(
+            'from pathlib import Path\nimport sys\n'
+            'if sys.argv[3] == "disk":\n'
+            f'    (Path(sys.argv[2]) / "selection").write_text({name!r})\n'
+            '    raise SystemExit(20)\n')
+
+    def storage(self, destination, *answers, **extra):
+        from tests.test_serve_menu import UI_DOUBLE
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text((ROOT / "scripts/ui.sh").read_text() + UI_DOUBLE)
+        self.storage_destination(destination)
+        result = self.run_menu(answers, "--storage", PULSAR_MENU_PARENT="Home › Storage",
+                               **self.with_archive(), **extra)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.menus(), f"Storage did not open {destination}")
+        self.assert_plain_choices()
+        self.assert_no_unapproved_authority()
+        return self.text(result)
+
     def again(self):
         """Before another run of the menu in one test: it starts at its first answer, with its own logs."""
         for name in ("answers.n", "choose.log", "pulsar.log"):
@@ -89,11 +119,7 @@ class Restore(Menu):
         super().setUp()
         ui = self.root / "scripts/ui.sh"
         ui.write_text((ROOT / "scripts/ui.sh").read_text() + ui.read_text())
-        (self.root / "scripts/storage_overview.py").write_text(
-            'from pathlib import Path\nimport sys\n'
-            'if sys.argv[3] == "disk":\n'
-            '    (Path(sys.argv[2]) / "selection").write_text("archives")\n'
-            '    raise SystemExit(20)\n')
+        self.storage_destination("archives")
         self.key = write_backup(self.archive)
         self.entries(recipe(manifest=self.key, home_node=None, snapshot_revision="c" * 40))
         self.fixture("files", envelope(files([])))
@@ -349,21 +375,61 @@ class LocalModels(Menu):
         self.assert_no_unapproved_authority()
         return result
 
-    def use_archive_editor(self):
-        # Run the shared editor and its configuration lock against this fixture checkout.
-        pulsar = self.root / "pulsar"
-        pulsar.write_text(pulsar.read_text().replace("case ",
-            'if [ "$*" = "configure archive-root menu" ]; then\n'
-            '  exec bash "$ARCHIVE_EDITOR" menu\nfi\ncase ', 1))
-        return dict(ARCHIVE_EDITOR=str(ROOT / "scripts/configure-archive.sh"),
-                    PULSAR_SETUP_ROOT=str(self.root), PULSAR_HOME_UI=str(self.root / "scripts/ui.sh"))
+    def preview_removal_after_archive_setup(self):
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text("unset PULSAR_COLD_ROOT\n" + ui.read_text())
+        self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "snapshot_manifest_id": MODEL,
+                                               "home": home("n0"), "archive_root": str(self.archive)}))
+        result = self.walk(["0", "Free up space…", "0", "Back up first, then remove…", "Set archive location…",
+                            "Set archive location", str(self.archive), "yes", "Back", "enter", "Back", "Back"],
+                           **self.use_archive_editor())
+        self.assertIn(str(self.archive), (self.root / ".env").read_text())
+        purge = f"model purge {SPEC} --plan --json"
+        self.assertEqual(self.commands(), SCAN + [purge] + SCAN + [f"model archive create {SPEC} --plan --json", purge])
+        self.assertIn("Set archive location\t1", self.default_log.read_text().splitlines())
+        self.assertEqual(self.ran(), [])
+        return result
+
+    def test_removal_opens_archive_setup_then_rechecks_the_files_with_cancel_selected(self):
+        self.preview_removal_after_archive_setup()
+        self.assertEqual(self.menus()[-3], ["Free up space", "Cancel", "Back up, then remove model files"])
+
+    def test_archive_setup_rechecks_a_purge_that_still_has_nothing_to_remove(self):
+        self.fixture("purge-plan", purge_preview())
+        result = self.preview_removal_after_archive_setup()
+        self.assertEqual(self.menus()[-3], ["Free up space", "Cancel", "Back up, then remove model files"])
+        self.assertNotIn("removal or backup choices changed", result.stderr)
+
+    def test_a_skipped_purge_that_would_now_remove_copies_needs_a_new_review(self):
+        self.fixture("purge-plan", purge_preview(), nth=1)
+        result = self.preview_removal_after_archive_setup()
+        self.assertEqual(self.menus()[-3], ["Plan not made", "Continue"])
+        self.assertIn("removal or backup choices changed", result.stderr)
+
+    def test_declining_archive_setup_during_removal_changes_nothing(self):
+        self.walk(["0", "Free up space…", "0", "Back up first, then remove…", "enter", "Back", "Back"])
+        self.assertIn(["Set archive location", "Set archive location…", "Back"], self.menus())
+        self.assertFalse((self.root / ".env").exists())
+        self.assertEqual(self.commands(), SCAN + [f"model purge {SPEC} --plan --json"])
+        self.assertEqual(self.ran(), [])
+
+    def test_failed_rescan_after_archive_setup_cannot_offer_a_removal(self):
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text("unset PULSAR_COLD_ROOT\n" + ui.read_text())
+        self.fixture("files", envelope(files([ready_model()])), nth=2, rc=3)
+        result = self.walk(["0", "Free up space…", "0", "Back up first, then remove…", "Set archive location…",
+                            "Set archive location", str(self.archive), "yes", "Back", "Continue", "Back", "Back"],
+                           **self.use_archive_editor())
+        self.assertIn("No backup or removal ran", self.text(result))
+        self.assertNotIn("Back up, then remove model files", [item for menu in self.menus() for item in menu])
+        self.assertEqual(self.ran(), [])
 
     def test_archive_setup_returns_to_a_new_backup_preview_without_starting_it(self):
         editor = self.use_archive_editor()
         ui = self.root / "scripts/ui.sh"
         ui.write_text("unset PULSAR_COLD_ROOT\n" + ui.read_text())
         self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "snapshot_manifest_id": MODEL,
-                                               "home": {"node_id": "n0"}, "archive_root": str(self.archive)}))
+                                               "home": home("n0"), "archive_root": str(self.archive)}))
         self.walk(["0", "Create backup…", "Set archive location…", "Set archive location", str(self.archive),
                    "yes", "Back", "enter", "Back", "Back"], **editor)
         self.assertIn(str(self.archive), (self.root / ".env").read_text())
@@ -493,7 +559,7 @@ class LocalModels(Menu):
 
     def test_successful_backup_can_be_reviewed_or_managed_without_an_automatic_check(self):
         self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "snapshot_manifest_id": MODEL,
-                                              "home": {"node_id": "n0"}, "archive_root": str(self.archive)}))
+                                              "home": home("n0"), "archive_root": str(self.archive)}))
         receipt = dict(archived(), root=str(self.archive))
         self.fixture("files", envelope(files([ready_model(archive=receipt)])), nth=2)
         path = ["0", "Create backup…", "Create backup"]
@@ -508,7 +574,7 @@ class LocalModels(Menu):
 
     def test_failed_file_scan_after_backup_cannot_offer_verification_or_management(self):
         self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "snapshot_manifest_id": MODEL,
-                                               "home": {"node_id": "n0"}, "archive_root": str(self.archive)}))
+                                               "home": home("n0"), "archive_root": str(self.archive)}))
         receipt = dict(archived(), root=str(self.archive))
         self.fixture("files", envelope(files([ready_model(archive=receipt)])), nth=2, rc=1)
         result = self.walk(["0", "Create backup…", "1", "Continue", "Back", "Back"], **self.with_archive())
@@ -761,7 +827,7 @@ class FreeUpSpace(Menu):
 
     def backup_before_removal(self, *, checked=True, extra=None, fail=False, answer=None, scan_rc=0,
                               expected_rc=0, **env):
-        self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": {"node_id": "n0"},
+        self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": home("n0"),
                                                "archive_root": str(self.archive), "snapshot_manifest_id": MODEL}))
         record = dict(archived(), root=str(self.archive)) if checked else None
         updated = ready_model(archive=record)
@@ -800,6 +866,30 @@ class FreeUpSpace(Menu):
         self.assertIn("No removal ran", text)
         self.assertNotIn("Completed backup step", text)
 
+    def test_backup_before_removal_rechecks_a_recorded_second_set_before_any_purge(self):
+        receipt = dict(archived(manifest=DRAFT), root=str(self.archive))
+        self.entries(recipe(snapshots={
+            "target": {"model_id": "org/model", "model_commit": "c" * 40, "snapshot_manifest_id": MODEL},
+            "draft": {"model_id": "org/draft", "model_commit": "c" * 40, "snapshot_manifest_id": DRAFT,
+                      "archive": receipt}}))
+        draft = entry(DRAFT, "org/draft", [home("n1")], 4 * G, specs=[SPEC], archive=receipt)
+        draft["catalog_specs"][0]["snapshot"] = "draft"
+        self.fixture("files", envelope(files([ready_model(), draft])))
+        # Preview both steps, then check each one again at execution.
+        steps = [(MODEL, "n0", "copy"), (DRAFT, "n1", "verify")]
+        for index, (manifest, host, action) in enumerate(steps * 2, 1):
+            self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": home(host),
+                                                   "archive_root": str(self.archive), "snapshot_manifest_id": manifest,
+                                                   "archive_action": action}), nth=index)
+        self.fixture("archive", rc=1, nth=2)
+        text = self.storage("free", "Remove org/model from the cluster: frees 640 GiB",
+                            "Back up first, then remove…", "Back up, then remove model files", "Continue", "Back")
+        self.assertEqual(self.ran(), [f"model archive create {SPEC} --snapshot target --yes",
+                                      f"model archive create {SPEC} --snapshot draft --yes"])
+        self.assertIn("Verify the originals of draft · org/draft on spark-2 and the existing backup", text)
+        self.assertIn("Completed backup step: target · org/model", text)
+        self.assertIn("No removal ran", text)
+
     def test_a_verified_backup_in_a_different_location_cannot_start_removal(self):
         text = self.backup_before_removal(extra=lambda entry: entry["archive"].update(root="/fixture/other"))
         self.assertIn("No removal ran", text)
@@ -812,13 +902,44 @@ class FreeUpSpace(Menu):
         self.assertEqual(self.menus()[4], ["Free up space", "Cancel", "Go ahead"])
         self.assertEqual(self.default_log.read_text().splitlines()[2:5], ["Free up space\t0"] * 3)
 
+    def test_first_backup_preview_cannot_switch_folders_before_removal(self):
+        wrong = home("n0", path="/fixture/other")
+        self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": wrong,
+                                               "archive_root": str(self.archive), "snapshot_manifest_id": MODEL}))
+        text = self.storage("free", "0", "Back up first, then remove…", "Cancel", "Back")
+        self.assertEqual(self.ran(), [])
+        self.assertIn("original folder changed", text)
+        self.assertEqual(self.menus()[2], ["Free up space", "Cancel"])
+
+    def test_delayed_removal_rechecks_the_original_folder_after_backup(self):
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text((ROOT / "scripts/ui.sh").read_text() + ui.read_text())
+        self.storage_destination("free")
+        original = home("n0")
+        record = dict(archived(0), root=str(self.archive))
+        model = entry(MODEL, "org/model", [original], specs=[SPEC])
+        self.fixture("files", envelope(files([model])))
+        self.fixture("files", envelope(files([dict(model, archive=record)])), nth=3)
+        self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": original,
+                                               "archive_root": str(self.archive), "snapshot_manifest_id": MODEL}))
+        removal = {"kind": "pulsar-home-removal-plan", "eligible": True, "snapshot_manifest_id": MODEL,
+                   "home": original, "blockers": []}
+        self.fixture("remove-plan", envelope(removal))
+        replacement = home("n0", hub_path="/fixture/new", path="/fixture/new/files")
+        self.fixture("remove-plan", envelope(dict(removal, home=replacement)), nth=2)
+        answers = ["0", "Back up first, then remove…", "Back up, then remove model files", "Continue"]
+        result = self.run_menu(answers, "--storage", PULSAR_MENU_PARENT="Home › Storage", **self.with_archive())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.ran(), [f"model archive create {SPEC} --yes"])
+        self.assertIn("original folder changed", self.text(result))
+
     def test_removing_from_the_cluster_without_an_archive_can_back_it_up_first(self):
         record = dict(archived(), root=str(self.archive))
         self.fixture("files", envelope(files([ready_model(archive=record)])), nth=2)
-        self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": {"node_id": "n0"},
+        self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": home("n0"),
                                                "archive_root": str(self.archive), "snapshot_manifest_id": MODEL}))
         self.fixture("remove-plan", envelope({"kind": "pulsar-home-removal-plan", "eligible": True,
-                                              "snapshot_manifest_id": MODEL, "home": {"node_id": "n0"}, "blockers": []}))
+                                              "snapshot_manifest_id": MODEL, "home": home("n0"), "blockers": []}))
         result = self.run_menu(["Free up space…", "Remove org/model from the cluster: frees 636 GiB",
                                 "Back it up first, then remove it", "Go ahead", "Continue", "Back", "Back"],
                                **self.with_archive())
@@ -843,10 +964,10 @@ class FreeUpSpace(Menu):
 
     def test_a_preview_that_reads_stdin_does_not_take_the_previews_after_it(self):
         # ssh to a remote node reads its standard input; the plan's later previews still run.
-        self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": {"node_id": "n0"},
+        self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": home("n0"),
                                                "archive_root": str(self.archive), "snapshot_manifest_id": MODEL}))
         self.fixture("remove-plan", envelope({"kind": "pulsar-home-removal-plan", "eligible": True,
-                                              "snapshot_manifest_id": MODEL, "home": {"node_id": "n0"}, "blockers": []}))
+                                              "snapshot_manifest_id": MODEL, "home": home("n0"), "blockers": []}))
         answers = ["Free up space…", "Remove org/model from the cluster: frees 636 GiB",
                    "Back it up first, then remove it", "Cancel", "Back", "Back"]
         expected = self.run_menu(answers, **self.with_archive())
@@ -922,7 +1043,7 @@ class FreeUpSpace(Menu):
         self.fixture("purge-plan", purge_preview(*both, spec=OTHER, shared=True), nth=2)
         self.fixture("purge-plan", purge_preview(("n0", "release-binding"), ("n1", "remove-copy"), spec=OTHER), nth=4)
         self.fixture("remove-plan", envelope({"kind": "pulsar-home-removal-plan", "eligible": True,
-                                              "snapshot_manifest_id": MODEL, "home": {"node_id": "n0"}, "blockers": []}))
+                                              "snapshot_manifest_id": MODEL, "home": home("n0"), "blockers": []}))
         result = self.run_menu(["Free up space…", "Remove org/model from the cluster: frees at least 212 GiB",
                                 "Go ahead", "Continue", "Back", "Back"])
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1015,11 +1136,38 @@ class FilesWithNoRecipe(Menu):
         for key, kind in (("remove-plan", "pulsar-home-removal-plan"), ("archive-plan", "pulsar-archive-plan")):
             self.fixture(key, envelope({"kind": kind, "snapshot_manifest_id": self.files_id,
                                         **({"archive_root": str(self.archive)} if key == "archive-plan" else {}),
-                                        "home": {"node_id": "n1"}, "eligible": True, "blockers": []}))
+                                        "home": home("n1"), "eligible": True, "blockers": []}))
 
     def scan(self, archive=None):
         self.fixture("files", envelope(files([ready_model(), entry(self.files_id, "new/model", [home("n1")], 100 * G,
                                                                    archive=archive)])))
+
+    def check_storage_archive_setup(self):
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text("unset PULSAR_COLD_ROOT\n" + (ROOT / "scripts/ui.sh").read_text() + ui.read_text())
+        self.storage_destination("free")
+        choice = "Remove new/model @ cccccccc from the cluster: frees 100 GiB"
+        result = self.run_menu([choice, "Back up first, then remove…", "Set archive location…",
+                                "Set archive location", str(self.archive), "yes", "Back", "enter", "Back"],
+                               "--storage", PULSAR_MENU_PARENT="Home › Storage", **self.use_archive_editor())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(str(self.archive), (self.root / ".env").read_text())
+        remove = f"model remove --manifest {self.manifest} --plan --json"
+        archive = f"model archive create --manifest {self.manifest} --plan --json"
+        self.assertEqual(self.commands(), SCAN + [remove] + SCAN + [archive, remove])
+        self.assertEqual(self.menus()[-2], ["Free up space", "Cancel", "Back up, then remove model files"])
+        self.assertEqual(self.menus()[-1], self.menus()[0])
+        self.assertEqual(self.ran(), [])
+        return self.text(result)
+
+    def test_storage_rechecks_the_selected_manifest_after_archive_setup_without_removing_files(self):
+        text = self.check_storage_archive_setup()
+        self.assertIn("Choose Back up first, then remove… to set the archive location.", text)
+
+    def test_storage_rechecks_a_receipt_at_the_newly_available_location(self):
+        (self.root / ".env").write_text(f"PULSAR_COLD_ROOT={self.root / 'unavailable'}\n")
+        self.scan(dict(archived(manifest=self.files_id), root=str(self.archive)))
+        self.assertNotIn("removal or backup choices changed", self.check_storage_archive_setup())
 
     def test_local_list_limits_a_download_to_manifest_operations(self):
         ui = self.root / "scripts/ui.sh"
@@ -1206,7 +1354,7 @@ class Intents(Menu):
         self.assert_plain_choices()
 
     def test_backup_stops_when_the_file_set_or_archive_location_changes(self):
-        current = {"kind": "pulsar-archive-plan", "home": {"node_id": "n0"}, "archive_action": "verify",
+        current = {"kind": "pulsar-archive-plan", "home": home("n0"), "archive_action": "verify",
                    "archive_root": str(self.archive), "snapshot_manifest_id": MODEL}
         self.fixture("archive-plan", envelope(current))
         for change in ({"snapshot_manifest_id": DRAFT}, {"archive_root": str(self.root / "another")},
@@ -1227,7 +1375,7 @@ class Intents(Menu):
         self.fixture("files", envelope(files([ready_model(), entry(DRAFT, "org/draft", [home("n1", binding())], 4 * G,
                                                                     specs=[SPEC])])))
         for index, (manifest, host) in enumerate([(MODEL, "n0"), (DRAFT, "n1")] * 2, 1):
-            self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": {"node_id": host},
+            self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": home(host),
                                                    "archive_root": str(self.archive), "snapshot_manifest_id": manifest}),
                          nth=index)
         result = self.run_menu(["Back up a model to the archive…", "Back up org/model", "Go ahead", "Continue", "Back", "Back"],

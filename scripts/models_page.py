@@ -1127,6 +1127,8 @@ def _archive_after(cluster: Cluster, archived: bool, age, size, *, plan: bool, a
     text = f"It has no verified archive, so getting it back means downloading it again ({_size(size)})."
     if plan:
         return text
+    if cluster.caller and not configured:
+        return text + " Choose Back up first, then remove… to set the archive location."
     return text + (" Its plan offers to back it up first." if configured else
                    " Backing it up first needs the archive location; Cluster… → Settings… sets it.")
 
@@ -1722,6 +1724,22 @@ def _step(kind: str, sentence: str, command: list[str], preview: list[str] | Non
             "shown": shown(command, list(entries))}
 
 
+def _bind_original(cluster: Cluster, plan: dict, step: dict) -> None:
+    """Match the first preview to the scanned original, even after other steps run."""
+    facts = step["facts"]
+    if step["kind"] == "archive" and cluster.archive_root is not None:
+        facts["archive_root"] = cluster.archive_root
+    entry = cluster.entry(facts["manifest"]) or {}
+    homes = [item for item in entry.get("locations") or [] if item.get("registered_home")]
+    if (len(homes) != 1 or homes[0].get("node_id") != facts["node"] or homes[0].get("state") != "present"
+            or not all(isinstance(homes[0].get(key), str) and homes[0][key] for key in ("hub_path", "path"))):
+        plan["blocked"].append("Could not confirm the original folder. Check the files again.")
+    elif step["kind"] == "remove" and homes[0].get("container_references") != []:
+        plan["blocked"].append("Could not confirm that the original files are unused. Check the files again.")
+    else:
+        facts.update(hub_path=homes[0]["hub_path"], path=homes[0]["path"])
+
+
 def compose(cluster: Cluster, target: str, *, previews: dict | None = None, archive_first: bool = False) -> dict:
     """The plan for TARGET (an option of Free up space…, Keep, Back up or Check), from the scan and the
     previews given by name (the step's index as text)."""
@@ -1741,6 +1759,8 @@ def compose(cluster: Cluster, target: str, *, previews: dict | None = None, arch
     builder(cluster, plan, rest)
     # Fold in the previews that ran: each says whether its step still does what the plan says.
     for index, step in enumerate(list(plan["steps"])):
+        if step["kind"] in ("remove", "archive"):
+            _bind_original(cluster, plan, step)
         name = str(index)
         if not step["preview_now"] or name not in previews:
             continue
@@ -1748,6 +1768,9 @@ def compose(cluster: Cluster, target: str, *, previews: dict | None = None, arch
         verdict, reason = assess(step, document, rc, cluster.names, initial=True)
         if verdict == "skip":
             step["skip"] = reason
+            if kind == "cluster" and step["kind"] == "purge":
+                # The next scan can still list this step until its own preview runs.
+                plan.setdefault("skipped_purges", []).append([step["command"], step["facts"]])
         elif verdict != "same":
             plan["blocked"].append(f"Step {index + 1} cannot run as planned: {reason}.")
         else:
@@ -1852,6 +1875,8 @@ def describe_files(cluster: Cluster, plan: dict) -> None:
                 facts["model_key"] = model_key(selected[None])
             heading = f"Step {number} · Files without a recipe"
         details.append(heading)
+        if facts.get("hub_path") and (kind == "remove" or (kind == "archive" and not plan["archive_first"])):
+            details.append("Original folder " + clean(facts["hub_path"]))
         if facts.get("archive_root"):
             location = "Backup location " + clean(facts["archive_root"])
             details.append(location)
@@ -1964,6 +1989,45 @@ def _compact_removal(cluster: Cluster, plan: dict, spec: str) -> list[str] | Non
     return lines
 
 
+def _offer_backup(cluster: Cluster, plan: dict, *, verified: bool) -> None:
+    # A receipt cannot confirm a backup at a location the operator has yet to select.
+    needs_setup = bool(cluster.caller) and cluster.archive_location != "configured"
+    if plan["archive_first"] or (verified and not needs_setup):
+        return
+    if cluster.caller or cluster.archive_location == "configured":
+        plan["choices"].append(("archive-first", "Back it up first, then remove it"))
+    if cluster.caller:
+        plan["machines"] = [[node, cluster.host(node)] for node in cluster.names.order]
+        if not cluster.archive_root:
+            plan["notes"].append("Back up first, then remove… opens the archive settings before review.")
+    elif cluster.archive_location != "configured":
+        plan["notes"].append("Backing it up first needs the archive location; Cluster… → Settings… sets it.")
+
+
+def check_removal_selection(cluster: Cluster, selected: dict, plan: dict, *, before_previews: bool = False) -> None:
+    """The editor may have been open while files, their users or membership changed."""
+    from model_library.file_inventory import OUTSIDE_MEMBERSHIP
+    current = [node["node_id"] for node in cluster.nodes if node.get("error") != OUTSIDE_MEMBERSHIP]
+    if (not current or current != cluster.names.order or not all(cluster.current_machine(node) for node in current)
+            or cluster.files.get("issues") != [] or not cluster.archive_root):
+        raise ValueError("could not confirm every machine, its files and the archive location. Refresh before retrying")
+
+    def removal_steps(review, *, pending=False):
+        # Permit only the same skipped purge to reach its read-only preview.
+        # Compare all remaining steps again before offering confirmation.
+        skipped = selected.get("skipped_purges", []) if pending else []
+        return [(step["command"], step["facts"]) for step in review["steps"]
+                if step["kind"] != "archive"
+                and not (step["kind"] == "purge" and [step["command"], step["facts"]] in skipped)]
+
+    if (not isinstance(selected, dict) or selected.get("kind") != PLAN_KIND or selected.get("blocked")
+            or selected.get("target") != plan["target"] or plan["intent"] not in ("cluster", "files")
+            or selected.get("machines") != [[node, cluster.host(node)] for node in current]
+            or not any(step["kind"] == "archive" for step in plan["steps"])
+            or removal_steps(selected) != removal_steps(plan, pending=before_previews)):
+        raise ValueError("the removal or backup choices changed. Review the files again")
+
+
 def after_backup(cluster: Cluster, approved: dict) -> str:
     """Rebuild removal from the new scan. Successful backup commands alone cannot authorize it."""
     if not approved.get("archive_first") or approved.get("intent") not in ("cluster", "files"):
@@ -1979,7 +2043,7 @@ def after_backup(cluster: Cluster, approved: dict) -> str:
     required = {step["facts"].get("manifest") for step in old if step["kind"] == "remove"}
     if (cluster.archive_location != "configured" or not required or None in required or len(roots) != 1
             or not cluster.archive_root or roots != {cluster.archive_root}
-            or not {row.get("manifest") for row in backups} <= required):
+            or {row.get("manifest") for row in backups} != required):
         return "the backup location or the required file sets could not be confirmed"
     for manifest in sorted(required):
         entry = cluster.entry(manifest)
@@ -2188,8 +2252,9 @@ def _cluster_plan(cluster: Cluster, plan: dict, spec: str) -> None:
     if archive_first := plan["archive_first"]:
         if cluster.archive_location != "configured":
             plan["blocked"].append("Backing it up needs the archive location; Cluster… → Settings… sets it.")
-        for snapshot in unarchived:
-            location = homes.get(snapshot)
+        # A receipt cannot confirm that the backup is still there. Archive create
+        # verifies each existing backup and copies only missing sets.
+        for snapshot, location in homes.items():
             if not location:
                 continue
             size = _size(cluster.snapshot_size(spec, snapshot))
@@ -2247,11 +2312,7 @@ def _cluster_plan(cluster: Cluster, plan: dict, spec: str) -> None:
             authority=True, now=not later, entries=cluster.entries,
             summary=f"Delete the home of {what} on {cluster.host(location['node_id'])} ({size})"))
     plan["footer"].append(archive_after(cluster, spec, plan=True, archive_first=archive_first))
-    if unarchived and not archive_first:
-        if cluster.archive_location == "configured":
-            plan["choices"].append(("archive-first", "Back it up first, then remove it"))
-        else:
-            plan["notes"].append("Backing it up first needs the archive location; Cluster… → Settings… sets it.")
+    _offer_backup(cluster, plan, verified=not unarchived)
     plan["footer"].append("No archive is deleted. If a step fails, the steps before it stay done and the plan "
                           "stops there.")
     plan["done"] = f"{name} is removed from the cluster"
@@ -2325,7 +2386,7 @@ def _files_plan(cluster: Cluster, plan: dict, manifest: str) -> None:
     plan["title"] = f"Remove {item['name']} from the cluster"
     if item["stays"]:
         plan["blocked"].append(f"Its home cannot go: {item['stays']}.")
-    archive_first = plan["archive_first"] and not item["archived"]
+    archive_first = plan["archive_first"] and (not item["archived"] or bool(cluster.caller))
     if archive_first:
         if cluster.archive_location != "configured":
             plan["blocked"].append("Backing it up needs the archive location; Cluster… → Settings… sets it.")
@@ -2337,11 +2398,7 @@ def _files_plan(cluster: Cluster, plan: dict, manifest: str) -> None:
         {"manifest": item["id"], "node": item["node"], "changes": "deletes the home"},
         authority=True, entries=cluster.entries, summary=f"Delete the home of {item['name']} on {host} ({size})"))
     plan["footer"].append(files_archive_after(cluster, item, plan=True, archive_first=archive_first))
-    if not item["archived"] and not archive_first:
-        if cluster.archive_location == "configured":
-            plan["choices"].append(("archive-first", "Back it up first, then remove it"))
-        else:
-            plan["notes"].append("Backing it up first needs the archive location; Cluster… → Settings… sets it.")
+    _offer_backup(cluster, plan, verified=item["archived"])
     plan["footer"].append("No archive is deleted, and the saved manifest file stays. If a step fails, the steps "
                           "before it stay done and the plan stops there.")
     plan["done"] = f"{item['name']} is removed from the cluster"
@@ -2720,6 +2777,17 @@ def _find_plan(cluster: Cluster, plan: dict, selected: str) -> None:
 # A step's own preview
 # ---------------------------------------------------------------------------
 
+def _assess_original(facts: dict, document: dict, names: NodeNames) -> tuple[str, str]:
+    home = document.get("home")
+    if not isinstance(home, dict) or not isinstance(home.get("node_id"), str):
+        return "blocked", "the preview did not identify the original files"
+    if home["node_id"] != facts.get("node"):
+        return "differs", f"the home is on {names(home['node_id'])} now"
+    if any(not facts.get(key) or home.get(key) != facts[key] for key in ("hub_path", "path")):
+        return "differs", "the original folder changed. Check the files again"
+    return "same", ""
+
+
 def assess(step: dict, preview: Any, rc: int = 0, names: NodeNames | None = None, *,
            initial: bool = False) -> tuple[str, str]:
     """Whether a step's own preview still does what the plan says: ("same" | "skip" | "differs" |
@@ -2770,9 +2838,7 @@ def assess(step: dict, preview: Any, rc: int = 0, names: NodeNames | None = None
     if kind == "remove":
         if document.get("kind") != "pulsar-home-removal-plan" or document.get("eligible") is not True:
             return "blocked", "Remove home's preview did not return its plan"
-        if (document.get("home") or {}).get("node_id") != facts.get("node"):
-            return "differs", f"the home is on {names((document.get('home') or {}).get('node_id'))} now"
-        return "same", ""
+        return _assess_original(facts, document, names)
     if kind == "move":
         if document.get("kind") != "pulsar-home-move-plan":
             return "blocked", "Move home's preview did not return its plan"
@@ -2801,9 +2867,9 @@ def assess(step: dict, preview: Any, rc: int = 0, names: NodeNames | None = None
             return "blocked", "the archive preview did not identify what would be copied"
         if not facts.get("manifest") or not isinstance(document.get("archive_root"), str) or not document["archive_root"]:
             return "blocked", "the archive preview did not identify the files and backup location"
-        if (document.get("home") or {}).get("node_id") != facts.get("node"):
-            return "differs", f"it would copy from {names((document.get('home') or {}).get('node_id'))}"
-        return "same", ""
+        if "archive_root" in facts and facts["archive_root"] != document["archive_root"]:
+            return "differs", "the backup location changed. Check the files again"
+        return _assess_original(facts, document, names)
     if kind == "restore":
         return archive_restore.assess(facts, document)
     if kind == "register":
@@ -3175,6 +3241,7 @@ def main(argv: list[str] | None = None) -> int:
         command = sub.add_parser(name)
         command.add_argument("--target", required=True)
         command.add_argument("--archive-first", action="store_true")
+        command.add_argument("--selected-removal", help="Recheck the removal selected before archive setup")
         command.add_argument("--preview", action="append", default=[], help="INDEX=FILE: a step's preview output")
         command.add_argument("--preview-rc", action="append", default=[], help="INDEX=RC: its exit status")
         command.add_argument("--out")
@@ -3283,6 +3350,9 @@ def main(argv: list[str] | None = None) -> int:
                         raise ValueError("previews must use INDEX=FILE")
                     loaded[name] = (load_json(path), codes.get(name, 0))
                 plan = compose(cluster, args.target, previews=loaded, archive_first=args.archive_first)
+                if args.selected_removal:
+                    check_removal_selection(cluster, load_json(args.selected_removal), plan,
+                                            before_previews=args.command == "previews")
                 if args.command == "previews":
                     # INDEX, a tab, then the preview's arguments, each after a tab.
                     for index, step in enumerate(plan["steps"]):
