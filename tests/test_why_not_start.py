@@ -117,6 +117,16 @@ class WhyNotStart(Harness):
                 self.assertIn("Select the recipe again", self.text(result))
                 self.assertEqual(self.commands(), [f"start {SPEC} --dry-run --json"])
 
+    def test_selected_diagnosis_shows_a_pasteable_command_for_a_shared_spec_prefix(self):
+        with (self.root / "scripts/ui.sh").open("a") as ui:
+            ui.write('\n_ui_terminal_columns() { echo "$COLUMNS"; }\n')
+        self.entries(checked(home=HOME), checked(home=HOME, model_id="org/other", spec_id=SPEC[:12] + "d" * 52))
+        self.blocked("port_in_use")
+        result = self.run_menu(["Back"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models", COLUMNS="120")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.commands(), [f"start {SPEC} --dry-run --json"])
+        self.assertIn(f"Same as: ./pulsar start {SPEC} --dry-run", self.text(result))
+
     def test_selected_diagnosis_runs_one_dry_run_and_returns_to_the_recipe(self):
         self.blocked("port_in_use")
         result = self.run_menu(["enter"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models › org/model")

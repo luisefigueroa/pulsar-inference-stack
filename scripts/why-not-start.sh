@@ -99,7 +99,7 @@ read_target() {
 
 # check SPEC HOST: keep the dry run until Back or an explicit Check again.
 check() {
-  local spec="$1" host="$2" rc choice action label screen rows back
+  local spec="$1" host="$2" rc choice action label screen rows back ref
   local path="" model="" check_rc=0 home_rows=0 target="" current fresh
   local -a placement=() actions=() labels=() previous=() requested=() report=() command=() selection=()
   [ -z "$host" ] || requested=(--node "$host")
@@ -141,12 +141,12 @@ check() {
       labels+=("$label")
     done <<<"$rows"
     screen=$(printf '%s' "$CATALOG" | reasons screen --document "$WORK/start.json" --rc "$check_rc" \
-      --spec-id "$spec" --with-model "${report[@]}" "${previous[@]}") || return $?
-    model=${screen%%$'\n'*}
+      --spec-id "$spec" --with-selection "${report[@]}" "${previous[@]}") || return $?
+    IFS=$'\t' read -r ref model <<<"${screen%%$'\n'*}"
     screen=${screen#*$'\n'}
     if [ -n "$WHY_PATH" ]; then path="$WHY_PATH › $model"; home_rows=1; fi
     [ -z "$SELECTED_SPEC" ] || path=$WHY_PATH
-    screen+=$'\n\n'$(same_as "./pulsar start ${spec:0:12}${host:+ ${placement[*]}} --dry-run")
+    screen+=$'\n\n'$(same_as "./pulsar start $ref${host:+ ${placement[*]}} --dry-run")
     # Above its choices when both fit the terminal's rows, as a plan is; else in the pager.
     if rows=$(_ui_terminal_rows) && [ $(($(printf '%s\n' "$screen" | wc -l) + 1 + ${#labels[@]} + home_rows + 5)) -gt "$rows" ]; then
       page_output "" bash -c 'printf "%s\n" "$1"' _ "$screen" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }

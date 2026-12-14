@@ -66,6 +66,7 @@ from model_library.catalog_menu import (ARCHIVE_LOCATION, SERVICE_STATES, CARD_N
                                         taken_over_reason)
 from model_library.node_names import NodeNames  # noqa: E402
 from model_library.render import short_size  # noqa: E402
+from scripts.spec_selector import human_reference  # noqa: E402
 from scripts.terminal_format import MAX_WIDTH, MIN_WIDTH, TerminalWriter, terminal_width  # noqa: E402
 
 # The model list's readiness phrases, one per recipe. Each has a row under
@@ -1569,9 +1570,7 @@ def prepared_report(plan: dict, path: Path, width: int) -> str:
 def review_identity(row: dict, entries: list[dict], names: NodeNames) -> list[str]:
     """Identify the recipe and the original files behind a Home plan."""
     spec = row["spec_id"]
-    prefix = spec[:12]
-    if any(other["spec_id"] != spec and other["spec_id"].startswith(prefix) for other in entries):
-        prefix = spec
+    prefix = human_reference(spec, (entry["spec_id"] for entry in entries))
     lines = [f"Selected spec  {prefix}", f"Recipe  {recipe_text(row['geometry'])}"]
     for role, member in members(row).items():
         home = (member.get("home") or {}).get("node_id")
