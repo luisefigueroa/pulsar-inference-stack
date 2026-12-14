@@ -289,7 +289,7 @@ stop_every() {
   capture_inventory || return $?
   question=$(view question --all 2>/dev/null) || {
     [ "$?" != 130 ] || return 130
-    printf '\nNo Pulsar service was seen just now; nothing was stopped.\n' | text
+    printf '\nStop every service is unavailable. Nothing was stopped. Check the service inventory.\n' | text
     return 0
   }
   confirm "$question" no || { rc=$?; echo 'Nothing was stopped.'; [ "$rc" -ne 130 ] || return 130; return 0; }

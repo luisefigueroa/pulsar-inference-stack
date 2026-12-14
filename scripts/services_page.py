@@ -270,12 +270,16 @@ class Page:
     def partial(self) -> bool:
         return bool(self.unobserved or self.blind)
 
+    def can_stop(self, conf: str) -> bool:
+        service, _ = self.service(conf)
+        return not self.partial and (not service["stop_reason"] or conf in self.per_machine)
+
     def choices(self, conf: str | None) -> list[tuple[str, str]]:
         """The page's choices: for one service, or for the list or nothing."""
         from_home = self.from_home
         partial = self.partial
         everything = []
-        if conf is None or not from_home:
+        if not partial and (conf is None or not from_home):
             if stop_all_question(self.inventory, {row["spec_id"]: row for row in self.catalog}):
                 everything = [("stop-all", "Stop all services…" if from_home else "Stop every service…")]
         if conf is None:
@@ -310,13 +314,13 @@ class Page:
             if not outside and not service["catalog_conflict"]:
                 found.append(("catalog", "Open in catalog…"))
             found.append(("again", "Refresh service information"))
-        if not (from_home and partial):
+        if not partial:
             if not outside and self.restart_blocker(conf) is None:
                 found.append(("restart", "Restart…"))
             if not outside and not service["stop_reason"]:
                 found.append(("switch", "Switch to another model…"))
-            if not service["stop_reason"] or conf in self.per_machine:
-                found.append(("stop", "Stop service…" if from_home else "Stop…"))
+        if self.can_stop(conf):
+            found.append(("stop", "Stop service…" if from_home else "Stop…"))
         return found + everything + [("back", "Back")]
 
     def command(self, conf: str, action: str, *, shown: bool = False) -> list[str]:
@@ -347,6 +351,8 @@ class Page:
 
     def question(self, conf: str | None) -> str | None:
         """Stop's question for one service, or stop --all's naming each service it removes."""
+        if self.partial:
+            return None
         if conf is None:
             return stop_all_question(self.inventory, {row["spec_id"]: row for row in self.catalog})
         service, outside = self.service(conf)
@@ -514,14 +520,16 @@ class Page:
         result, rc, at = self.status.get("result"), self.status.get("rc"), self.status.get("at")
         checked = rc is not None and at is not None
         when = age_text(max(0, int(self.now - at))) if checked else None
+        can_stop = self.can_stop(conf)
         if outside:
             field("Model", f"`{clean(raw['served_name'])}`, {STATUS_WORDS['served-name']}"
                   if raw.get("served_name") else "served name not recorded in the service inventory")
-            field("", f"{STATUS_WORDS['outside']}. Pulsar can show its logs and stop it; it has no recipe here to "
-                      "check, restart or switch from.")
+            actions = "show its logs and stop it" if can_stop else "show its logs"
+            field("", f"{STATUS_WORDS['outside']}. Pulsar can {actions}. "
+                      "It has no recipe here to check, restart or switch from.")
         elif not active:
-            field("State", f"its containers exist, but none is running. **Stop…** removes them; model files are "
-                           "kept.")
+            hint = " **Stop…** removes them. Pulsar keeps the model files." if can_stop else ""
+            field("State", f"its containers exist, but none is running.{hint}")
         elif self.from_home:
             self._api(conf, field)
         else:
@@ -559,6 +567,8 @@ class Page:
             field("Stop", launch_summary(self.inventory, raw, can_stop=not self.partial))
         elif service["stop_reason"]:
             field("Stop", self.stop_words(conf))
+        elif self.partial:
+            field("Stop", "not offered while the inventory is incomplete")
 
     def stop_words(self, conf: str) -> str:
         """Why Stop… is not offered, in the operator's words: a node that does not answer

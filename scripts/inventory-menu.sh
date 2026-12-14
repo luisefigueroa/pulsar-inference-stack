@@ -158,6 +158,10 @@ stop_every_service() {
   refresh_inventory || return 0
   result=$(inventory_view) || return 0
   while IFS=$'\t' read -r kind first second; do
+    if [ "$kind" = incomplete ]; then
+      printf 'Inventory incomplete. Nothing was stopped. Refresh the inventory.\n' | python3 -m scripts.terminal_format --text
+      return 0
+    fi
     [ "$kind" != stopall ] || question="$first"
   done <<<"$result"
   if [ -z "$question" ]; then
@@ -177,19 +181,20 @@ focus="" start=""
 home_args=()
 [ -z "$INVENTORY_PATH" ] || home_args=(--from-home)
 while true; do
-  ids=() kinds=() labels=() keys=() stop_all=0
+  ids=() kinds=() labels=() keys=() stop_all=0 incomplete=0
   if refresh_inventory && result=$(inventory_view "${home_args[@]}"); then
     while IFS=$'\t' read -r kind first second selection; do
       case "$kind" in
         header) printf '%s\n' "$first" ;;
         # Catalog services first, then Pulsar services outside the catalog.
         service|other) ids+=("$first"); kinds+=("$kind"); labels+=("$second"); keys+=("service:${selection:-$first}") ;;
+        incomplete) incomplete=1 ;;
         stopall) stop_all=1 ;;
       esac
     done <<<"$result"
   fi
   labels+=("Refresh inventory" "Show full inventory"); keys+=(refresh full)
-  if [[ $stop_all = 1 && -z $INVENTORY_PATH ]]; then labels+=("Stop every Pulsar service…"); keys+=(stop_all); fi
+  if [[ $stop_all = 1 && $incomplete = 0 && -z $INVENTORY_PATH ]]; then labels+=("Stop every Pulsar service…"); keys+=(stop_all); fi
   labels+=("Back"); keys+=(back)
   if [[ -n $INVENTORY_PATH && -n $focus ]]; then
     start=$(menu_position --or-back "$focus" "${keys[@]}")

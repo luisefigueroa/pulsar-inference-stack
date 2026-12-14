@@ -344,10 +344,11 @@ def view(inventory, catalog, spec_id=None, *, width=None, now=None, from_home=Fa
     others = project_others(inventory, catalog)
     selection = {}
     launches = None
-    incomplete = False
+    unavailable = unobserved_hosts(inventory)
+    failed = failed_probe_summary(inventory)
+    incomplete = failed or bool(unavailable)
     if from_home or selected:
         from scripts.stop_review import separate_launches
-        incomplete = failed_probe_summary(inventory) or bool(unobserved_hosts(inventory))
         for row in inventory["services"]:
             key = row.get("conf")
             service = services.get(key) or others.get(key)
@@ -364,6 +365,10 @@ def view(inventory, catalog, spec_id=None, *, width=None, now=None, from_home=Fa
                         launches = row
         if selected and spec_id in selection and selected != selection[spec_id]:
             raise ServiceNotObserved("The service changed. Select it again from the refreshed list.")
+    elif incomplete and spec_id:
+        service = services.get(spec_id) or others.get(spec_id)
+        if service and not service["stop_reason"]:
+            service["stop_reason"] = "Stop unavailable. Refresh the inventory."
     output = io.StringIO()
     writer = TerminalWriter(width=width, stream=output)
     writer.emit("Live service inventory")
@@ -381,9 +386,11 @@ def view(inventory, catalog, spec_id=None, *, width=None, now=None, from_home=Fa
         writer.emit(f"Unmanaged GPU processes {gpu_process_text(inventory)}", "", "  ")
         if inventory.get("unknown_gpu_processes"):
             writer.emit(f"GPU processes with unknown ownership {len(inventory['unknown_gpu_processes'])}", "", "  ")
-        unavailable = unobserved_hosts(inventory)
         if unavailable:
             writer.field("Not observed", ", ".join(unavailable))
+        if incomplete:
+            writer.emit("Inventory incomplete. Refresh the inventory before stopping services.")
+            commands.append("incomplete")
         if not services:
             writer.emit("No catalog services were observed.")
             if unavailable:
@@ -409,7 +416,9 @@ def view(inventory, catalog, spec_id=None, *, width=None, now=None, from_home=Fa
             suffix = f"\t{selection[key]}" if from_home else ""
             commands.append(f"other\t{key}\t{label}{suffix}")
         question = stop_all_question(inventory, {row["spec_id"]: row for row in catalog})
-        if question and not incomplete:
+        # Keep the standalone report's named refusal for an unobserved host.
+        # Its menu never offers that question while the inventory is incomplete.
+        if question and not failed and not (from_home and incomplete):
             commands.append(f"stopall\t{clean(question)}")
     elif spec_id in others:
         service = others[spec_id]

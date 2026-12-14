@@ -995,6 +995,27 @@ class OneService(Page):
         self.assertEqual(self.menus()[-1], ["Running services", "Serve a model…", "Look again", "Back"])
         self.assert_plain_choices()
 
+    def test_expired_standalone_stop_uses_the_new_worker_check(self):
+        data = inventory(service(SPEC))
+        data["worker"]["status"] = "unreachable"
+        for action in ("Stop…", "Stop every service…"):
+            with self.subTest(action=action):
+                self.setUp()
+                self.fixture("inventory", data, nth=2)
+                with (self.root / "scripts/ui.sh").open("a") as stream:
+                    stream.write("""
+date() {
+  if [[ $* = +%s && -s $CHOOSE_LOG ]]; then echo $(( $(command date +%s) + 90 )); else command date "$@"; fi
+}
+""")
+                result = self.run_menu([action, "Back"])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.commands(), ["inventory --json"] * 2)
+                self.assertEqual(self.questions(), [])
+                self.assertNotIn("No Pulsar service was seen just now", self.text(result))
+                self.assertNotIn("Stop…", self.menus()[-1])
+                self.assertNotIn("Stop every service…", self.menus()[-1])
+
     def test_a_declined_stop_changes_nothing_and_does_not_look_again(self):
         result = self.run_menu(["Stop…", "no", "Back"])
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1150,6 +1171,18 @@ class SeveralOrNone(Page):
                       "service runs", text)
         self.assertNotIn("Inventory has not established", text)
 
+    def test_failed_worker_check_leaves_standalone_services_read_only(self):
+        data = inventory(service(SPEC), service(THIRD))
+        data["worker"]["status"] = "unreachable"
+        self.inventory(data)
+        result = self.run_menu(["1", "Back", "Back"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.commands(), ["inventory --json"])
+        self.assertIn("Logs", self.menus()[1])
+        for menu in self.menus():
+            for action in ("Stop…", "Stop every service…", "Restart…", "Switch to another model…"):
+                self.assertNotIn(action, menu)
+
     def test_a_service_outside_the_catalog_can_be_stopped_and_gets_nothing_else(self):
         self.inventory(inventory(service(THIRD, served="experiment-model")))
         result = self.run_menu(["Stop…", "no", "Back"])
@@ -1244,6 +1277,20 @@ class Widths(unittest.TestCase):
                     self.assertLessEqual(len(line), width)
                 self.assertIn("fp8", label)
                 self.assertIn("port 8000", label.replace("\x1f", " "))
+
+    def test_standalone_questions_and_cards_respect_a_failed_worker_check(self):
+        data = inventory(service(SPEC, "stale"), service(THIRD))
+        data["worker"]["status"] = "docker-error"
+        page = self.page(data, [checked(home=HOME, local_state="ready")])
+        for conf in (None, SPEC, THIRD):
+            with self.subTest(conf=conf):
+                self.assertIsNone(page.question(conf))
+                self.assertTrue({"stop", "stop-all", "restart", "switch"}.isdisjoint(dict(page.choices(conf))))
+                if conf:
+                    card = " ".join(page.screen(conf, width=44).split())
+                    self.assertNotIn("Stop… removes", card)
+                    self.assertNotIn("and stop it", card)
+                    self.assertIn("Stop not offered", card)
 
     def test_why_stop_is_not_offered_is_said_in_the_operators_words(self):
         entries = [checked(home=HOME, local_state="ready")]
