@@ -545,10 +545,10 @@ download() {
 download_destinations() {
   local node selector label rows
   rows=$(download nodes --files "$FILES") || return $?
-  hosts=() ids=() selectors=()
+  hosts=() destination_ids=() selectors=()
   while IFS=$'\t' read -r node selector label; do
     [[ -n $node && -n $selector && -n $label ]] || continue
-    ids+=("$node"); selectors+=("$selector"); hosts+=("$label")
+    destination_ids+=("$node"); selectors+=("$selector"); hosts+=("$label")
   done <<<"$rows"
 }
 
@@ -557,7 +557,7 @@ download_destinations() {
 # run, 130 on Ctrl-C, else 0.
 download_page() {
   local title="Download a model" model ref host choice rc=0
-  local -a hosts=() ids=() selectors=()
+  local -a hosts=() destination_ids=() selectors=()
   model=$(prompt_input "Which model on Hugging Face?" "ORG/NAME") || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
   if ! [[ "$model" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
     printf '\n✗ That is not a model name. Write it as on Hugging Face: the organization, a slash, the model.\n' | text
@@ -581,7 +581,7 @@ download_page() {
     || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
   [ "$choice" -lt "${#hosts[@]}" ] || return 0
   host=${hosts[$choice]}
-  review_download "$model" "$ref" "$host" "${ids[$choice]}" "${selectors[$choice]}"
+  review_download "$model" "$ref" "$host" "${destination_ids[$choice]}" "${selectors[$choice]}"
 }
 
 # Keep fields in this call only. Each visit to step four takes a fresh preview.
@@ -589,7 +589,7 @@ download_form() {
   local MODELS_PATH="$MODELS_PATH › Download a model without a recipe"
   local model="" ref="" host="" model_text="" ref_text="" value step=1 choice rc start=0
   local node destination
-  local -a hosts=() ids=() selectors=()
+  local -a hosts=() destination_ids=() selectors=()
   download_destinations || return $?
   if (( ${#hosts[@]} == 0 )); then
     printf '\nNo machine answered. Refresh model information before downloading.\n' | text
@@ -626,7 +626,7 @@ download_form() {
           || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; step=2; continue; }
         if (( choice == ${#hosts[@]} )); then return 0; fi
         if (( choice > ${#hosts[@]} )); then step=2; continue; fi
-        host=${hosts[$choice]} node=${ids[$choice]} destination=${selectors[$choice]} step=4 ;;
+        host=${hosts[$choice]} node=${destination_ids[$choice]} destination=${selectors[$choice]} step=4 ;;
       4)
         review_download "$model" "$ref" "$host" "$node" "$destination" form || rc=$?
         case "$rc" in
@@ -905,7 +905,7 @@ local_models() {
     models_found+=(again back)
     labels+=("Refresh model information" "Back")
     if (( ${#models_found[@]} == 2 )); then start=1
-    elif [ -n "$focus" ]; then start=$(menu_position "$focus" "${models_found[@]}")
+    elif [ -n "$focus" ]; then start=$(menu_position --or-back "$focus" "${models_found[@]}")
     else start=0; fi
     choice=$(_UI_MENU_PATH="$MODELS_PATH" PULSAR_CHOOSE_DEFAULT="$start" \
       choose_index "Models on this cluster" "${labels[@]}") \
@@ -1156,8 +1156,8 @@ storage_page() {
 }
 
 case "${1:-}" in
-  --storage) storage_page; exit $? ;;
-  --local|--refresh|--download|--register) model_task "$1"; exit $? ;;
+  --storage) READ+=(--caller storage); storage_page; exit $? ;;
+  --local|--refresh|--download|--register) READ+=(--caller models); model_task "$1"; exit $? ;;
 esac
 
 focus="" start=0

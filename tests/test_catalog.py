@@ -1052,6 +1052,34 @@ raise SystemExit(rc)
         for label in [*labels, "Refresh inventory", "Select associated spec"]:
             self.assertIsNone(FORBIDDEN.search(label), label)
 
+    def test_file_inventory_keeps_the_selected_file_set_or_moves_to_back_after_refresh(self):
+        def snapshots(spec):
+            data = json.loads(self.file_inventory(unregistered=True)(spec)["FILES_FIXTURE"])
+            first = data["result"]["snapshots"][0]
+            second = dict(first, snapshot_manifest_id="c" * 63 + "d")
+            scans = {}
+            for key, entries in (("FILES_FIXTURE", [first, second]), ("MOVED", [second, first]), ("GONE", [first])):
+                data["result"]["snapshots"] = entries
+                scans[key] = json.dumps(data)
+            return scans
+
+        self.UI += """
+spin() {
+  shift
+  "$@" || return $?
+  if [[ $2 = model && $3 = files ]]; then FILES_FIXTURE=$MOVED; MOVED=$GONE; fi
+}
+"""
+        _, result, actions, choices, questions = self.browse(
+            ["Check model files on machines", "#1", "Refresh inventory", "Refresh inventory", "<enter>", "Back"],
+            env_extra=snapshots)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.cursor("File inventory"), ["0", "1", "0", "2"])
+        self.assertEqual(choices.count("--snapshot "), 1)
+        self.assertIn("--snapshot " + "c" * 63 + "d", choices)
+        self.assertEqual(questions, "")
+        self.assertEqual(actions, [["pulsar", "model", "files", "--json"], ["pulsar", "model", "budget", "--json"]] * 3)
+
     def test_browse_opens_a_blocked_purge_preview_with_only_a_pending_path(self):
         plan = {"plan": {"kind": "pulsar-purge-plan", "eligible": False, "views": [], "blockers": ["pinned"]},
                 "incomplete_preparations": [{"node_id": "fixture-node", "stage": "/fixture/staging"}]}

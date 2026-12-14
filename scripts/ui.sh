@@ -436,17 +436,20 @@ _ui_wrap() {
   printf '%s\n' "$out"
 }
 
-# menu_position KEY KEYS... returns to an ordinary menu item by identity.
-# A missing item starts the new list at its first row. Confirmations and
-# recovery screens always set their own safe default.
+# menu_position [--or-back] KEY KEYS... restores an ordinary menu item by identity.
+# On a refreshed object list use Back when the selected object disappears.
+# Confirmations and recovery screens always set their own safe default.
 menu_position() {
+  local back=0 fallback=0
+  if [ "$1" = --or-back ]; then back=1; shift; fi
   local key="$1" value position=0
   shift
   for value in "$@"; do
     if [ "$key" = "$value" ]; then printf '%s\n' "$position"; return 0; fi
+    if [[ $back = 1 && $value = back ]]; then fallback=$position; fi
     position=$((position + 1))
   done
-  printf '0\n'
+  printf '%s\n' "$fallback"
 }
 
 # choose_recipe_index TITLE PATH DEFAULT QUERY LABEL...

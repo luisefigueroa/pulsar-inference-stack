@@ -524,6 +524,7 @@ class LocalModels(Menu):
         self.assertIn("changed or disappeared", result.stderr)
         self.assertEqual(sum(menu[0] == "Manage model" for menu in self.menus()), 1)
         self.assertIn("other/model @ cccccccc · files 33333333", self.menus()[-1])
+        self.assertEqual(self.default_log.read_text().splitlines()[-1], "Models on this cluster\t2")
 
     def test_manual_refresh_requests_new_evidence_and_keeps_unavailable_machines_unknown(self):
         self.fixture("files", envelope(files([], nodes=[node("n0", "spark-1", unread=True)])), nth=2)
@@ -1268,6 +1269,7 @@ class LookForFiles(Menu):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("target · org/model registered first", self.text(result))
         self.assertIn("needs draft · org/draft", self.text(result))
+        self.assertIn("Models… → Browse catalog… → Prepare without starting", self.text(result))
         self.assertIn("restores or downloads", self.text(result))
         self.assertEqual(self.menus()[-1], ["Register existing model files", "Cancel"])
         self.assertEqual(self.commands(), SCAN)
@@ -1297,6 +1299,17 @@ class LookForFiles(Menu):
         self.assertEqual(self.menus(), [["Register existing model files", "Cancel"]])
         self.assertIn("preparation needs another operation", self.text(result))
         self.assertEqual(self.commands(), SCAN + [f"model prepare {SPEC} --adopt-unrecorded --plan --json"])
+
+    def test_registration_points_to_the_models_refresh_choice_when_a_machine_is_unavailable(self):
+        self.entries(recipe(home_node=None, snapshot_revision="c" * 40))
+        missing = [node("n0", "spark-1"), node("n1", "spark-2", unread=True)]
+        page = entry(MODEL, "org/model", [found_home("n0")], specs=[SPEC])
+        self.fixture("files", envelope(files([page], nodes=missing)))
+        result = self.register("enter")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Refresh model information", self.text(result))
+        self.assertNotIn("Look again", self.text(result))
+        self.assertEqual(self.ran(), [])
 
     def test_registration_explains_unusable_files_without_a_recipe(self):
         self.fixture("files", envelope(files([entry(MODEL, "org/model", [found_home("n0")])])))

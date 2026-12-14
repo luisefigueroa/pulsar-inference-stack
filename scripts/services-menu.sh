@@ -287,11 +287,12 @@ stop_every() {
 # The screens
 # ---------------------------------------------------------------------------
 
-# service_page CONF: one service's card and choices until Back (0), a change
+# service_page CONF [SELECTION]: one service until Back (0), a change
 # that makes the page look again (CHANGED), Home (90) or Ctrl-C (130).
 service_page() {
-  local conf="$1" observed key choice rc action label model path="" focus="" start=0
+  local conf="$1" selected="${2:-}" observed key choice rc action label model path="" focus="" start=0
   local -a actions=() labels=() status=()
+  local report="$WORK/service.txt" rows summary above
   while true; do
     # Reading the catalog can outlast the cache. Only an operation invalidates the return to this card.
     if [[ $focus != catalog || $INVENTORY_AT = 0 ]]; then capture_inventory || return $?; fi
@@ -305,19 +306,41 @@ service_page() {
     key=$conf
     if [ -n "$SERVICES_PATH" ]; then
       key=$observed
+      if [[ -n $selected && $observed != "$selected" ]]; then
+        printf '\nThe service changed. Select it again from the refreshed list.\n' | text
+        return "$CHANGED"
+      fi
+      selected=$observed
       model=$(view command --conf "$conf" --action model) || return $?
       path="$SERVICES_PATH › $model"
     fi
     mapfile -t status < <(status_args "$key")
-    echo
-    view screen "${HOME_ARGS[@]}" --conf "$conf" "${status[@]}"
+    COLUMNS_SEEN=$(_ui_terminal_columns) || COLUMNS_SEEN=""
+    view screen "${HOME_ARGS[@]}" --conf "$conf" "${status[@]}" >"$report" || return $?
     actions=() labels=()
     while IFS=$'\t' read -r action label; do actions+=("$action"); labels+=("$label"); done \
       < <(view choices "${HOME_ARGS[@]}" --conf "$conf" "${status[@]}")
+    echo
+    above="" start=0
+    if [[ -n $path ]] && rows=$(_ui_terminal_rows) && (( $(wc -l <"$report") + ${#labels[@]} + 6 > rows )); then
+      summary=$(view screen --from-home --summary --conf "$conf" "${status[@]}") || return $?
+      printf '%s\n' "$summary"
+      above=$(wc -l <<<"$summary")
+      actions=(report "${actions[@]}") labels=("Show report again" "${labels[@]}")
+      start=1
+    else
+      cat "$report"
+    fi
     [ -z "$focus" ] || start=$(menu_position "$focus" "${actions[@]}")
-    choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$start" \
-      choose_index "Running services" "${labels[@]}") \
-      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    # Reopen the captured report without refreshing an older inventory.
+    while true; do
+      choice=$(_UI_MENU_PATH="$path" _UI_CHOOSE_ABOVE="$above" PULSAR_CHOOSE_DEFAULT="$start" \
+        choose_index "Running services" "${labels[@]}") \
+        || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+      [ "${actions[$choice]}" = report ] || break
+      _UI_PAGER_LINES=0 page_output "" cat "$report" || return $?
+      start=$choice
+    done
     [ -z "$path" ] || focus=${actions[$choice]}
     rc=0
     case "${actions[$choice]}" in
@@ -347,30 +370,48 @@ service_page() {
   done
 }
 
-# list_page: remember the selection by spec ID or action across a refresh.
+# choose_service_row START COUNT ID... LABEL...
+# Diagnostics do not refresh the inventory. Return to the same choices
+# even if the report stayed open longer than the inventory's usual age.
+choose_service_row() {
+  local start="$1" count="$2" rc
+  shift 2
+  local -a row_ids=("${@:1:count}")
+  shift "$count"
+  while true; do
+    LIST_ROW=$(_UI_MENU_PATH="$SERVICES_PATH" PULSAR_CHOOSE_DEFAULT="$start" \
+      choose_index "Running services" "$@") || return $?
+    [ "${row_ids[$LIST_ROW]}" = doctor ] || return 0
+    start=$LIST_ROW rc=0
+    _UI_PAGER_LINES=0 page_output "Running diagnostics…" "$REPO_DIR/pulsar" doctor || rc=$?
+    [[ $rc != 90 && $rc != 130 ]] || return "$rc"
+  done
+}
+
+# list_page: restore only the same launch or action after a refresh.
 list_page() {
-  local choice rc action label conf body start=0
-  local -a confs=() options=() actions=()
+  local choice rc action label conf key body start=0
+  local -a confs=() keys=() options=() actions=()
   while true; do
     capture_inventory || return $?
     [ -z "$INVENTORY_ERROR" ] || return "$CHANGED"
-    confs=() options=() actions=()
-    while IFS=$'\t' read -r conf body; do
-      confs+=("$conf"); options+=("${body//$'\x1f'/$'\n'}")
+    confs=() keys=() options=() actions=()
+    while IFS=$'\t' read -r conf key body; do
+      if [ -z "$SERVICES_PATH" ]; then body=$key; key=$conf; fi
+      confs+=("$conf"); keys+=("$key"); options+=("${body//$'\x1f'/$'\n'}")
     done < <(view names "${HOME_ARGS[@]}")
     [[ -n $SERVICES_PATH || ${#confs[@]} -gt 1 ]] || return "$CHANGED"
     while IFS=$'\t' read -r action label; do actions+=("$action"); options+=("$label"); done \
       < <(view choices "${HOME_ARGS[@]}")
     echo
     view screen "${HOME_ARGS[@]}"
-    [ -z "$LIST_FOCUS" ] || start=$(menu_position "$LIST_FOCUS" "${confs[@]}" "${actions[@]}")
-    choice=$(_UI_MENU_PATH="$SERVICES_PATH" PULSAR_CHOOSE_DEFAULT="$start" \
-      choose_index "Running services" "${options[@]}") \
+    [ -z "$LIST_FOCUS" ] || start=$(menu_position --or-back "$LIST_FOCUS" "${keys[@]}" "${actions[@]}")
+    choose_service_row "$start" "${#options[@]}" "${keys[@]}" "${actions[@]}" "${options[@]}" \
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
-    rc=0
+    choice=$LIST_ROW rc=0
     if [ "$choice" -lt "${#confs[@]}" ]; then
-      [ -z "$SERVICES_PATH" ] || LIST_FOCUS=${confs[$choice]}
-      service_page "${confs[$choice]}" || rc=$?
+      [ -z "$SERVICES_PATH" ] || LIST_FOCUS=${keys[$choice]}
+      service_page "${confs[$choice]}" "$LIST_FOCUS" || rc=$?
     else
       action=${actions[$((choice - ${#confs[@]}))]}
       [ -z "$SERVICES_PATH" ] || LIST_FOCUS=$action
@@ -444,17 +485,18 @@ while true; do
   if [ -n "$INVENTORY_ERROR" ]; then
     printf '\n✗ Running services could not be checked: %s. What runs is unknown, not absent.\n' \
       "$INVENTORY_ERROR" | text
-    labels=("Look again" "Back")
-    [ -z "$SERVICES_PATH" ] || labels=("Refresh services" "Detailed inventory…" "Back")
-    choice=$(_UI_MENU_PATH="$SERVICES_PATH" PULSAR_CHOOSE_DEFAULT=$((${#labels[@]} - 1)) \
-      choose_index "Running services" "${labels[@]}") \
-      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; exit 0; }
-    if [[ -n $SERVICES_PATH && $choice = 1 ]]; then
-      details || rc=$?
-      [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
-    elif [ "$choice" != 0 ]; then
-      exit 0
+    actions=(again back) labels=("Look again" "Back")
+    if [ -n "$SERVICES_PATH" ]; then
+      actions=(again inventory doctor back)
+      labels=("Refresh services" "Detailed inventory…" "Run diagnostics" "Back")
     fi
+    choose_service_row "$((${#labels[@]} - 1))" "${#labels[@]}" "${actions[@]}" "${labels[@]}" \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; exit 0; }
+    case "${actions[$LIST_ROW]}" in
+      inventory) details || rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc" ;;
+      again) ;;
+      *) exit 0 ;;
+    esac
     forget
     continue
   fi

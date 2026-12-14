@@ -1368,7 +1368,10 @@ free_disk_space() {
         [ -n "$snapshot" ] || continue
         ids+=("$snapshot"); labels+=("$label"); prefixes+=("${prefix:-${snapshot:0:12}}")
       done < <(file_inventory choices "${file_options[@]}" --file "$CATALOG_WORK/files.json")
-      [ -z "$path" ] || start=$(menu_position "$focus" "${ids[@]}")
+      if [ -n "$path" ]; then
+        start=0
+        [ -z "$focus" ] || start=$(menu_position --or-back "$focus" "${ids[@]}" refresh back)
+      fi
       index=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$start" \
         choose_index "$title" "${labels[@]}" "$refresh" "Back") \
         || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }

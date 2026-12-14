@@ -46,7 +46,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from model_library.catalog import age_seconds, age_text  # noqa: E402
-from model_library.catalog_menu import OUTSIDE_CATALOG, start_unsupported, stop_question  # noqa: E402
+from model_library.catalog_menu import OUTSIDE_CATALOG, SERVICE_STATES, start_unsupported, stop_question  # noqa: E402
 from model_library.node_names import NodeNames  # noqa: E402
 from model_library.render import short_size  # noqa: E402
 from scripts.cluster_status import ACTIVE_STATES, KEEP, service_name  # noqa: E402
@@ -279,11 +279,12 @@ class Page:
             if from_home:
                 actions = [("again", "Refresh services"), ("inventory", "Detailed inventory…")]
                 listed = self.order()
-                if not partial:
-                    if not listed:
-                        actions.insert(0, ("serve", "Serve a model…"))
-                    elif all(not self.service(key)[0]["stop_reason"] for key, _ in listed):
-                        actions += everything
+                if partial:
+                    actions.append(("doctor", "Run diagnostics"))
+                elif not listed:
+                    actions.insert(0, ("serve", "Serve a model…"))
+                elif all(not self.service(key)[0]["stop_reason"] for key, _ in listed):
+                    actions += everything
                 return actions + [("back", "Back")]
             if not self.order():
                 return [("serve", "Serve a model…"), ("again", "Look again"), ("back", "Back")]
@@ -424,7 +425,18 @@ class Page:
         except (ValueError, KeyError, TypeError, OSError, AttributeError, StatusError):
             return None, "The service address or launch record is incomplete."
 
-    def _api(self, conf, field, result, when):
+    def _api_health(self, endpoint: dict | None) -> str:
+        """Keep the response only for the exact launch and API that answered."""
+        result = self.status.get("result")
+        at = self.status.get("at")
+        if (not endpoint or self.status.get("rc") != 0 or at is None
+                or not isinstance(result, dict) or result.get("endpoint") != endpoint
+                or type(result.get("healthy")) is not bool):
+            return ""
+        state = "Healthy" if result["healthy"] else "Did not pass the API health check"
+        return f"{state} · checked {age_text(max(0, int(self.now - at)))}"
+
+    def _api(self, conf, field):
         endpoint, reason = self.endpoint(conf)
         if not endpoint:
             field("API", f"Unknown. {reason}")
@@ -433,12 +445,37 @@ class Page:
         field("Model", f"`{clean(endpoint['served_name'])}` · name for requests")
         field("API", f"`{endpoint['api_url']}/v1`" + self._loopback(endpoint["api_url"], self.raw(conf)))
         field("API key", "Required for this service" if endpoint["api_auth"] else "No key required for this service")
-        if (not when or not isinstance(result, dict) or result.get("endpoint") != endpoint
-                or type(result.get("healthy")) is not bool):
-            field("Health", "Not checked. Choose Check health.")
-        else:
-            state = "Healthy" if result["healthy"] else "Did not pass the API health check"
-            field("Health", f"{state} · checked {when}")
+        field("Health", self._api_health(endpoint) or "Not checked. Choose Check health.")
+
+    def recipe_identity(self, conf: str) -> tuple[str, bool]:
+        """The same recipe identity on the short screen and the full report."""
+        raw = self.raw(conf)
+        selected, effective = raw.get("selected_spec_id"), raw.get("spec_id")
+        if selected and selected != conf:
+            return "The selected spec conflicts with the inventory. Refresh service information.", False
+        if selected == conf and isinstance(effective, str) and SPEC_ID.fullmatch(effective) and effective != conf:
+            length = 12
+            while selected[:length] == effective[:length]:
+                length += 1
+            return f"Modified recipe · selected [{selected[:length]}] · effective [{effective[:length]}]", True
+        if raw.get("matches_selected_spec") is False:
+            return "Modified recipe · exact IDs unavailable. Refresh service information.", True
+        if selected == effective == conf:
+            return f"Selected and effective spec [{conf[:12]}]", False
+        return "Effective spec unknown. The inventory lacks launch identity.", False
+
+    def summary(self, conf: str, width: int) -> str:
+        service, outside = self.service(conf)
+        state = SERVICE_STATES.get(service["state"], service["state"])
+        if self.unobserved or self.blind:
+            state += " · incomplete inventory"
+        output = io.StringIO()
+        out = TerminalWriter(width=width, stream=output)
+        out.emit(f"{state} · checked {self.age}")
+        out.emit("Outside this catalog" if outside else self.recipe_identity(conf)[0])
+        if self.status and (health := self._api_health(self.endpoint(conf)[0])):
+            out.emit(health)
+        return _plain(output.getvalue())
 
     def _card(self, conf: str, out: TerminalWriter, field, *, heading: bool) -> None:
         service, outside = self.service(conf)
@@ -449,24 +486,10 @@ class Page:
         active = service["state"] in ACTIVE_STATES
         raw = self.raw(conf)
         if self.from_home and not outside:
-            selected = raw.get("selected_spec_id")
-            effective = raw.get("spec_id")
-            if selected and selected != conf:
-                field("Recipe", "The selected spec conflicts with the inventory. Refresh service information.")
-            elif (selected == conf and isinstance(effective, str) and SPEC_ID.fullmatch(effective)
-                  and effective != selected):
-                # Lengthen both prefixes until they distinguish the two specs.
-                length = 12
-                while selected[:length] == effective[:length]:
-                    length += 1
-                field("Recipe", f"Modified recipe · selected [{selected[:length]}] · effective [{effective[:length]}]")
+            recipe, modified = self.recipe_identity(conf)
+            field("Recipe", recipe)
+            if modified:
                 field("Results", "Published results describe the selected spec and are for reference only.")
-            elif raw.get("matches_selected_spec") is False:
-                field("Recipe", "Modified recipe · exact IDs unavailable. Refresh service information.")
-            elif selected == effective == conf:
-                field("Recipe", f"Selected and effective spec [{conf[:12]}]")
-            else:
-                field("Recipe", "Effective spec unknown. The inventory lacks launch identity.")
         result, rc, at = self.status.get("result"), self.status.get("rc"), self.status.get("at")
         checked = rc is not None and at is not None
         when = age_text(max(0, int(self.now - at))) if checked else None
@@ -479,7 +502,7 @@ class Page:
             field("State", f"its containers exist, but none is running. **Stop…** removes them; model files are "
                            "kept.")
         elif self.from_home:
-            self._api(conf, field, result if rc == 0 else None, when)
+            self._api(conf, field)
         else:
             from scripts.connect_card import plan_api_auth, recorded_api_auth, served_name
             name = (served_name(result) if isinstance(result, dict) and rc == 0 else None) or raw.get("served_name")
@@ -624,6 +647,7 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--status-at", type=float)
         command.add_argument("--now", type=float)
         command.add_argument("--from-home", action="store_true")
+    sub.choices["screen"].add_argument("--summary", action="store_true")
     sub.choices["command"].add_argument("--action", required=True)
     sub.choices["command"].add_argument("--shown", action="store_true")
     sub.choices["question"].add_argument("--all", action="store_true")
@@ -656,11 +680,13 @@ def main(argv: list[str] | None = None) -> int:
             for conf, kind in page.order():
                 print(f"{conf}\t{page.selection(conf) if args.from_home else kind}")
         elif args.command == "names":
-            # CONF<TAB>LABEL: each service's one name as a list choice.
+            # Home carries the selection from the exact inventory the operator saw.
             for conf, _ in page.order():
-                print(f"{conf}\t{page.label(conf, width)}")
+                key = page.selection(conf) + "\t" if args.from_home else ""
+                print(f"{conf}\t{key}{page.label(conf, width)}")
         elif args.command == "screen":
-            sys.stdout.write(page.screen(args.conf, width=width))
+            sys.stdout.write(page.summary(args.conf, width) if args.summary and args.conf
+                             else page.screen(args.conf, width=width))
         elif args.command == "choices":
             for action, label in page.choices(args.conf):
                 print(f"{action}\t{label}")

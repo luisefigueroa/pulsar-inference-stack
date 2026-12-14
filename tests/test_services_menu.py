@@ -192,6 +192,20 @@ date() {
         self.assertIn("Serve a model…", self.menus()[-1])
         self.assertEqual(self.inventories(), 2)
 
+    def test_short_service_report_reopens_without_refreshing_the_inventory(self):
+        effective = SPEC[:12] + "e" * 52
+        self.inventory(inventory(dict(service(SPEC, matches=False), selected_spec_id=SPEC, spec_id=effective)))
+        log = self.root / "pages"
+        result = self.run_menu(["enter", "Show report again", "enter", "Back", "Back"],
+                               PULSAR_MENU_PARENT="Home", ROWS="12", PAGE_LOG=str(log))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.read_text().splitlines(), ["paged", "paged"])
+        self.assertEqual(self.commands(), ["inventory --json"])
+        self.assertEqual(self.menus()[1], self.menus()[3])
+        text = self.text(result)
+        self.assertIn(f"Modified recipe · selected [{SPEC[:13]}] · effective [{effective[:13]}]", text)
+        self.assertEqual(text.count("for reference only"), 2)
+
     def test_failed_plan_arguments_never_open_restart_or_switch(self):
         wrapper = self.root / "bin/python3"
         first, body = wrapper.read_text().split("\n", 1)
@@ -413,10 +427,40 @@ date() {
         self.assertIn("spark-2 did not answer", text)
         self.assertIn("could not be checked", text)
         self.assertNotIn("No Pulsar service is running", text)
-        recovery = ["Running services", "Refresh services", "Detailed inventory…", "Back"]
+        recovery = ["Running services", "Refresh services", "Detailed inventory…", "Run diagnostics", "Back"]
         self.assertEqual(self.menus(), [recovery, recovery])
-        self.assertEqual(self.default_log.read_text().splitlines()[-1], "Running services\t2")
+        self.assertEqual(self.default_log.read_text().splitlines()[-1], "Running services\t3")
         self.assertEqual(self.inventories(), 2)
+
+    def test_unavailable_inventory_can_run_diagnostics_without_repeating_an_inventory(self):
+        self.fixture("inventory", inventory(), rc=3)
+        self.fixture("other", {"report": "Check the machines"}, rc=4)
+        result = self.run_menu(["Run diagnostics", "Back"], PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Check the machines", self.text(result))
+        self.assertEqual(self.commands(), ["inventory --json", "doctor"])
+        self.assertEqual(self.menus()[0], self.menus()[1])
+        self.assertEqual(self.default_log.read_text().splitlines(), ["Running services\t3", "Running services\t2"])
+        self.assertNotIn("No Pulsar service is running", self.text(result))
+
+    def test_partial_inventory_diagnostics_return_to_the_list_until_refresh(self):
+        self.fixture("inventory", inventory(service(SPEC), unobserved=("w2",)), nth=1)
+        result = self.run_menu(["Run diagnostics", "Refresh services", "Back"], PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.commands(), ["inventory --json", "doctor", "inventory --json"])
+        first, second, fresh = self.menus()
+        self.assertEqual(first, second)
+        self.assertIn("Run diagnostics", first)
+        self.assertNotIn("Stop all services…", first)
+        self.assertNotIn("Run diagnostics", fresh)
+        self.assertIn("Stop all services…", fresh)
+
+    def test_interrupted_diagnostics_do_not_retry_the_service_inventory(self):
+        self.fixture("inventory", {"services": []})
+        self.fixture("other", {}, rc=130)
+        result = self.run_menu(["Run diagnostics"], PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(self.commands(), ["inventory --json", "doctor"])
 
     def test_only_complete_absence_offers_serve(self):
         self.inventory(inventory())
@@ -452,6 +496,46 @@ date() {
         text = self.walk("enter", "Refresh service information", "Back")
         self.assertIn("That service was not seen", text)
         self.assertIn("org/other running", self.menus()[-1][1])
+        self.assertEqual(self.inventories(), 2)
+        self.assert_list_back()
+
+    def assert_list_back(self):
+        self.assertEqual(self.menus()[-1][-1], "Back")
+        self.assertEqual(self.default_log.read_text().splitlines()[-1],
+                         f"Running services\t{len(self.menus()[-1]) - 2}")
+
+    def test_new_launch_with_the_same_recipe_returns_to_the_service_list(self):
+        self.inventory(inventory(service(SPEC, plan=PLAN_ID)))
+        self.fixture("inventory", inventory(service(SPEC, plan="5" * 64)), nth=2)
+        text = self.walk("enter", "Refresh service information", "enter")
+        self.assertIn("The service changed", text)
+        self.assertEqual(len(self.menus()), 3)
+        self.assertIn("org/model running", self.menus()[-1][1])
+        self.assert_list_back()
+        self.assertEqual(self.inventories(), 2)
+
+    def test_even_one_replaced_container_closes_the_old_details(self):
+        old = service(SPEC, plan=PLAN_ID)
+        new = service(SPEC, plan=PLAN_ID)
+        old["ranks"][2]["container_id"] = "3" * 64
+        new["ranks"][2]["container_id"] = "4" * 64
+        self.inventory(inventory(old))
+        self.fixture("inventory", inventory(new), nth=2)
+        text = self.walk("enter", "Refresh service information", "Back")
+        self.assertIn("The service changed", text)
+        self.assertEqual(len(self.menus()), 3)
+        self.assert_list_back()
+
+    def test_refresh_keeps_the_same_launch_when_only_row_order_changes(self):
+        old = service(SPEC, plan=PLAN_ID)
+        new = service(SPEC, plan=PLAN_ID)
+        new["ranks"].reverse()
+        self.inventory(inventory(old, service(OTHER)))
+        self.fixture("inventory", inventory(service(OTHER), new), nth=2)
+        text = self.walk("enter", "Refresh service information", "Back", "Back")
+        self.assertNotIn("The service changed", text)
+        self.assertEqual(self.menus()[1], self.menus()[2])
+        self.assertEqual(self.default_log.read_text().splitlines()[-1], "Running services\t1")
         self.assertEqual(self.inventories(), 2)
 
     def test_detailed_inventory_returns_to_its_list_action_and_reflects_changes(self):
@@ -889,6 +973,22 @@ class Widths(unittest.TestCase):
 
     def page(self, document, entries):
         return services_page.Page(document, entries, names=self.NAMES)
+
+    def test_compact_service_summary_keeps_health_and_age_only_for_the_same_launch(self):
+        from unittest.mock import patch
+        endpoint = {"api_url": "http://127.0.0.1:8000", "api_auth": False, "served_name": "example",
+                    "plan_id": "a" * 64, "container_ids": ["b" * 64]}
+        result = {"healthy": True, "endpoint": endpoint}
+        page = services_page.Page(inventory(service(SPEC)), [checked(home=HOME)], from_home=True,
+                                  now=210, status={"rc": 0, "at": 150, "result": result})
+        with patch.object(page, "endpoint", return_value=(endpoint, "")):
+            for healthy, label in ((True, "Healthy"), (False, "Did not pass the API health check")):
+                result["healthy"] = healthy
+                for screen in (page.summary(SPEC, 32), page.screen(SPEC, width=32)):
+                    self.assertIn(f"{label} · checked 1 minute ago", " ".join(screen.split()))
+            result["endpoint"] = dict(endpoint, container_ids=["c" * 64])
+            self.assertNotIn("Did not pass", page.summary(SPEC, 32))
+            self.assertIn("Not checked", page.screen(SPEC, width=32))
 
     def test_every_line_fits_and_a_long_model_keeps_its_end(self):
         long = "organization-with-a-long-name/model-family-instruct-2607-fp8"
