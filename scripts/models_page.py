@@ -1485,9 +1485,6 @@ def intent_screen(cluster: Cluster, intent: str, *, width: int | None = None) ->
 # Record model files found on the nodes…
 # ---------------------------------------------------------------------------
 
-GET_BACK = f"{READY_LABEL} restores it from the archive or downloads it instead"
-
-
 def _folder_recipe(cluster: Cluster, entry: dict, location: dict) -> tuple[str, Any] | None:
     """(spec, snapshot) of the catalog recipe whose prepared copy path is LOCATION's folder, or None.
 
@@ -1547,7 +1544,8 @@ def find_items(cluster: Cluster, selected: str = "") -> dict:
     """
     register, adopt, cannot = [], {}, []
     inspect = "Inspect the folders in Storage → File inventory before trying again"
-    get_back = inspect if selected else GET_BACK
+    ready = cluster.action(READY_LABEL)
+    get_back = inspect if selected else f"{ready} restores it from the archive or downloads it instead"
     required = set(cluster.manifests(selected).values()) if selected in cluster.catalog else set()
     other_originals = set()
     waiting = set()
@@ -1582,7 +1580,7 @@ def find_items(cluster: Cluster, selected: str = "") -> dict:
                           f"read as a complete copy ({reason}). {get_back}.")
             continue
         if len(found) > 1:
-            if selected:
+            if selected or cluster.caller:
                 cannot.append(f"Multiple original folders for {name} were found on {where}. {inspect}.")
                 continue
             cannot.append(f"Files of {name} were found on {where}. Download records one home and stops when it "
@@ -1660,14 +1658,14 @@ def find_items(cluster: Cluster, selected: str = "") -> dict:
                                           f"{label} registered first. Then review this recipe again.")
                         elif _originals_absent(cluster, manifests[role]):
                             cannot.append(f"The serving copy on {cluster.host(node)} needs {label}. No original "
-                                          "files were found. Prepare without starting restores or downloads "
+                                          f"files were found. {ready} restores or downloads "
                                           "these files. Review the plan before proceeding.")
                         else:
                             cannot.append(f"The serving copy on {cluster.host(node)} needs {label}. Original files "
                                           f"may already exist. {inspect}.")
                     continue
                 cannot.append(f"A copy of {recipe} on {cluster.host(node)}: the model has no home on the cluster, "
-                              f"the copy Pulsar keeps, to record it against. {READY_LABEL} "
+                              f"the copy Pulsar keeps, to record it against. {ready} "
                               "restores or downloads it; then this choice can take the copy over.")
                 continue
             key = (spec, None if nodes > 1 else node)

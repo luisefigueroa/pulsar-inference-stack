@@ -1430,6 +1430,29 @@ class LookForFiles(unittest.TestCase):
         self.assertEqual(mp.assess(plan["steps"][1], prepare_preview(("n0", "home-view"), ("n1", "adopt"),
                                                                      ("n2", "copy")), 0, NAMES)[0], "differs")
 
+    def test_registration_recovery_names_the_preparation_route_for_each_caller(self):
+        route = "Models… → Browse catalog… → Prepare without starting"
+        for caller in ("models", "storage", ""):
+            for case in ("incomplete", "missing"):
+                with self.subTest(caller=caller, case=case):
+                    location = (dict(found_home("n1"), state="incomplete") if case == "incomplete"
+                                else lost_copy("n1"))
+                    row = recipe(home_node=None, snapshot_revision="c" * 40)
+                    scanned = cluster([row], files([entry(MODEL, "org/model", [location], specs=[SPEC])]))
+                    scanned.caller = caller
+                    hint, = mp.find_items(scanned)["cannot"]
+                    self.assertIn(route if caller else mp.READY_LABEL, hint)
+                    self.assertNotIn(mp.READY_LABEL if caller else route, hint)
+                    if caller:
+                        plan = mp.compose(scanned, "find:report" if case == "incomplete" else f"find:{SPEC}")
+                        self.assertEqual(plan["steps"], [])
+                        text = flat(mp.render(plan, width=44))
+                        if case == "incomplete":
+                            self.assertIn("File inventory", text)
+                            self.assertNotIn("restores or downloads", text)
+                        else:
+                            self.assertIn(route, text)
+
     def test_what_cannot_be_recorded_is_listed_with_why_and_what_gets_the_model_back(self):
         rows = [recipe(home_node=None), recipe(OTHER, "org/other", OTHER_FILES, home_node=None)]
         document = files([

@@ -1269,6 +1269,7 @@ class LookForFiles(Menu):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("target · org/model registered first", self.text(result))
         self.assertIn("needs draft · org/draft", self.text(result))
+        self.assertIn("Models… → Browse catalog… → Prepare without starting", self.text(result))
         self.assertIn("restores or downloads", self.text(result))
         self.assertEqual(self.menus()[-1], ["Register existing model files", "Cancel"])
         self.assertEqual(self.commands(), SCAN)
