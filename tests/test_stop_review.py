@@ -681,6 +681,43 @@ REPO_DIR="$SERVICE_FIXTURE"
         self.assertEqual(c.removed(), [])
         self.assertTrue(c.recorded(plan))
 
+    def test_menu_preserves_the_lock_refusal_after_confirmation(self):
+        c = self.cluster
+        spec, plan, _ = self.service(1, [0])
+        for event, reason in (("guarded-serving", "A guarded trial is active"),
+                              ("caller", "caller already holds the lifecycle lock"),
+                              ("waiting", "the model library is busy")):
+            with self.subTest(event=event):
+                # Only the guarded controller has the special process name.
+                holder = c.root / (event + ".sh")
+                holder.write_text('''set -eu
+REPO_DIR=$1
+. "$REPO_DIR/scripts/ui.sh"
+spin() { shift; "$@"; }
+confirm() {
+    if [ "$EVENT" = caller ]; then
+        export PULSAR_MODEL_LIBRARY_LOCK_FD=9
+    else
+        exec {fd}>"$PULSAR_MODEL_LIBRARY_LOCK_FILE"
+        flock -s "$fd"
+    fi
+}
+rc=0
+reviewed_stop stop "$SPEC" || rc=$?
+test "$STOP_APPLY_STARTED" = 0
+exit "$rc"
+''')
+                result = c.bash('bash "$HOLDER" "$REPO_DIR"', HOLDER=str(holder), EVENT=event,
+                                SPEC=spec["spec_id"], PULSAR_MODEL_LIBRARY_LOCK_FILE=str(c.root / "review.lock"),
+                                PULSAR_MODEL_LIBRARY_LOCK_TIMEOUT_SECONDS="0")
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertIn("Nothing was stopped.", result.stdout)
+                self.assertNotIn("model library is busy", result.stdout)
+                self.assertNotIn("when it is free", result.stdout)
+                self.assertEqual(c.removed(), [])
+                self.assertTrue(c.recorded(plan))
+
     def test_comparison_runs_under_the_exclusive_lock_and_refusal_releases_it(self):
         c = self.cluster
         spec, _, (row,) = self.service(1, [0])

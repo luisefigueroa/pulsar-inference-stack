@@ -850,7 +850,8 @@ reviewed_stop() {
       0) return 0 ;;
       75)
         STOP_APPLY_STARTED=0
-        printf '\nThe model library is busy. Nothing was stopped. Review the services when it is free.\n'
+        # The runner already printed the specific lock refusal and recovery.
+        printf '\nNothing was stopped.\n'
         return 3 ;;
       3)
         STOP_REVIEW_CHANGED=1
