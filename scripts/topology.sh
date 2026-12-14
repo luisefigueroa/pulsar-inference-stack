@@ -247,9 +247,7 @@ case "$action" in
           verb=was; [ "${#rejected[@]}" -eq 1 ] || verb=were
           printf "error: setup doesn't add machines to saved membership; %s %s not added.\n" "$hosts" "$verb"
           printf '  To add a machine, run ./pulsar topology configure %s\n' "$candidate_args"
-          printf '  or in the menu choose Help and troubleshooting… → Advanced: single\n'
-          printf '    operations… → Cluster topology → Change membership… →\n'
-          printf '    Configure membership or add a machine.\n'
+          printf '  or choose Cluster… → Manage machines… → Look for a machine by address…\n'
           printf '  To discover without saving, run ./pulsar topology detect %s\n' "$candidate_args"
         } >&2
         exit 2
@@ -267,13 +265,31 @@ case "$action" in
     trap 'rm -rf -- "$SETUP_WORK"' EXIT
     FINDINGS="$SETUP_WORK/findings"
     : >"$FINDINGS"
-    step() { python3 "$STEPS_TOOL" step "$@"; }
+    setup_from_home=0
+    if [[ ${PULSAR_MENU_PARENT:-} = "Home › "* ]]; then
+      setup_from_home=1
+      _PULSAR_MANAGE_MACHINES=1
+    fi
+    step() {
+      local title="$2"
+      if [ "$setup_from_home" = 1 ]; then
+        case "$1" in
+          1) title="Identify this machine" ;;
+          2) title="Discover and review machines" ;;
+          3) title="Check machine requirements" ;;
+          4) title="Review and save membership" ;;
+          5) title="Review and record SSH identities" ;;
+        esac
+      fi
+      python3 "$STEPS_TOOL" step "$1" "$title"
+    }
     # Step 1: this machine's platform (Docker, GPU, RoCE links) and its
     # prerequisites, each with its fix. A missing prerequisite never blocks.
     this_machine() {
-      probe_node_json_for_rank 0 >"$SETUP_WORK/local.json" 2>/dev/null || rm -f "$SETUP_WORK/local.json"
+      probe_node_json_for_rank 0 >"$SETUP_WORK/local.json" 2>/dev/null \
+        || { [ "$?" != 130 ] || return 130; rm -f "$SETUP_WORK/local.json"; }
       probe_node_json_for_rank 0 --prerequisites-only >"$SETUP_WORK/local-prerequisites.json" 2>/dev/null \
-        || rm -f "$SETUP_WORK/local-prerequisites.json"
+        || { [ "$?" != 130 ] || return 130; rm -f "$SETUP_WORK/local-prerequisites.json"; }
       # The probe names this machine as discovery does; the shell's name is the fallback.
       python3 "$STEPS_TOOL" machine "$(hostname -s 2>/dev/null || hostname)" --this-machine \
         --probe "$SETUP_WORK/local.json" --prerequisites "$SETUP_WORK/local-prerequisites.json" --findings "$FINDINGS"
@@ -282,27 +298,48 @@ case "$action" in
     # policy. Discovery verified its Docker, GPU and links; this asks for its
     # prerequisites, which never decide whether it can be a member.
     each_machine() {
-      local discovery="$1" ssh_host name answer
+      local discovery="$1" ssh_host name answer rows
       : >"$FINDINGS.machines"
-      if [ ! -s "$discovery" ]; then
-        echo '  No other machine was found; this machine is checked in step 1.'
-        return 0
-      fi
+      # Read the complete list before checking a machine. An interrupted
+      # list must not appear to have passed all prerequisite checks.
+      rows=$(python3 "$STEPS_TOOL" machines "$discovery") || return $?
       while IFS=$'\t' read -r ssh_host name; do
         [ -n "$ssh_host" ] || continue
         answer="$SETUP_WORK/prerequisites-$ssh_host.json"
         "$PULSAR_SSH" -o StrictHostKeyChecking=yes -o UpdateHostKeys=no "${PULSAR_SSH_OPTS[@]}" -- "$ssh_host" \
           "$(probe_node_remote_python_command "$ssh_host" --prerequisites-only)" \
-          <"$REPO_DIR/scripts/probe-node.py" >"$answer" 2>/dev/null || rm -f "$answer"
+          <"$REPO_DIR/scripts/probe-node.py" >"$answer" 2>/dev/null \
+          || { [ "$?" != 130 ] || return 130; rm -f "$answer"; }
         python3 "$STEPS_TOOL" machine "$name" --discovered --prerequisites "$answer" --findings "$FINDINGS.machines"
-      done < <(python3 "$STEPS_TOOL" machines "$discovery")
+      done <<<"$rows"
       [ -s "$FINDINGS.machines" ] || echo '  Every other machine has its prerequisites.'
+    }
+    setup_complete() {
+      local path="$PULSAR_MENU_PARENT › Setup complete" selected=1 choice rc
+      while true; do
+        choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$selected" \
+          choose_index "Setup complete" "Archive location… (optional)" "Back") \
+          || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+        [ "$choice" = 0 ] || return 0
+        selected=$choice rc=0
+        # Do not turn a value read from .env into a process override.
+        (
+          [ "${_pulsar_cold_root_process_defined:-0}" = 1 ] || unset PULSAR_COLD_ROOT
+          PULSAR_MENU_PARENT="$path" "$REPO_DIR/pulsar" configure archive-root menu
+        ) || rc=$?
+        [[ $rc != 90 && $rc != 130 ]] || return "$rc"
+      done
     }
     finish() {
       local rc="$1"
       cat "$FINDINGS.machines" >>"$FINDINGS" 2>/dev/null || true
       echo
-      python3 "$STEPS_TOOL" summary --findings "$FINDINGS"
+      if [[ $setup_from_home = 1 && $rc = 0 ]]; then
+        page_output "" python3 "$STEPS_TOOL" summary --findings "$FINDINGS" || exit $?
+        setup_complete || exit $?
+      else
+        python3 "$STEPS_TOOL" summary --findings "$FINDINGS"
+      fi
       exit "$rc"
     }
     python3 "$REPO_DIR/scripts/terminal_format.py" --text <<'INTRO'
@@ -345,7 +382,7 @@ INTRO
       : >"$FINDINGS.machines"
       python3 "$REPO_DIR/scripts/terminal_format.py" --text <<'SAVED'
 
-Steps 2 to 4: membership is already saved, so setup uses it and adds no machine. Check the cluster now, under Cluster…, checks every node's prerequisites.
+Steps 2 to 4: membership is already saved, so setup uses it and adds no machine. Check cluster health, under Cluster…, checks every node's prerequisites.
 SAVED
     else
       rc=$?; [ "$rc" -ne 130 ] || exit 130

@@ -220,6 +220,38 @@ def double_main():
     if not root.is_absolute() or not root.is_relative_to(Path('/tmp')):
         raise RuntimeError('fixture requires an absolute temporary root')
     tool, args = Path(sys.argv[0]).name, sys.argv[1:]
+    failed = os.environ.get('TOPOLOGY_REVIEW_FAILURE')
+    if failed:
+        confirmed = (root/'confirmed').exists()
+        if tool == 'gum' and args[:1] == ['confirm']:
+            (root/'confirmed').touch()
+        if tool == 'python3' and args[:1] == [str(ROOT/'scripts/setup_steps.py')]:
+            if args[1] == 'trust-state':
+                if failed == 'empty state':
+                    return 0
+                if failed == 'changed proposal' and confirmed and args[2] != str(root/'topology.json'):
+                    # Change the staged membership after the operator reviewed it.
+                    Path(args[2]).write_text('{}')
+                if failed == 'recheck' and confirmed:
+                    return 130
+            if args[1] == 'identities':
+                if failed == 'incomplete proposal':
+                    args[3] = str(root/'incomplete.json')
+                if failed == 'no fingerprints' and '--question' not in args:
+                    return 0
+                if failed == 'question' and '--question' in args:
+                    return 130
+        if (tool == 'python3' and args[:1] == ['-c'] and 'topology_id' in args[1]
+                and failed == 'before write' and confirmed):
+            return 130
+        if tool == 'ssh' and '--identity-only' in args[-1] and failed == 'identity' and confirmed:
+            return 130
+        if (tool == 'python3' and args[:2] == [str(ROOT/'scripts/topology_manifest.py'), 'rows']
+                and failed == 'partial' and confirmed):
+            # A readable header and only one machine from a larger membership.
+            rows = subprocess.check_output([sys.executable, *args], text=True)
+            print(*rows.splitlines()[:2], sep='\n')
+            return 0
     if (tool == 'python3' and len(args) >= 2 and args[0] == str(ROOT/'scripts/topology_manifest.py')
             and os.environ.get('_PULSAR_MENU_FORGET') == '1'
             and args[1] == os.environ.get('TOPOLOGY_INTERRUPT_FORGET_READ')):
@@ -266,6 +298,8 @@ def double_main():
                           'Help and troubleshooting': 'TOPOLOGY_GUM_HELP',
                           'Advanced': 'TOPOLOGY_GUM_ADVANCED',
                           'Review discovered machines': 'TOPOLOGY_GUM_REVIEW',
+                          'Setup complete': 'TOPOLOGY_GUM_COMPLETE',
+                          'Archive storage': 'TOPOLOGY_GUM_ARCHIVES',
                           'Change membership': 'TOPOLOGY_GUM_CHANGE'}.get(menu, 'TOPOLOGY_GUM_CHOICE')
             choices = os.environ.get(choice_env, '0').split(',')
             with (root/'menus.jsonl').open('a') as stream:
@@ -299,6 +333,11 @@ def double_main():
         # exit-status list answers successive confirmations.
         if os.environ.get('TOPOLOGY_CONCURRENT_SAVE') == '1' and args[-1].startswith('Save cluster membership with '):
             (root/'topology.json').write_bytes((root/'concurrent-topology.json').read_bytes())
+        if args[-1].startswith("Record these SSH identities?"):
+            if os.environ.get("TOPOLOGY_CHANGE_AT_TRUST") == "membership":
+                (root / "topology.json").write_bytes((root / "concurrent-topology.json").read_bytes())
+            elif os.environ.get("TOPOLOGY_CHANGE_AT_TRUST") == "config":
+                (root / "ssh-config").write_text("updated while reviewing")
         answers = os.environ.get('TOPOLOGY_CONFIRM_RC', '1').split(',')
         visits = sum(1 for name, logged in calls if name == 'gum' and logged[:1] == ['confirm']) - 1
         return int(answers[min(visits, len(answers)-1)])

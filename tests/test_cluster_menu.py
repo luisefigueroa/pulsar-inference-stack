@@ -563,6 +563,7 @@ MENUS = {
     ("why-not-start.sh", '"$TITLE"'): ["tests.test_why_not_start"],
     # Set up this cluster…'s review of the machines found (topology setup).
     ("topology.sh", '"Review discovered machines"'): ["tests.test_topology_commands"],
+    ("topology.sh", '"Setup complete"'): ["tests.test_topology_commands"],
     ("topology.sh", '"Remove which added address?"'): ["tests.test_topology_commands"],
     ("topology.sh", '"Manage machines"'): ["tests.test_topology_commands"],
     ("topology.sh", '"Cluster topology"'): ADVANCED,

@@ -1885,6 +1885,16 @@ runtime_context_for_rank() {
 }
 
 
+# Keep a menu interruption distinct from a failed prerequisite. In
+# particular, an interrupted SSH check must not start enrollment.
+# Without an error message the read is optional unless interrupted.
+topology_review_failure() {
+  if [[ $1 = 130 && ( ${PULSAR_MENU_PARENT:-} = Home || ${PULSAR_MENU_PARENT:-} = "Home › "* ) ]]; then
+    exit 130
+  fi
+  [ "$#" = 1 ] || die "$2"
+}
+
 # require_topology_rewrite_idle MANIFEST [UNANSWERED_NODE_ID...]
 # Every node of MANIFEST must answer a Docker query and run no Pulsar
 # service. The only exception is a node named after MANIFEST: a confirmed
@@ -1897,15 +1907,25 @@ require_topology_rewrite_idle() {
   shift
   local -a unanswered=("$@")
   local rows kind rank node_id hostname ssh_host control_ip control_if hcas rdma_ifs
-  local running remote_query skip item identity answered_id
+  local running remote_query skip item identity answered_id count=0 expected=""
 
-  if ! rows=$(python3 "$REPO_DIR/scripts/topology_manifest.py" rows "$manifest"); then
+  rows=$(python3 "$REPO_DIR/scripts/topology_manifest.py" rows "$manifest") || {
+    [ "$?" != 130 ] || return 130
     warn "cannot validate topology membership before rewrite: $manifest"
     return 1
-  fi
+  }
   while IFS=$'\t' read -r -u 3 kind rank node_id hostname ssh_host \
       control_ip control_if hcas rdma_ifs; do
+    if [ "$kind" = META ]; then
+      expected=$rank
+      continue
+    fi
     [ "$kind" = NODE ] || continue
+    if [ "$rank" != "$count" ]; then
+      warn "cannot confirm the machine order before saving"
+      return 1
+    fi
+    count=$((count + 1))
     running=""
     skip=0
     for item in "${unanswered[@]}"; do
@@ -1926,29 +1946,36 @@ require_topology_rewrite_idle() {
           return 1
         fi
       else
+        [ "$?" != 130 ] || return 130
         continue
       fi
     fi
     if [ "$rank" = 0 ]; then
-      if ! running=$("$PULSAR_DOCKER" ps -q \
-          --filter "label=${PULSAR_MANAGED_LABEL}=true" 2>/dev/null); then
+      running=$("$PULSAR_DOCKER" ps -q \
+          --filter "label=${PULSAR_MANAGED_LABEL}=true" 2>/dev/null) || {
+        [ "$?" != 130 ] || return 130
         warn "cannot query rank 0 Docker before topology rewrite"
         return 1
-      fi
+      }
     else
       printf -v remote_query 'docker ps -q --filter %q' \
         "label=${PULSAR_MANAGED_LABEL}=true"
-      if ! running=$(ssh_control_endpoint "$ssh_host" "$control_ip" \
-          "$remote_query" </dev/null 2>/dev/null); then
+      running=$(ssh_control_endpoint "$ssh_host" "$control_ip" \
+          "$remote_query" </dev/null 2>/dev/null) || {
+        [ "$?" != 130 ] || return 130
         warn "cannot query rank $rank Docker on $ssh_host before topology rewrite"
         return 1
-      fi
+      }
     fi
     if [ -n "$running" ]; then
       warn "rank $rank ($hostname) has running stack-managed containers"
       return 1
     fi
   done 3<<<"$rows" </dev/null
+  if [[ $count = 0 || $count != "$expected" ]]; then
+    warn "cannot check every machine before saving"
+    return 1
+  fi
 }
 
 # Inspect / list probe codes (not remove codes):
