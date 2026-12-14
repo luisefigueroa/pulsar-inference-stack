@@ -573,9 +573,8 @@ MENUS = {
     **{("model-storage.sh", title): ["tests.test_catalog.Catalog"] for title in (
         '"$title"', '"$caption_title"', '"$selector"', '"Compare the selected spec with another catalog spec"')},
     **{("model-storage.sh", title): ADVANCED for title in (
-        '"Stage the serving image (exact digest)"', '"Blocked plan"',
-        '"Free disk space from this spec"', '"Clean up through which spec?"',
-        '"Model files and disk space"')},
+        '"Stage the serving image (exact digest)"', '"Blocked plan"')},
+    ("model-storage.sh", '"Free disk space from this spec"'): ["tests.test_catalog.Catalog"],
 }
 CALL = re.compile(r'(?:choose_index|review_plan)\s+("(?:[^"\\]|\\.)*"|\S+)((?:\\\n|[^\n])*)')
 
