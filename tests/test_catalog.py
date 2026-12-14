@@ -2318,6 +2318,66 @@ catalog_menu() {
         self.assertNotIn("running on fixture-remote", after)
         self.assertNotIn("a" * 64, choices)
 
+    def selected_service(self, spec, *, container="a" * 64):
+        captured = self.root / "selected-service.json"
+        record = json.loads(self.live_inventory()(spec))
+        record["services"][0]["ranks"][0]["container_id"] = container
+        captured.write_text(json.dumps(record))
+        return {**self.reviewed(spec), "PULSAR_CATALOG_OPEN_SPEC": spec,
+                "PULSAR_CATALOG_INVENTORY": str(captured)}
+
+    def test_catalog_logs_from_a_service_keep_its_container_and_refresh_on_failure(self):
+        spec, result, actions, choices, questions = self.browse(
+            ["Advanced operations…", "Service logs", "Back"], action_rc=1, env_extra=self.selected_service)
+        self.assertEqual(actions, [["pulsar", "logs", spec]])
+        self.assertIn("_PULSAR_LOG_CONTAINERS=" + "a" * 64 + " ", choices)
+        self.assertIn("[continue]", choices)
+        self.assertEqual(questions, "")
+        self.assertEqual(result.returncode, 4, result.stderr)
+
+    def test_catalog_logs_cannot_fall_back_to_the_recipe_for_an_unidentified_service(self):
+        _, result, actions, choices, _ = self.browse(
+            ["Advanced operations…", "Service logs", "Back"],
+            env_extra=lambda spec: self.selected_service(spec, container=None))
+        self.assertEqual(actions, [])
+        self.assertIn("Refresh service information", result.stderr)
+        self.assertIn("[continue]", choices)
+        self.assertEqual(result.returncode, 4, result.stderr)
+
+    def test_catalog_keeps_the_selected_service_after_discarding_its_displayed_observations(self):
+        def opened(spec):
+            # Capture the inventory that verification actually reads, as the stop runner does.
+            script = self.root / "shell/scripts/service-check.sh"
+            script.write_text('#!/bin/bash\ncp -- "$3" "$VERIFY_SELECTION"\n')
+            return {**self.selected_service(spec), "VERIFY_SELECTION": str(self.root / "verify-selection.json")}
+
+        spec, result, actions, choices, _ = self.browse(
+            ["Prepare without starting…", "Advanced operations…", "Service logs", "Advanced operations…",
+             "Verify running service", "Advanced operations…", "Stop service…", "Back", "Back"],
+            action_rc=4, confirms=["no"], env_extra=opened)
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertEqual(actions, [["serve-menu.sh", "--ready", "--selected-spec", spec], ["pulsar", "logs", spec]])
+        self.assertIn("_PULSAR_LOG_CONTAINERS=" + "a" * 64 + " ", choices)
+        self.assertEqual(json.loads(self.reviews.read_text())[1], "--reference")
+        captured = (self.root / "selected-service.json").read_bytes()
+        self.assertEqual((self.root / "verify-selection.json").read_bytes(), captured)
+        self.assertEqual((self.root / "shell/stop-selection.json").read_bytes(), captured)
+        self.assertIn("Running? not checked here", " ".join(result.stdout.split()))
+
+    def test_a_lost_service_selection_requests_a_refresh_without_offering_another_launch(self):
+        def opened(spec):
+            selection = self.selected_service(spec)
+            selection["PULSAR_CATALOG_INVENTORY"] = str(self.root / "missing.json")
+            return selection
+
+        _, result, actions, choices, questions = self.browse(
+            ["Advanced operations…", "Stop service…", "Back", "Back"], confirms=["no"], env_extra=opened)
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertFalse(self.reviews.exists())
+        self.assertIn("Selected service unavailable", result.stdout)
+        self.assertNotIn("Stop service…", choices)
+        self.assertEqual((actions, questions), ([], ""))
+
     def test_return_from_a_catalog_operation_requests_a_service_refresh(self):
         def opened(spec_id):
             captured = self.root / "captured-inventory.json"

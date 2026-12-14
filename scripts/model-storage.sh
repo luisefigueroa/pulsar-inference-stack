@@ -102,6 +102,9 @@ hold_screen() {
 # failed scan leaves its error in that file; catalog_menu also ignores what it
 # cannot read.
 LIVE_FILE="" CATALOG_WORK=""
+# A service shortcut selects a launch. Refreshing the catalog or clearing
+# its observations must not redirect an action to a later launch.
+CATALOG_SERVICE_SPEC="" CATALOG_SERVICE_FILE=""
 declare -A SERVICE_OUTCOME=()
 LIVE_ARGS=() FILES_ARGS=()
 live_args() {
@@ -557,6 +560,8 @@ stop_from_catalog() {
   # selected from an inventory must still match that observation.
   if [ -n "${3:-}" ]; then
     source=(--blocked-plan "$3")
+  elif [[ $action = stop && $spec = "$CATALOG_SERVICE_SPEC" ]]; then
+    source=(--reference "$CATALOG_SERVICE_FILE")
   elif [ -n "$LIVE_FILE" ]; then
     source=(--reference "$LIVE_FILE")
   fi
@@ -869,9 +874,11 @@ perform_action() {
   MENU_SNAPSHOT="" MENU_NODE=""
   if [[ $BROWSE_PAGE = 1 && $action = observe ]]; then
     # Observe the recorded placement. A machine picker cannot identify a launch.
+    local reference="$LIVE_FILE"
+    [ "$spec" != "$CATALOG_SERVICE_SPEC" ] || reference="$CATALOG_SERVICE_FILE"
     CATALOG_RAN=1 rc=0
     page_output "Verifying the recorded launch on every serving machine…" \
-      "$REPO_DIR/scripts/service-check.sh" verify "$spec" "${LIVE_FILE:-}" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
+      "$REPO_DIR/scripts/service-check.sh" verify "$spec" "$reference" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
     HOLD_SCREEN=${PAGE_OUTPUT_IN_PLACE:-1}
     # Verification checks one launch. Suppress its old status without
     # losing other recipes' inventory or their individual Start and Stop results.
@@ -931,8 +938,15 @@ perform_action() {
     image-stage) stage_catalog_image "$label" "$spec" "${args[@]}" ;;
     # Read-only, so nothing to confirm; a failure is held on screen to read.
     logs)
-      page_output "Reading service logs…" "$REPO_DIR/pulsar" logs "$spec" \
-        || { rc=$?; [ "$rc" -ne 130 ] || return 130; HOLD_SCREEN=1; } ;;
+      rc=0
+      if [ "$spec" = "$CATALOG_SERVICE_SPEC" ]; then
+        selected_service_logs "$CATALOG_SERVICE_FILE" "$spec" || rc=$?
+        [ "$rc" = 0 ] || CATALOG_RAN=1
+      else
+        page_output "Reading service logs…" "$REPO_DIR/pulsar" logs "$spec" || rc=$?
+      fi
+      [ "$rc" -ne 130 ] || return 130
+      [ "$rc" = 0 ] || HOLD_SCREEN=1 ;;
     observe)
       page_output "Verifying the running service on every rank…" "$REPO_DIR/pulsar" observe "$spec" "${args[@]}" \
         || { rc=$?; [ "$rc" -ne 130 ] || return 130; HOLD_SCREEN=1; } ;;
@@ -1489,8 +1503,17 @@ open_recipe() {
   . "$REPO_DIR/scripts/ui.sh"
   require_gum "the catalog menu" "./pulsar models show SPEC" "one spec's saved details"
   ui_keep_styles
-  if [ -n "$inventory" ] && [ -s "$inventory" ] && catalog_work; then
-    cp -- "$inventory" "$CATALOG_WORK/inventory.json" && LIVE_FILE="$CATALOG_WORK/inventory.json"
+  if [ -n "$inventory" ]; then
+    if [ -s "$inventory" ] && catalog_work && cp -- "$inventory" "$CATALOG_WORK/selected.json"; then
+      LIVE_FILE="$CATALOG_WORK/selected.json"
+      if [ "$BROWSE_PAGE" = 1 ]; then
+        CATALOG_SERVICE_SPEC="$spec" CATALOG_SERVICE_FILE="$LIVE_FILE"
+      fi
+    elif [ "$BROWSE_PAGE" = 1 ]; then
+      printf 'Selected service unavailable. Refresh service information.\n' | python3 -m scripts.terminal_format --text
+      wait_continue "Running services" || return $?
+      return 4
+    fi
   fi
   recipe_menu "$spec" 0 "${PULSAR_MENU_PARENT:-}" || rc=$?
   [[ $rc = 0 || $rc = 1 ]] || return "$rc"
