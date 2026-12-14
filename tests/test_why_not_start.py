@@ -130,6 +130,24 @@ class WhyNotStart(Harness):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.commands(), [f"start {SPEC} --dry-run --json", f"serve menu --selected-spec {SPEC}"])
 
+    def test_failed_diagnostics_keep_the_previous_result_and_return_to_the_selected_recipe(self):
+        self.fixture("start-plan", rc=3)
+        self.fixture("other", rc=1)
+        result = self.run_menu(["Run diagnostics", "Back"], "--selected-spec", SPEC,
+                               PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Previous result. Choose Check again", self.text(result))
+        self.assertEqual(self.menus()[1], self.menus()[0])
+        self.assertEqual(self.commands(), [f"start {SPEC} --dry-run --json", "doctor"])
+
+    def test_interrupted_diagnostics_leave_the_selected_recipe(self):
+        self.fixture("start-plan", rc=3)
+        self.fixture("other", rc=130)
+        result = self.run_menu(["Run diagnostics"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(len(self.menus()), 1)
+        self.assertEqual(self.commands(), [f"start {SPEC} --dry-run --json", "doctor"])
+
     def test_nested_service_and_cluster_visits_invalidate_the_catalog_capture(self):
         for code, label, command in (("service_exists", "Running services…", "services menu "),
                                      ("node_unreachable", "Check the cluster now", "cluster check ")):
@@ -244,6 +262,7 @@ class SelectedRecovery(Harness):
                                PULSAR_MENU_PARENT="Home › Models")
         self.assertEqual(result.returncode, 4, result.stderr)
         self.assertIn("machines changed since diagnosis", result.stderr)
+        self.assertEqual(self.menus()[1], ["Review recipe and machines", "Continue"])
         self.assertEqual(self.commands(), [f"start {SPEC} --dry-run --json", "inventory --json"])
 
     def test_diagnosis_and_plan_use_the_same_machine_without_a_second_question(self):

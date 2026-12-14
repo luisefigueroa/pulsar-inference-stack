@@ -176,7 +176,7 @@ check() {
     esac
     [[ $rc != 90 && $rc != 130 ]] || return "$rc"
     [ -n "$path" ] || return 0
-    if [[ $rc != 0 || $action = services || $action = cluster ]]; then DISCARD_CAPTURE=1; fi
+    if [[ ( $action = serve && $rc != 0 ) || $action = services || $action = cluster ]]; then DISCARD_CAPTURE=1; fi
     previous=(--previous)
   done
 }

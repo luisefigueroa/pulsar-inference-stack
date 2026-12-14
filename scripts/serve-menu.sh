@@ -1086,12 +1086,16 @@ fi
 # A catalog shortcut must still be eligible before discovery or live checks.
 # Re-read after membership review because the catalog may have changed meanwhile.
 selected_recipe() {
+  local title="Recipe unavailable"
   local -a check=()
-  [ -z "$DIAGNOSIS_TARGET" ] || check=(--expected "$DIAGNOSIS_TARGET" --node "$REQUESTED_NODE")
+  if [ -n "$DIAGNOSIS_TARGET" ]; then
+    check=(--expected "$DIAGNOSIS_TARGET" --node "$REQUESTED_NODE")
+    title="Review recipe and machines"
+  fi
   reload_catalog || return $?
   printf '%s' "$CATALOG" | serve_plan selected --spec-id "$SELECTED_SPEC" "${check[@]}" || {
     [ "$?" != 130 ] || return 130
-    wait_continue "Recipe unavailable" || return $?
+    wait_continue "$title" || return $?
     return 1
   }
 }
