@@ -312,7 +312,7 @@ read_cards() {
   done <<<"$rows"
 }
 
-# choose_node SPEC [REQUIRED [CURRENT]]: a one-node recipe's machine, as its node_id; a two-node
+# choose_node SPEC [REQUIRED [CURRENT [--resume]]]: a one-node recipe's machine, as its node_id; a two-node
 # recipe's pair of neighbours on a ring, as their node_ids in role order
 # (ID,ID); nothing for any other recipe, which serves on the saved node order.
 # A choice too wide continues on "line" rows. Back returns 1, Home 90, Ctrl-C 130.
@@ -356,10 +356,12 @@ choose_node() {
     wait_continue "Machine selection" >&2 || return $?
     return 1
   fi
-  [ "${#ids[@]}" -gt 0 ] || return 0
   # A change starts on the current placement, including its API role.
   default=${3:-$default}
   for index in "${!ids[@]}"; do [ "${ids[$index]}" != "$default" ] || start=$index; done
+  # Back cannot select a new placement or skip directly to a plan.
+  if [ "${4:-}" = --resume ]; then [[ ${#ids[@]} -gt 1 && -n $start ]] || return 1; fi
+  [ "${#ids[@]}" -gt 0 ] || return 0
   index=$(_UI_MENU_PATH="${SERVE_PATH:+$SERVE_PATH › $title}" PULSAR_CHOOSE_DEFAULT="$start" \
     choose_index "$title" "${labels[@]}" "Back") || return $?
   [ "$index" -lt "${#ids[@]}" ] || return 1
@@ -575,9 +577,9 @@ details_menu() {
   done
 }
 
-# serve_recipe SPEC: the machine question, then the plan until Cancel or a
-# run. Returns 0, 4 after a run (Home redraws), 90 for Home or 130.
-RAN=4
+# serve_recipe SPEC [FOCUS]: the machine question, then the plan until Cancel or a
+# run. RESELECT returns to selection after interrupted preparation.
+RAN=4 RESELECT=6
 # Plan again reads the saved records again: a step that ran, such as a download, changed them,
 # and a plan from the earlier records would list that step a second time.
 reload_catalog() {
@@ -623,7 +625,8 @@ serve_recipe() {
     NODE=$REQUESTED_NODE
   else
     # Only the first plan inherits the diagnosis. Change the plan can ask again.
-    NODE=$(choose_node "$SPEC" "${SELECTED_SPEC:+$REQUESTED_NODE}") || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    NODE=$(choose_node "$SPEC" "${SELECTED_SPEC:+$REQUESTED_NODE}" "${2:-}" "${2:+--resume}") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
   fi
   while true; do
     # Details changes nothing, so the plan already made shows again without
@@ -1032,10 +1035,17 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
     printf 'Recovery choices unavailable. No further action taken.\n' >&2
     return "$RAN"
   fi
-  local path=""
-  [ "${actions[0]}" != serve ] || path="$SERVE_PATH › Prepared"
-  choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$back" choose_index "$TITLE" "${labels[@]}") \
-    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return "$RAN"; }
+  local path="" leave=$RAN
+  if [[ -n $SERVE_PATH && -z $SELECTED_SPEC && $MODE = serve && ${actions[0]} = inspect-* ]]; then
+    leave=$RESELECT
+  fi
+  if [ "${actions[0]}" = serve ]; then
+    path="$SERVE_PATH › Prepared"
+  elif [[ -n $SERVE_PATH && ( -n $failed || -n $stop_result ) ]]; then
+    path="$SERVE_PATH › Recovery"
+  fi
+  choice=$(_UI_MENU_PATH="$path" _UI_KEEP_PARENT=1 PULSAR_CHOOSE_DEFAULT="$back" choose_index "$TITLE" "${labels[@]}") \
+    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return "$leave"; }
   local start_rc=${rc:-0}
   rc=0
   action=${actions[$choice]}
@@ -1103,6 +1113,22 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
       same_as "$(serve_plan command --plan "$PLAN" --accept-memory-warning --shown)"
       if [[ -n $SERVE_PATH && $rc = 0 ]]; then started_page; return $?; fi
       wait_continue "Start" || return $? ;;
+    inspect-files|inspect-image)
+      # A check uses the reviewed machines. It cannot inherit transfer or Start arguments.
+      local inspection shown
+      inspection=$(serve_plan command --plan "$PLAN" --inspect "${action#inspect-}") || rc=$?
+      if [ "$rc" != 0 ]; then
+        [ "$rc" != 130 ] || return 130
+        wait_continue "Cluster changed" || return $?
+        return "$RAN"
+      fi
+      mapfile -t COMMAND <<<"$inspection"
+      shown="${COMMAND[*]}"
+      resolve "${COMMAND[@]}"
+      page_output "Checking the selected machines…" env "_PULSAR_SERVE_TOPOLOGY=$membership" "${COMMAND[@]}" || rc=$?
+      [ "$rc" -ne 130 ] || return 130
+      same_as "$shown"
+      wait_continue "${labels[$choice]}" || return $? ;;
     inspect)
       "$REPO_DIR/pulsar" models check "${SPEC:0:12}" || rc=$?
       [ "$rc" -ne 130 ] || return 130
@@ -1110,10 +1136,20 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
       same_as "./pulsar models check ${SPEC:0:12}"
       wait_continue "Files checked" || return $? ;;
     status)
-      page_output "Checking the service…" "$REPO_DIR/pulsar" status "${SPEC:0:12}" || rc=$?
+      local -a checked_cluster=()
+      if [ -n "$SERVE_PATH" ]; then
+        membership=$(reviewed_membership) || {
+          rc=$?
+          [ "$rc" != 130 ] || return 130
+          wait_continue "Cluster changed" || return $?
+          return "$RAN"
+        }
+        checked_cluster=(env "_PULSAR_SERVE_TOPOLOGY=$membership")
+      fi
+      page_output "Checking the service…" "${checked_cluster[@]}" "$REPO_DIR/pulsar" status "$SPEC" || rc=$?
       [ "$rc" -ne 130 ] || return 130 ;;
   esac
-  return "$RAN"
+  return "$leave"
 }
 
 # ---------------------------------------------------------------------------
@@ -1155,7 +1191,7 @@ if [ -n "$SELECTED_SPEC" ]; then
   exit "$rc"
 fi
 [ "$rc" -eq 0 ] || exit 0
-FILTER_MODEL="" FILTER_MACHINES=0
+FILTER_MODEL="" FILTER_MACHINES=0 resume=""
 while true; do
   reload_catalog || { [ "$?" != 130 ] || exit 130; exit 0; }
   capture_inventory || exit $?
@@ -1177,6 +1213,8 @@ while true; do
         || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
     else
       start=$(menu_position "$SPEC" "${CARD_IDS[@]}")
+      if [[ -n $resume && ${CARD_IDS[$start]:-} = "$SPEC" ]]; then index=$start; break; fi
+      resume=""
       keep_service=0
       [ "$MODE" != switch ] || keep_service=1
       _UI_KEEP_PARENT="$keep_service" choose_recipe_index "$TITLE" "$SERVE_PATH" "$start" "$CARD_QUERY" "${CARD_OPTIONS[@]}" "Back" \
@@ -1188,8 +1226,21 @@ while true; do
     break
   done
   rc=0
-  serve_recipe "${CARD_IDS[$index]}" || rc=$?
+  serve_recipe "${CARD_IDS[$index]}" "$resume" || rc=$?
   [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
+  resume=""
+  if [ "$rc" -eq "$RESELECT" ]; then
+    # Rebuild the choices from current observations. Keep only the cursor.
+    rm -f -- "$WORK/files.json"
+    forget_inventory
+    reviewed_membership >/dev/null || {
+      [ "$?" != 130 ] || exit 130
+      wait_continue "Cluster changed" || exit $?
+      exit 0
+    }
+    resume=$NODE
+    continue
+  fi
   # After a run, home redraws with what changed; Models and disk space… looks again.
   if [ "$rc" -eq "$RAN" ]; then [ "$MODE" = ready ] && exit "$RAN"; exit 0; fi
 done

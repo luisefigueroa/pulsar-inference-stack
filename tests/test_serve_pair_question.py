@@ -199,6 +199,88 @@ class PairQuestion(RingHarness):
                       text.replace(" \\ ", " "))
         self.assert_no_unapproved_authority()
 
+    def interrupted_preparation(self, step, answers):
+        self.entries(recipe(2, local_state="missing"))
+        topology = json.loads(self.topology.read_text())
+        action = "copy" if step == "prepare" else "reuse"
+        prep = dict(prepare_plan((IDS[2], action), (IDS[3], action)),
+                    spec_id=SPEC, topology_id=topology["topology_id"])
+        self.fixture("prepare-plan", envelope(prep))
+        state = "missing" if step == "image" else "ok"
+        self.fixture("image-plan", envelope(image_plan((2, "ok"), (3, state))))
+        if step == "image":
+            self.fixture("image-plan", envelope(image_plan((2, "ok"), (3, state), mode="pull-exact-digest")), nth=2)
+        self.fixture(step, rc=130)
+        return self.run_menu(["Prepare without starting", *answers], "--ready", "--selected-spec", SPEC,
+                             "--node", f"{IDS[2]},{IDS[3]}", PULSAR_MENU_PARENT="Home › Models")
+
+    def test_interrupted_image_staging_checks_only_the_ordered_pair_without_repeating_the_pull(self):
+        result = self.interrupted_preparation("image", ["yes", "Check serving image", "Continue"])
+        self.assertEqual(result.returncode, 4, result.stderr)
+        placement = f"--placement-nodes {HOSTS[2]},{HOSTS[3]}"
+        self.assertEqual(self.ran(), [f"model prepare {SPEC} {placement} --yes",
+                                      f"image stage {SPEC} {placement} --pull --yes",
+                                      f"image check {SPEC} {placement}"])
+        self.assertIn(f"Same as: ./pulsar image check {SPEC} {placement}",
+                      " ".join(result.stdout.split()).replace(" \\ ", " "))
+
+    def test_interrupted_preparation_checks_the_selected_serving_copies(self):
+        result = self.interrupted_preparation("prepare", ["Check model files", "Continue"])
+        self.assertEqual(result.returncode, 4, result.stderr)
+        placement = f"--placement-nodes {HOSTS[2]},{HOSTS[3]}"
+        self.assertEqual(self.ran(), [f"model prepare {SPEC} {placement} --yes",
+                                      f"models check {SPEC} {placement}"])
+
+    def test_back_from_interrupted_preparation_restores_the_pair_then_the_filtered_recipe_list(self):
+        self.reviewed_stops()
+        self.entries(recipe(2, spec_id=OTHER, model_id="org/another-model"), recipe(2, local_state="missing"))
+        self.fixture("prepare-plan", envelope(prepare_plan((IDS[2], "copy"), (IDS[3], "copy"))))
+        self.fixture("image-plan", envelope(image_plan((2, "ok"), (3, "ok"))))
+        self.fixture("prepare", rc=130)
+        result = self.run_menu(["Search by model name…", "model", "Filter by machine count…", "2 machines",
+                                "4", "3", "Prepare without starting", "Back", "Back", "Back"],
+                               PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.menus()[-3][1:], ["Check model files", "Back"])
+        self.assertEqual(self.menus()[-2], self.menus()[4])
+        self.assertEqual(self.menus()[-1], self.menus()[3])
+        self.assertEqual(self.default_log.read_text().splitlines()[-2:], [f"{QUESTION}\t3", "Serve a model\t4"])
+        self.assertEqual(self.ran(), [f"model prepare {SPEC} --placement-nodes {HOSTS[2]},{HOSTS[3]} --yes"])
+        self.assertEqual(sum(line.startswith("start ") for line in self.commands()), 1)
+
+    def test_enter_on_recovery_with_one_eligible_machine_returns_to_recipes_without_planning(self):
+        self.reviewed_stops()
+        self.entries(recipe(1, local_state="missing"))
+        for node in IDS[:3]:
+            (self.fixtures / f"low-memory-{node}").touch()
+        self.fixture("prepare-plan", envelope(prepare_plan((IDS[3], "copy"))))
+        self.fixture("image-plan", envelope(image_plan((3, "ok"))))
+        self.fixture("prepare", rc=130)
+        result = self.run_menu(["enter", "enter", "Prepare without starting", "enter", "Back"],
+                               PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.menus()[-2][1:], ["Check model files", "Back"])
+        self.assertEqual(self.menus()[-1], self.menus()[0])
+        self.assertEqual(self.ran(), [f"model prepare {SPEC} --node {HOSTS[3]} --yes"])
+        self.assertEqual(sum(line.startswith("start ") for line in self.commands()), 1)
+
+    def test_interrupted_image_inspection_reselects_the_pair_before_a_fresh_plan(self):
+        self.reviewed_stops()
+        self.fixture("prepare-plan", envelope(prepare_plan((IDS[2], "reuse"), (IDS[3], "reuse"))))
+        self.fixture("image-plan", envelope(image_plan((2, "ok"), (3, "missing"))))
+        self.fixture("image-plan", envelope(image_plan((2, "ok"), (3, "missing"), mode="pull-exact-digest")), nth=2)
+        self.fixture("image", rc=130)
+        result = self.run_menu(["enter", "3", "Prepare without starting", "yes", "Check serving image", "Continue",
+                                "enter", "enter", "Back"], PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.menus()[-3][0], QUESTION)
+        self.assertEqual(self.default_log.read_text().splitlines()[-3:-1], [f"{QUESTION}\t3", "Serve a model\t0"])
+        placement = f"--placement-nodes {HOSTS[2]},{HOSTS[3]}"
+        self.assertEqual(self.commands().count(f"start {SPEC} {placement} --dry-run --json"), 2)
+        self.assertEqual(self.ran(), [f"model prepare {SPEC} {placement} --yes",
+                                      f"image stage {SPEC} {placement} --pull --yes",
+                                      f"image check {SPEC} {placement}"])
+
     def test_a_cable_recorded_only_in_reverse_is_offered_and_started_in_that_order(self):
         # Prepare recorded rank 0 on saved rank 3 and rank 1 on saved rank 2, under this cluster.
         topology_id = json.loads(self.topology.read_text())["topology_id"]

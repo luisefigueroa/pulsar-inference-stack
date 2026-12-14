@@ -14,7 +14,7 @@
     python3 -m scripts.serve_plan save-plan --service NAME HOSTS... [--remove-missing] [--brief]
     python3 -m scripts.serve_plan steps|choices|facts --plan FILE
     python3 -m scripts.serve_plan command --plan FILE (--step I [--preview] | --restart I [--shown]
-            | --accept-memory-warning [--shown])
+            | --accept-memory-warning [--shown] | --inspect {files,image})
     python3 -m scripts.serve_plan check-step --plan FILE --step I --preview-file FILE [--preview-rc N]
     python3 -m scripts.serve_plan outcome --plan FILE --done N [--failed I --rc N] [--halted WHY]
             [--blockers FILE] [--ran-step I]... [--choices]
@@ -1957,7 +1957,10 @@ def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ra
             if not guided or "memory" in eligible:
                 choices_.append(("memory", f"Start {plan['model_id']} with less free memory than recommended"))
         if interrupted and step["kind"] in FILE_STEPS + ("prepare",):
-            choices_.append(("inspect", "Check its files now (read-only)"))
+            choices_.append(("inspect-files", "Check model files") if guided
+                            else ("inspect", "Check its files now (read-only)"))
+        elif guided and interrupted and step["kind"] == "image":
+            choices_.append(("inspect-image", "Check serving image"))
         elif interrupted and step["kind"] in ("start", "stop"):
             choices_.append(("status", "Check the service now (read-only)"))
         elif not interrupted:
@@ -2243,6 +2246,7 @@ def main(argv: list[str] | None = None) -> int:
     which = command_.add_mutually_exclusive_group(required=True)
     which.add_argument("--step", type=int)
     which.add_argument("--restart", type=int, help="start the INDEXth stopped service again")
+    which.add_argument("--inspect", choices=("files", "image"), help="check the reviewed machines after interruption")
     which.add_argument("--accept-memory-warning", action="store_true",
                        help="the plan's Start with Start's own memory-warning acknowledgement")
     command_.add_argument("--preview", action="store_true")
@@ -2488,7 +2492,13 @@ def main(argv: list[str] | None = None) -> int:
             for action, label in choices(plan):
                 print(f"{action}\t{label}")
         elif args.command == "command":
-            if args.restart is not None:
+            if args.inspect:
+                checked_membership(plan, names, args.repo_root)
+                row = {"geometry": {"nodes": len(plan["serving"])}}
+                placement = placement_args(row, names, plan["serving"], ",".join(plan["serving"]))
+                owner = "models" if args.inspect == "files" else "image"
+                command = ["./pulsar", owner, "check", plan["spec_id"], *placement]
+            elif args.restart is not None:
                 command = plan["stopped"][args.restart].get("restart")
                 if not command:
                     raise ValueError("that service cannot be started again from this menu")

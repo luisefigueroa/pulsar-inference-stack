@@ -2115,9 +2115,13 @@ needs, which the operator approves once.
    memory warning says what the warning was and also offers **Start MODEL
    with less free memory than recommended**, which runs `./pulsar start SPEC
    --accept-memory-warn`; that choice appears on no other outcome and is never
-   part of a plan approved beforehand. An interrupted step is inspected before
-   any retry: **Check its files now (read-only)** or **Check the service now
-   (read-only)**. The outcome lists the commands that ran, in order, under
+   part of a plan approved beforehand. After an interruption, inspect the result
+   before any retry. After an interrupted file operation, choose **Check model files**.
+   After interrupted image staging, choose **Check serving image**.
+   Both checks use the reviewed machines in the same order. Neither repeats the transfer.
+   After an interrupted Start, choose **Check the service now (read-only)**.
+   After an interrupted Stop, reopen **Running services…**.
+   The outcome lists the commands that ran, in order, under
    `Same as:`. The cursor starts on **Back**. Press Enter or Esc to leave
    the outcome without another action. Select the memory warning override
    or a previous service restart explicitly. The override applies to one

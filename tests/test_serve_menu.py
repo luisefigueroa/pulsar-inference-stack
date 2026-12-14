@@ -66,6 +66,12 @@ choose_index() {
   printf '%s\t%s\n' "$1" "${PULSAR_CHOOSE_DEFAULT:-}" >> "$DEFAULT_LOG"
   n=$(cat "$ANSWERS.n" 2>/dev/null || echo 0); echo $((n + 1)) > "$ANSWERS.n"
   answer=$(sed -n "$((n + 1))p" "$ANSWERS")
+  if [[ $answer = Back && -f $FIXTURES/before-back.json ]]; then
+    cp "$FIXTURES/before-back.json" "$CLUSTER_TOPOLOGY_FILE"
+  fi
+  if [[ $answer = "Check the service now (read-only)" && -f $FIXTURES/before-status.json ]]; then
+    cp "$FIXTURES/before-status.json" "$CLUSTER_TOPOLOGY_FILE"
+  fi
   case "$answer" in
     "") echo "UNEXPECTED MENU" >> "$CHOOSE_LOG"; return 1 ;;
     esc) return 1 ;;
@@ -185,7 +191,7 @@ case "$*" in
   "image stage "*) key=image ;;
   "stop --all --yes") key=stop-all ;;
   "stop "*) key=stop ;;
-  "status "*) key=status ;;
+  "status "*) echo "${_PULSAR_SERVE_TOPOLOGY:-}" >"$FIXTURES/status.topology"; key=status ;;
   "logs "*) key=logs ;;
   "start "*) key=start ;;
   "topology configure"*) key=configure ;;
@@ -1197,6 +1203,46 @@ else:"""))
         self.assertNotIn("Stop did not finish", result.stdout)
         self.assertEqual(self.ran(), [])
 
+    def test_home_after_a_partial_switch_leaves_without_another_stop_or_start(self):
+        log = self.reviewed_stops(apply=(1,))
+        result = self.run_menu(["enter", "Switch model", "yes", "Home"], "--switch-from", OTHER,
+                               PULSAR_MENU_PARENT="Home › Running services › org/other")
+        self.assertEqual(result.returncode, 90, result.stdout + result.stderr)
+        self.assertEqual([json.loads(line)[0] for line in log.read_text().splitlines()], ["preview", "apply"])
+        self.assertEqual(self.ran(), [])
+        self.assertIn("Check Running services", result.stdout)
+
+    def test_home_after_interrupted_image_staging_does_not_retry_or_start(self):
+        log = self.reviewed_stops()
+        self.fixture("image-plan", envelope(image_plan((0, "ok"), (1, "missing"), (2, "ok"))))
+        self.fixture("image", rc=130)
+        result = self.run_menu(["Switch model", "yes", "Home"], "--selected-spec", SPEC,
+                               PULSAR_MENU_PARENT="Home › Models › Browse catalog › org/model")
+        self.assertEqual(result.returncode, 90, result.stdout + result.stderr)
+        self.assertFalse(log.exists())
+        self.assertEqual(self.ran(), [f"image stage {SPEC} --yes"])
+
+    def test_status_after_an_interrupted_switch_uses_the_reviewed_cluster_and_spec(self):
+        self.reviewed_stops()
+        self.fixture("start", rc=130)
+        self.recovery_inventory(2)
+        result = self.run_menu(["Switch model", "yes", "Check the service now (read-only)"],
+                               "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertEqual(self.ran(), [f"start {SPEC}", f"status {SPEC}"])
+        self.assertEqual((self.fixtures / "status.topology").read_text().strip(), TOPOLOGY_ID)
+
+    def test_status_after_an_interrupted_switch_refuses_a_new_cluster(self):
+        self.reviewed_stops()
+        self.fixture("start", rc=130)
+        self.recovery_inventory(2)
+        self.fixture("before-status", dict(topology(), topology_id="e" * 64))
+        result = self.run_menu(["Switch model", "yes", "Check the service now (read-only)", "Continue"],
+                               "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn("Review a new plan", result.stderr)
+        self.assertEqual(self.ran(), [f"start {SPEC}"])
+
     def test_an_interrupted_stop_after_dispatch_requires_inspection(self):
         log = self.reviewed_stops(apply=(130,))
         result = self.run_menu(["enter", "Switch model", "yes"], PULSAR_MENU_PARENT="Home")
@@ -1374,6 +1420,43 @@ else:"""))
         self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
         self.assertFalse(log.exists())
         self.assertEqual(self.ran(), [])
+
+    def test_interrupted_image_staging_leaves_back_selected_and_does_not_stop_or_start(self):
+        log = self.reviewed_stops()
+        self.fixture("image-plan", envelope(image_plan((0, "ok"), (1, "missing"), (2, "ok"))))
+        self.fixture("image", rc=130)
+        result = self.run_menu(["Switch model", "yes", "enter"], "--selected-spec", SPEC,
+                               PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertIn("outcome is not confirmed", " ".join(result.stdout.split()))
+        self.assertEqual(self.menus()[-1][1:], ["Check serving image", "Back"])
+        self.assertEqual(self.default_log.read_text().splitlines()[-1], "Serve model\t1")
+        self.assertFalse(log.exists())
+        self.assertEqual(self.ran(), [f"image stage {SPEC} --yes"])
+
+    def test_back_after_interruption_does_not_probe_a_changed_cluster(self):
+        log = self.reviewed_stops()
+        self.fixture("image-plan", envelope(image_plan((0, "ok"), (1, "missing"), (2, "ok"))))
+        self.fixture("image", rc=130)
+        self.fixture("before-back", dict(topology(), topology_id="e" * 64))
+        result = self.run_menu(["enter", "Switch model", "yes", "Back", "Continue"], PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Review a new plan", result.stderr)
+        self.assertEqual(self.menus()[-1][0], "Cluster changed")
+        self.assertEqual(self.commands().count("inventory --json"), 1)
+        self.assertEqual(self.ran(), [f"image stage {SPEC} --yes"])
+        self.assertFalse(log.exists())
+
+    def test_esc_after_interrupted_staging_without_a_machine_question_returns_to_recipes(self):
+        log = self.reviewed_stops()
+        self.fixture("image-plan", envelope(image_plan((0, "ok"), (1, "missing"), (2, "ok"))))
+        self.fixture("image", rc=130)
+        result = self.run_menu(["enter", "Switch model", "yes", "esc", "Back"], PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.menus()[-2][1:], ["Check serving image", "Back"])
+        self.assertEqual(self.menus()[-1], self.menus()[0])
+        self.assertFalse(log.exists())
+        self.assertEqual(self.ran(), [f"image stage {SPEC} --yes"])
 
     def test_image_step_cannot_change_recipe_digest_source_rank_order_or_status(self):
         log = self.reviewed_stops()
