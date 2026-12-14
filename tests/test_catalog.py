@@ -26,7 +26,7 @@ from scripts.terminal_format import TerminalWriter
 from tests.support.contract_output import assert_document_kind
 
 
-def stop_runner(root, *, apply=(0,), preview=0):
+def stop_runner(root, *, apply=(0,), preview=0, machines=()):
     """Install a double for the lifecycle action, keeping the real menu review."""
     script = root / "scripts/stop-reviewed.sh"
     script.parent.mkdir(exist_ok=True)
@@ -43,11 +43,16 @@ if sys.argv[1] == "preview":
         (log.parent / "stop-selection.json").write_bytes(Path(sys.argv[3]).read_bytes())
     if PREVIEW:
         sys.exit(PREVIEW)
+    if MACHINES:
+        print("machines", sys.argv[-1][:12], sep="\\t")
+        for number, host in enumerate(MACHINES, 1):
+            print(format(number, "064x"), f"fixture:{number}", host, f"Stop on {host}? Model files are kept.", sep="\\t")
+        sys.exit(0)
     print(format(index, "064x"))
     print(f"Stop the service on machine-{index}? Model files, pins and archives are kept.")
     sys.exit(0)
 sys.exit(APPLY[index])
-'''.replace("PREVIEW", str(preview)).replace("APPLY", repr(apply)))
+'''.replace("PREVIEW", str(preview)).replace("APPLY", repr(apply)).replace("MACHINES", repr(machines)))
     script.chmod(0o700)
     return log
 
@@ -1752,8 +1757,34 @@ emit_frame() {
         self.assertEqual(actions, [])
         self.assertNotIn("Which machine", choices)
         self.assertIn("machine-0", questions)
+        self.assertIn("Running? not observed since Stop", " ".join(result.stdout.split()))
         self.assertEqual([json.loads(line) for line in self.reviews.read_text().splitlines()],
                          [["preview", "stop", spec], ["apply", "0" * 64, "stop", spec]])
+
+    def test_a_reviewed_stop_reports_only_the_machine_approved_after_a_refusal(self):
+        from tests.test_serve_menu import topology
+        machines = ("rack, A [fixture:1]", "rack, A [fixture:2]")
+
+        def setup(spec):
+            saved = topology()
+            for index, node in enumerate(saved["nodes"][:2], 1):
+                node.update(node_id=f"fixture:{index}", hostname="rack, A")
+            path = self.root / "saved.json"
+            path.write_text(json.dumps(saved))
+            self.reviews = stop_runner(self.root / "shell", machines=machines, apply=(3, 0))
+            return {"CLUSTER_TOPOLOGY_FILE": str(path)}
+
+        spec, result, actions, _, questions = self.browse(
+            ["<enter>", "Advanced operations…", "Stop service…", *machines, "Back", "Back"],
+            confirms=["yes", "yes"], env_extra=setup)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(actions, [])
+        self.assertEqual(questions.splitlines(), [f"Stop on {name}? Model files are kept." for name in machines])
+        calls = [json.loads(line) for line in self.reviews.read_text().splitlines()]
+        self.assertEqual(calls, [call for i in (1, 2) for call in
+                                 (["preview", "stop", spec], ["apply", f"{i:064x}", "stop", spec])])
+        last = " ".join(result.stdout.split()).rpartition("Running?")[2]
+        self.assertTrue(last.startswith(" stopped on rack, A [fixture:2]; other nodes not observed since"), last)
 
     def test_partial_reviewed_stop_invalidates_both_running_and_absent_observations(self):
         self.UI = (ROOT / "scripts/ui.sh").read_text() + self.UI

@@ -275,6 +275,109 @@ fi
         self.topology.write_text(json.dumps(cluster.topology))
         return cluster, plan
 
+    def independent_launches(self, *, states=("running", "running")):
+        from tests.test_service_verification import Scenario, inventory as classified
+        case = Scenario()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        cluster = case.cluster
+        spec, manifest = cluster.spec(1, 0)
+        conf = spec["spec_id"]
+        for position, state in enumerate(states):
+            cluster.run(cluster.plan(spec, manifest, [position]), state=state)
+        document = classified(cluster)
+        self.inventory(document)
+        self.topology.write_text(json.dumps(cluster.topology))
+        self.entries(checked(spec_id=conf, geometry={"nodes": 1, "tp": 1, "pp": 1}))
+        return cluster, conf, document
+
+    def test_independent_launches_show_effective_specs_by_machine(self):
+        from scripts.container_runtime import SPEC_LABEL
+        cluster, conf, document = self.independent_launches()
+        service = document["services"][0]
+        service.update(spec_id=None, matches_selected_spec=None)
+        service["ranks"][1]["labels"][SPEC_LABEL] = OTHER
+        self.inventory(document)
+        text = self.walk("enter", "Back", "Back")
+        self.assertIn(f"Modified recipe · selected [{conf[:12]}]", text)
+        self.assertIn(f"{cluster.hostname(0)} [{conf[:12]}]", text)
+        self.assertIn(f"{cluster.hostname(1)} [{OTHER[:12]}]", text)
+        self.assertIn("for reference only", text)
+        self.assertIn("Stop service…", self.menus()[1])
+        self.assertNotIn("Restart…", self.menus()[1])
+
+    def test_catalog_checks_each_launch_before_labeling_published_results(self):
+        from model_library import catalog_menu as menu
+        from scripts.container_runtime import SELECTED_SPEC_LABEL, SPEC_LABEL
+        _, conf, document = self.independent_launches()
+        row = checked(spec_id=conf, geometry={"nodes": 1, "tp": 1, "pp": 1})
+
+        def result_lines():
+            live = menu.live_inventory(document, [row])
+            fact = menu.live_fact(row, live, None)
+            return menu.view_lines(row, "configured", live=fact, browse=True, width=120)
+
+        self.assertNotIn("reference\tyes", result_lines())
+        service = document["services"][0]
+        service.update(spec_id=None, matches_selected_spec=None)
+        labels = service["ranks"][1]["labels"]
+        labels[SPEC_LABEL] = OTHER
+        self.assertIn("reference\tyes", result_lines())
+        self.assertIn("Selected spec only · reference for this modified recipe", "\n".join(result_lines()))
+        service["safe_to_stop"] = False
+        self.assertIn("reference\tyes", result_lines())
+        labels.pop(SELECTED_SPEC_LABEL)
+        self.assertNotIn("reference\tyes", result_lines())
+
+    def test_both_service_reports_identify_independent_launches_even_after_exit(self):
+        from scripts import inventory_menu
+        cluster, conf, document = self.independent_launches(states=("exited", "exited"))
+        catalog = [dict(spec_id=conf, model_id="org/model", nodes=1)]
+        key = inventory_menu.service_selection(document, document["services"][0])
+        rows = inventory_menu.view(document, catalog, conf, selected=key)
+        detail = " ".join(row.split("\t", 1)[1] for row in rows if row.startswith("header\t"))
+        for screen in (self.walk("enter", "Back", "Back"), " ".join(detail.split())):
+            self.assertIn("Independent launches on", screen)
+            self.assertNotIn("runs independently", screen)
+            for position in (0, 1):
+                self.assertIn(f"{cluster.hostname(position)} (exited)", screen)
+
+    def test_detailed_inventory_shows_each_launch_state_outside_the_catalog(self):
+        from scripts import inventory_menu
+        cluster, conf, document = self.independent_launches(states=("exited", "running"))
+        key = inventory_menu.service_selection(document, document["services"][0])
+        rows = inventory_menu.view(document, [], conf, selected=key)
+        detail = " ".join(row.split("\t", 1)[1] for row in rows if row.startswith("header\t"))
+        self.assertIn(f"{cluster.hostname(0)} (exited)", " ".join(detail.split()))
+        self.assertIn(f"{cluster.hostname(1)} (running)", " ".join(detail.split()))
+        self.assertIn(f"stop\t{conf}\t-", rows)
+        self.assertFalse(any(row.startswith("confirm\t") for row in rows))
+        standalone = inventory_menu.view(document, [], conf)
+        self.assertTrue(any(row.startswith("confirm\t") for row in standalone))
+
+    def test_home_and_detailed_inventory_select_one_of_two_independent_launches(self):
+        from scripts import inventory_menu
+        cluster, conf, document = self.independent_launches()
+        catalog = [dict(spec_id=conf, model_id="org/model", nodes=1)]
+        key = inventory_menu.service_selection(document, document["services"][0])
+        rows = inventory_menu.view(document, catalog, conf, selected=key)
+        self.assertIn(f"stop\t{conf}\t-", rows)
+        self.assertNotIn(f"stop\t{conf}\t-", inventory_menu.view(document, catalog, conf))
+        names = [node["hostname"] for node in cluster.nodes[:2]]
+        log = stop_runner(self.root, machines=names)
+        text = self.walk("enter", "Stop service…", "1", "no", "Back", "Back")
+        self.assertIn("Independent launches on", text)
+        for name in names:
+            self.assertIn(f"{name} (running)", text)
+        self.assertIn("Stop all services…", self.menus()[0])
+        self.assertNotIn("Restart…", self.menus()[1])
+        self.assertNotIn("Switch to another model…", self.menus()[1])
+        self.assertEqual(self.menus()[2][1:], [*names, "Back"])
+        self.assertIn(names[1], self.questions()[0])
+        self.assertNotIn(names[0], self.questions()[0])
+        [preview] = log.read_text().splitlines()
+        self.assertEqual(json.loads(preview)[-2:], ["stop", conf])
+
     def from_start(self, action, answers, *, changed=False, replaced=False):
         cluster, plan = self.launched()
         doc = json.loads((self.fixtures / "inventory.json").read_text())

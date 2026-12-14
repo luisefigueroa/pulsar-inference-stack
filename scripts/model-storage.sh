@@ -550,7 +550,7 @@ start_choices() {
 # A stop opened through Home has its own live target check. Never use a
 # recipe's saved machine or a failed check as authority to stop it.
 stop_from_catalog() {
-  local action="$1" spec="$2" rc=0
+  local action="$1" spec="$2" rc=0 STOP_REVIEW_NODE="" outcome
   local -a source=()
   # A blocked file plan identifies its mounting containers. A service
   # selected from an inventory must still match that observation.
@@ -568,7 +568,10 @@ stop_from_catalog() {
   OPERATION_RC=$rc OPERATION_INTERRUPTED=0 HOLD_SCREEN=1
   if [ "$rc" -ne 3 ]; then
     LAST_AT[$spec]=$(date +%s)
-    SERVICE_OUTCOME[$spec]="stop:$rc:${LAST_AT[$spec]}"
+    # A reviewed stop proves removal of the approved containers only.
+    outcome=$rc
+    [ "$rc" != 0 ] || outcome=reviewed
+    SERVICE_OUTCOME[$spec]="stop:$outcome:${LAST_AT[$spec]}${STOP_REVIEW_NODE:+:$STOP_REVIEW_NODE}"
     if [ "$rc" = 0 ]; then LAST_RESULT[$spec]=stop; else LAST_RESULT[$spec]=service-failed; fi
   fi
   return 0

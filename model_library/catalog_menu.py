@@ -125,8 +125,9 @@ def live_inventory(inventory: dict, rows: list[dict], *, now=None) -> dict:
 def service_outcomes(values: list[str], *, now=None, names: NodeNames | None = None) -> dict[str, tuple]:
     """SPEC:ACTION:STATUS:EPOCH[:NODE] values from this menu session, by spec.
 
-    STATUS is the exit status or ``interrupted``; the age is in seconds. NODE
-    is the node_id the command was scoped to, shown by its saved hostname.
+    STATUS is the exit status, ``interrupted`` or ``reviewed`` for a successful
+    stop of reviewed containers. NODE is the node_id the command was scoped
+    to, shown by its saved hostname. The age is in seconds.
     """
     names = names or NodeNames()
     current = int((now or datetime.now(timezone.utc)).timestamp())
@@ -152,9 +153,9 @@ def _outcome_fact(action: str, status: str, age: int, node: str | None = None) -
         # Absence is global: status falls back to the whole inventory.
         kind = {"0": "exists", "1": "absent", "3": "unknown"}.get(status)
         return {"kind": kind, "age": age, "source": "status", "unobserved": []} if kind else None
-    if action == "stop" and status == "0":
-        if node:
-            # A one-node Stop removes only that node's containers.
+    if action == "stop" and status in ("0", "reviewed"):
+        if node or status == "reviewed":
+            # Stopping the reviewed launch cannot establish recipe-wide absence.
             return {"kind": "changed", "action": action, "age": age, "stopped_on": node}
         return {"kind": "absent", "age": age, "source": "stop"}
     return {"kind": "changed", "action": action, "age": age}

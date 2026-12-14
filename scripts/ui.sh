@@ -814,11 +814,35 @@ check_start_before_stop() {
   esac
 }
 
+# A single recipe can run independently on more than one machine. The
+# preview contains one complete question and one approval per machine.
+choose_stop_machine() {
+  local header node host digest question extra choice rc
+  local -a nodes=() hosts=() approvals=() questions=()
+  IFS= read -r header || return 3
+  [[ $header =~ ^machines$'\t'([a-f0-9]{12,64})$ ]] || return 3
+  local title="Stop service [${BASH_REMATCH[1]}] on which machine?" columns
+  while IFS=$'\t' read -r digest node host question extra; do
+    [[ $digest =~ ^[a-f0-9]{64}$ && -n $node && -n $host && -n $question && -z $extra ]] || return 3
+    nodes+=("$node")
+    hosts+=("$host")
+    approvals+=("$digest")
+    questions+=("$question")
+  done
+  [ "${#hosts[@]}" -gt 1 ] || return 3
+  # Split a long spec ID so Gum cannot clip the digits that distinguish it.
+  if columns=$(_ui_terminal_columns); then title=$(_ui_wrap "$columns" "$title" choice); fi
+  choice=$(PULSAR_CHOOSE_DEFAULT="${#hosts[@]}" choose_index "$title" "${hosts[@]}" "Back") \
+    || { rc=$?; [ "$rc" != 130 ] || return 130; return 1; }
+  [[ $choice =~ ^[0-9]+$ ]] && [ "$choice" -lt "${#hosts[@]}" ] || return 1
+  printf '%s\n%s\n%s\n' "${nodes[$choice]}" "${approvals[$choice]}" "${questions[$choice]}"
+}
+
 # reviewed_stop [--before-start PLAN] [--reference INVENTORY | --blocked-plan FILE] ACTION [SPEC...]
 # Never run the equivalent CLI command if the reviewed operation refuses the scope.
 # 0 stopped, 1 declined, 2 inspect, 3 review a new plan, 130 interrupted.
 reviewed_stop() {
-  local runner="$REPO_DIR/scripts/stop-reviewed.sh" preview approval question rc before=""
+  local runner="$REPO_DIR/scripts/stop-reviewed.sh" preview approval question rc before="" selected_node
   if [ "${1:-}" = --before-start ]; then
     [[ -n ${2:-} && ${3:-} = --reference ]] || return 3
     before=$2
@@ -828,9 +852,15 @@ reviewed_stop() {
   STOP_REVIEW_CHANGED=0
   while true; do
     # An interrupted preview or question has not dispatched any removal.
-    STOP_APPLY_STARTED=0
+    STOP_APPLY_STARTED=0 selected_node=""
     rc=0
     preview=$(spin "Checking the services and machines…" "$runner" preview "$@") || rc=$?
+    if [[ $rc = 0 && $preview = machines$'\t'* ]]; then
+      preview=$(choose_stop_machine <<<"$preview") || rc=$?
+      if [ "$rc" = 1 ]; then echo 'Nothing was stopped.'; return 1; fi
+      selected_node=${preview%%$'\n'*}
+      preview=${preview#*$'\n'}
+    fi
     [ "$rc" -ne 130 ] || return 130
     approval=${preview%%$'\n'*}
     question=${preview#*$'\n'}
@@ -847,7 +877,10 @@ reviewed_stop() {
     STOP_APPLY_STARTED=1
     "$runner" apply "$approval" "$@" || rc=$?
     case "$rc" in
-      0) return 0 ;;
+      0)
+        # Catalog supplies a local variable for the machine it can report.
+        if [[ -v STOP_REVIEW_NODE ]]; then STOP_REVIEW_NODE=$selected_node; fi
+        return 0 ;;
       75)
         STOP_APPLY_STARTED=0
         # The runner already printed the specific lock refusal and recovery.

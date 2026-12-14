@@ -13,6 +13,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from scripts.container_runtime import SELECTED_SPEC_LABEL, SPEC_LABEL
 from scripts.release_consumer import list_releases
 from scripts.service_status import StatusError, check_inventory
 from scripts.terminal_format import TerminalWriter
@@ -93,6 +94,21 @@ def observed_name(inventory, node, fallback=None):
     return machine_label(clean(node_id), host, hosts) if node_id else host
 
 
+def launch_label(machine, status):
+    """Use the observed container state, including exited containers still eligible for Stop."""
+    if status not in ("created", "running", "paused", "restarting", "removing", "exited", "dead"):
+        status = "state unknown"
+    return f"{machine} ({status})"
+
+
+def launch_summary(inventory, service):
+    launches = []
+    for rank in service["ranks"]:
+        node = inventory["nodes"].get(rank["node"]) or {}
+        launches.append(launch_label(observed_name(inventory, node, rank["node"]), rank.get("status")))
+    return "Independent launches on " + ", ".join(launches) + ". Stop service… asks which machine."
+
+
 def unobserved_hosts(inventory):
     return [observed_name(inventory, node, name) for name, node in inventory["nodes"].items()
             if isinstance(node, dict) and node.get("confirmed") and node.get("probe_status") != "ok"]
@@ -124,6 +140,21 @@ def stop_all_question(inventory, published):
              "answers.") if unobserved else ""
     return (f"Stop every Pulsar service on all confirmed nodes? It removes the containers of "
             f"{'; '.join(names)}.{blind} Containers Pulsar does not manage are untouched. {STOP_KEEPS}")
+
+
+def modified_recipe(service, spec_id):
+    if service.get("matches_selected_spec") is False or service.get("spec_id") not in (None, spec_id):
+        return True
+    # Independent launches can share a selected recipe without sharing
+    # an effective ID. A matching launch cannot speak for the other machines.
+    if service.get("spec_id") is None and service.get("selected_spec_id") == spec_id:
+        for rank in service["ranks"]:
+            labels = rank.get("labels")
+            if isinstance(labels, dict) and labels.get(SELECTED_SPEC_LABEL) == spec_id:
+                effective = labels.get(SPEC_LABEL)
+                if isinstance(effective, str) and SPEC_ID.fullmatch(effective) and effective != spec_id:
+                    return True
+    return False
 
 
 def project(inventory, catalog):
@@ -175,7 +206,7 @@ def project(inventory, catalog):
             "where": ", ".join(where) or "unknown", "hosts": where, "node_id": node_id,
             "port": api_port(service, ranks),
             "stop_reason": reason, "catalog_conflict": service.get("selected_spec_id") not in (None, spec_id),
-            "modified": service.get("matches_selected_spec") is False or service.get("spec_id") not in (None, spec_id),
+            "modified": modified_recipe(service, spec_id),
         }
     return result
 
@@ -306,7 +337,9 @@ def view(inventory, catalog, spec_id=None, *, width=None, now=None, from_home=Fa
     services = project(inventory, catalog)
     others = project_others(inventory, catalog)
     selection = {}
+    launches = None
     if from_home or selected:
+        from scripts.stop_review import separate_launches
         for row in inventory["services"]:
             key = row.get("conf")
             service = services.get(key) or others.get(key)
@@ -314,6 +347,8 @@ def view(inventory, catalog, spec_id=None, *, width=None, now=None, from_home=Fa
                 selection[key] = service_selection(inventory, row)
                 # The standalone projection can fall back to today's configuration.
                 service["port"] = observed_api_port(row)
+                if spec_id == key and separate_launches(row):
+                    launches = row
         if selected and spec_id in selection and selected != selection[spec_id]:
             raise ServiceNotObserved("The service changed. Select it again from the refreshed list.")
     output = io.StringIO()
@@ -378,6 +413,9 @@ def view(inventory, catalog, spec_id=None, *, width=None, now=None, from_home=Fa
         commands.append(f"logs\t{spec_id}")
         if service["stop_reason"]:
             writer.emit(service["stop_reason"])
+        elif launches:
+            writer.emit(launch_summary(inventory, launches))
+            commands.append(f"stop\t{spec_id}\t-")
         else:
             # Stop without --node removes the service's containers on every node.
             question = f"{stop_question(service['model_id'], spec_id, service['where'])} {OUTSIDE_CATALOG}"
@@ -404,7 +442,10 @@ def view(inventory, catalog, spec_id=None, *, width=None, now=None, from_home=Fa
         commands.append(f"status\t{spec_id}\t{node}")
         # Logs reads every rank's container, so it needs only the spec.
         commands.append(f"logs\t{spec_id}")
-        if service["stop_reason"]:
+        if launches:
+            writer.emit(launch_summary(inventory, launches))
+            commands.append(f"stop\t{spec_id}\t-")
+        elif service["stop_reason"]:
             writer.emit(service["stop_reason"])
         else:
             # The same question as the catalog menu's Stop, naming the observed nodes.

@@ -49,7 +49,7 @@ from model_library.catalog_menu import OUTSIDE_CATALOG, SERVICE_STATES, start_un
 from model_library.node_names import NodeNames  # noqa: E402
 from model_library.render import short_size  # noqa: E402
 from scripts.cluster_status import ACTIVE_STATES, KEEP, service_name  # noqa: E402
-from scripts.inventory_menu import (SPEC_ID, gpu_process_parts, project, project_others,  # noqa: E402
+from scripts.inventory_menu import (SPEC_ID, gpu_process_parts, launch_summary, project, project_others,  # noqa: E402
                                     read_only_line, service_selection, stop_all_question, unobserved_hosts)
 from scripts.terminal_format import MAX_WIDTH, MIN_WIDTH, TerminalWriter, terminal_width  # noqa: E402
 
@@ -142,16 +142,26 @@ class Page:
         self.repo_root = repo_root
         self.incomplete = ""
         self.unconfirmed_stop = False
+        self.per_machine = {}
         if from_home and not self.unobserved:
             # A structurally valid inventory can omit a machine entirely. Check the
             # same membership as the stop review before showing an empty list.
-            from scripts.stop_review import Refusal, confirmed_owner, members, stop_candidate
+            from scripts.container_runtime import SPEC_LABEL
+            from scripts.stop_review import (Refusal, confirmed_owner, machine_name, members,
+                                             separate_launches, stop_candidate)
             from scripts.topology_manifest import TopologyError, extract_topology
             # A disputed service can be read-only and absent from the selectable list.
             self.unconfirmed_stop = any(stop_candidate(item) and not confirmed_owner(item)
                                         for item in inventory["services"])
             try:
-                members(inventory, extract_topology(topology or {}).get("topology_id"), self.names.order)
+                machines = members(inventory, extract_topology(topology or {}).get("topology_id"), self.names.order)
+                for item in inventory["services"]:
+                    if separate_launches(item):
+                        by_node = {r["node"]: r["labels"][SPEC_LABEL] for r in item["ranks"]}
+                        launches = [(machine_name({"machines": machines}, m["index"]), by_node[m["key"]])
+                                    for m in machines if m["key"] in by_node]
+                        if len(launches) == len(by_node):
+                            self.per_machine[item["conf"]] = launches
             except (Refusal, TopologyError) as exc:
                 self.incomplete = str(exc)
                 self.blind = True
@@ -273,7 +283,8 @@ class Page:
                     actions.append(("doctor", "Run diagnostics"))
                 elif not listed:
                     actions.insert(0, ("serve", "Serve a model…"))
-                elif not self.unconfirmed_stop and all(not self.service(key)[0]["stop_reason"] for key, _ in listed):
+                elif not self.unconfirmed_stop and all(
+                        key in self.per_machine or not self.service(key)[0]["stop_reason"] for key, _ in listed):
                     actions += everything
                 return actions + [("back", "Back")]
             if not self.order():
@@ -300,7 +311,7 @@ class Page:
                 found.append(("restart", "Restart…"))
             if not outside and not service["stop_reason"]:
                 found.append(("switch", "Switch to another model…"))
-            if not service["stop_reason"]:
+            if not service["stop_reason"] or conf in self.per_machine:
                 found.append(("stop", "Stop service…" if from_home else "Stop…"))
         return found + everything + [("back", "Back")]
 
@@ -447,12 +458,22 @@ class Page:
         selected, effective = raw.get("selected_spec_id"), raw.get("spec_id")
         if selected and selected != conf:
             return "The selected spec conflicts with the inventory. Refresh service information.", False
+        if conf in self.per_machine and effective is None:
+            # The inventory groups these by selected spec, even when each
+            # machine has its own effective recipe.
+            launches = self.per_machine[conf]
+            ids = {conf, *(value for _, value in launches)}
+            length = 12
+            while len({value[:length] for value in ids}) < len(ids):
+                length += 1
+            shown = [f"{host} [{value[:length]}]" for host, value in launches]
+            return f"Modified recipe · selected [{conf[:length]}] · effective on " + ", ".join(shown), True
         if selected == conf and isinstance(effective, str) and SPEC_ID.fullmatch(effective) and effective != conf:
             length = 12
             while selected[:length] == effective[:length]:
                 length += 1
             return f"Modified recipe · selected [{selected[:length]}] · effective [{effective[:length]}]", True
-        if raw.get("matches_selected_spec") is False:
+        if self.services[conf]["modified"]:
             return "Modified recipe · exact IDs unavailable. Refresh service information.", True
         if selected == effective == conf:
             return f"Selected and effective spec [{conf[:12]}]", False
@@ -467,6 +488,8 @@ class Page:
         out = TerminalWriter(width=width, stream=output)
         out.emit(f"{state} · checked {self.age}")
         out.emit("Outside this catalog" if outside else self.recipe_identity(conf)[0])
+        if conf in self.per_machine:
+            out.emit(launch_summary(self.inventory, self.raw(conf)))
         if self.status and (health := self._api_health(self.endpoint(conf)[0])):
             out.emit(health)
         return _plain(output.getvalue())
@@ -528,7 +551,9 @@ class Page:
             blocker = self.restart_blocker(conf)
             if blocker and blocker != "Pulsar cannot stop it":
                 field("Restart", f"{STATUS_WORDS['not-offered']}: {blocker}")
-        if service["stop_reason"]:
+        if conf in self.per_machine:
+            field("Stop", launch_summary(self.inventory, raw))
+        elif service["stop_reason"]:
             field("Stop", self.stop_words(conf))
 
     def stop_words(self, conf: str) -> str:
