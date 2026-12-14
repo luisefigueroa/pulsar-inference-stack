@@ -84,6 +84,11 @@ def budget(*, short=(), reserve=200 * G):
 
 
 def recipe(spec=SPEC, model="org/model", manifest=MODEL, *, home_node="n0", nodes=3, archive=None, **fields):
+    # Match entry() by default. Named snapshots carry their own model commits.
+    fields.setdefault("snapshot_revision", "c" * 40)
+    if fields.get("snapshots"):
+        fields["snapshots"] = {role: {"model_commit": "c" * 40, **member}
+                               for role, member in fields["snapshots"].items()}
     row = checked(spec_id=spec, model_id=model, snapshot_manifest_id=manifest, local_state="ready",
                   geometry={"nodes": nodes, "tp": nodes, "pp": 1},
                   home={"node_id": home_node, "path": "/fixture/home", "verified_at": utc(NOW)} if home_node else None,
@@ -413,6 +418,27 @@ class FreeUpSpace(unittest.TestCase):
         self.assertTrue(mp.compose(found, f"purge:{SPEC}")["blocked"])
         found.caller = "storage"
         self.assertIn("Choose Refresh storage information.", flat(mp.intent_screen(found, "free", width=32)))
+
+    def test_storage_and_models_explain_originals_protection_and_recovery_without_renaming_a_model(self):
+        for caller in ("storage", "models"):
+            name = "home/node-archive"
+            source = cluster([recipe(model=name)], files([ready_model()]))
+            source.caller = caller
+            free = flat(mp.free_screen(source, width=44))
+            self.assertIn(f"Remove {name} from the cluster", free)
+            self.assertIn("the original files on spark-1", free)
+            self.assertIn("The original files stay on spark-1", free)
+            self.assertIn("No verified backup. Recovery needs another download", free)
+            for target in ("purge", "cluster", "keep", "backup"):
+                with self.subTest(target=target, caller=caller):
+                    plan = mp.compose(source, f"{target}:{SPEC}")
+                    self.assertTrue(plan["steps"])
+                    text = " ".join([plan["title"], *(step["sentence"] for step in plan["steps"]),
+                                     *plan["footer"], plan["done"]])
+                    self.assertIn(name, text)
+                    self.assertNotRegex(text.replace(name, ""), r"\b(?:home|nodes?|kept|pins|unpins)\b")
+            self.assertIn("machine you choose", flat(mp.intent_screen(source, "move", width=32)))
+            self.assertIn("original files", flat(mp.intent_screen(source, "backup", width=32)))
 
     def test_storage_guidance_names_the_actual_refresh_backup_and_download_routes(self):
         source = cluster([recipe()], files([], nodes=[node("n0", "spark-1", unread=True)]))
@@ -918,11 +944,53 @@ class Plans(unittest.TestCase):
                     plan = mp.compose(found, f"cluster:{SPEC}", archive_first=True)
                     self.assertEqual([step["kind"] for step in plan["steps"]], ["archive", "purge", "remove"])
 
+    def test_shared_manifest_keeps_both_roles_and_counts_each_physical_copy_once(self):
+        member = dict(model_id="org/model", model_commit="c" * 40, snapshot_manifest_id=MODEL)
+        row = recipe(snapshots={"draft": dict(member), "target": member})
+        model = ready_model()
+        model["catalog_specs"].append(dict(model["catalog_specs"][0], snapshot="draft"))
+        found = cluster([row], files([model]))
+        found.archive_root = "/fixture/archive"
+        found.caller = "storage"
+        self.assertEqual(found.size(SPEC), 212 * G)
+        self.assertEqual(mp.free_options(found)[0][0]["size"], 636 * G)
+        target = "cluster:" + SPEC
+        direct = mp.compose(found, target)
+        backup = mp.compose(found, "backup:" + SPEC)
+        first = mp.compose(found, target, archive_first=True)
+        mp.check_removal_selection(found, direct, first)
+        for plan, kinds in ((backup, ["archive"]), (direct, ["purge", "remove"]),
+                            (first, ["archive", "purge", "remove"])):
+            self.assertFalse(plan["blocked"])
+            self.assertEqual([step["kind"] for step in plan["steps"]], kinds)
+            for view in (mp.render, mp.decision):
+                self.assertIn("target and draft · org/model", flat(view(plan, width=44)))
+        first["steps"][0]["facts"]["archive_root"] = found.archive_root
+        model["archive"] = archived(0)
+        self.assertEqual(mp.after_backup(found, first), "same")
+        row["snapshots"].pop("draft")
+        model["catalog_specs"].pop()
+        self.assertEqual(mp.after_backup(found, first), "changed")
+        with self.assertRaisesRegex(ValueError, "choices changed"):
+            mp.check_removal_selection(found, direct, mp.compose(found, target, archive_first=True))
+
+    def test_shared_manifest_requires_matching_roles_and_one_original_location(self):
+        member = dict(model_id="org/model", model_commit="c" * 40, snapshot_manifest_id=MODEL)
+        for change in (dict(model_id="org/draft"), dict(model_commit="f" * 40), dict(home=home("n2"))):
+            row = recipe(snapshots={"target": member, "draft": dict(member, **change)})
+            model = ready_model()
+            model["catalog_specs"].append(dict(model["catalog_specs"][0], snapshot="draft"))
+            found = cluster([row], files([model]))
+            for target in ("backup:", "cluster:"):
+                plan = mp.compose(found, target + SPEC, archive_first=target == "cluster:")
+                self.assertEqual(mp.plan_choices(plan), [("cancel", "Cancel")])
+
     def test_every_file_set_must_have_a_verified_backup_before_removal(self):
         row = recipe(snapshots={"target": {"snapshot_manifest_id": MODEL, "model_id": "org/model"},
                                 "draft": {"snapshot_manifest_id": DRAFT, "model_id": "org/draft"}})
         main = ready_model()
         draft = entry(DRAFT, "org/draft", [home("n1")], 4 * G, specs=[SPEC])
+        draft["catalog_specs"][0]["snapshot"] = "draft"
         found = cluster([row], files([main, draft]))
         found.archive_root = "/fixture/archive"
         approved = mp.compose(found, f"cluster:{SPEC}", archive_first=True)
@@ -961,6 +1029,27 @@ class Plans(unittest.TestCase):
             self.assertIn("confirm every saved machine", mp.after_backup(partial, approved))
         draft["locations"][0]["node_id"] = "n2"
         self.assertEqual(mp.after_backup(found, approved), "changed")
+
+    def test_storage_offers_to_recheck_even_a_complete_set_of_backup_records(self):
+        for target, manifest, specs in ((f"cluster:{SPEC}", MODEL, [SPEC]), (f"files:{NEW}", NEW, [])):
+            with self.subTest(target=target):
+                item = entry(manifest, "org/model", [home("n0")], specs=specs, archive=archived(manifest=manifest))
+                found = cluster([recipe()], files([item]), saved={NEW: NEW_FILE})
+                found.archive_root = "/fixture/archive"
+                found.caller = "storage"
+                plan = mp.compose(found, target)
+                self.assertFalse(plan["blocked"])
+                self.assertEqual(mp.plan_choices(plan, home=True)[0], ("cancel", "Cancel"))
+                self.assertIn(("archive-first", "Back up first, then remove…"), mp.plan_choices(plan, home=True))
+                for screen in (mp.free_screen(found), mp.render(plan), mp.decision(plan, width=32)):
+                    text = flat(screen)
+                    self.assertIn("Backup recorded (verified 4 days ago)", text)
+                    self.assertIn("Recovery may need a download", text)
+                combined = mp.compose(found, target, archive_first=True)
+                self.assertFalse(combined["blocked"])
+                self.assertEqual([step["kind"] for step in combined["steps"]], ["archive", "remove"])
+                self.assertEqual(combined["steps"][0]["facts"]["manifest"], manifest)
+                self.assertNotIn("archive-first", dict(mp.plan_choices(combined, home=True)))
 
     def test_remove_from_the_cluster_with_an_archive_says_it_can_be_restored(self):
         plan = mp.compose(cluster([recipe(archive=archived())], files([ready_model()])), f"cluster:{SPEC}")
@@ -1162,6 +1251,8 @@ class Plans(unittest.TestCase):
                                           "model_commit": "e" * 40}})
         draft = entry(DRAFT, "org/draft", [home("n1", binding()),
                       location("n2", "prepared", binding(), hub_path="/fixture/draft/n2")], 4 * G, specs=[SPEC])
+        draft["catalog_specs"][0]["snapshot"] = "draft"
+        draft["model_commit"] = "e" * 40
         found = cluster([row], files([ready_model(), draft]))
         for target in ("purge:", "cluster:", "keep:", "backup:"):
             plan = mp.compose(found, target + SPEC)
@@ -1191,6 +1282,7 @@ class Plans(unittest.TestCase):
                                 "draft": {"snapshot_manifest_id": DRAFT, "model_id": "org/draft"}})
         model = entry(MODEL, "org/model", [home("n0", binding())], specs=[SPEC])
         draft = entry(DRAFT, "org/draft", [home("n1", binding())], 4 * G, specs=[SPEC])
+        draft["catalog_specs"][0]["snapshot"] = "draft"
         found = cluster([row], files([model, draft]))
         remove = mp.compose(found, "cluster:" + SPEC)
         self.assertEqual([step["kind"] for step in remove["steps"]], ["purge", "remove", "remove"])
@@ -1232,6 +1324,7 @@ class Plans(unittest.TestCase):
         row = recipe(snapshots={"target": {"snapshot_manifest_id": MODEL, "model_id": "org/model"},
                                 "draft": {"snapshot_manifest_id": DRAFT, "model_id": "org/draft"}})
         draft = entry(DRAFT, "org/draft", [home("n1", binding())], 4 * G, specs=[SPEC])
+        draft["catalog_specs"][0]["snapshot"] = "draft"
         found = cluster([row], files([ready_model(), draft]))
         for action in ("verify", "copy"):
             previews = {str(i): ({"kind": "pulsar-archive-plan", "home": home(host),
@@ -1259,6 +1352,7 @@ class Plans(unittest.TestCase):
         row = recipe(snapshots={"target": {"snapshot_manifest_id": MODEL, "model_id": "org/model"},
                                 "draft": {"snapshot_manifest_id": DRAFT, "model_id": "org/draft"}})
         draft = entry(DRAFT, "org/draft", [home("n1", binding())], 4 * G, specs=[SPEC])
+        draft["catalog_specs"][0]["snapshot"] = "draft"
         for stage in (False, True):
             model = ready_model()
             document = files([model, draft])
@@ -1281,6 +1375,133 @@ class Plans(unittest.TestCase):
                         self.assertIn("Release missing copy on spark-2", view)
                         self.assertIn("If the recorded files are back, Purge deletes them", view)
                         self.assertNotIn("Delete serving copy on spark-2", view)
+
+    def test_purge_recovery_uses_each_sets_observed_originals_from_either_row(self):
+        row = recipe(snapshots={"target": {"snapshot_manifest_id": MODEL, "model_id": "org/model",
+                                           "model_commit": "c" * 40},
+                                "draft": {"snapshot_manifest_id": DRAFT, "model_id": "org/draft",
+                                          "model_commit": "c" * 40}})
+        target = entry(MODEL, "org/model", [home("n0", binding())], specs=[SPEC])
+        copy = location("n0", "prepared", binding())
+        for state, expected in ((None, "No registered original files"),
+                                ("missing", "Original files missing on spark-2"),
+                                ("unknown", "Original files unconfirmed on spark-2"),
+                                ("present", "Original files stay on spark-2")):
+            with self.subTest(state=state):
+                locations = [copy] if state is None else [copy, home("n1", state=state)]
+                draft = entry(DRAFT, "org/draft", locations, 4 * G, specs=[SPEC])
+                draft["catalog_specs"][0]["snapshot"] = "draft"
+                found = cluster([row], files([target, draft]))
+                found.caller = "models"
+                for item in (target, draft):
+                    self.assertIn("purge:" + SPEC, dict(mp.local_targets(found, item)["free"]))
+                plan = mp.compose(found, "purge:" + SPEC)
+                self.assertFalse(plan["blocked"])
+                for screen in (mp.free_screen(found, width=44), mp.render(plan, width=44), mp.decision(plan, width=44)):
+                    text = flat(screen)
+                    self.assertIn("target · Original files stay on spark-1", text)
+                    self.assertIn("draft · " + expected, text)
+                    if state != "present":
+                        self.assertIn("No verified backup. A download may be needed.", text)
+                        self.assertNotIn("without a download", text)
+                        self.assertNotIn("Original files on spark-2", text)
+                draft["archive"] = archived(manifest=DRAFT)
+                review = flat(mp.decision(mp.compose(found, "purge:" + SPEC), width=32))
+                self.assertIn("draft · " + expected + ". Backup last verified 4 days ago", review)
+                self.assertNotIn("A download may be needed", review)
+
+    def test_removing_shared_originals_names_other_catalog_specs_even_without_bindings(self):
+        other = SPEC[:12] + "d" * 52
+        row = recipe(snapshots={"target": {"snapshot_manifest_id": MODEL, "model_id": "org/model"},
+                                "draft": {"snapshot_manifest_id": DRAFT, "model_id": "org/draft"}})
+        model = ready_model()
+        model["catalog_specs"].append({"spec_id": other, "snapshot": "target", "model_id": "org/model"})
+        model["archive"] = archived()
+        draft = entry(DRAFT, "org/draft", [home("n1", binding())], 4 * G, specs=[SPEC])
+        draft["catalog_specs"][0]["snapshot"] = "draft"
+        found = cluster([row, recipe(other)], files([model, draft]))
+        found.caller = "storage"
+        for backup in (False, True):
+            plan = mp.compose(found, "cluster:" + SPEC, archive_first=backup)
+            self.assertFalse(plan["blocked"])
+            self.assertEqual([step["facts"]["spec"] for step in plan["steps"]], [SPEC] * len(plan["steps"]))
+            for render in (mp.render, mp.decision):
+                text = flat(render(plan, width=44))
+                self.assertIn(f"[{SPEC[:13]}]", text)
+                self.assertIn(f"target · org/model · Originals also needed by [{other[:13]}] (target)", text)
+                self.assertIn("Delete", text)
+                self.assertEqual(text.count(other[:13]), 1)
+                if not backup:
+                    self.assertIn("target · Backup recorded (verified 4 days ago)", text)
+                    self.assertIn("draft · No verified backup. Recovery needs another download (4.00 GiB)", text)
+                    self.assertNotIn("download (216 GiB)", text)
+
+    def test_original_removal_requires_the_same_catalog_dependencies_in_both_reads(self):
+        for change in ("omitted", "unlisted", "role", "revision", "model", "association", "manifest", "catalog issue"):
+            with self.subTest(change=change):
+                rows = [recipe(snapshot_revision="c" * 40), recipe(OTHER, snapshot_revision="c" * 40)]
+                model = ready_model()
+                document = files([model])
+                other = dict(model["catalog_specs"][0], spec_id=OTHER)
+                if change != "omitted":
+                    model["catalog_specs"].append(other)
+                if change == "unlisted":
+                    rows.pop()
+                elif change == "role":
+                    other["snapshot"] = "draft"
+                elif change == "revision":
+                    rows[1]["snapshot_revision"] = "c" * 39 + "d"
+                elif change == "model":
+                    rows[1]["model_id"] = "org/other"
+                elif change == "association":
+                    other["model_id"] = "org/other"
+                elif change == "manifest":
+                    rows[1]["snapshot_manifest_id"] = OTHER_FILES
+                elif change == "catalog issue":
+                    document["issues"].append("Catalog association could not be read: invalid spec")
+                found = cluster(rows, document)
+                found.caller = "storage"
+                preview = purge_preview(("n0", "release-binding"), ("n1", "remove-copy"), ("n2", "remove-copy"))
+                for first in (False, True):
+                    plan = mp.compose(found, "cluster:" + SPEC, archive_first=first,
+                                      previews={str(int(first)): (preview, 0)})
+                    self.assertEqual(mp.plan_choices(plan), [("cancel", "Cancel")])
+                    self.assertIn("catalog", flat(mp.decision(plan, width=44)))
+
+    def test_unlisted_originals_need_a_complete_catalog_before_removal(self):
+        model = entry(MODEL, "org/model", [home("n0")])
+        for rows, issues in (([recipe(snapshot_revision="c" * 40)], []),
+                             ([], ["Catalog association could not be read: invalid spec"])):
+            found = cluster(rows, dict(files([model]), issues=issues), saved={MODEL: "model.json"})
+            self.assertEqual(mp.plan_choices(mp.compose(found, "files:" + MODEL)), [("cancel", "Cancel")])
+
+    def test_historical_and_unsupported_recipes_remain_dependencies_without_extra_purges(self):
+        rows = [recipe(snapshot_revision="c" * 40),
+                recipe(OTHER, snapshot_revision="c" * 40, historical=True),
+                recipe(THIRD, snapshot_revision="c" * 40, start_supported=False)]
+        model = entry(MODEL, "org/model", [home("n0")], specs=[SPEC, OTHER, THIRD])
+        found = cluster(rows, files([model]))
+        plan = mp.compose(found, "cluster:" + SPEC)
+        self.assertFalse(plan["blocked"])
+        self.assertEqual([step["kind"] for step in plan["steps"]], ["remove"])
+        self.assertEqual(plan["steps"][0]["facts"]["also_used_by"], [[OTHER, "target"], [THIRD, "target"]])
+        self.assertNotIn(OTHER, found.catalog)
+
+    def test_shared_bindings_distinguish_colliding_ids_even_outside_the_catalog(self):
+        other, outside = (SPEC[:12] + digit * 52 for digit in "de")
+        for action in ("purge", "keep", "unkeep"):
+            with self.subTest(action=action):
+                model = ready_model(pinned=action == "unkeep")
+                model["locations"][-1]["bindings"].extend([binding(other), binding(outside)])
+                model["catalog_specs"].append(dict(model["catalog_specs"][0], spec_id=other))
+                found = cluster([recipe(), recipe(other)], files([model]))
+                plan = mp.compose(found, action + ":" + SPEC)
+                self.assertFalse(plan["blocked"])
+                for view in (mp.render, mp.decision):
+                    text = flat(view(plan, width=44))
+                    for spec in (SPEC, other, outside):
+                        self.assertIn(f"[{spec[:13]}]", text)
+                    self.assertNotIn(f"[{SPEC[:12]}]", text)
 
     def test_review_names_the_other_spec_whose_shared_files_stay(self):
         document = files([entry(MODEL, "org/model", [home("n0", binding()), location("n1", "prepared", binding()),
@@ -1368,6 +1589,29 @@ class Plans(unittest.TestCase):
         plan = mp.compose(cluster([row], document), f"backup:{SPEC}")
         self.assertEqual(len(plan["steps"]), 1)
         self.assertIn("archived already, verified 4 days ago", flat(mp.render(plan, width=100)))
+
+    def test_back_up_reports_each_completed_and_skipped_set(self):
+        for caller in ("", "Home"):
+            for saved, copied in (("target", "draft"), ("draft", "target")):
+                with self.subTest(caller=caller, saved=saved):
+                    members = {"target": ("org/model", MODEL), "draft": ("org/draft", DRAFT)}
+                    row = recipe(snapshots={
+                        role: {"model_id": model, "model_commit": "c" * 40, "snapshot_manifest_id": manifest,
+                               "archive": archived(manifest=manifest) if role == saved else None}
+                        for role, (model, manifest) in members.items()})
+                    source = cluster([row], files([
+                        ready_model(), entry(DRAFT, "org/draft", [home("n1", binding())], 4 * G, specs=[SPEC])]))
+                    source.caller = caller
+                    plan = mp.compose(source, f"backup:{SPEC}")
+                    self.assertEqual([step["facts"]["snapshot"] for step in plan["steps"]], [copied])
+                    screen = flat(mp.intent_screen(source, "backup", width=44))
+                    self.assertIn("skips file sets with a verified backup record", screen)
+                    self.assertIn(source.action(mp.CHECK_LABEL), screen)
+                    self.assertIn("verified 4 days ago", flat(mp.render(plan, width=44)))
+                    result = flat(mp.outcome(plan, done=1, width=44))
+                    self.assertIn(f"backed up {copied} for org/model", result)
+                    self.assertIn(f"did not recheck the backup for {saved}", result)
+                    self.assertNotIn("org/model is backed up", result)
 
     def test_check_the_archives_verifies_each_archived_snapshot_with_no_preview(self):
         plan = mp.compose(cluster([recipe(archive=archived())], files([ready_model()])), f"check:{SPEC}")

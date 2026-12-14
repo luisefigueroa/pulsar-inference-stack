@@ -25,7 +25,8 @@ STANDALONE_FORBIDDEN = re.compile(
     r"\bhomes?\b|\bpin|\bpurge|prepared cop|\branks?\b|\bsnapshots?\b|\benrol|[0-9a-f]{12,}", re.IGNORECASE)
 OLD_LABELS = re.compile(
     r"\b(?:nodes?|topology|fabric|acquire|unpin|observe)\b"
-    r"|\b(?:go ahead|look again|check it now|what the (?:words|labels) mean)\b", re.IGNORECASE)
+    r"|\b(?:go ahead|look again|check it now|stop keeping|check the archives? of|what the (?:words|labels) mean)\b",
+    re.IGNORECASE)
 FORBIDDEN = re.compile(STANDALONE_FORBIDDEN.pattern + "|" + OLD_LABELS.pattern, re.IGNORECASE)
 
 
