@@ -734,11 +734,12 @@ if os.path.basename(sys.argv[0]) == "pulsar":
                     stream.write(json.dumps({"id": check, "outcome": outcome, "node": None, "message": ""}) + "\\n")
     elif sys.argv[1:3] == ["image", "stage"] and "--plan" in sys.argv:
         state = fixture.get("image_state", "missing")
+        index = fixture["nodes"].index(sys.argv[sys.argv.index("--node") + 1])
         plan = {"schema_version": 1, "kind": "pulsar-image-check", "operation": "stage-image",
                 "model": sys.argv[3], "image": fixture["image"], "nodes": 1,
                 "mode": "pull-exact-digest" if "--pull" in sys.argv else "stream-from-controller",
-                "ranks": [{"rank": 0, "topology_index": 0, "state": state}]}
-        print(json.dumps({"schema_version": 1, "ok": True, "result": plan}))
+                "ranks": [{"rank": 0, "topology_index": index, "state": state}]}
+        print(json.dumps({"schema_version": 1, "ok": True, "result": plan, **fixture.get("image_envelope", {})}))
         rc = fixture.get("plan_rc", 0)
     elif sys.argv[1:3] == ["image", "stage"]:
         rc = fixture.get("stage_rc", 0)
@@ -792,7 +793,7 @@ raise SystemExit(rc)
     def run_menu(self, answers, confirms=(), plan=None, action_rc=0, archive_root="/fixture/archive", guarded=False,
                  with_home=False, observation=None, check_observation=None, check_rc=None, launch=None, review=None,
                  menu_args=(), additional_specs=(), empty_catalog=False, plan_rc=None, interrupt_parent=False,
-                 inventory=None, inventory_rc=0, env_extra=None, speculative=False, home_node="node-a"):
+                 inventory=None, inventory_rc=0, env_extra=None, speculative=False, home_node="node-a", nodes=None):
         spec = self.add_spec(guarded=guarded, speculative=speculative)
         if review is not None:
             spec["review"] = review
@@ -807,7 +808,12 @@ raise SystemExit(rc)
         shutil.copyfile(ROOT / "scripts/model-storage.sh", scripts / "model-storage.sh")
         for name in ("with-connect-card.sh", "connect_card.py", "service-check.sh"):
             shutil.copy(ROOT / "scripts" / name, scripts / name)
-        (scripts / "lib.sh").write_text('PULSAR_MODEL_LIBRARY_DIR="'+str(self.store.root)+'"\nrequire_cluster_nodes() { CLUSTER_TOPOLOGY_ID=fixture-topology; CLUSTER_NODE_IDS=(fixture-node); CLUSTER_NODE_HOSTNAMES=(fixture-host); }\nhuman_node_name() { printf "%s\\n" "${CLUSTER_NODE_HOSTNAMES[$1]}"; }\n')
+        nodes = nodes or {"fixture-node": "fixture-host"}
+        (scripts / "lib.sh").write_text(
+            f'PULSAR_MODEL_LIBRARY_DIR="{self.store.root}"\n'
+            'require_cluster_nodes() { CLUSTER_TOPOLOGY_ID=fixture-topology; '
+            f'CLUSTER_NODE_IDS=({shlex.join(nodes)}); CLUSTER_NODE_HOSTNAMES=({shlex.join(nodes.values())}); }}\n'
+            'human_node_name() { printf "%s\\n" "${CLUSTER_NODE_HOSTNAMES[$1]}"; }\n')
         (scripts / "ui.sh").write_text(self.UI)
         for name in ("model-library.sh", "status.sh", "up.sh", "down.sh", "serve-menu.sh", "why-not-start.sh"):
             (scripts / name).write_text(self.ACTION); (scripts / name).chmod(0o700)
@@ -826,7 +832,7 @@ raise SystemExit(rc)
                    ACTION_SIGNAL_PARENT="1" if interrupt_parent else "0",
                    CHECK_OBSERVATION=json.dumps(check_observation),
                    CHECK_RC=str(action_rc if check_rc is None else check_rc),
-                   LAUNCH_FIXTURE=json.dumps({"image": spec["source"]["image_repository"] + "@"
+                   LAUNCH_FIXTURE=json.dumps({"nodes": list(nodes), "image": spec["source"]["image_repository"] + "@"
                                               + spec["recipe"]["image_digest"], **(launch or {})}),
                    INVENTORY_RC=str(inventory_rc),
                    INVENTORY_FIXTURE=inventory(spec["spec_id"]) if callable(inventory) else (inventory or ""))
@@ -1274,12 +1280,49 @@ raise SystemExit(rc)
         self.assertNotIn("Verify files", choices)
         self.assertNotIn("Advanced operations", choices)
 
+    def test_filters_and_selected_recipe_survive_comparison_before_and_after_setup(self):
+        from release_spec.tests.test_serving_guard import FIXTURES, guarded
+        extra = guarded(json.loads((FIXTURES / "spec.json").read_text()))
+        self.UI = (ROOT / "scripts/ui.sh").read_text() + self.UI + '\nprompt_input() { _pop "$MENU_ANSWERS"; }\n'
+        for configured in (False, True):
+            with self.subTest(configured=configured):
+                self.setUp()
+                suffix = "" if configured else " (read-only)"
+                context = {"PULSAR_MENU_PARENT": "Home"}
+                if configured:
+                    context.update(PULSAR_MENU_PARENT="Home › Models", PULSAR_CATALOG_BROWSE="1")
+                spec, result, actions, choices, questions = self.run_menu(
+                    ["Search by model name…", "EXAMPLE/", "Filter by machine count…", "1 machine", "#4",
+                     "View recipe", "Compare recipes…", "#0", "Back", "Back"],
+                    menu_args=() if configured else ("--read-only",), env_extra=lambda _: context,
+                    additional_specs=(extra,))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                first, second = sorted([spec, extra["spec_id"]])
+                releases = self.root / "shell/releases"
+                self.assertEqual(actions, [["pulsar", "spec", "compare", "--before", str(releases / f"{second}.json"),
+                                            "--after", str(releases / f"{first}.json")]])
+                self.assertEqual(questions, "")
+                self.assertEqual(self.cursor("Select a catalog spec" + suffix), ["3", "3", "3", "4"])
+                self.assertIn(f"model_library.catalog show {second}", choices)
+                last = choices.rsplit("Select a catalog spec" + suffix + "\n", 1)[1]
+                self.assertIn("Search by model name… (EXAMPLE/)\nFilter by machine count… (1)", last)
+                self.assertIn("Status labels\nBack", last)
+                self.assertIn("1 machine", last.split("Clear filters\n", 1)[1])
+                self.assertNotIn("1 node", choices)
+                if configured:
+                    self.assertIn("Check running services", last)
+                else:
+                    self.assertNotIn("Check running services", choices)
+                    self.assertNotIn("Check model files", choices)
+                    self.assertEqual(choices.count("Selected recipe (read-only)\nView recipe\nPublished results\n"
+                                                   "Compare recipes…\nBack\n"), 3)
+
     def test_search_filter_and_clear_in_the_saved_catalog_make_no_machine_requests(self):
         self.UI = ((ROOT / "scripts/ui.sh").read_text() + self.UI
                    + '\nprompt_input() { _pop "$MENU_ANSWERS"; }\n')
         spec, result, actions, choices, questions = self.run_menu(
             ["Search by model name…", "EXAMPLE/", "Filter by machine count…", "1 machine", "<enter>",
-             "Show details", "Back", "Search by model name… (EXAMPLE/)", "--none", "<enter>", "Back"],
+             "View recipe", "Back", "Search by model name… (EXAMPLE/)", "--none", "<enter>", "Back"],
             menu_args=("--read-only",), env_extra=lambda _: {"PULSAR_MENU_PARENT": "Home › Models"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"model_library.catalog show {spec}", choices)
@@ -1306,7 +1349,7 @@ emit_frame() {
 }
 '''
         spec, result, actions, choices, questions = self.run_menu(
-            ["<enter>", "Published results", "<esc>", "<enter>", "Show details", "Back", "Back"],
+            ["<enter>", "Published results", "<esc>", "<enter>", "View recipe", "Back", "Back"],
             menu_args=("--read-only",), guarded=chosen["spec_id"] != plain["spec_id"],
             env_extra=lambda _: {"PULSAR_MENU_PARENT": "Home › Models", "ADDITION": str(addition)})
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1317,7 +1360,7 @@ emit_frame() {
         # Three filter controls precede the recipes.
         self.assertIn("Select a catalog spec (read-only)\t3", defaults)
         self.assertIn("Select a catalog spec (read-only)\t4", defaults)
-        self.assertIn("Catalog spec (read-only)\t1", defaults)
+        self.assertIn("Selected recipe (read-only)\t1", defaults)
         self.assertEqual((actions, questions), ([], ""))
 
     def test_read_only_catalog_opens_saved_details_without_operations(self):
@@ -1784,7 +1827,7 @@ emit_frame() {
         self.assertEqual(calls, [call for i in (1, 2) for call in
                                  (["preview", "stop", spec], ["apply", f"{i:064x}", "stop", spec])])
         last = " ".join(result.stdout.split()).rpartition("Running?")[2]
-        self.assertTrue(last.startswith(" stopped on rack, A [fixture:2]; other nodes not observed since"), last)
+        self.assertTrue(last.startswith(" stopped on rack, A [fixture:2]; other machines not observed since"), last)
 
     def test_partial_reviewed_stop_invalidates_both_running_and_absent_observations(self):
         self.UI = (ROOT / "scripts/ui.sh").read_text() + self.UI
@@ -1818,6 +1861,33 @@ catalog_menu() {{
     return "$rc"
 }}
 """
+
+    def test_file_inventory_rejects_partial_and_interrupted_recipe_views(self):
+        for status in (0, 2, 130):
+            with self.subTest(status=status):
+                self.setUp()
+                manifest = self.put_home(self.add_spec())
+                scan = self.file_inventory(manifest=manifest, extra_specs=1)
+                self.UI = type(self).UI + r"""
+catalog_menu() {
+    if [ "$1" = view ]; then
+        printf 'recipe\t1\torg/model\nheader\tPartial recipe\noption\tmain\tstop\tStop service…\n'
+        return "$READ_STATUS"
+    fi
+    python3 -m model_library.catalog_menu "$@"
+}
+"""
+                _, result, actions, choices, questions = self.browse(
+                    ["Check model files on machines", "#0", "#1", "Back", "Back"],
+                    env_extra=lambda spec: {**scan(spec), "READ_STATUS": str(status)}, with_home=True)
+                self.assertEqual(result.returncode, 130 if status == 130 else 0, result.stderr)
+                self.assertEqual(choices.count("Select associated spec"), 1)
+                self.assertNotIn("Free disk space from this spec", choices)
+                self.assertEqual(questions, "")
+                expected = [["pulsar", "model", "files", "--json"], ["pulsar", "model", "budget", "--json"]]
+                self.assertEqual(actions, expected)
+                if status != 130:
+                    self.assertIn("could not read the selected recipe", result.stderr)
 
     def test_interrupted_machine_list_does_not_offer_start(self):
         self.fail_catalog_read("node-choices", 130)

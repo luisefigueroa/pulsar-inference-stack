@@ -895,6 +895,8 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
                        "Unknown is not absent, so the plan does not run.")
         return plan
     service = own_service(row, inventory, entries)
+    if from_home and service and service["modified"] and not service["catalog_conflict"]:
+        plan["modified_service"] = True
     if service and service["state"] == "running" and not ready_only and not restart:
         plan["already"] = f"{model} is already running on {_list(service['hosts'])}."
         running = running_nodes(inventory, spec)
@@ -1589,6 +1591,8 @@ def review_heading(out: TerminalWriter, plan: dict) -> None:
     out.emit(plan["title"], role="heading")
     for line in plan.get("review", ()):
         out.emit(line)
+    if plan.get("modified_service"):
+        out.emit("The observed service used a modified recipe.", role="warn")
 
 
 def decision(plan: dict, *, width: int | None = None) -> str:

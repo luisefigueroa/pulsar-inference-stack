@@ -444,6 +444,38 @@ class TopologyCommands(unittest.TestCase):
         self.assertEqual(self.gum_prompts("confirm"), [])
         self.assertEqual(before, (f.path.read_bytes(), f.config.read_bytes()))
 
+    def test_bare_entry_and_read_only_catalog_use_local_records_only(self):
+        for state in ("configured", "missing", "invalid"):
+            with self.subTest(state=state):
+                f = self.fixture = Fixture(Path(self.enterContext(tempfile.TemporaryDirectory())))
+                if state == "missing":
+                    f.path.rename(f.root / "unused.json")
+                elif state == "invalid":
+                    f.path.write_text("{broken")
+                # Run the real launcher, release catalog and selected recipe.
+                # Only Gum and machine commands are test doubles.
+                self.use_gum(TOPOLOGY_GUM_HOME="esc" if state == "configured" else "1,esc",
+                             TOPOLOGY_GUM_CHOICE="3,esc", PULSAR_COLD_ROOT=str(f.root), COLUMNS="120")
+                code, output = self.interactive([], "", "")
+                self.assertEqual(code, 0, output)
+                self.assertEqual(self.probes(), [])
+                self.assertFalse(self.gum_prompts("confirm"))
+                for name in ("PULSAR_SERVICE_INVENTORY_FILE", "PULSAR_STORAGE_BUDGET_FILE"):
+                    self.assertFalse(Path(f.env[name]).exists())
+                home = "Pulsar Inference Stack"
+                headers = self.gum_prompts("choose")
+                if state == "configured":
+                    self.assertEqual(headers, [home])
+                    continue
+                listing = "Home › Browse catalog (read-only)"
+                self.assertEqual(headers[:2], [home, listing])
+                self.assertEqual(headers[3:], [listing, home])
+                self.assertTrue(headers[2].startswith("Home › Browse catalog › "), headers)
+                self.assertTrue(headers[2].endswith(" (read-only)"), headers)
+                menus = self.menu_choices()
+                self.assertIn("Status labels", menus[listing])
+                self.assertEqual(menus[headers[2]], ["View recipe", "Published results", "Compare recipes…", "Back"])
+
     def test_gum_root_entry_and_back_does_not_probe(self):
         f = self.fixture
         f.env.pop('NO_COLOR', None)

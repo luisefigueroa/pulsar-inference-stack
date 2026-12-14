@@ -686,6 +686,35 @@ class Switch(Harness):
         self.assertIn(f"start {SPEC} --dry-run --json", self.commands())
         self.assertEqual(self.ran(), [])
 
+    def test_guided_results_stay_with_the_selected_spec_when_the_service_changes(self):
+        machines = ["head", "w1", "w2"]
+        modified = inventory((SPEC, "running", machines, False))
+        modified["services"][0].update(selected_spec_id=SPEC, spec_id=OTHER)
+        self.entries(checked(home=HOME, local_state="ready"),
+                     checked(spec_id=OTHER, home=HOME, local_state="ready"))
+        for mode in ((), ("--ready",)):
+            for state, capture, rc in (("modified", modified, 0), ("unknown", modified, 1),
+                                       ("original", inventory((SPEC, "running", machines)), 0)):
+                with self.subTest(mode=mode, state=state):
+                    self.answers = self.root / f"answers-{len(mode)}-{state}"
+                    self.fixture("inventory", capture, rc=rc)
+                    start = len(self.commands())
+                    result = self.run_menu(["Recipe details…", "Published results", "Back", "Cancel"],
+                                           *mode, "--selected-spec", SPEC, COLUMNS="44",
+                                           PULSAR_MENU_PARENT="Home › Running services › org/model › org/model")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    text = " ".join(result.stdout.split())
+                    self.assertIn(f"For a modified recipe, use them for reference only. catalog results {SPEC}", text)
+                    self.assertNotIn(f"catalog results {OTHER}", text)
+                    self.assertEqual("The observed service used a modified recipe." in text, state == "modified")
+                    # Building the plan retries a failed entry check. Details must add no checks.
+                    expected = ["inventory --json"] * (2 if rc else 1)
+                    expected.extend([f"model prepare {SPEC} --plan --json", f"image stage {SPEC} --plan --json"])
+                    if not mode:
+                        expected.append(f"start {SPEC} --dry-run --json")
+                    self.assertEqual(self.commands()[start:], expected)
+                    self.assertEqual(self.ran(), [])
+
     def test_plan_diagnosis_reopens_captured_checks_and_returns_to_cancel(self):
         shutil.copy2(ROOT / "scripts/why-not-start.sh", self.root / "scripts")
         result = self.run_menu(["Diagnose startup problems…", "Review serving plan…", "enter"],

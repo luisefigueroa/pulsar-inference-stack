@@ -42,11 +42,17 @@ def pinned_image(row: dict, repo: Path) -> str:
     return spec["source"]["image_repository"] + "@" + digest
 
 
+def preview_result(response: dict) -> dict:
+    if (not isinstance(response, dict) or type(response.get("schema_version")) is not int
+            or response["schema_version"] != 1 or response.get("ok") is not True or "error" in response
+            or not isinstance(response.get("result"), dict)):
+        raise ValueError("image preview did not return a successful result")
+    return response["result"]
+
+
 def checked_preview(row: dict, response: dict, nodes, mode: str, repo: Path) -> dict:
-    plan = response.get("result") if isinstance(response, dict) else None
-    if (not isinstance(plan, dict) or type(response.get("schema_version")) is not int
-            or response["schema_version"] != 1 or response.get("ok") is not True
-            or plan.get("kind") != "pulsar-image-check" or plan.get("operation") != "stage-image"
+    plan = preview_result(response)
+    if (plan.get("kind") != "pulsar-image-check" or plan.get("operation") != "stage-image"
             or plan.get("model") != row["spec_id"] or not plan.get("image")
             or plan["image"] != pinned_image(row, repo)):
         raise ValueError("image preview does not name the selected catalog spec and serving image")
@@ -94,7 +100,7 @@ def main() -> int:
             plan, image = document, args.apply
         else:
             # The catalog already checked the preview against its selected recipe.
-            plan = document["result"]
+            plan = preview_result(document)
             image = plan["image"]
             if plan["mode"] != args.mode:
                 raise ValueError("image source changed")
@@ -104,10 +110,12 @@ def main() -> int:
         if args.apply:
             print(stamp)
         else:
+            from model_library.node_names import NodeNames
             if not args.label or len(args.label) != len(args.node):
                 raise ValueError("missing machine names")
+            names = NodeNames(dict(zip(args.node, args.label)))
             print(stamp)
-            print(question(plan, args.mode, args.label))
+            print(question(plan, args.mode, [names(node) for node in args.node]))
     except (AttributeError, KeyError, TypeError, ValueError):
         print("Could not confirm the image, source or ordered machines. Review the plan again.", file=sys.stderr)
         return 1

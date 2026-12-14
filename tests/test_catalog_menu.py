@@ -110,6 +110,44 @@ class BrowseOperations(unittest.TestCase):
                 choices.setdefault(group, []).append(action)
         return choices
 
+    def test_cards_name_machines_once_even_when_the_count_distinguishes_recipes(self):
+        first = row(model_id="org/node-home")
+        other = row(model_id=first["model_id"], spec_id="cd" * 32, geometry={"nodes": 1, "tp": 1})
+        live = {"age": 5, "incomplete": False, "services": {other["spec_id"]: {
+            "state": "running", "hosts": ["node-home"], "modified": False}}}
+        for width in (32, 44, 80, 120):
+            with self.subTest(width=width):
+                cards = menu.list_cards([first, other], width, browse=True, live=live)
+                text = flat(screen(cards))
+                self.assertIn("org/node-home", text)
+                self.assertIn("3 machines", text)
+                self.assertIn("running on 1 machine", text)
+                self.assertEqual(text.count("1 machine"), 1)
+                self.assertNotIn("1 node", text)
+                self.assertTrue(all(len(line) <= width for line in screen(cards)))
+
+    def test_the_recipe_frame_names_visible_actions_and_keeps_machine_and_file_set_names(self):
+        snapshots = two_snapshots(HOME, None)
+        snapshots["node-home"] = snapshots.pop("draft")
+        selected = checked(local_state="missing", snapshots=snapshots)
+        for width in (32, 44, 80, 120):
+            with self.subTest(width=width):
+                text = frame_text(menu.view_lines(selected, "not-configured", width=width, browse=True))
+                for phrase in ("3 machines", "see View recipe", "not prepared on every serving machine",
+                               "choose Advanced operations → Live status", "Stop → Remove serving copies",
+                               "no original files recorded for node-home", "Home → Cluster → Settings"):
+                    self.assertIn(phrase, text)
+                for phrase in ("Show details", "Purge", "no home", "for snapshot", "serving node"):
+                    self.assertNotIn(phrase, text)
+                before = frame_text(menu.view_lines(selected, "configured", browse=True, read_only=True, width=width))
+                self.assertIn("see View recipe", before)
+                self.assertNotIn("Advanced operations", before)
+                self.assertNotIn("Live status", before)
+                live = {"kind": "service", "state": "running", "hosts": ["node-home"], "age": 1,
+                        "source": "inventory", "modified": False}
+                seen = frame_text(menu.view_lines(selected, "configured", browse=True, live=live, width=width))
+                self.assertIn("running on node-home", seen)
+
     def test_the_compact_identity_preserves_withdrawal_and_the_spec(self):
         selected = row(model_id="org/" + "very-long-model" * 5,
                        review={"status": "withdrawn", "reason": "fixture reason"})
