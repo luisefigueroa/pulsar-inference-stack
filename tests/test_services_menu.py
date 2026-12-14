@@ -435,6 +435,43 @@ date() {
         self.assertEqual(again, listing)
         self.assertEqual(self.inventories(), 1)
 
+    def test_an_unverified_service_outside_the_catalog_blocks_only_stop_all(self):
+        other = service(THIRD, keys=("w1",), ownership="mismatch", safe=False)
+        self.inventory(inventory(service(SPEC), other))
+        text = self.walk("enter", "Back", "Back")
+        self.assertIn("Pulsar could not verify every service. Check Detailed inventory.", text)
+        self.assertNotIn("Stop all services…", self.menus()[0])
+        self.assertIn("Stop service…", self.menus()[1])
+        self.assertEqual(self.questions(), [])
+
+    def test_disputed_service_alone_does_not_confirm_an_empty_cluster(self):
+        disputed = service(THIRD, keys=("w1",), ownership="mismatch", safe=False)
+        self.inventory(inventory(disputed))
+        text = self.walk("Back")
+        self.assertNotIn("No Pulsar service is running", text)
+        self.assertIn("Pulsar could not verify service ownership. Check Detailed inventory.", text)
+        self.assertIn("Pulsar labels do not match", text)
+        self.assertEqual(self.menus(), [["Running services", "Refresh services", "Detailed inventory…",
+                                         "Run diagnostics", "Back"]])
+
+    def test_unmanaged_work_alone_keeps_the_empty_service_actions(self):
+        other = service(THIRD, keys=("w1",), ownership="unknown", safe=False)
+        self.inventory(inventory(other))
+        text = self.walk("Back")
+        self.assertIn("No Pulsar service is running", text)
+        self.assertIn("not started by Pulsar", text)
+        self.assertEqual(self.menus(), [["Running services", "Serve a model…", "Refresh services",
+                                         "Detailed inventory…", "Back"]])
+
+    def test_a_managed_label_requires_verification_but_unmanaged_work_does_not(self):
+        other = service(THIRD, keys=("w1",), ownership="unknown", safe=False)
+        for labelled in (False, True):
+            self.answers = self.root / f"answers-{labelled}"
+            other["ranks"][0]["labels"] = {MANAGED: "true"} if labelled else {}
+            self.inventory(inventory(service(SPEC), other))
+            self.walk("Back")
+            self.assertEqual("Stop all services…" in self.menus()[-1], not labelled)
+
     def test_mixed_ownership_does_not_offer_recorded_service_verification(self):
         self.inventory(inventory(service(SPEC, ownership="mixed", safe=False)))
         self.walk("enter", "Back", "Back")

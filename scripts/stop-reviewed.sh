@@ -7,10 +7,10 @@ set -euo pipefail
 
 # This process owns the lock. Never trust a caller's descriptor number or
 # try to reacquire a lock a parent menu claims it holds.
-[ -z "${PULSAR_MODEL_LIBRARY_LOCK_FD:-}" ] || die "Stop refused. The caller already holds the lifecycle lock."
+[ -z "${PULSAR_MODEL_LIBRARY_LOCK_FD:-}" ] || die "Stop refused. The caller already holds the lifecycle lock." 75
 lock_path="${PULSAR_MODEL_LIBRARY_LOCK_FILE:-$PULSAR_MODEL_LIBRARY_DIR/lifecycle.lock}"
 if [ -e "$lock_path" ] && guarded_controller_holds_lock "$lock_path"; then
-  die "Stop refused. A guarded trial is active. Use its own stop procedure."
+  die "Stop refused. A guarded trial is active. Check its output directory and run ID before using ./pulsar guarded stop --output-dir DIR --run-id ID." 75
 fi
 
 mode=$1
@@ -22,7 +22,9 @@ case "$mode" in
     [[ $1 =~ ^[a-f0-9]{64}$ ]] || die "Stop requires a reviewed service selection."
     approved=(--approved "$1")
     shift
-    acquire_model_library_lifecycle_lock exclusive ;;
+    # A timeout here precedes every removal. Distinguish it from a
+    # failure after a container command has started.
+    PULSAR_LOCK_BUSY_EXIT=75 acquire_model_library_lifecycle_lock exclusive ;;
   *) exit 2 ;;
 esac
 load_cluster_topology || die "Stop requires a saved cluster."
@@ -43,13 +45,15 @@ for node in "${members[@]}"; do args+=(--node "$node"); done
 # No saved menu inventory here. A failed command with some output must
 # still prevent any use of that output.
 rc=0 result=""
-inventory=$("$REPO_DIR/pulsar" inventory --json) || rc=$?
-if [ "$rc" = 0 ]; then
-  result=$(python3 -m scripts.stop_review "${args[@]}" "${approved[@]}" -- "$@" <<<"$inventory") || rc=$?
-fi
+inventory=$("$REPO_DIR/pulsar" inventory --json) || {
+  [ "$?" != 130 ] || exit 130
+  die "Nothing was stopped. Check cluster health and refresh the service list." 3
+}
+result=$(python3 -m scripts.stop_review "${args[@]}" "${approved[@]}" -- "$@" <<<"$inventory") || rc=$?
 [ "$rc" -ne 130 ] || exit 130
 if [[ $rc != 0 || -z $result ]]; then
-  die "Nothing was stopped. Refresh the service list and review the selection again." 3
+  # The review already identified the reason and any specific recovery.
+  die "Nothing was stopped." 3
 fi
 if [ "$mode" = preview ]; then
   printf '%s\n' "$result"

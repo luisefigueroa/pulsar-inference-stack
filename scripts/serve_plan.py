@@ -2559,8 +2559,10 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(json.dumps(inspection))
         elif args.command == "outcome":
+            # The reviewed operation stopped a fixed group. Separate CLI
+            # commands would select their targets again on each invocation.
             ran = [plan["steps"][index].get("shown") or " ".join(plan["steps"][index]["command"])
-                   for index in args.ran_step]
+                   for index in args.ran_step if not (plan.get("review") and plan["steps"][index]["kind"] == "stop")]
             # Removing this recipe's own leftover containers stops nothing that served.
             others = {item["conf"] for item in plan.get("stopped") or []}
             stopped = any(plan["steps"][index]["kind"] == "stop" and index != args.failed

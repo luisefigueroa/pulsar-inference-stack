@@ -848,6 +848,11 @@ reviewed_stop() {
     "$runner" apply "$approval" "$@" || rc=$?
     case "$rc" in
       0) return 0 ;;
+      75)
+        STOP_APPLY_STARTED=0
+        # The runner already printed the specific lock refusal and recovery.
+        printf '\nNothing was stopped.\n'
+        return 3 ;;
       3)
         STOP_REVIEW_CHANGED=1
         # A service can be reviewed again only against its original

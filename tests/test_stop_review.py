@@ -532,6 +532,42 @@ REPO_DIR="$SERVICE_FIXTURE"
         self.refuse(receipt, *args)
         self.assertTrue(c.recorded(plan))
 
+    def test_an_unrelated_invalid_plan_does_not_block_a_selected_launch(self):
+        c = self.cluster
+        spec, active, (selected,) = self.service(1, [0])
+        _, other, (untouched,) = self.service(1, [1], variant=1)
+        args = ("stop", spec["spec_id"])
+        receipt = self.preview(*args)
+        c.store.put("service-plans", other["plan_id"], dict(other, port=9000))
+        self.assertEqual(self.preview(*args), receipt)
+        result = c.script(COMMAND, "preview", "stop-all")
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(result.stdout, "")
+        result = c.script(COMMAND, "apply", receipt, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(c.removed(), [(selected["node"], selected["id"])])
+        self.assertEqual(c.remaining(), [untouched])
+        self.assertFalse(c.recorded(active))
+        self.assertTrue(c.recorded(other))
+
+    def test_an_invalid_selected_plan_or_unreadable_index_blocks_the_stop(self):
+        c = self.cluster
+        spec, active, _ = self.service(1, [0])
+        args = ("stop", spec["spec_id"])
+        receipt = self.preview(*args)
+        c.store.put("service-plans", active["plan_id"], dict(active, port=9000))
+        self.refuse(receipt, *args)
+        c.store.put("service-plans", active["plan_id"], active)
+        index = c.store.get("services", active["service_id"])
+        for changed in ({"selected_spec_id": spec["spec_id"]}, dict(index, plan_id="f" * 64),
+                        dict(index, selected_spec_id="e" * 64)):
+            with self.subTest(changed=changed):
+                c.store.put("services", active["service_id"], changed)
+                result = c.script(COMMAND, "preview", *args)
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.refuse(receipt, *args)
+
     def test_stop_preserves_a_record_without_a_matching_launch_label(self):
         c = self.cluster
         _, old, (legacy,) = self.service(1, [0], labels={PLAN_LABEL: None, SELECTED_SPEC_LABEL: None,
@@ -573,6 +609,19 @@ REPO_DIR="$SERVICE_FIXTURE"
         c.write()
         self.refuse(both, "stop-all")
 
+    def test_guarded_refusal_identifies_the_recovery_only_for_the_observed_trial(self):
+        c = self.cluster
+        spec, _, rows = self.service(2, [2, 1], guarded=True)
+        for matched in (True, False):
+            if not matched:
+                rows[0]["labels"][PLAN_LABEL] = "f" * 64
+                c.write()
+            refused = c.script(COMMAND, "preview", "stop", spec["spec_id"])
+            self.assertEqual(refused.returncode, 3, refused.stdout + refused.stderr)
+            self.assertEqual("After its controller exits" in refused.stderr, matched, refused.stderr)
+            self.assertEqual("./pulsar stop SPEC" in refused.stderr, matched)
+            self.assertEqual(c.removed(), [])
+
     def test_an_unreachable_idle_machine_refuses_both_preview_and_application(self):
         c = self.cluster
         self.service(1, [0])
@@ -612,12 +661,102 @@ REPO_DIR="$SERVICE_FIXTURE"
         self.service(1, [0])
         result = c.script(COMMAND, "apply", self.preview("stop-all"), "stop-all",
                           PULSAR_MODEL_LIBRARY_LOCK_FD="9", PULSAR_MODEL_LIBRARY_LOCK_MODE="exclusive")
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 75)
         self.assertIn("lifecycle lock", result.stderr)
         self.assertEqual(c.removed(), [])
 
+    def test_a_guarded_trial_taking_the_lock_after_preview_refuses_before_removal(self):
+        c = self.cluster
+        spec, plan, _ = self.service(1, [0])
+        receipt = self.preview("stop", spec["spec_id"])
+        # The controller's process name and open lock file identify a running trial.
+        holder = c.root / "guarded-serving.sh"
+        holder.write_text('set -eu\nexec {fd}>"$PULSAR_MODEL_LIBRARY_LOCK_FILE"\nflock -s "$fd"\n"$@"\n')
+        result = c.bash('bash "$HOLDER" "$REPO_DIR/scripts/stop-reviewed.sh" apply "$RECEIPT" stop "$SPEC"',
+                        HOLDER=str(holder), RECEIPT=receipt, SPEC=spec["spec_id"],
+                        PULSAR_MODEL_LIBRARY_LOCK_FILE=str(c.root / "guard.lock"),
+                        PULSAR_MODEL_LIBRARY_LOCK_TIMEOUT_SECONDS="0")
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn("A guarded trial is active", result.stderr)
+        self.assertEqual(c.removed(), [])
+        self.assertTrue(c.recorded(plan))
+
+    def test_menu_preserves_the_lock_refusal_after_confirmation(self):
+        c = self.cluster
+        spec, plan, _ = self.service(1, [0])
+        for event, reason in (("guarded-serving", "A guarded trial is active"),
+                              ("caller", "caller already holds the lifecycle lock"),
+                              ("waiting", "the model library is busy")):
+            with self.subTest(event=event):
+                # Only the guarded controller has the special process name.
+                holder = c.root / (event + ".sh")
+                holder.write_text('''set -eu
+REPO_DIR=$1
+. "$REPO_DIR/scripts/ui.sh"
+spin() { shift; "$@"; }
+confirm() {
+    if [ "$EVENT" = caller ]; then
+        export PULSAR_MODEL_LIBRARY_LOCK_FD=9
+    else
+        exec {fd}>"$PULSAR_MODEL_LIBRARY_LOCK_FILE"
+        flock -s "$fd"
+    fi
+}
+rc=0
+reviewed_stop stop "$SPEC" || rc=$?
+test "$STOP_APPLY_STARTED" = 0
+exit "$rc"
+''')
+                result = c.bash('bash "$HOLDER" "$REPO_DIR"', HOLDER=str(holder), EVENT=event,
+                                SPEC=spec["spec_id"], PULSAR_MODEL_LIBRARY_LOCK_FILE=str(c.root / "review.lock"),
+                                PULSAR_MODEL_LIBRARY_LOCK_TIMEOUT_SECONDS="0")
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertIn("Nothing was stopped.", result.stdout)
+                self.assertNotIn("model library is busy", result.stdout)
+                self.assertNotIn("when it is free", result.stdout)
+                self.assertEqual(c.removed(), [])
+                self.assertTrue(c.recorded(plan))
+
+    def test_comparison_runs_under_the_exclusive_lock_and_refusal_releases_it(self):
+        c = self.cluster
+        spec, _, (row,) = self.service(1, [0])
+        args = ("stop", spec["spec_id"])
+        receipt = self.preview(*args)
+        lock = c.root / "test.lock"
+        lock.touch()
+        c.env.update(PULSAR_MODEL_LIBRARY_LOCK_FILE=str(lock))
+        # Attempt a shared lock from every Docker subprocess, including
+        # the ones that populate the fresh inventory before comparison.
+        docker = c.root / "bin/docker"
+        marker = "args = sys.argv[1:]"
+        source = docker.read_text()
+        self.assertIn(marker, source)
+        docker.write_text(source.replace(marker, marker + """
+import fcntl
+with open(os.environ["PULSAR_MODEL_LIBRARY_LOCK_FILE"]) as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        state = "locked"
+    else:
+        state = "unlocked"
+with open(os.path.join(root, "inventory-locks"), "a") as log:
+    print(state, args[0], file=log)
+"""))
+        row["id"] = "a" * 64
+        c.write()
+        self.refuse(receipt, *args)
+        calls = (c.root / "inventory-locks").read_text().splitlines()
+        self.assertIn("locked inspect", calls)
+        self.assertEqual({line.split()[0] for line in calls}, {"locked"})
+        with lock.open() as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_a_partial_failure_stops_before_the_next_step_and_keeps_the_record(self):
         c = self.cluster
+        lock = c.root / "test.lock"
+        c.env.update(PULSAR_MODEL_LIBRARY_LOCK_FILE=str(lock))
         _, plan, ranks = self.service(3, [0, 1, 2])
         result = c.script(COMMAND, "apply", self.preview("stop-all"), "stop-all", SERVICE_RM_KEEPS=c.node_id(1))
         self.assertEqual(result.returncode, 1, result.stderr)
@@ -627,6 +766,8 @@ REPO_DIR="$SERVICE_FIXTURE"
         self.assertEqual(c.remaining(), ranks[:2])
         self.assertEqual(len(c.removed()), 2)
         self.assertTrue(c.recorded(plan))
+        with lock.open() as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_no_lock_during_review_and_exclusive_lock_through_removal(self):
         c = self.cluster
@@ -637,7 +778,8 @@ REPO_DIR="$SERVICE_FIXTURE"
             fcntl.flock(handle, fcntl.LOCK_SH)
             receipt = self.preview("stop-all")
             result = c.script(COMMAND, "apply", receipt, "stop-all")
-            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.returncode, 75)
+            self.assertIn("the model library is busy", result.stderr)
             self.assertEqual(c.removed(), [])
         # Insert a new service only when removal starts. The checked list must
         # be the only source of IDs, even for Stop all.
