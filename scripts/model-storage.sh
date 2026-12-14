@@ -1213,11 +1213,11 @@ browse() {
   done
 }
 
-# reclaim_menu SPEC PARENT MANIFEST — the recipe's own Stop, Unpin, Purge and Remove home, in
+# reclaim_menu SPEC PARENT MANIFEST PREFIX — the recipe's own Stop, Unpin, Purge and Remove home, in
 # that order and only where the recipe offers them; each runs with its usual
 # preview and confirmation, so pins and container references still hold.
 reclaim_menu() {
-  local spec="$1" kind a b c index rc action path="" focus="" start="" OPERATION_RC
+  local spec="$1" kind a b c index rc action path="" focus="" start="" OPERATION_RC prefix="$4"
   local -a header=() actions=() action_labels=() selected=()
   if [ "$BROWSE_PAGE" = 1 ]; then selected=(--browse --inventory-manifest "$3"); fi
   while true; do
@@ -1242,7 +1242,7 @@ reclaim_menu() {
     echo
     printf '%s\n' "${header[@]}" | emit_frame
     if [ -n "$2" ]; then
-      path="$2 › $RECIPE_MODEL [${spec:0:12}] › Free disk space"
+      path="$2 › $RECIPE_MODEL [$prefix] › Free disk space"
       start=$(menu_position "$focus" "${actions[@]}")
     fi
     index=$(_UI_MENU_PATH="$path" _UI_KEEP_PARENT=1 PULSAR_CHOOSE_DEFAULT="$start" \
@@ -1255,12 +1255,15 @@ reclaim_menu() {
     OPERATION_RC=-1
     perform "$focus" "$(operation_label "${action_labels[$index]}")" "$spec" "$path" 2 \
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
-    [ "$OPERATION_RC" -lt 0 ] || FILES_REFRESH=1
+    if [ "$OPERATION_RC" -ge 0 ]; then
+      FILES_REFRESH=1
+      [ "$BROWSE_PAGE" = 0 ] || return 0
+    fi
   done
 }
 
-# The same page opens from Home and from the catalog, both named Model files
-# and disk space. Files are discovered only after entering this explicit action.
+# File inventory opens from Storage or an explicit catalog check. The
+# standalone command keeps its original headings and actions.
 file_inventory() {
   local columns
   if columns=$(_ui_terminal_columns); then
@@ -1272,29 +1275,33 @@ file_inventory() {
 
 FILES_REFRESH=0
 files_snapshot_menu() {
-  local snapshot="$1" index rc spec label path="$2" start=""
-  local -a specs=() labels=()
-  page_output "" python3 -m model_library.file_inventory render --file "$CATALOG_WORK/files.json" --snapshot "$snapshot" \
+  local snapshot="$1" index rc spec label prefix path="$2" start=""
+  local -a specs=() labels=() prefixes=()
+  page_output "" python3 -m model_library.file_inventory render "${file_options[@]}" --file "$CATALOG_WORK/files.json" --snapshot "$snapshot" \
     || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
-  while IFS=$'\t' read -r spec label; do
+  while IFS=$'\t' read -r spec label prefix; do
     [ -n "$spec" ] || continue
-    specs+=("$spec"); labels+=("$label")
-  done < <(file_inventory recipes --file "$CATALOG_WORK/files.json" --snapshot "$snapshot")
+    specs+=("$spec"); labels+=("$label"); prefixes+=("${prefix:-${spec:0:12}}")
+  done < <(file_inventory recipes "${file_options[@]}" --file "$CATALOG_WORK/files.json" --snapshot "$snapshot")
   # Files no catalog spec uses have no cleanup here: the page above is the whole answer.
   [ "${#specs[@]}" -gt 0 ] || return 0
   # Standalone file management has always refreshed after the recipe.
   if [ "${#specs[@]}" -eq 1 ]; then
-    reclaim_menu "${specs[0]}" "$path" "$snapshot" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
+    reclaim_menu "${specs[0]}" "$path" "$snapshot" "${prefixes[0]}" \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
     [ -n "$path" ] || FILES_REFRESH=1
     return 0
   fi
-  [ -z "$path" ] || path+=" › Clean up through which spec?"
+  local selector="Clean up through which spec?"
+  [ "$BROWSE_PAGE" = 0 ] || selector="Select associated spec"
+  [ -z "$path" ] || path+=" › $selector"
   while true; do
     index=$(_UI_MENU_PATH="$path" _UI_KEEP_PARENT=1 PULSAR_CHOOSE_DEFAULT="$start" \
-      choose_index "Clean up through which spec?" "${labels[@]}" "Back") \
+      choose_index "$selector" "${labels[@]}" "Back") \
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
     [ "$index" -lt "${#specs[@]}" ] || return 0
-    reclaim_menu "${specs[$index]}" "$path" "$snapshot" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
+    reclaim_menu "${specs[$index]}" "$path" "$snapshot" "${prefixes[$index]}" \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
     [ -n "$path" ] || FILES_REFRESH=1
     [ "$FILES_REFRESH" -eq 0 ] || return 0
     start=$index
@@ -1302,9 +1309,14 @@ files_snapshot_menu() {
 }
 
 free_disk_space() {
-  local rc index snapshot label focus="" start=""
-  local path="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Model files and disk space}"
-  local -a ids=() labels=()
+  local rc index snapshot label prefix focus="" start=""
+  local title="Model files and disk space" refresh="Refresh (checks nodes now)"
+  local -a ids=() labels=() prefixes=() file_options=()
+  if [ "$BROWSE_PAGE" = 1 ]; then
+    title="File inventory" refresh="Refresh inventory"
+    file_options=(--management)
+  fi
+  local path="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › $title}"
   catalog_work || return 0
   while true; do
     rc=0
@@ -1326,22 +1338,22 @@ free_disk_space() {
       "$REPO_DIR/pulsar" model budget --json >"$CATALOG_WORK/budget.json" || rc=$?
     [ "$rc" -ne 130 ] || return 130
     while true; do
-      page_output "" python3 -m model_library.file_inventory render --file "$CATALOG_WORK/files.json" --menu \
+      page_output "" python3 -m model_library.file_inventory render "${file_options[@]}" --file "$CATALOG_WORK/files.json" --menu \
         --budget "$CATALOG_WORK/budget.json" \
         || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
-      ids=(); labels=()
-      while IFS=$'\t' read -r snapshot label; do
+      ids=(); labels=(); prefixes=()
+      while IFS=$'\t' read -r snapshot label prefix; do
         [ -n "$snapshot" ] || continue
-        ids+=("$snapshot"); labels+=("$label")
-      done < <(file_inventory choices --file "$CATALOG_WORK/files.json")
+        ids+=("$snapshot"); labels+=("$label"); prefixes+=("${prefix:-${snapshot:0:12}}")
+      done < <(file_inventory choices "${file_options[@]}" --file "$CATALOG_WORK/files.json")
       [ -z "$path" ] || start=$(menu_position "$focus" "${ids[@]}")
       index=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$start" \
-        choose_index "Model files and disk space" "${labels[@]}" "Refresh (checks nodes now)" "Back") \
+        choose_index "$title" "${labels[@]}" "$refresh" "Back") \
         || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
       if [ "$index" -lt "${#ids[@]}" ]; then
         FILES_REFRESH=0
         focus=${ids[$index]}
-        files_snapshot_menu "$focus" "${path:+$path › File set [${focus:0:12}]}" \
+        files_snapshot_menu "$focus" "${path:+$path › File set [${prefixes[$index]}]}" \
           || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
         [ "$FILES_REFRESH" -eq 0 ] || break
       elif [ "$index" -eq "${#ids[@]}" ]; then

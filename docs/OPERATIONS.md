@@ -1640,6 +1640,12 @@ In the catalog menu, a blocked plan offers **Stop** for that Pulsar service
 ### Model files across the nodes
 
 Use **Storage… → File inventory…** to inspect files by machine.
+**Models… → Browse catalog… → Check model files on machines** opens the same list.
+Choose **Refresh inventory** to repeat the file and disk checks.
+The file set ID precedes the name. Select a row to see its full revision and ID.
+If several specs use those files, choose **Select associated spec**.
+Removing serving copies affects the complete recipe. Removing originals
+affects only the selected file set. Review the machines before you confirm.
 For a single model, choose **Models… → Models on this cluster…**.
 The standalone catalog also offers **Model files and disk space (checks nodes now)**. The Model files page
 lists model snapshots across every confirmed node,
@@ -1711,8 +1717,10 @@ where. Each node is named once. The figure is a minimum when a confirmed node, o
 containers, could not be fully checked; a node outside confirmed membership
 counts only where it holds the spec's copies. The snapshot
 choice adds `frees N GiB` when one spec can clean it up and the figure is
-complete. Purge's own preview rechecks every node before anything is deleted. A registered
-snapshot with one catalog spec opens that spec's existing **Stop**, **Unpin
+complete. Purge's own preview rechecks every node before anything is deleted.
+
+In the standalone `./pulsar models files` command, a registered snapshot
+with one catalog spec opens that spec's existing **Stop**, **Unpin
 prepared copies**, **Purge prepared copies** and **Remove home** menu. With
 several specs, **Clean up through which spec?** asks first. Purge still covers
 the selected spec's prepared copies; **Remove home** selects a snapshot. Every

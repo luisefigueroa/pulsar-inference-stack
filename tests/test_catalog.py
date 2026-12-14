@@ -1032,6 +1032,26 @@ raise SystemExit(rc)
         self.assertEqual(actions, [["pulsar", "model", "files", "--json"], ["pulsar", "model", "budget", "--json"]])
         self.assertEqual(questions, "")
 
+    def test_file_inventory_exposes_refresh_and_shared_cleanup_in_plain_words(self):
+        from tests.test_cluster_menu import FORBIDDEN
+        spec = self.add_spec()
+        manifest = self.put_home(spec)
+        scan = self.file_inventory(manifest=manifest, extra_specs=1)
+        _, result, actions, choices, questions = self.browse(
+            ["Check model files on machines", "Refresh inventory", "#0", "#1", "Back", "Back", "Back", "Back"],
+            env_extra=scan, with_home=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(actions, [["pulsar", "model", "files", "--json"], ["pulsar", "model", "budget", "--json"]] * 2)
+        self.assertEqual(questions, "")
+        self.assertIn("File inventory\n[" + manifest[:12] + "] example/model", choices)
+        self.assertIn("Refresh inventory\nBack", choices)
+        self.assertEqual(self.cursor("Select associated spec"), ["", "1"])
+        labels = choices.split("Free disk space from this spec\n", 1)[1].split("\n\n", 1)[0].splitlines()
+        self.assertEqual(labels, ["Stop service…", "Remove protection…", "Remove serving copies…",
+                                  "Remove original files…", "Back"])
+        for label in [*labels, "Refresh inventory", "Select associated spec"]:
+            self.assertIsNone(FORBIDDEN.search(label), label)
+
     def test_browse_opens_a_blocked_purge_preview_with_only_a_pending_path(self):
         plan = {"plan": {"kind": "pulsar-purge-plan", "eligible": False, "views": [], "blockers": ["pinned"]},
                 "incomplete_preparations": [{"node_id": "fixture-node", "stage": "/fixture/staging"}]}
@@ -1262,6 +1282,38 @@ emit_frame() {
         self.assertIn("150 GiB", " ".join(result.stdout.split()))
         self.assertIn("No model files were found in Pulsar's folders", " ".join(result.stdout.split()))
         self.assertIn("Model files and disk space\nRefresh (checks nodes now)\nBack\n", choices)
+
+    def test_file_inventory_titles_keep_the_distinguishing_ids_used_by_the_picker(self):
+        spec = self.add_spec()
+        manifest = self.put_home(spec)
+
+        # Both pairs have the same usual 12-character prefix.
+        def sibling(value):
+            return value[:12] + ("0" if value[12] != "0" else "1") + value[13:]
+
+        def inventory(spec_id):
+            scan = self.file_inventory(manifest=manifest, extra_specs=1)(spec_id)
+            data = json.loads(scan["FILES_FIXTURE"])
+            first = data["result"]["snapshots"][0]
+            first["catalog_specs"][1]["spec_id"] = first["cleanup_spec_ids"][1] = sibling(spec_id)
+            data["result"]["snapshots"].append(dict(first, snapshot_manifest_id=sibling(manifest)))
+            return {"FILES_FIXTURE": json.dumps(data)}
+
+        # The fixture normally records menu labels only. Capture the path Gum uses as the title.
+        self.UI = self.UI.replace(
+            '  local header=', '  echo "${_UI_MENU_PATH:-}" >> "$CHOICES_LOG.paths"\n  local header=')
+        position = sorted([spec["spec_id"], sibling(spec["spec_id"])]).index(spec["spec_id"])
+        _, result, actions, choices, questions = self.browse(
+            ["Check model files on machines", "#1", "Back", "#0", f"#{position}", "Back", "Back", "Back", "Back"],
+            env_extra=inventory, with_home=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        paths = (self.root / "choices.log.paths").read_text().splitlines()
+        for value in (manifest, sibling(manifest)):
+            self.assertIn("--snapshot " + value, choices)
+            self.assertTrue(any(f"File set [{value[:13]}] › Select associated spec" in p for p in paths), paths)
+        self.assertTrue(any(f"example/model [{spec['spec_id'][:13]}] › Free disk space" in p for p in paths), paths)
+        self.assertEqual(actions, [["pulsar", "model", "files", "--json"], ["pulsar", "model", "budget", "--json"]])
+        self.assertEqual(questions, "")
 
     def test_model_files_opens_registered_recipes_existing_cleanup_previews(self):
         plan = {"plan": {"kind": "pulsar-purge-plan", "eligible": True, "blockers": [], "views": [],

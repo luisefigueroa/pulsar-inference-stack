@@ -695,6 +695,8 @@ class PurgeEstimate(unittest.TestCase):
         self.assertNotIn("frees", self.run_main(document, "choices"))
         page = " ".join(self.run_main(document, "render", "--snapshot", target["snapshot_manifest_id"]).split())
         self.assertIn("is blocked: pinned on alpha-3 (its draft snapshot).", page)
+        home = self.run_main(document, "render", "--management", "--snapshot", target["snapshot_manifest_id"])
+        self.assertIn("protected on alpha-3 (its draft file set). Choose Remove protection first.", " ".join(home.split()))
         # Without the draft's pin the target's figure stands.
         draft["locations"][0]["bindings"], draft["locations"][0]["pinned"] = [self.binding()], False
         self.assertIn("— frees 102 GiB", self.run_main(document, "choices"))
@@ -765,6 +767,38 @@ class PurgeEstimate(unittest.TestCase):
                     contextlib.redirect_stdout(output):
                 self.assertEqual(main([command, "--file", str(path), *arguments]), 0)
         return output.getvalue()
+
+    def test_home_file_inventory_keeps_similar_file_sets_and_specs_distinct_at_32_columns(self):
+        first, second = (self.entry(self.copy("1")) for _ in range(2))
+        for value, suffix in ((first, "a"), (second, "b")):
+            value.update(model_id="organization/very-long-model-name-" + suffix,
+                         snapshot_manifest_id="1" * 12 + suffix * 52)
+        specs = ["2" * 12 + char * 52 for char in "ef"]
+        first["cleanup_spec_ids"] = specs
+        first["locations"] = [self.copy("1", self.binding(specs[0]))]
+        first["catalog_specs"] = [{"spec_id": spec, "model_id": first["model_id"], "snapshot": "target"}
+                                  for spec in specs]
+        document = Page.document(self.nodes(), [first, second])
+        choices = self.run_main(document, "choices", "--management", columns=32).splitlines()
+        self.assertEqual(len(choices), 2)
+        for line, value in zip(choices, (first, second)):
+            key = value["snapshot_manifest_id"]
+            self.assertTrue(line.startswith(f"{key}\t[{key[:13]}] {value['model_id']} @ aaaaaaaa"), line)
+            self.assertTrue(line.endswith(f"\t{key[:13]}"), line)
+        args = ("--management", "--snapshot", first["snapshot_manifest_id"])
+        rows = self.run_main(document, "recipes", *args, columns=32).splitlines()
+        self.assertEqual(rows, [f"{spec}\tSpec [{spec[:13]}] — target\t{spec[:13]}" for spec in specs])
+        details = self.run_main(document, "render", *args, columns=32)
+        self.assertIn(first["model_commit"], "".join(details.split()))
+        self.assertIn(first["snapshot_manifest_id"], "".join(details.split()))
+        prose = " ".join(details.split())
+        self.assertIn(f"Removing serving copies for [{specs[0][:13]}] would free", prose)
+        self.assertIn(f"No serving copies of this file set are recorded for [{specs[1][:13]}]", prose)
+
+        first["locations"][0]["container_references"] = [self.service(specs[1])]
+        blocker = purge_line(first, specs[0], self.nodes(), management=True)
+        self.assertIn(f"Removing serving copies for [{specs[0][:13]}] is blocked", blocker)
+        self.assertIn(f"Stop {first['model_id']} [{specs[1][:13]}] first", blocker)
 
     def test_snapshot_page_and_choice_say_what_purge_would_free(self):
         entry = self.entry(self.copy("1", kind="home"), self.copy("2"))
