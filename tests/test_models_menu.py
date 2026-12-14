@@ -106,6 +106,10 @@ class Menu(Harness):
         self.assert_no_unapproved_authority()
         return self.text(result)
 
+    def assert_storage_step(self, command):
+        preview = command + " --plan --json"
+        self.assertEqual(self.commands(), SCAN + [preview, preview, command + " --yes"] + SCAN)
+
     def again(self):
         """Before another run of the menu in one test: it starts at its first answer, with its own logs."""
         for name in ("answers.n", "choose.log", "pulsar.log"):
@@ -904,6 +908,57 @@ class FreeUpSpace(Menu):
         self.assertEqual([row[0] for row in self.menus()], ["Models and disk space"])
         self.assertEqual(self.commands(), SCAN)
 
+    def test_storage_distinguishes_originals_from_serving_copies_before_approval(self):
+        self.storage("free", "Remove org/model from the cluster: frees 636 GiB", "enter",
+                     "Remove org/model from spark-2 and spark-3: frees 424 GiB", "enter", "Back")
+        self.assertEqual(len(self.menus()), 5)
+        self.assertEqual(self.menus()[1], ["Free up space", "Cancel", "Remove model from cluster",
+                                           "Back up first, then remove…"])
+        self.assertEqual(self.menus()[3], ["Free up space", "Cancel", "Remove serving copies"])
+        self.assertEqual(self.commands(), SCAN + [f"model purge {SPEC} --plan --json"] * 2)
+
+    def test_storage_clears_the_reviewed_unfinished_copy(self):
+        stage = {"path": "/fixture/views/.pending-a", "kind": "incomplete", "preparation_spec_id": SPEC,
+                 "preparation_snapshot_manifest_id": MODEL, "container_references": []}
+        self.fixture("files", envelope(files([], nodes=[node("n0", "spark-1", unfinished=[stage])])))
+        preview = purge_preview()
+        preview["result"]["incomplete_preparations"] = [
+            {"node_id": "n0", "stage": stage["path"], "spec_id": SPEC, "snapshot_manifest_id": MODEL}]
+        self.fixture("purge-plan", preview)
+        self.storage("free", "Clear 1 unfinished copy of org/model on spark-1: space to recover is unknown",
+                     "Clear unfinished copies", "Continue", "Back")
+        self.assertEqual(self.menus()[1], ["Free up space", "Cancel", "Clear unfinished copies"])
+        self.assert_storage_step(f"model purge {SPEC}")
+
+    def test_storage_removes_protection_without_removing_the_files(self):
+        self.fixture("files", envelope(files([ready_model(pinned=True)])))
+        self.storage("free", "Stop keeping org/model", "Remove protection", "Continue", "Back")
+        self.assertEqual(self.menus()[1], ["Free up space", "Cancel", "Remove protection"])
+        self.assert_storage_step(f"model unpin {SPEC}")
+
+    def test_storage_checks_the_other_file_set_before_offering_either_removal(self):
+        from tests.test_models_page import served
+        member = {"model_id": "org/model", "model_commit": "c" * 40, "archive": None}
+        self.entries(recipe(snapshots={
+            "target": {**member, "snapshot_manifest_id": MODEL, "home": {"node_id": "n0"}},
+            "draft": {**member, "model_id": "org/draft", "snapshot_manifest_id": DRAFT, "home": {"node_id": "n1"}}}))
+        for state in ("available", "protected", "mounted"):
+            with self.subTest(state=state):
+                self.again()
+                copy = location("n2", "prepared", binding(pinned=state == "protected"),
+                                users=[served("n2")] if state == "mounted" else [])
+                draft = entry(DRAFT, "org/draft", [home("n1", binding()), copy], 4 * G, specs=[SPEC])
+                draft["catalog_specs"][0]["snapshot"] = "draft"
+                self.fixture("files", envelope(files([ready_model(), draft])))
+                text = self.storage("free", "Back")
+                if state == "available":
+                    self.assertEqual(self.menus()[0][1:-1], ["Remove org/model from the cluster: frees 644 GiB",
+                                                             "Remove org/model from spark-2 and spark-3: frees 428 GiB"])
+                else:
+                    self.assertIn("spark-3", text)
+                    self.assertEqual(self.menus()[0][1:-1], ["Stop keeping org/model"] if state == "protected" else [])
+                self.assertEqual(self.commands(), SCAN)
+
     def test_removing_from_serving_nodes_is_a_purge_plan_that_starts_on_cancel_then_looks_again(self):
         result = self.run_menu(["Free up space…", "Remove org/model from spark-2 and spark-3: frees 424 GiB",
                                 "Go ahead", "Continue", "Back", "Back"])
@@ -1239,6 +1294,25 @@ class FilesWithNoRecipe(Menu):
         self.fixture("files", envelope(files([ready_model(), entry(self.files_id, "new/model", [home("n1")], 100 * G,
                                                                    archive=archive)])))
 
+    def test_storage_uses_the_saved_manifest_to_move_files_without_a_recipe(self):
+        self.fixture("move-plan", envelope({"kind": "pulsar-home-move-plan", "snapshot_manifest_id": self.files_id,
+                                            "source_node": "n1", "destination_node": "n2",
+                                            "transfer_route": "controller-stream-relay"}))
+        self.storage("move", "Move new/model @ cccccccc from spark-2", "spark-3 (1.80 TiB free after its reserve)",
+                     "Move model files", "Continue", "Back")
+        self.assert_storage_step(f"model move --manifest {self.manifest} --node spark-3")
+
+    def test_storage_backs_up_and_verifies_the_same_manifest_without_a_recipe(self):
+        self.storage("archives", "Back up a model…", "Back up new/model @ cccccccc", "Create backup",
+                     "Continue", "Back", "Back")
+        self.assert_storage_step(f"model archive create --manifest {self.manifest}")
+        self.scan(archive={"verified": True, "verified_at": "2020-01-01T00:00:00Z", "root": str(self.archive),
+                           "snapshot_manifest_id": self.files_id})
+        self.again()
+        self.storage("archives", "Verify backups…", "Check the archive of new/model @ cccccccc", "Verify backup",
+                     "Continue", "Back", "Back")
+        self.assertEqual(self.commands(), SCAN + [f"model archive verify --manifest {self.manifest}"] + SCAN)
+
     def check_storage_archive_setup(self):
         ui = self.root / "scripts/ui.sh"
         ui.write_text("unset PULSAR_COLD_ROOT\n" + (ROOT / "scripts/ui.sh").read_text() + ui.read_text())
@@ -1438,6 +1512,34 @@ class FilesWithNoRecipe(Menu):
 
 
 class Intents(Menu):
+    def test_storage_moves_the_selected_recipe_to_the_chosen_machine(self):
+        self.entries(recipe(nodes=1))
+        self.fixture("files", envelope(files([entry(MODEL, "org/model", [home("n0")], specs=[SPEC])])))
+        self.fixture("move-plan", envelope({"kind": "pulsar-home-move-plan", "source_node": "n0",
+                                            "snapshot_manifest_id": MODEL, "destination_node": "n2",
+                                            "transfer_route": "direct-ssh-roce"}))
+        self.storage("move", "Move org/model from spark-1", "spark-3 (1.80 TiB free after its reserve)",
+                     "Move model files", "Continue", "Back")
+        self.assert_storage_step(f"model move {SPEC} --node spark-3")
+
+    def test_storage_creates_and_verifies_the_selected_recipe_backup(self):
+        self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "home": home("n0"),
+                                               "archive_root": str(self.archive), "snapshot_manifest_id": MODEL}))
+        self.storage("archives", "Back up a model…", "Back up org/model", "Create backup", "Continue", "Back", "Back")
+        self.assert_storage_step(f"model archive create {SPEC}")
+        self.entries(recipe(archive=dict(archived(), root=str(self.archive))))
+        self.again()
+        self.storage("archives", "Verify backups…", "Check the archives of org/model", "Verify backup",
+                     "Continue", "Back", "Back")
+        self.assertEqual(self.commands(), SCAN + [f"model archive verify {SPEC}"] + SCAN)
+
+    def test_storage_opens_the_shared_archive_editor_and_back_saves_nothing(self):
+        self.storage("archives", "Archive location…", "Back", "Back", **self.use_archive_editor())
+        self.assertEqual(self.menus()[1][0], "Archive storage")
+        self.assertEqual(self.menus()[2], self.menus()[0])
+        self.assertEqual(self.commands(), SCAN * 2)
+        self.assertFalse((self.root / ".env").exists())
+
     def test_keep_a_model_ready_is_pin_by_that_name(self):
         result = self.run_menu(["Keep a model on the cluster…", "Keep org/model on the cluster", "Go ahead", "Continue", "Back", "Back"])
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1523,6 +1625,14 @@ class LookForFiles(Menu):
                                                "manifest": {"manifest_id": MODEL},
                                                "home": {"node_id": "n0", "hub_path": folder["hub_path"],
                                                         "snapshot_manifest_id": MODEL}}))
+
+    def test_storage_registers_unregistered_files_only_for_the_chosen_recipe(self):
+        self.shared_original()
+        self.storage("find", "1", "Register existing files", "Back")
+        self.assertEqual(len(self.menus()), 3)
+        self.assertIn(OTHER[:8], self.menus()[0][2])
+        self.assertEqual(self.menus()[1], ["Review unregistered files", "Cancel", "Register existing files"])
+        self.assert_storage_step(f"model acquire {OTHER} --node spark-1")
 
     def test_registration_asks_before_choosing_a_recipe_and_returns_to_the_verified_model(self):
         self.shared_original()
