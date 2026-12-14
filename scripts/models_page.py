@@ -1768,6 +1768,9 @@ def compose(cluster: Cluster, target: str, *, previews: dict | None = None, arch
         verdict, reason = assess(step, document, rc, cluster.names, initial=True)
         if verdict == "skip":
             step["skip"] = reason
+            if kind == "cluster" and step["kind"] == "purge":
+                # The next scan can still list this step until its own preview runs.
+                plan.setdefault("skipped_purges", []).append([step["command"], step["facts"]])
         elif verdict != "same":
             plan["blocked"].append(f"Step {index + 1} cannot run as planned: {reason}.")
         else:
@@ -2001,7 +2004,7 @@ def _offer_backup(cluster: Cluster, plan: dict, *, verified: bool) -> None:
         plan["notes"].append("Backing it up first needs the archive location; Cluster… → Settings… sets it.")
 
 
-def check_removal_selection(cluster: Cluster, selected: dict, plan: dict) -> None:
+def check_removal_selection(cluster: Cluster, selected: dict, plan: dict, *, before_previews: bool = False) -> None:
     """The editor may have been open while files, their users or membership changed."""
     from model_library.file_inventory import OUTSIDE_MEMBERSHIP
     current = [node["node_id"] for node in cluster.nodes if node.get("error") != OUTSIDE_MEMBERSHIP]
@@ -2009,14 +2012,19 @@ def check_removal_selection(cluster: Cluster, selected: dict, plan: dict) -> Non
             or cluster.files.get("issues") != [] or not cluster.archive_root):
         raise ValueError("could not confirm every machine, its files and the archive location. Refresh before retrying")
 
-    def removal_steps(review):
-        return [(step["command"], step["facts"]) for step in review["steps"] if step["kind"] != "archive"]
+    def removal_steps(review, *, pending=False):
+        # Permit only the same skipped purge to reach its read-only preview.
+        # Compare all remaining steps again before offering confirmation.
+        skipped = selected.get("skipped_purges", []) if pending else []
+        return [(step["command"], step["facts"]) for step in review["steps"]
+                if step["kind"] != "archive"
+                and not (step["kind"] == "purge" and [step["command"], step["facts"]] in skipped)]
 
     if (not isinstance(selected, dict) or selected.get("kind") != PLAN_KIND or selected.get("blocked")
             or selected.get("target") != plan["target"] or plan["intent"] not in ("cluster", "files")
             or selected.get("machines") != [[node, cluster.host(node)] for node in current]
             or not any(step["kind"] == "archive" for step in plan["steps"])
-            or removal_steps(selected) != removal_steps(plan)):
+            or removal_steps(selected) != removal_steps(plan, pending=before_previews)):
         raise ValueError("the removal or backup choices changed. Review the files again")
 
 
@@ -3343,7 +3351,8 @@ def main(argv: list[str] | None = None) -> int:
                     loaded[name] = (load_json(path), codes.get(name, 0))
                 plan = compose(cluster, args.target, previews=loaded, archive_first=args.archive_first)
                 if args.selected_removal:
-                    check_removal_selection(cluster, load_json(args.selected_removal), plan)
+                    check_removal_selection(cluster, load_json(args.selected_removal), plan,
+                                            before_previews=args.command == "previews")
                 if args.command == "previews":
                     # INDEX, a tab, then the preview's arguments, each after a tab.
                     for index, step in enumerate(plan["steps"]):

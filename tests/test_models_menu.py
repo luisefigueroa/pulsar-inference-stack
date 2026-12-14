@@ -375,20 +375,36 @@ class LocalModels(Menu):
         self.assert_no_unapproved_authority()
         return result
 
-    def test_removal_opens_archive_setup_then_rechecks_the_files_with_cancel_selected(self):
+    def preview_removal_after_archive_setup(self):
         ui = self.root / "scripts/ui.sh"
         ui.write_text("unset PULSAR_COLD_ROOT\n" + ui.read_text())
         self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "snapshot_manifest_id": MODEL,
                                                "home": home("n0"), "archive_root": str(self.archive)}))
-        self.walk(["0", "Free up space…", "0", "Back up first, then remove…", "Set archive location…",
-                   "Set archive location", str(self.archive), "yes", "Back", "enter", "Back", "Back"],
-                  **self.use_archive_editor())
+        result = self.walk(["0", "Free up space…", "0", "Back up first, then remove…", "Set archive location…",
+                            "Set archive location", str(self.archive), "yes", "Back", "enter", "Back", "Back"],
+                           **self.use_archive_editor())
         self.assertIn(str(self.archive), (self.root / ".env").read_text())
         purge = f"model purge {SPEC} --plan --json"
         self.assertEqual(self.commands(), SCAN + [purge] + SCAN + [f"model archive create {SPEC} --plan --json", purge])
-        self.assertEqual(self.menus()[-3], ["Free up space", "Cancel", "Back up, then remove model files"])
         self.assertIn("Set archive location\t1", self.default_log.read_text().splitlines())
         self.assertEqual(self.ran(), [])
+        return result
+
+    def test_removal_opens_archive_setup_then_rechecks_the_files_with_cancel_selected(self):
+        self.preview_removal_after_archive_setup()
+        self.assertEqual(self.menus()[-3], ["Free up space", "Cancel", "Back up, then remove model files"])
+
+    def test_archive_setup_rechecks_a_purge_that_still_has_nothing_to_remove(self):
+        self.fixture("purge-plan", purge_preview())
+        result = self.preview_removal_after_archive_setup()
+        self.assertEqual(self.menus()[-3], ["Free up space", "Cancel", "Back up, then remove model files"])
+        self.assertNotIn("removal or backup choices changed", result.stderr)
+
+    def test_a_skipped_purge_that_would_now_remove_copies_needs_a_new_review(self):
+        self.fixture("purge-plan", purge_preview(), nth=1)
+        result = self.preview_removal_after_archive_setup()
+        self.assertEqual(self.menus()[-3], ["Plan not made", "Continue"])
+        self.assertIn("removal or backup choices changed", result.stderr)
 
     def test_declining_archive_setup_during_removal_changes_nothing(self):
         self.walk(["0", "Free up space…", "0", "Back up first, then remove…", "enter", "Back", "Back"])

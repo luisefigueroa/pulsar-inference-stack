@@ -774,6 +774,29 @@ class Plans(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     mp.check_removal_selection(changed, selected, plan)
 
+    def test_only_the_same_skipped_purge_can_be_previewed_again_after_archive_setup(self):
+        target = f"cluster:{SPEC}"
+        found = cluster([recipe()], files([ready_model()]))
+        found.caller = "models"
+        found.archive_root = "/fixture/archive"
+        skipped = mp.compose(found, target, previews={"0": (purge_preview(), 0)})
+        selected = json.loads(json.dumps(skipped))
+        self.assertEqual([step["kind"] for step in selected["steps"]], ["remove"])
+        pending = mp.compose(found, target, archive_first=True)
+        mp.check_removal_selection(found, selected, pending, before_previews=True)
+        with self.assertRaisesRegex(ValueError, "choices changed"):
+            mp.check_removal_selection(found, selected, pending)
+        for field in ("command", "facts"):
+            with self.subTest(field=field):
+                changed = json.loads(json.dumps(pending))
+                purge = next(step for step in changed["steps"] if step["kind"] == "purge")
+                if field == "command":
+                    purge["command"][3] = OTHER
+                else:
+                    purge["facts"]["nodes"].append("n0")
+                with self.assertRaisesRegex(ValueError, "choices changed"):
+                    mp.check_removal_selection(found, selected, changed, before_previews=True)
+
     def test_a_saved_receipt_cannot_replace_a_requested_backup_after_archive_setup(self):
         for target, manifest, specs in ((f"cluster:{SPEC}", MODEL, [SPEC]), (f"files:{NEW}", NEW, [])):
             with self.subTest(target=target):
