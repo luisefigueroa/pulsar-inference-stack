@@ -742,6 +742,79 @@ class Plans(unittest.TestCase):
         self.assertEqual(step["shown"], f"./pulsar model purge {SPEC[:12]} --yes")
         self.assertEqual(mp.plan_choices(plan), [("cancel", "Cancel"), ("go", "Go ahead")])
 
+    def test_archive_setup_cannot_retarget_removal_or_treat_a_partial_scan_as_complete(self):
+        target = f"cluster:{SPEC}"
+        original = cluster([recipe()], files([ready_model()]), archive_location="not-configured")
+        original.caller = "storage"
+        selected = json.loads(json.dumps(mp.compose(original, target)))
+        self.assertEqual(mp.plan_choices(selected, home=True)[-1], ("archive-first", "Back up first, then remove…"))
+        current = cluster([recipe()], files([ready_model()]))
+        current.archive_root = "/archive"
+        fresh = mp.compose(current, target, archive_first=True)
+        mp.check_removal_selection(current, selected, fresh)
+        for change in ("machine", "manifest", "previous", "verified", "users", "incomplete", "unavailable"):
+            with self.subTest(change=change):
+                changed = cluster([recipe()], files([ready_model()]))
+                changed.archive_root = "/archive"
+                plan = json.loads(json.dumps(fresh))
+                if change == "machine":
+                    changed.nodes[0]["hostname"] = "reassigned"
+                elif change == "manifest":
+                    plan["steps"][-1]["facts"]["manifest"] = OTHER_FILES
+                elif change == "previous":
+                    plan["target"] = f"cluster:{OTHER}"
+                elif change == "verified":
+                    plan["steps"].pop(0)
+                elif change == "users":
+                    plan["steps"][1]["facts"]["copies"] = []
+                elif change == "incomplete":
+                    changed.nodes.pop()
+                else:
+                    changed.archive_root = ""
+                with self.assertRaises(ValueError):
+                    mp.check_removal_selection(changed, selected, plan)
+
+    def test_a_saved_receipt_cannot_replace_a_requested_backup_after_archive_setup(self):
+        for target, manifest, specs in ((f"cluster:{SPEC}", MODEL, [SPEC]), (f"files:{NEW}", NEW, [])):
+            with self.subTest(target=target):
+                item = entry(manifest, "org/model", [home("n0")], specs=specs, archive=archived(manifest=manifest))
+                found = cluster([recipe()], files([item]), saved={NEW: NEW_FILE}, archive_location="not-configured")
+                found.caller = "storage"
+                selected = mp.compose(found, target)
+                self.assertIn(("archive-first", "Back up first, then remove…"), mp.plan_choices(selected, home=True))
+                found.archive_location = "configured"
+                found.archive_root = "/fixture/archive"
+                fresh = mp.compose(found, target, archive_first=True)
+                mp.check_removal_selection(found, selected, fresh)
+                self.assertEqual([step["kind"] for step in fresh["steps"]], ["archive", "remove"])
+                self.assertEqual(mp.plan_choices(fresh, home=True)[0], ("cancel", "Cancel"))
+
+    def test_unbound_originals_are_rechecked_after_setup_and_backup(self):
+        for target, manifest, specs in ((f"cluster:{SPEC}", MODEL, [SPEC]), (f"files:{NEW}", NEW, [])):
+            with self.subTest(target=target):
+                original = home("n0")
+                item = entry(manifest, "org/model", [original], specs=specs)
+                found = cluster([recipe()], files([item]), saved={NEW: NEW_FILE})
+                found.archive_root = "/fixture/archive"
+                found.caller = "storage"
+                selected = mp.compose(found, target)
+                approved = mp.compose(found, target, archive_first=True)
+                mp.check_removal_selection(found, selected, approved)
+                approved["steps"][0]["facts"]["archive_root"] = found.archive_root
+                item["archive"] = archived(0, manifest=manifest)
+                self.assertEqual(mp.after_backup(found, approved), "same")
+                for key in ("path", "hub_path"):
+                    item["locations"] = [dict(original, **{key: "/fixture/new"})]
+                    self.assertEqual(mp.after_backup(found, approved), "changed")
+                    item["archive"] = None
+                    with self.assertRaisesRegex(ValueError, "choices changed"):
+                        mp.check_removal_selection(found, selected, mp.compose(found, target, archive_first=True))
+                    item["archive"] = archived(0, manifest=manifest)
+                for change in ({"state": "missing"}, {"container_references": [served("n0")]}, {"path": None}):
+                    item["locations"] = [dict(original, **change)]
+                    self.assertTrue(mp.compose(found, target)["blocked"])
+                    self.assertNotIn(mp.after_backup(found, approved), ("same", "changed"))
+
     def test_remove_from_the_cluster_without_an_archive_offers_backing_up_first(self):
         found = cluster([recipe()], files([ready_model()]))
         plan = mp.compose(found, f"cluster:{SPEC}")
@@ -835,6 +908,13 @@ class Plans(unittest.TestCase):
                 step["facts"]["archive_root"] = "/fixture/archive"
         main["archive"] = archived()
         self.assertIn("no verified backup", mp.after_backup(found, approved))
+        # Direct removal remains optional. Backup first must revisit the target
+        # even if its receipt predates a missing or damaged archive.
+        direct = mp.compose(found, f"cluster:{SPEC}")
+        self.assertEqual([step["kind"] for step in direct["steps"]], ["purge", "remove", "remove"])
+        reviewed = mp.compose(found, f"cluster:{SPEC}", archive_first=True)
+        self.assertEqual([step["facts"]["manifest"] for step in reviewed["steps"] if step["kind"] == "archive"],
+                         [MODEL, DRAFT])
         for invalid in ({"verified": False}, {"verified_at": None}, {"root": "/fixture/other"},
                         {"verified_at": "unknown"}, {"verified_at": utc(NOW + timedelta(seconds=1))},
                         {"snapshot_manifest_id": MODEL}):
@@ -842,6 +922,9 @@ class Plans(unittest.TestCase):
             self.assertIn("no verified backup", mp.after_backup(found, approved))
         draft["archive"] = dict(archived(), snapshot_manifest_id=DRAFT)
         self.assertEqual(mp.after_backup(found, approved), "same")
+        # Saved receipts alone must not cover a set omitted from this run.
+        partial = dict(approved, steps=approved["steps"][1:])
+        self.assertIn("required file sets could not be confirmed", mp.after_backup(found, partial))
         for change in ("missing", "reordered", "issue"):
             doc = files([main, draft])
             if change == "missing":
@@ -1101,13 +1184,34 @@ class Plans(unittest.TestCase):
             self.assertIn("No backup is replaced.", brief)
             self.assertNotIn("Existing backups are verified", brief)
 
+    def test_backup_binds_the_scan_to_both_original_paths_and_the_configured_destination(self):
+        found = cluster([recipe()], files([ready_model()]))
+        found.archive_root = "/fixture/archive"
+        approved = {"kind": "pulsar-archive-plan", "home": home("n0"), "snapshot_manifest_id": MODEL,
+                    "archive_root": found.archive_root, "archive_action": "copy"}
+        for target in ("backup:", "cluster:"):
+            def preview(**change):
+                return mp.compose(found, target + SPEC, archive_first=target == "cluster:",
+                                  previews={"0": (dict(approved, **change), 0)})
+
+            self.assertFalse(preview()["blocked"])
+            for key in ("hub_path", "path"):
+                missing = home("n0")
+                del missing[key]
+                for original in (home("n0", **{key: "/fixture/different"}), missing):
+                    with self.subTest(target=target, key=key, missing=key not in original):
+                        self.assertEqual(mp.plan_choices(preview(home=original)), [("cancel", "Cancel")])
+            for change in (dict(archive_root="/fixture/other"), dict(home="invalid")):
+                with self.subTest(target=target, change=change):
+                    self.assertEqual(mp.plan_choices(preview(**change)), [("cancel", "Cancel")])
+
     def test_backup_decision_uses_each_destinations_current_presence_before_removal_too(self):
         row = recipe(snapshots={"target": {"snapshot_manifest_id": MODEL, "model_id": "org/model"},
                                 "draft": {"snapshot_manifest_id": DRAFT, "model_id": "org/draft"}})
         draft = entry(DRAFT, "org/draft", [home("n1", binding())], 4 * G, specs=[SPEC])
         found = cluster([row], files([ready_model(), draft]))
         for action in ("verify", "copy"):
-            previews = {str(i): ({"kind": "pulsar-archive-plan", "home": {"node_id": host},
+            previews = {str(i): ({"kind": "pulsar-archive-plan", "home": home(host),
                                    "archive_root": "/fixture/archive", "snapshot_manifest_id": manifest,
                                    "archive_action": "verify" if i == 0 else action}, 0)
                         for i, (manifest, host) in enumerate([(MODEL, "n0"), (DRAFT, "n1")])}
@@ -2010,16 +2114,22 @@ class FilesWithNoRecipe(unittest.TestCase):
         plan = mp.compose(self.found(), f"files:{NEW}", archive_first=True)
         archive, remove = plan["steps"]
         removal = {"kind": "pulsar-home-removal-plan", "snapshot_manifest_id": NEW, "eligible": True,
-                   "home": {"node_id": "n1"}}
+                   "home": home("n1")}
         self.assertEqual(mp.assess(remove, {"ok": True, "result": removal}), ("same", ""))
+        for key in ("path", "hub_path"):
+            changed = dict(removal, home=home("n1", **{key: "/fixture/new"}))
+            self.assertEqual(mp.assess(remove, {"ok": True, "result": changed})[0], "differs")
         # The file is read again when the step's turn comes: another manifest in it is not what was approved.
         self.assertEqual(mp.assess(remove, {"ok": True, "result": {**removal, "snapshot_manifest_id": "o" * 64}}),
                          ("differs", "its manifest file names other files now than when the plan was made"))
         self.assertEqual(mp.assess(remove, {"ok": True, "result": {**removal, "home": {"node_id": "n2"}}}, 0, NAMES)[0],
                          "differs")
-        copy = {"kind": "pulsar-archive-plan", "snapshot_manifest_id": NEW, "home": {"node_id": "n1"},
+        copy = {"kind": "pulsar-archive-plan", "snapshot_manifest_id": NEW, "home": home("n1"),
                 "archive_root": "/fixture/archive"}
         self.assertEqual(mp.assess(archive, {"ok": True, "result": copy}), ("same", ""))
+        for key in ("path", "hub_path"):
+            changed = dict(copy, home=home("n1", **{key: "/fixture/new"}))
+            self.assertEqual(mp.assess(archive, {"ok": True, "result": changed})[0], "differs")
         self.assertEqual(mp.assess(archive, {"ok": True, "result": {**copy, "snapshot_manifest_id": "o" * 64}})[0],
                          "differs")
         self.assertEqual(mp.assess(remove, {"ok": False, "error": {"message": "no home is registered"}}, 2),

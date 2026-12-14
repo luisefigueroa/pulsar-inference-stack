@@ -135,10 +135,11 @@ capture() {
       *) FILES_ERROR=$(<"$WORK/files.err"); FILES_ERROR=${FILES_ERROR:-the storage check failed}; return 0 ;;
     esac
   fi
-  if ! "$REPO_DIR/pulsar" models list --json >"$CATALOG"; then
+  "$REPO_DIR/pulsar" models list --json >"$CATALOG" || {
+    [ "$?" != 130 ] || return 130
     FILES_ERROR="the catalog could not be read; the reason is above"
     return 0
-  fi
+  }
   spin "Checking model files on every node…" bash -c '"$@" 2>"$0"' "$WORK/files.err" \
     "$REPO_DIR/pulsar" model files --json >"$FILES" || rc=$?
   [ "$rc" -ne 130 ] || return 130
@@ -447,7 +448,23 @@ plan_page() {
         [ "$rc" = "$REVIEW_REMOVAL" ] || return "$rc"
         extra=()
         cancelled=$CHANGED ;;
-      archive-first) extra=(--archive-first) ;;
+      archive-first)
+        extra=(--archive-first)
+        if (( ${#origin[@]} )); then
+          archive_ready "$MODELS_PATH › $title" || {
+            rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return "$cancelled"
+          }
+          # The editor changes settings only. Check the same selection on a
+          # new scan and rebuild the plan with Cancel selected.
+          forget
+          capture after-configuration || return $?
+          if [ -n "$FILES_ERROR" ]; then
+            printf '\nCould not check model files after archive setup. No backup or removal ran.\n' | text
+            wait_continue "$title" || return $?
+            return "$CHANGED"
+          fi
+          extra+=(--selected-removal "$PLAN")
+        fi ;;
       *) return "$cancelled" ;;
     esac
   done
