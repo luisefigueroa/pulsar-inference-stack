@@ -1422,9 +1422,14 @@ START_CHOICE_LABELS = {
     "verbose": "Rerun the checks with full diagnostics",
 }
 
+BROWSE_RECOVERY = {
+    **BROWSE_LABELS, "topology-menu": "Manage machines…", "topology-check": "Check machines and network",
+    "doctor": "Run diagnostics", "inventory": "Detailed inventory…", "verbose": "Run checks with full diagnostics",
+}
+
 
 def start_choices(records: list[dict], row: dict, archive_location: str,
-                  stops: list[tuple[str, str, str]] | tuple = ()) -> list[tuple[str, ...]]:
+                  stops: list[tuple[str, str, str]] | tuple = (), *, browse: bool = False) -> list[tuple[str, ...]]:
     """(action, label) choices for recorded start blockers, without duplicates.
 
     Actions name existing menu operations, or one of START_CHOICE_LABELS. A
@@ -1459,10 +1464,9 @@ def start_choices(records: list[dict], row: dict, archive_location: str,
                 continue
             if kind == "inventory":
                 choices.extend(("stop-other", *stop) for stop in stops)
-            if kind in START_CHOICE_LABELS:
-                choices.append((kind, START_CHOICE_LABELS[kind]))
-            elif kind in offered:
-                choices.append((kind, LABELS[kind]))
+            if kind in START_CHOICE_LABELS or kind in offered:
+                labels = START_CHOICE_LABELS if kind in START_CHOICE_LABELS else LABELS
+                choices.append((kind, BROWSE_RECOVERY[kind] if browse else labels[kind]))
     return choices
 
 
@@ -1610,7 +1614,7 @@ def services_in_the_way(inventory: dict, row: dict, node_ids: list[str], catalog
     return stops, notes
 
 
-def stop_other_label(service: dict, width: int) -> str:
+def stop_other_label(service: dict, width: int, *, browse: bool = False, prefix: int = 0) -> str:
     """Stop MODEL on HOSTS (port P · N GiB per node), fitted to WIDTH.
 
     The facts are shown only when known, and say why the service is in the
@@ -1621,19 +1625,26 @@ def stop_other_label(service: dict, width: int) -> str:
     way to the spec prefix, before which the name is cut as far as needed.
     """
     count = len(service["hosts"])
-    name, hosts = clean(service["name"]), ", ".join(service["hosts"]) or "its nodes"
+    unit = "machine" if browse else "node"
+    identity = f" [{service['conf'][:prefix]}]" if prefix else ""
+    name, hosts = clean(service["name"]), ", ".join(service["hosts"]) or f"its {unit}s"
     facts = []
     if service.get("port") is not None:
         facts.append(f"port {service['port']}")
     if service.get("mib") is not None:
-        facts.append(gib_text(service["mib"]) + (" per node" if count > 1 else ""))
-    places = [f" on {hosts}"] + ([f" on {count} nodes"] if count > 1 else [])
+        facts.append(gib_text(service["mib"]) + (f" per {unit}" if count > 1 else ""))
+    places = [f" on {hosts}"] + ([f" on {count} {unit}s"] if count > 1 else [])
     with_facts = [place + f" ({' · '.join(facts)})" for place in places] if facts else []
     for tail, least in ([(tail, len(name)) for tail in with_facts] + [(tail, STOP_NAME_ROOM) for tail in with_facts]
                         + [(places[0], len(name)), (places[0], STOP_NAME_ROOM)]):
-        room = width - len("Stop ") - len(tail)
+        room = width - len("Stop ") - len(tail) - len(identity)
         if room >= min(least, len(name)):
-            return f"Stop {_keep_end(name, room)}{tail}"
+            return f"Stop {_keep_end(name, room)}{tail}{identity}"
+    # A long shared prefix may need more than one line. The Home picker
+    # wraps the ID and keeps its end, which distinguishes the services.
+    if identity:
+        room = max(STOP_NAME_ROOM, width - len("Stop ") - len(identity))
+        return f"Stop {_keep_end(name, room)}{identity}"
     identity = f" [{service['conf'][:12]}]"
     room = width - len("Stop ") - len(identity)
     return f"Stop {_keep_end(name, room)}{identity}" if room >= 4 else f"Stop{identity}"
@@ -1651,7 +1662,7 @@ def _keep_end(name: str, room: int) -> str:
 
 def start_choice_lines(records: list[dict], row: dict, archive_location: str, *, dry_run: bool = False,
                        stops: list[dict] = (), notes: list[str] = (), start_again: bool = False,
-                       width: int | None = None) -> list[str]:
+                       width: int | None = None, browse: bool = False) -> list[str]:
     """The menu lines after a refused Start or dry run: the title, Start again
     (Start now after a dry run) once a choice fixed something, the notes on
     what is in the way, then the choices. Empty when nothing applies.
@@ -1659,9 +1670,12 @@ def start_choice_lines(records: list[dict], row: dict, archive_location: str, *,
     Each line is KIND, a tab, then its text; a stop-other line is
     stop-other, the spec ID, the model and the label.
     """
+    from .file_inventory import id_width
     width = width or terminal_width() - 2
-    found = start_choices(records, row, archive_location,
-                          [(stop["conf"], stop["name"], stop_other_label(stop, width)) for stop in stops])
+    prefix = id_width(stop["conf"] for stop in stops) if browse and len(stops) > 1 else 0
+    labels = [(stop["conf"], stop["name"], stop_other_label(stop, width, browse=browse, prefix=prefix))
+              for stop in stops]
+    found = start_choices(records, row, archive_location, labels, browse=browse)
     if not found and not start_again:
         return []
     lines = [f"title\t{clean(start_choices_title(records, dry_run=dry_run))}"]
@@ -1913,7 +1927,7 @@ def _source_size(source: dict) -> tuple[int | None, int | None]:
     return (count if type(count) is int else None), source.get("total_bytes")
 
 
-def blocked_choices(plan: dict, entries: list[dict]) -> list[tuple[str, str, str, str]]:
+def blocked_choices(plan: dict, entries: list[dict], *, browse: bool = False) -> list[tuple[str, str, str, str]]:
     """Menu choices for a blocked plan's Pulsar container blockers, as (kind, spec, model, label).
 
     Stop for each catalog spec whose Pulsar container mounts the files, then
@@ -1933,9 +1947,14 @@ def blocked_choices(plan: dict, entries: list[dict]) -> list[tuple[str, str, str
                 and container["spec_id"] not in specs):
             specs.append(str(container["spec_id"]))
     models = {entry["spec_id"]: entry["model_id"] for entry in entries}
-    choices = [("stop", spec, models[spec], f"Stop {models[spec]} ({spec[:12]})") for spec in specs if spec in models]
+    from .file_inventory import id_width
+    stop = "Stop conflicting service…" if browse else "Stop"
+    prefix = id_width(specs) if browse else 12
+    choices = [("stop", spec, models[spec], f"{stop} {models[spec]} ({spec[:prefix]})")
+               for spec in specs if spec in models]
     if specs:
-        choices.append(("inventory", "", "", "Open Live service inventory"))
+        labels = BROWSE_RECOVERY if browse else START_CHOICE_LABELS
+        choices.append(("inventory", "", "", labels["inventory"]))
     return choices
 
 
@@ -2268,6 +2287,7 @@ def main(argv: list[str] | None = None) -> int:
     choices = sub.add_parser("start-choices", help="a title, then one menu choice per line for recorded start "
                              "blockers; catalog JSON on stdin")
     choices.add_argument("--spec-id", required=True)
+    choices.add_argument("--browse", action="store_true")
     choices.add_argument("--archive-location", required=True, choices=sorted(ARCHIVE_LOCATION))
     choices.add_argument("--blockers-file", required=True)
     choices.add_argument("--dry-run", action="store_true", help="the blockers come from Check launch prerequisites")
@@ -2322,6 +2342,7 @@ def main(argv: list[str] | None = None) -> int:
     preview.add_argument("--action", required=True, choices=sorted(MUTATIONS))
     preview.add_argument("--plan-file", required=True)
     blocked = sub.add_parser("blocked-choices", help="choices for a blocked plan; catalog JSON on stdin")
+    blocked.add_argument("--browse", action="store_true")
     blocked.add_argument("--plan-file", required=True)
     confirm = sub.add_parser("confirm", help="confirmation question; catalog JSON on stdin")
     confirm.add_argument("--spec-id", required=True)
@@ -2386,7 +2407,7 @@ def main(argv: list[str] | None = None) -> int:
                 plan = json.load(handle)
             if not isinstance(plan, dict):
                 raise ValueError("plan must be a JSON object")
-            for choice in blocked_choices(plan, json.load(sys.stdin).get("entries") or []):
+            for choice in blocked_choices(plan, json.load(sys.stdin).get("entries") or [], browse=args.browse):
                 print("\t".join(clean(part) for part in choice))
             return 0
         row, entries = read_row(sys.stdin, args.spec_id)
@@ -2408,7 +2429,7 @@ def main(argv: list[str] | None = None) -> int:
                 except (ValueError, OSError, KeyError, TypeError, AttributeError):
                     stops, notes = [], []
             lines = start_choice_lines(records, row, args.archive_location, dry_run=args.dry_run, stops=stops,
-                                       notes=notes, start_again=args.start_again)
+                                       notes=notes, start_again=args.start_again, browse=args.browse)
             if not lines:
                 return 1
             print("\n".join(lines))

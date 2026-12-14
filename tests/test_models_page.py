@@ -701,6 +701,18 @@ class ArchiveRestore(unittest.TestCase):
 
 
 class Plans(unittest.TestCase):
+    def test_named_home_decisions_always_start_with_cancel(self):
+        self.assertEqual(set(mp.PLAN_ACTIONS), {"purge", "clear", "cluster", "files", "move", "move-files",
+                                                "keep", "unkeep", "backup", "backup-files", "check", "check-files",
+                                                "find", "restore"})
+        for intent, action in mp.PLAN_ACTIONS.items():
+            self.assertIsNone(FORBIDDEN.search(action))
+            plan = {"intent": intent, "blocked": [], "steps": [{"kind": intent}]}
+            with self.subTest(intent=intent):
+                self.assertEqual(mp.plan_choices(plan, home=True), [("cancel", "Cancel"), ("go", action)])
+                for unavailable in (dict(plan, blocked=["not eligible"]), dict(plan, steps=[])):
+                    self.assertEqual(mp.plan_choices(unavailable, home=True), [("cancel", "Cancel")])
+
     def test_remove_from_serving_nodes_is_one_purge_step_with_its_preview_now(self):
         plan = mp.compose(cluster([recipe()], files([ready_model()])), f"purge:{SPEC}")
         self.assertEqual([step["kind"] for step in plan["steps"]], ["purge"])
@@ -724,6 +736,10 @@ class Plans(unittest.TestCase):
         self.assertEqual([step["kind"] for step in first["steps"]], ["archive", "purge", "remove"])
         self.assertEqual(first["steps"][0]["command"], ["./pulsar", "model", "archive", "create", SPEC, "--yes"])
         self.assertNotIn(("archive-first", "Back it up first, then remove it"), mp.plan_choices(first))
+        self.assertEqual(mp.plan_choices(plan, home=True), [("cancel", "Cancel"), ("go", "Remove model from cluster"),
+                                                            ("archive-first", "Back up first, then remove…")])
+        self.assertEqual(mp.plan_choices(first, home=True), [("cancel", "Cancel"),
+                                                             ("go", "Back up, then remove model files")])
         self.assertIn("Removal needs verified backups. They stay for offline recovery.", flat(mp.render(first, width=100)))
 
     def test_the_short_decision_names_every_step_the_recovery_and_the_files_kept(self):

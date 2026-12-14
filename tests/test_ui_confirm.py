@@ -941,6 +941,16 @@ exit "$rc"
         self.assertEqual((code, previews), (0, 0), output)
         self.assertIn("REVIEWED=0", output)
 
+    def test_catalog_from_home_keeps_no_selected_after_showing_the_full_plan(self):
+        log = Path(self.enterContext(tempfile.TemporaryDirectory())) / "preview.log"
+        script = f"export PREVIEW_LOG={log} PULSAR_MENU_PARENT='Home › Models'" + self.SCRIPT
+        code, output = self.drive(script, b"\x1b[A\r", ready=b"Show full plan",
+                                  then=[(b"full preview line 1", b"q"), (b"No, change nothing", b"\r")])
+        self.assertEqual(code, 1, output)
+        self.assertEqual(log.read_text().splitlines(), ["PREVIEW_RAN"])
+        self.assertGreaterEqual(output.count("Show full plan"), 2)
+        self.assertIn("REVIEWED=1", output)
+
     def test_show_full_preview_opens_the_pager_and_asks_again(self):
         code, output, previews = self.review(b"\x1b[A\r", then=[(b"full preview line 1", b"q"),
                                                                     (b"No, change nothing", b"\x1b")])

@@ -572,11 +572,10 @@ MENUS = {
     # The dynamic checks cover Home choices and omit recipe and machine data.
     **{("model-storage.sh", title): ["tests.test_catalog.Catalog"] for title in (
         '"$title"', '"$caption_title"', '"$selector"', '"Compare the selected spec with another catalog spec"')},
-    **{("model-storage.sh", title): ADVANCED for title in (
-        '"Stage the serving image (exact digest)"', '"Blocked plan"')},
+    ("model-storage.sh", '"Blocked plan"'): ["tests.test_catalog.Catalog"],
     ("model-storage.sh", '"Free disk space from this spec"'): ["tests.test_catalog.Catalog"],
 }
-CALL = re.compile(r'(?:choose_index|review_plan)\s+("(?:[^"\\]|\\.)*"|\S+)((?:\\\n|[^\n])*)')
+CALL = re.compile(r'(?:choose_index|choose_recipe_index|review_plan)\s+("(?:[^"\\]|\\.)*"|\S+)((?:\\\n|[^\n])*)')
 
 
 def menu_calls():
@@ -627,8 +626,9 @@ class EveryMenu(unittest.TestCase):
                 self.assertIsNone(FORBIDDEN.search(label), f"{script}: {label}")
         # Settings and the archive location menu have only literal labels.
         for label in ("Archive location…", "API key information", "Set archive location", "Disable archives",
-                      "Serve a model…", "Help and troubleshooting…", "Recipe details", "Go ahead"):
+                      "Serve a model…", "Help and troubleshooting…", "Recipe details", "Cancel"):
             self.assertIn(label, checked)
+        self.assertNotIn("Go ahead", checked)
 
     def test_archive_operations_use_plain_words(self):
         source = (ROOT / "scripts/models-menu.sh").read_text().split("\nstorage_archives() {", 1)[1].split("\n}", 1)[0]

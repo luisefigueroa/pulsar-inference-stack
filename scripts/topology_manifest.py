@@ -1003,12 +1003,12 @@ def render(document: dict[str, Any], skipped_ssh: int = 0, in_review: bool = Fal
             f"{skipped_ssh} advertised {address_word} could not be checked "
             "with saved keys",
         )
-        field(
-            "Help",
-            "These are usually unrelated devices. If a GB10 is missing, "
-            + ("choose Add a machine by hostname or IP below." if in_review
-               else "set up key-based SSH and rerun with --candidate HOST."),
-        )
+        next_step = "set up key-based SSH and rerun with --candidate HOST."
+        if in_review:
+            add = ("Look for a machine by address…" if os.environ.get("PULSAR_MENU_PARENT", "").startswith("Home › ")
+                   else "Add a machine by hostname or IP")
+            next_step = f"choose {add} below."
+        field("Help", f"These are usually unrelated devices. If a GB10 is missing, {next_step}")
 
 
 def render_save(document: dict[str, Any], destination: str) -> None:

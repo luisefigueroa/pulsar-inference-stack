@@ -1056,14 +1056,102 @@ raise SystemExit(rc)
         plan = {"plan": {"kind": "pulsar-purge-plan", "eligible": False, "views": [], "blockers": ["pinned"]},
                 "incomplete_preparations": [{"node_id": "fixture-node", "stage": "/fixture/staging"}]}
         _, result, actions, choices, questions = self.browse([
-            "<enter>", "Advanced operations…", "Storage and archive…", "Remove serving copies…", "Show full preview",
+            "<enter>", "Advanced operations…", "Storage and archive…", "Remove serving copies…", "Show full plan",
             "Back", "Back", "Back", "Back", "Back"], confirms=["yes"], with_home=True, plan=plan)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Blocked plan\nShow full preview", choices)
+        self.assertIn("Blocked plan\nShow full plan", choices)
         self.assertIn("The plan is blocked; nothing changed.", result.stdout)
         self.assertIn("/fixture/staging", result.stdout)
         self.assertEqual(questions, "")
         self.assertEqual([action[-2:] for action in actions], [["--plan", "--json"]])
+
+    def test_blocked_removal_opens_inventory_and_defaults_to_back_after_return(self):
+        from release_spec.tests.test_serving_guard import FIXTURES
+        from tests.test_cluster_menu import FORBIDDEN
+        spec = json.loads((FIXTURES / "spec.json").read_text())["spec_id"]
+        plan = self.container_plan({"id": "c" * 64, "name": "managed", "state": "running", "spec_id": spec})
+        _, result, actions, choices, questions = self.browse(
+            ["<enter>", "Advanced operations…", "Storage and archive…", "Remove serving copies…",
+             "Detailed inventory…", "<enter>", "Back", "Back", "Back", "Back"], plan=plan, with_home=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        labels = self.blocked_menu(choices)
+        self.assertEqual(labels, ["Show full plan", f"Stop conflicting service… example/model ({spec[:12]})",
+                                  "Detailed inventory…", "Back"])
+        self.assertIsNone(FORBIDDEN.search("\n".join(labels).replace(spec[:12], "")))
+        self.assertEqual(choices.count("Blocked plan\n"), 2)
+        self.assertEqual(questions, "")
+        self.assertEqual(actions, [["model-library.sh", "purge", spec, "--plan", "--json"],
+                                   ["pulsar", "inventory", "menu"]])
+
+    def blocked_cleanup_from_service(self, visit):
+        spec = self.add_spec()["spec_id"]
+        plan = self.container_plan({"id": "c" * 64, "name": "managed", "state": "running", "spec_id": spec})
+
+        def opened(spec_id):
+            captured = self.root / "captured-inventory.json"
+            captured.write_text(self.live_inventory()(spec_id))
+            return {"PULSAR_CATALOG_OPEN_SPEC": spec_id, "PULSAR_CATALOG_INVENTORY": str(captured), "COLUMNS": "120"}
+
+        answers = ["Advanced operations…", "Storage and archive…", "Remove serving copies…"]
+        if visit:
+            answers.append("Detailed inventory…")
+        _, result, actions, _, questions = self.browse(
+            [*answers, "<enter>", "Back", "Back", "Back"], env_extra=opened, plan=plan, with_home=True)
+        expected = [["model-library.sh", "purge", spec, "--plan", "--json"]]
+        if visit:
+            expected.append(["pulsar", "inventory", "menu"])
+        self.assertEqual(actions, expected)
+        self.assertEqual(questions, "")
+        return result
+
+    def test_blocked_cleanup_forgets_the_service_capture_after_visiting_inventory(self):
+        result = self.blocked_cleanup_from_service(True)
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertIn("running on fixture-remote", result.stdout)
+        latest = result.stdout.rsplit("Running?", 1)[-1]
+        self.assertIn("not checked here", latest)
+        self.assertNotIn("running on fixture-remote", latest)
+
+    def test_closing_a_blocked_preview_alone_keeps_the_service_capture(self):
+        result = self.blocked_cleanup_from_service(False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("running on fixture-remote", result.stdout.rsplit("Running?", 1)[-1])
+
+    def test_inventory_visit_from_blocked_cleanup_rechecks_files_before_reopening_the_list(self):
+        recipe = self.add_spec()
+        manifest = self.put_home(recipe)
+        spec = recipe["spec_id"]
+        plan = self.container_plan({"id": "c" * 64, "name": "managed", "state": "running", "spec_id": spec})
+        _, result, actions, choices, questions = self.browse(
+            ["Check model files on machines", "#0", "Remove serving copies…", "Detailed inventory…",
+             "<enter>", "Back", "Back"], plan=plan, env_extra=self.file_inventory(manifest=manifest), with_home=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        read = [["pulsar", "model", "files", "--json"], ["pulsar", "model", "budget", "--json"]]
+        self.assertEqual(actions, [*read, ["model-library.sh", "purge", spec, "--plan", "--json"],
+                                   ["pulsar", "inventory", "menu"], *read])
+        self.assertEqual(choices.count("Free disk space from this spec\n"), 1)
+        self.assertEqual(questions, "")
+
+    def test_browse_recovery_opens_manage_machines_and_does_not_restart_by_default(self):
+        from model_library.catalog_menu import BROWSE_RECOVERY
+        from tests.test_cluster_menu import FORBIDDEN
+        for label in BROWSE_RECOVERY.values():
+            self.assertIsNone(FORBIDDEN.search(label), label)
+        self.ACTION = self.ACTION.replace("raise SystemExit(rc)", """
+if sys.argv[1:] == ["topology", "menu"]:
+    print("manage", os.environ.get("_PULSAR_MANAGE_MACHINES"), os.environ.get("PULSAR_MENU_PARENT"))
+raise SystemExit(rc)
+""")
+        spec, result, actions, choices, questions = self.browse(
+            ["<enter>", "Advanced operations…", "Start only…", "fixture-host", "Manage machines…",
+             "<enter>", "Back", "Back"], confirms=["yes"], env_extra=self.start_membership,
+            launch={"start_rc": 1, "blockers": ["topology_incomplete", "node_unreachable", "docker_unavailable"]})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(choices.count("Manage machines…\nCheck machines and network\nRun diagnostics\nBack\n"), 2)
+        self.assertIn("manage 1 Home › Models › Browse catalog › example/model › Advanced operations › Recovery",
+                      result.stdout)
+        self.assertEqual(actions, [["pulsar", "start", spec, "--node", "fixture-node"], ["pulsar", "topology", "menu"]])
+        self.assertEqual(len(questions.splitlines()), 1)
 
     def test_browse_refuses_clearance_without_a_manifest_even_for_a_single_file_set(self):
         plan = {"plan": {"kind": "pulsar-purge-plan", "eligible": True, "views": [], "actions": []},

@@ -370,23 +370,24 @@ failed enrollment cannot report success. This applies to single-node clusters
 too. **Set up this cluster…**, **Complete SSH setup…** and the topology menu's
 **Change membership… → First-use setup** run this same command.
 
-After discovery, review the machines found. **Add a machine by hostname or IP**
-accepts one management address at a time; add more as needed. The review lists
-them ("Added: …"), an address already listed is not added twice, and **Remove an
-added address** drops one and reruns discovery without it. **Retry discovery**
-keeps those candidates for this interaction. Inside the review, discovery's own
-hints name these choices instead of `topology configure` or `--candidate`.
+After discovery, review the machines found. From Home, choose **Look for a
+machine by address…**. The standalone setup command calls this **Add a machine
+by hostname or IP**. Enter one management address at a time. The review lists
+each added address once. **Remove an added address** drops one and reruns
+discovery without it. **Retry discovery** keeps the remaining addresses for
+this review.
 **Back** leaves setup without
 saving and exits with status 1; Escape from address entry returns to the review,
 and Ctrl-C exits setup.
-A failed discovery still offers Add, Retry, SSH help and Back, but cannot continue
-to saving. **Continue to membership review** runs configuration's fresh checks,
-then asks whether to save the actual number of machines shown, with No selected
-by default. Only you know which machines you intend to include: if fewer appear,
+If discovery fails, you can still enter an address, retry, open SSH help or go back.
+After discovery succeeds, choose **Review membership** (**Continue to membership
+review** in standalone setup). Pulsar checks the machines again and asks whether
+to save the membership. **No** is the default. Only you know which machines you intend to include: if fewer appear,
 add the missing addresses or explicitly confirm the smaller membership. Declining
 a fresh setup's save returns to discovery review with your candidates retained.
 
-**Machine still missing? SSH help** explains how to check the address, network
+**SSH help** (**Machine still missing? SSH help** in standalone setup) explains
+how to check the address, network
 and normal SSH access (`ssh -o StrictHostKeyChecking=ask HOST`). Discovery does not reliably distinguish these
 failures. Before accepting a new or changed OpenSSH host key, verify its fingerprint
 independently using the machine's console or its administrator, then retry.
@@ -2474,7 +2475,12 @@ If the full plan and its choices cannot fit together, Pulsar opens the
 plan in the pager. Close the pager to see the changes and **Cancel**
 together. **Show full plan** opens the same plan again. Resizing the
 terminal restores **Cancel**. If the changes still cannot fit with the
-choices, enlarge the terminal before selecting **Go ahead**.
+choices, enlarge the terminal before approving the operation.
+
+From Home, each approval names its operation. **Back up first, then remove…**
+shows a revised plan and returns the cursor to **Cancel**. Confirm the
+combined operation separately. If the files or their use change after
+backup, review the new removal plan before proceeding.
 
 Pulsar runs the available previews before showing the plan. The preview
 for removing the home must wait for Purge, so the plan marks it as an

@@ -280,7 +280,9 @@ report_skipped_candidates() {
   print_hanging "  SSH       " "$skipped_probe_count advertised SSH $noun could not be checked with saved keys."
   report_untrusted_candidates "$discovery"
   if [ "${_PULSAR_SETUP_REVIEW:-0}" = 1 ]; then
-    print_hanging "  Help      " "These are usually unrelated devices. If a GB10 is missing, choose Add a machine by hostname or IP below."
+    local add="Add a machine by hostname or IP"
+    [[ ${PULSAR_MENU_PARENT:-} != "Home › "* ]] || add="Look for a machine by address…"
+    print_hanging "  Help      " "These are usually unrelated devices. If a GB10 is missing, choose $add below."
   else
     print_hanging "  Help      " "These are usually unrelated devices. If a GB10 is missing, set up key-based SSH and rerun with --candidate HOST."
   fi

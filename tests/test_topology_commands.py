@@ -409,8 +409,8 @@ class TopologyCommands(unittest.TestCase):
         self.assertEqual(result, 0, output)
         path = "Home › Cluster › Manage machines › Review discovered machines"
         labels = self.menu_choices()[path]
-        self.assertIn("Add a hostname or IP address…", labels)
-        self.assertIn("Remove an added address…", labels)
+        self.assertEqual(labels, ["Review membership", "Look for a machine by address…", "Remove an added address…",
+                                  "Retry discovery", "SSH help", "Back", "Home"])
         self.assertIn("Added: alias-1", output)
         self.assertEqual(self.gum_prompts("confirm"), [])
         self.assertEqual(before, (f.path.read_bytes(), f.config.read_bytes()))
@@ -819,6 +819,12 @@ class TopologyCommands(unittest.TestCase):
         [result_path] = [p for p in self.gum_prompts("choose") if p.endswith(" › Setup complete")]
         self.assertEqual(result_path, "Home › Complete SSH setup › Setup complete")
         self.assertEqual(self.menu_choices()[result_path], ["Archive location… (optional)", "Back"])
+        menus = (json.loads(line) for line in (f.root / "menus.jsonl").read_text().splitlines())
+        discovery = [[line.split("\t")[0] for line in lines] for header, lines in menus
+                     if header.endswith(" › Review discovered machines")]
+        choices = ["Review membership", "Look for a machine by address…", "Retry discovery", "SSH help", "Back"]
+        with_address = [*choices[:2], "Remove an added address…", *choices[2:]]
+        self.assertEqual(discovery, [choices, choices, with_address])
         self.assertFalse((f.root / ".env").exists())
         text = " ".join(re.sub(r'\x1b\[[0-9;]*m', '', output).split())
         for number, title in enumerate(("Identify this machine", "Discover and review machines",
@@ -1096,6 +1102,25 @@ exec "$TEST_SSH" "$@"
         self.assertTrue(all(not any('Continue' in option for option in options) for _, options in menus))
         self.assertEqual(sum(tool == 'avahi-browse' for tool, _ in f.calls()), 2)
 
+    def test_failed_discovery_from_home_defaults_to_back_even_after_retry(self):
+        f = self.fixture
+        before = f.path.read_bytes(), f.config.read_bytes()
+        probe = dict(f.probes[0], qualified=False, reject_reasons=['synthetic unavailable platform'])
+        Path(f.files[0]).write_text(json.dumps(probe))
+        self.use_gum(PULSAR_MENU_PARENT='Home › Cluster', _PULSAR_MANAGE_MACHINES='1', COLUMNS='96',
+                     TOPOLOGY_GUM_CHOICE='2,esc', TOPOLOGY_GUM_REVIEW='1,3')
+        result, output = self.interactive(['topology', 'menu'], '', '')
+        self.assertEqual(result, 0, output)
+        parent = 'Home › Cluster › Manage machines'
+        review = parent + ' › Review discovered machines'
+        self.assertEqual(self.gum_prompts('choose'), [parent, review, review, parent])
+        self.assertEqual(self.menu_choices()[review][-2:], ['Back', 'Home'])
+        menus = [args for tool, args in f.calls() if tool == 'gum' and args[:1] == ['choose']]
+        for args in menus[1:3]:
+            self.assertIn('--selected=Back', args)
+        self.assertEqual(self.gum_prompts('confirm'), [])
+        self.assertEqual(before, (f.path.read_bytes(), f.config.read_bytes()))
+
     def test_failed_configuration_returns_to_review_with_candidates(self):
         f = self.fresh_fixture()
         self.use_gum(TOPOLOGY_ACTIVE='1', TOPOLOGY_GUM_REVIEW='0,5')
@@ -1126,6 +1151,18 @@ exec "$TEST_SSH" "$@"
         text = ' '.join(standalone.stdout.split())
         self.assertIn('rerun with --candidate HOST', text)
         self.assertIn('Save this membership later with pulsar topology configure.', text)
+
+    def test_discovery_hint_names_the_address_choice_from_home(self):
+        f = self.fresh_fixture()
+        path = 'Home › Set up this cluster'
+        self.use_gum(TOPOLOGY_UNREACHABLE='1', TOPOLOGY_GUM_REVIEW='esc', PULSAR_MENU_PARENT=path, COLUMNS='96')
+        result, output = self.interactive(['topology', 'setup', '--candidate', 'alias-1'], '', '')
+        self.assertEqual(result, 1, output)
+        label = 'Look for a machine by address…'
+        self.assertIn(label, self.menu_choices()[path + ' › Review discovered machines'])
+        self.assertIn(f'If a GB10 is missing, choose {label} below.', ' '.join(output.split()))
+        self.assertEqual(self.gum_prompts('confirm'), [])
+        self.assertFalse(f.path.exists())
 
     # TUI-83: the review lists added addresses, removes one on request, and
     # never adds one twice.

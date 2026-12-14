@@ -115,6 +115,19 @@ live_args() {
   fi
 }
 
+# A guided run or a visit to Detailed inventory can change other services
+# and file sets. Let the caller refresh its capture on return.
+discard_catalog_observations() {
+  CATALOG_RAN=1 FILES_REFRESH=1
+  LIVE_FILE="" LIVE_REFRESHED=0 SERVICE_OUTCOME=() LAST_RESULT=() LAST_AT=()
+  [ -z "$CATALOG_WORK" ] || rm -f -- "$CATALOG_WORK/files.json"
+}
+
+open_inventory() {
+  if [ "$BROWSE_PAGE" = 1 ]; then discard_catalog_observations; fi
+  PULSAR_MENU_PARENT="$1" "$REPO_DIR/pulsar" inventory menu
+}
+
 catalog_work() {
   [ -z "$CATALOG_WORK" ] || return 0
   CATALOG_WORK=$(mktemp -d "${TMPDIR:-/tmp}/pulsar-catalog-menu.XXXXXX") || return 1
@@ -408,7 +421,9 @@ start_choices() {
   local spec="$1" blockers="$2" dry_run="$3" title="" line kind label choice rc conf name
   local refresh=1 wants_live=0 node="$MENU_NODE" snapshot="$MENU_SNAPSHOT" rows
   shift 3
-  local -a kinds=() labels=() confs=() names=() notes=() live=() again=()
+  local -a kinds=() labels=() confs=() names=() notes=() live=() again=() browse=()
+  local path="$PICKER_PATH"
+  if [ "$BROWSE_PAGE" = 1 ]; then browse=(--browse); path+=" › Recovery"; fi
   while true; do
     wants_live=0
     rc=0
@@ -430,7 +445,7 @@ start_choices() {
     title=""; kinds=(); labels=(); confs=(); names=(); notes=()
     rows=$(printf '%s' "$ROW_JSON" | catalog_menu start-choices --spec-id "$spec" \
       --archive-location "$(archive_location)" --blockers-file "$blockers" ${dry_run:+--dry-run} \
-      "${live[@]}" "${again[@]}") || { [ "$?" != 130 ] || return 130; return 0; }
+      "${live[@]}" "${again[@]}" "${browse[@]}") || { [ "$?" != 130 ] || return 130; return 0; }
     # Each line is KIND, a tab and a nonempty label; a stop-other line puts
     # the spec ID and the model, each followed by a tab, before its label.
     while IFS= read -r line; do
@@ -449,8 +464,9 @@ start_choices() {
     [ "${#kinds[@]}" -gt 0 ] || return 0
     HOLD_SCREEN=0
     [ "${#notes[@]}" -eq 0 ] || { echo; printf '%s\n' "${notes[@]}"; } | python3 -m scripts.terminal_format --text
-    choice=$(PULSAR_CHOOSE_DEFAULT=${#labels[@]} choose_index "$title" "${labels[@]}" "Back") \
-      || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+    choice=$(_UI_MENU_PATH="${PICKER_PATH:+$PICKER_PATH › $title}" _UI_KEEP_PARENT="$PICKER_KEEP" \
+      PULSAR_CHOOSE_DEFAULT=${#labels[@]} choose_index "$title" "${labels[@]}" "Back") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
     [ "$choice" -lt "${#kinds[@]}" ] || return 0
     rc=0
     case "${kinds[$choice]}" in
@@ -467,9 +483,11 @@ start_choices() {
         fi ;;
       inventory)
         # Whatever was stopped there, the next list reads what runs now.
-        PULSAR_MENU_PARENT="$PICKER_PATH" "$REPO_DIR/pulsar" inventory menu || rc=$?
+        open_inventory "$path" || rc=$?
         again=(--start-again) refresh=1 ;;
-      topology-menu) PULSAR_MENU_PARENT="$PICKER_PATH" "$REPO_DIR/pulsar" topology menu || rc=$? ;;
+      topology-menu)
+        _PULSAR_MANAGE_MACHINES="$BROWSE_PAGE" PULSAR_MENU_PARENT="$path" \
+          "$REPO_DIR/pulsar" topology menu || rc=$? ;;
       topology-check) page_output "Checking saved nodes and fabric…" "$REPO_DIR/pulsar" topology check || rc=$? ;;
       doctor) page_output "Running host diagnostics…" "$REPO_DIR/pulsar" doctor || rc=$? ;;
       # Read-only like the diagnostics: whatever it finds, the choices return.
@@ -561,9 +579,13 @@ stage_catalog_image() {
   local label="$1" spec="$2" choice plan rc index verb mode_name question approval MENU_IMAGE_REVIEW=""
   shift 2
   local -a mode=() names=()
-  choice=$(_UI_MENU_PATH="${PICKER_PATH:+$PICKER_PATH › Stage the serving image}" _UI_KEEP_PARENT="$PICKER_KEEP" \
-    choose_index "Stage the serving image (exact digest)" "Pull exact digest from registry" \
-    "Copy serving image from this node" "Back") || { rc=$?; return "$rc"; }
+  local title="Stage the serving image (exact digest)" pull_label="Pull exact digest from registry"
+  local copy_label="Copy serving image from this node"
+  if [ "$BROWSE_PAGE" = 1 ]; then
+    title="Stage serving image" pull_label="Pull from registry" copy_label="Copy from this machine"
+  fi
+  choice=$(_UI_MENU_PATH="${PICKER_PATH:+$PICKER_PATH › $title}" _UI_KEEP_PARENT="$PICKER_KEEP" \
+    choose_index "$title" "$pull_label" "$copy_label" "Back") || return $?
   case "$choice" in
     0) mode=(--pull); verb=Pull; mode_name=pull-exact-digest ;;
     1) verb=Copy; mode_name=stream-from-controller ;;
@@ -633,13 +655,17 @@ FULL_PREVIEW=(bash -c 'python3 -m model_library.render "${@:2}" <"$1"' _)
 
 # blocked_plan PLAN RENDER_ARGS... — choices after a blocked plan: the full
 # preview, Stop for a Pulsar service whose container mounts the files (asked
-# first), Live service inventory, and Back. Returns 130 on Ctrl-C, else 1.
+# first), inventory, and Back. Returns 90 on Home, 130 on Ctrl-C, else 1.
 blocked_plan() {
   local plan="$1" choice rc kind spec model label question line field
   shift
-  local -a kinds=() specs=() models=() labels=()
+  local -a kinds=() specs=() models=() labels=() browse=()
+  local path="$PICKER_PATH" full="Show full preview"
+  if [ "$BROWSE_PAGE" = 1 ]; then
+    browse=(--browse); path+=" › Blocked plan"; full="Show full plan"
+  fi
   local rows
-  rows=$(catalog list --json | catalog_menu blocked-choices --plan-file "$plan") || {
+  rows=$(catalog list --json | catalog_menu blocked-choices --plan-file "$plan" "${browse[@]}") || {
     [ "$?" != 130 ] || return 130
     rows=""
     printf '\nThe recovery choices could not be read. Review the plan again.\n' | python3 -m scripts.terminal_format --text
@@ -660,8 +686,9 @@ blocked_plan() {
     kinds+=("$kind"); specs+=("$spec"); models+=("$model"); labels+=("$label")
   done <<<"$rows"
   while true; do
-    choice=$(PULSAR_CHOOSE_DEFAULT=$((${#labels[@]} + 1)) choose_index "Blocked plan" "Show full preview" "${labels[@]}" "Back") \
-      || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 1; }
+    choice=$(_UI_MENU_PATH="${PICKER_PATH:+$PICKER_PATH › Blocked plan}" _UI_KEEP_PARENT="$PICKER_KEEP" \
+      PULSAR_CHOOSE_DEFAULT=$((${#labels[@]} + 1)) choose_index "Blocked plan" "$full" "${labels[@]}" "Back") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 1; }
     if [ "$choice" -eq 0 ]; then
       page_output "" "${FULL_PREVIEW[@]}" "$plan" "$@" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
       continue
@@ -689,7 +716,7 @@ blocked_plan() {
         run_operation stop Stop "${specs[$choice]}" "${models[$choice]}" "$REPO_DIR/scripts/down.sh" "${specs[$choice]}"
         return 1 ;;
       inventory)
-        PULSAR_MENU_PARENT="$PICKER_PATH" "$REPO_DIR/pulsar" inventory menu || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; } ;;
+        open_inventory "$path" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; } ;;
     esac
   done
 }
@@ -1107,12 +1134,7 @@ recipe_menu() {
         rc=0
         PULSAR_MENU_PARENT="$path" "${guide[@]}" --selected-spec "$spec" || rc=$?
         [[ $rc != 90 && $rc != 130 ]] || return "$rc"
-        if [ "$rc" = 4 ]; then
-          CATALOG_RAN=1
-          # A guided run can affect another service and more than one file set.
-          LIVE_FILE="" LIVE_REFRESHED=0 SERVICE_OUTCOME=() LAST_RESULT=() LAST_AT=()
-          [ -z "$CATALOG_WORK" ] || rm -f -- "$CATALOG_WORK/files.json"
-        fi ;;
+        if [ "$rc" = 4 ]; then discard_catalog_observations; fi ;;
       verify_group|advanced_group|launch_group|storage_group)
         rc=0
         recipe_group "${group%_group}" "$spec" "$path" 1 || rc=$?
@@ -1251,11 +1273,11 @@ reclaim_menu() {
     [ "$index" -lt "${#actions[@]}" ] || return 0
     focus=${actions[$index]}
     # A cancelled picker or preview leaves the captured files valid.
-    # A command that ran may have changed them even if it failed.
+    # A command or a visit to Detailed inventory can change files.
     OPERATION_RC=-1
     perform "$focus" "$(operation_label "${action_labels[$index]}")" "$spec" "$path" 2 \
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
-    if [ "$OPERATION_RC" -ge 0 ]; then
+    if [[ $OPERATION_RC -ge 0 || $FILES_REFRESH = 1 ]]; then
       FILES_REFRESH=1
       [ "$BROWSE_PAGE" = 0 ] || return 0
     fi

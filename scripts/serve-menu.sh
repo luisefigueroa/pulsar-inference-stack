@@ -222,7 +222,9 @@ stop_save_continue() {
     return 1
   fi
   [ "$options" = save ] || flags+=("$options")
-  review_plan "Stop, save, then continue" 2 "Cancel" "Go ahead" \
+  local action="Go ahead"
+  [ -z "$SERVE_PATH" ] || action="Stop services and save membership"
+  review_plan "Stop, save, then continue" 2 "Cancel" "$action" \
     python3 -m scripts.serve_plan save-plan --repo-root "$REPO_DIR" "${services[@]}" "${flags[@]}" \
     || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 1; }
   [ "$PLAN_CHOICE" = 1 ] || return 1

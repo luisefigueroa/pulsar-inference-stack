@@ -1024,7 +1024,8 @@ review_plan() {
 # Redraw the full decision after the preview or a resize. Return 0 only for
 # a visible, explicit Yes, 1 for No or Esc and 130 for Ctrl-C.
 confirm_or_review() {
-  local question="$1" action="$2" choice rc size columns summary
+  local question="$1" action="$2" choice rc size columns summary full="Show full preview"
+  [[ ${PULSAR_MENU_PARENT:-} != "Home › "* ]] || full="Show full plan"
   shift 2
   _ui_require_gum || return
   while true; do
@@ -1034,12 +1035,12 @@ confirm_or_review() {
     if ((columns < 25)); then _ui_no_room; return 1; fi
     summary=$(_ui_question "$columns" "$question") || return "$?"
     choice=$(_UI_DECISION_SIZE="$size" _UI_DECISION_SUMMARY="$summary" PULSAR_CHOOSE_DEFAULT=2 \
-      choose_index "$action" "Yes, ${action,,}" "Show full preview" "No, change nothing") || rc=$?
+      choose_index "$action" "Yes, ${action,,}" "$full" "No, change nothing") || rc=$?
     if [ "$rc" = 76 ]; then
       _ui_no_room
       rc=0
       choice=$(_UI_DECISION_SIZE="$size" PULSAR_CHOOSE_DEFAULT=1 \
-        choose_index "$action" "Show full preview" "No, change nothing") || rc=$?
+        choose_index "$action" "$full" "No, change nothing") || rc=$?
       [ "$rc" -ne 0 ] || choice=$((choice + 1))
     fi
     [ "$rc" -ne 75 ] || continue
