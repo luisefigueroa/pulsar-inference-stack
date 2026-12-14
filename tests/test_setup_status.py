@@ -277,6 +277,21 @@ class SetupStatus(unittest.TestCase):
         self.assertTrue(all(len(line) <= 44 for line in result.stdout.splitlines()),
                         result.stdout)
 
+    def test_home_uses_the_setup_choice_and_the_number_of_saved_machines(self):
+        self.write_topology(schema1(2))
+        document = build(self.repo, {})
+        for width in (32, 44, 80, 120):
+            with self.subTest(width=width):
+                output = io.StringIO()
+                render_text(document, writer=TerminalWriter(width=width, stream=output), home=True)
+                text = " ".join(output.getvalue().split())
+                self.assertIn("Cluster 2 machines", text)
+                self.assertIn("SSH setup incomplete", text)
+                self.assertIn("Review and record the SSH identities", text)
+                self.assertIn("Complete SSH setup…", text)
+                self.assertNotRegex(text, r"Topology|SSH trust|nodes|enrolled")
+                self.assertTrue(all(len(line) <= width for line in output.getvalue().splitlines()))
+
     def test_incomplete_status_names_the_actual_setup_gap(self):
         cases = ((None, "Cluster membership is not configured.", "set-up-topology"),
                  ({}, "Saved cluster membership is invalid, and setup cannot replace it.", "set-up-topology"),

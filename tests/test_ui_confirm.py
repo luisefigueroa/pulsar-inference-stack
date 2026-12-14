@@ -1324,8 +1324,8 @@ class BundledGumIntentHome(BundledGum):
                 screens = views(output, 12, 80)
                 for screen, choice in ((screens[0], "> Serve a model…"), (screens[-2], "> Exit")):
                     text = "\n".join(screen)
-                    for word in ("Cluster    2/3 answered", "ago", "Services   not observed yet",
-                                 "Storage    not observed yet", "Pulsar Inference Stack", "esc exit", choice):
+                    for word in ("Cluster    2/3 answered", "ago", "Services   Not checked → Running services…",
+                                 "Storage    Not checked → Storage…", "Pulsar Inference Stack", "esc exit", choice):
                         self.assertIn(word, text)
 
     def test_narrow_home_preserves_the_summary_and_exit_hint(self):

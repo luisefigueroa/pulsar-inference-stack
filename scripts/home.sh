@@ -210,7 +210,7 @@ else
   # of an unsuccessful setup step above the summary, even on a short screen.
   status_text=$(printf '%s' "$status_json" | with_width python3 -c 'import json,sys
 from scripts.setup_status import render_text
-render_text(json.load(sys.stdin))')
+render_text(json.load(sys.stdin), home=True)')
   breaks=${status_text//[!$'\n']/}
   if ((${#breaks} >= summary_lines)) || [ -n "$setup_failure" ]; then
     case "$topology_state" in

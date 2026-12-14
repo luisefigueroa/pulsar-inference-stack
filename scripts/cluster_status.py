@@ -36,11 +36,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from model_library.catalog import age_seconds, age_text  # noqa: E402
+from model_library.catalog import age_seconds, age_text, archive_facts  # noqa: E402
+from model_library.file_inventory import id_width  # noqa: E402
 from model_library.catalog_menu import SERVICE_STATES, live_inventory  # noqa: E402
 from model_library.render import can_still_copy, short_size  # noqa: E402
 from scripts import saved_observations as saved  # noqa: E402
-from scripts.inventory_menu import project_others  # noqa: E402
+from scripts.inventory_menu import observed_api_port, project_others  # noqa: E402
 from scripts.setup_status import _archive_status, topology_file  # noqa: E402
 from scripts.terminal_format import TerminalWriter, cut_middle  # noqa: E402
 from scripts.topology_manifest import (  # noqa: E402
@@ -48,7 +49,7 @@ from scripts.topology_manifest import (  # noqa: E402
     topology_has_ssh_trust)
 
 LABEL_WIDTH = 11
-# Attention shows this many items, then a count of the rest.
+# Group additional warnings by destination after this many details.
 ATTENTION_ROWS = 2
 # Serving shows this many services, then a count of the rest.
 SERVING_ROWS = 2
@@ -59,12 +60,13 @@ KEEP = " "
 CLUSTER = "**Cluster…**"
 CHECK = "**Check cluster health**"
 REVIEW = "**Review detected changes…**"
-SETTINGS = "**Settings…**"
+MANAGE = "**Manage machines…**"
 RUNNING = "**Running services…**"
 STORAGE = "**Storage…**"
 MODELS = "**Models…**"
 FREE = "**Free up space…**"
 FIND = "**Register existing model files…**"
+ARCHIVE_ROUTE = f"{STORAGE} → **Archives…** → **Archive location…**"
 
 # The status words these screens print. Each has a row under Catalog labels
 # in docs/OPERATIONS.md; tests/test_help.py checks it.
@@ -213,20 +215,23 @@ def _check(records: Records) -> dict | None:
     return changes["check"]
 
 
-def answered_text(records: Records, *, compact: bool = False) -> str:
+def answered_text(records: Records, *, compact: bool = False, home: bool = False) -> str:
     """How many nodes answered the last check or discovery, and when."""
     ago = _short_age if compact else _ago
     if compact and (records.changes_unreadable or not records.changes):
         if records.changes_unreadable:
             return "check unreadable"
         return "not checked since save" if records.stale else STATUS_WORDS["not-checked-yet"]
+    route = f" → {CLUSTER} → {CHECK}"
     if records.changes_unreadable:
+        if home:
+            return "Information unavailable (check unreadable)" + route
         return f"saved check {STATUS_WORDS['unreadable']}; {CHECK} replaces it"
     if records.stale:
-        return f"{STATUS_WORDS['since-saved']}; {CHECK} looks"
+        return STATUS_WORDS["since-saved"] + (route if home else f"; {CHECK} looks")
     changes = records.changes
     if not changes:
-        return f"{STATUS_WORDS['not-checked-yet']}; {CHECK} looks"
+        return "Not checked" + route if home else f"{STATUS_WORDS['not-checked-yet']}; {CHECK} looks"
     total = len(records.nodes)
     check = _check(records)
     checked = _stamp((check or {}).get("checked_at"))
@@ -241,7 +246,8 @@ def answered_text(records: Records, *, compact: bool = False) -> str:
             if unknown == len(check["nodes"]):
                 if compact:
                     return f"{unknown} {STATUS_WORDS['not-observed']} · {when}"
-                return f"{STATUS_WORDS['not-observed']} at the last check {when}; {CHECK} looks again"
+                action = route if home else f"; {CHECK} looks again"
+                return f"{STATUS_WORDS['not-observed']} at the last check {when}{action}"
             if compact:
                 return f"{answered}/{total} answered, {unknown} unknown · {when}"
             return (f"{answered} of {total} {STATUS_WORDS['answered']}, {unknown} {STATUS_WORDS['not-observed']} "
@@ -316,7 +322,7 @@ def nodes_text(records: Records) -> str:
     return f"{len(names)} · full mesh · {', '.join(names)}"
 
 
-def check_items(records: Records) -> list[str]:
+def check_items(records: Records, *, home_rows: int | None = None) -> list[str]:
     """Blocking issues the last check found on each node, and nodes it could not reach."""
     check = _check(records)
     if not check:
@@ -335,8 +341,15 @@ def check_items(records: Records) -> list[str]:
             items.append(f"{text} {when}")
     if check.get("links") == "failed":
         items.append(f"{STATUS_WORDS['links-failed']} {when}")
+    if home_rows is not None:
+        # The identity check has its own destination. Never include it in a health count.
+        if len(items) > home_rows + 1:
+            extra = "more " if home_rows else ""
+            items = items[:home_rows] + [f"{len(items) - home_rows} {extra}health issues"]
+        items = [f"{item} → {CLUSTER} → {CHECK}" for item in items]
     if check.get("identities") == "failed":
-        items.append(f"{STATUS_WORDS['identities-failed']} {when}")
+        route = f" → {CLUSTER} → {MANAGE}" if home_rows is not None else ""
+        items.append(f"{STATUS_WORDS['identities-failed']} {when}{route}")
     return items
 
 
@@ -359,13 +372,7 @@ def service_name(service: dict, room: int, *, outside: bool = False, raw: dict |
     model = cut_middle(service["model_id"], room)
     if service["state"] in ACTIVE_STATES:
         text = f"{model} {state} on {where}"
-        port = service.get("port")
-        if raw is not None:
-            # The configured port can belong to a future launch. Only the
-            # observed API role establishes the port of this running service.
-            ports = [rank.get("observed_api_port") for rank in raw.get("ranks") or []
-                     if str(rank.get("rank")) in ("single", "0")]
-            port = ports[0] if len(ports) == 1 else None
+        port = observed_api_port(raw) if raw is not None else service.get("port")
         if type(port) is int and 1 <= port <= 65535:
             text += f" ·{KEEP}{_kept('port', port)}"
     else:
@@ -391,7 +398,7 @@ def _service_groups(records: Records, entries: list[dict]) -> tuple[dict, dict]:
 
 
 def service_texts(records: Records, entries: list[dict], room: int,
-                  states: tuple[str, ...] | None = None) -> tuple[list[str], str | None]:
+                  states: tuple[str, ...] | None = None, *, home: bool = False) -> tuple[list[str], str | None]:
     """One text per Pulsar service (only those in STATES, when given), and what is unknown about the others.
 
     Services with a running container come first, as "MODEL running on
@@ -399,14 +406,19 @@ def service_texts(records: Records, entries: list[dict], room: int,
     "exited containers of MODEL remain on NODES". Every caller ends its line
     with the inventory's age (`seen …`), so no text says "last seen" again."""
     live, others = _service_groups(records, entries)
-    active, remains = [], []
+    problems, active, remains = [], [], []
     observed = {row.get("conf"): row for row in records.inventory["services"]}
     for outside, services in ((False, live["services"]), (True, others)):
         for conf, service in services.items():
             if states is not None and service["state"] not in states:
                 continue
-            text = service_name(service, room, outside=outside and bool(entries), raw=observed.get(conf, {}))
-            (active if service["state"] in ACTIVE_STATES else remains).append(text)
+            text = service_name(service, room, outside=outside and bool(entries), raw=observed[conf])
+            if home and service["state"] in ("partial", "degraded"):
+                # Lead with the same service name that appears in the list.
+                problems.append(f"{RUNNING} → {text}")
+            else:
+                (active if service["state"] in ACTIVE_STATES else remains).append(text)
+    active = problems + active
     texts = active + remains
     # Only a complete inventory can say that nothing runs: a node it did not
     # observe may run a service.
@@ -420,14 +432,15 @@ def service_texts(records: Records, entries: list[dict], room: int,
 
 
 def serving_rows(records: Records, entries: list[dict], room: int) -> list[str]:
+    unavailable = f"Information unavailable (saved inventory unreadable) → {RUNNING}"
     if records.inventory_unreadable:
-        return [f"saved inventory {STATUS_WORDS['unreadable']}; {RUNNING} replaces it"]
+        return [unavailable]
     if records.inventory is None:
-        return [f"{STATUS_WORDS['not-observed-yet']}; {RUNNING} looks"]
+        return [f"Not checked → {RUNNING}"]
     try:
-        texts, unknown = service_texts(records, entries, room)
+        texts, unknown = service_texts(records, entries, room, home=True)
     except ValueError:
-        return [f"saved inventory {STATUS_WORDS['unreadable']}; {RUNNING} replaces it"]
+        return [unavailable]
     seen = f"seen {_ago(records.inventory['generated_at'], records.now)}"
     if not texts:
         if unknown:
@@ -440,15 +453,17 @@ def serving_rows(records: Records, entries: list[dict], room: int) -> list[str]:
     if unknown:
         tail += f"; others {STATUS_WORDS['unknown']}, {unknown}"
     # The saved inventory holds no API URL; the services page shows how to connect.
-    rows[-1] += f"{tail}; {RUNNING} has the details"
+    rows[-1] += tail
+    if not rows[-1].startswith(RUNNING):
+        rows[-1] += f"; {RUNNING} has the details"
     return rows
 
 
 def disk_text(records: Records, *, compact: bool = False) -> str:
     if records.budget_unreadable:
-        return f"saved budget {STATUS_WORDS['unreadable']}; {STORAGE} replaces it"
+        return f"Information unavailable (saved budget unreadable) → {STORAGE}"
     if records.budget is None:
-        return f"{STATUS_WORDS['not-observed-yet']}; {STORAGE} reads it"
+        return f"Not checked → {STORAGE}"
     # Only use the saved budget of each current machine. Missing amounts
     # must not disappear into a total or an apparently healthy minimum.
     saved_room = {node["node_id"]: can_still_copy(node) for node in records.budget["nodes"]}
@@ -507,27 +522,58 @@ def files_suggestion(entries: list[dict]) -> str | None:
     return f"{STATUS_WORDS['no-files-recorded']}; {MODELS} → {FIND}"
 
 
-def attention_items(records: Records, entries: list[dict] = ()) -> list[str]:
-    """What needs a look, in order: the archive setting, changes noticed, the last check's issues, then
-    the suggestion to look for model files when no model has its files recorded.
-
-    The last cluster item shown names where to look; the archive item names its own fix. The
-    suggestion keeps its own row, so the cluster items give it one when they overflow."""
-    archive = []
+def catalog_warnings(records: Records, entries: list[dict], *, compact: bool = False) -> tuple[str | None, str | None]:
+    """Use only dated checks. An unregistered model alone is not proof that files are missing."""
+    archive = None
     if records.archives["status"] == "unreadable":
-        archive.append(f"{STATUS_WORDS['archive-unreadable']}; {CLUSTER} → {SETTINGS} says how to fix it")
-    changes, issues = change_items(records), check_items(records)
-    items = archive + changes + issues
-    suggestion = files_suggestion(list(entries))
-    if len(items) > ATTENTION_ROWS:
-        # At most three rows: two items, or one and the count when the suggestion takes the third.
-        rows = ATTENTION_ROWS - (1 if suggestion else 0)
-        items = items[:rows] + [f"and {len(items) - rows} {STATUS_WORDS['more']}; {CLUSTER} shows them"]
-    else:
-        if changes:
-            items[len(archive) + len(changes) - 1] += f"; {CLUSTER} → {REVIEW}"
-        if issues:
-            items[-1] += f"; {CLUSTER} has the details"
+        archive = f"{STATUS_WORDS['archive-unreadable']} → {ARCHIVE_ROUTE}"
+    missing = []
+    ids = []
+    for row in entries:
+        if not isinstance(row, dict) or row.get("historical"):
+            continue
+        spec = row.get("spec_id")
+        if not isinstance(spec, str) or not re.fullmatch("[a-f0-9]{64}", spec):
+            continue
+        ids.append(spec)
+        stamp = _stamp(row.get("checked_at"))
+        if stamp is None or stamp.tzinfo is None or stamp > records.now:
+            continue
+        if row.get("local_state") == "missing":
+            missing.append((spec, stamp))
+        if (not archive and records.archives["status"] == "configured" and row.get("archive_state") == "unavailable"
+                and any(kind == "unavailable" for kind, _, _ in archive_facts(row, records.now).values())):
+            archive = f"archive unavailable at last check ({_ago(row['checked_at'], records.now)}) → {ARCHIVE_ROUTE}"
+    if archive and compact:
+        archive = f"Fix archive → {ARCHIVE_ROUTE}"
+    if not missing:
+        suggestion = files_suggestion(entries)
+        if suggestion and compact:
+            suggestion = f"No files recorded → {MODELS} → {FIND}"
+        return archive, suggestion
+    if compact:
+        return archive, f"Check files → {MODELS} → **Browse catalog…** → **Verify files…**"
+    spec, stamp = max(missing, key=lambda item: item[1])
+    when = _ago(stamp.isoformat(), records.now)
+    count = f" for {len(missing)} specs. Latest check" if len(missing) > 1 else ""
+    return archive, (f"files missing or not prepared{count} ({when}) → {MODELS} → **Browse catalog…** → "
+                     f"spec {spec[:id_width(ids)]} → **Verify files…**")
+
+
+def attention_items(records: Records, entries: list[dict] = ()) -> list[str]:
+    """Keep the route with each warning, including the last one that fits."""
+    archive, suggestion = catalog_warnings(records, list(entries))
+    items = [archive] if archive else []
+    changes = change_items(records)
+    rows = max(0, ATTENTION_ROWS - len(items) - int(bool(suggestion)))
+    if changes:
+        if len(changes) + len(items) > ATTENTION_ROWS:
+            count = f"and {len(changes) - rows} {STATUS_WORDS['more']}" if rows else f"{len(changes)} cluster changes"
+            items += changes[:rows] + [f"{count} → {CLUSTER} → {REVIEW}"]
+        else:
+            items += changes
+            items[-1] += f"; {CLUSTER} → {REVIEW}"
+    items += check_items(records, home_rows=max(0, rows - len(changes)))
     return items + ([suggestion] if suggestion else [])
 
 
@@ -535,7 +581,7 @@ def _compact_services(records: Records, entries: list[dict]) -> str:
     if records.inventory_unreadable:
         return f"inventory unreadable → {RUNNING}"
     if records.inventory is None:
-        return f"not observed yet → {RUNNING}"
+        return f"Not checked → {RUNNING}"
     try:
         live, others = _service_groups(records, entries)
     except ValueError:
@@ -585,7 +631,8 @@ def home_block(records: Records, entries: list[dict], *, width: int | None = Non
     attention = attention_items(records, entries)
     services = serving_rows(records, entries, room)
     storage = disk_text(records)
-    full = render(f"{machines} · {answered_text(records).replace(CHECK, CLUSTER)}", services, storage, attention)
+    status = answered_text(records, home=True)
+    full = render(f"{machines} · {status}", services, storage, attention)
     if max_lines is None or full.count("\n") <= max_lines:
         return full
 
@@ -606,21 +653,32 @@ def home_block(records: Records, entries: list[dict], *, width: int | None = Non
         return compact
 
     # Fold important warnings into the primary rows when details will not fit.
-    if has_review(records) or check_items(records):
+    issues = check_items(records)
+    if has_review(records) or issues:
         cluster = answered_text(records, compact=True)
-        if has_review(records) and max_lines > 3:
-            cluster += f" → {CLUSTER} → {REVIEW}"
+        actions = [REVIEW] if has_review(records) else []
+        identity = (_check(records) or {}).get("identities") == "failed"
+        if len(issues) > int(identity):
+            actions.append(CHECK)
+        if identity:
+            actions.append(MANAGE)
+        # A partial route can send an SSH or health problem to membership review.
+        route = f"{cluster} · issues → {CLUSTER} → {_list(actions)}"
+        if render(route, services, storage, []).count("\n") <= max_lines:
+            cluster = route
         else:
             cluster += f" · issues → {CLUSTER}"
-    extras = []
-    if records.archives["status"] == "unreadable":
-        extras.append(f"archive setting unreadable → {CLUSTER} → {SETTINGS}")
-    if files_suggestion(entries):
-        extras.append(f"no model files recorded → {MODELS} → {FIND}")
+    extras = [item for item in catalog_warnings(records, entries, compact=True) if item]
     while extras:
         brief = render(cluster, services, storage, extras)
         if brief.count("\n") <= max_lines:
             return brief
+        # At three rows, an unchecked storage budget leaves room for
+        # a route. Never replace a measured budget or an unreadable one.
+        if not records.budget and not records.budget_unreadable:
+            inline = render(cluster, services, f"Not checked · {extras[0]}", [])
+            if inline.count("\n") <= max_lines:
+                return inline
         extras.pop()
     return render(cluster, services, storage, [])
 

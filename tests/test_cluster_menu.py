@@ -736,6 +736,71 @@ class Screens(unittest.TestCase):
             (temporary / "inventory.json").write_text(inventory)
         return cluster_status.Records(temporary, environ={"PULSAR_COLD_ROOT": ""})
 
+    def test_saved_launches_of_one_recipe_only_block_membership_while_running(self):
+        from scripts import serve_plan
+
+        document = snapshot(state="degraded")
+        document["generated_at"] = utc(NOW - timedelta(hours=6))
+        service = document["services"][0]
+        service.update(served_name="served-model", expected_nodes=1)
+        service["ranks"].append({"rank": "single", "node": "head"})
+        document["nodes"]["third"] = {**node(2, "fixture-rank-2", "node-2"), "confirmed": True,
+                                      "probe_status": "ok"}
+        records = self.records(body(found=FOUND), json.dumps(document))
+        records.now = NOW
+        for flags in ((False, False), (True, False), (True, True), (False, None)):
+            for rank, running in zip(records.inventory["services"][0]["ranks"], flags):
+                if running is None:
+                    rank.pop("running", None)
+                else:
+                    rank["running"] = running
+            active = flags != (False, False)
+            for published in (True, False):
+                with self.subTest(flags=flags, published=published):
+                    entry = {"spec_id": service["conf"] if published else "b" * 64,
+                             "model_id": "example/model", "geometry": {"nodes": 1}}
+                    full = " ".join(cluster_status.home_block(records, [entry], width=80).split())
+                    compact = " ".join(cluster_status.home_block(records, [entry], width=44, max_lines=3).split())
+                    self.assertIn("degraded on" if active else "none running · exited containers", full)
+                    self.assertEqual("outside the catalog" in full, not published)
+                    self.assertIn("seen 6 hours ago", full)
+                    self.assertIn("issues" if active else "none running, containers remain", compact)
+                    self.assertIn("6 hr ago", compact)
+                    stops, refused = serve_plan.running_services(records.inventory, [entry])
+                    self.assertEqual(bool(stops or refused), active)
+                    self.assertEqual(records.inventory["services"][0]["state"], "degraded")
+            for serve in (True, False):
+                with self.subTest(flags=flags, serve=serve):
+                    text, choices = cluster_status.review(records, serve=serve)
+                    actions = dict(choices)
+                    self.assertEqual("Refused" in text, active)
+                    self.assertEqual("save" in actions, not active)
+                    self.assertEqual("stop-save" in actions, active and serve)
+
+    def test_exited_api_role_has_no_port_even_with_a_running_worker(self):
+        from scripts.inventory_menu import project_others
+
+        document = snapshot(count=2, state="partial")
+        service = document["services"][0]
+        service["ranks"].pop()
+        service["ranks"][0].update(running=False, observed_api_port=8000)
+        # The inventory predates the third machine. Its state stays unknown.
+        records = self.records(body(missing=MISSING), json.dumps(document))
+        full = " ".join(cluster_status.home_block(records, [], width=44).split())
+        self.assertIn("exited containers", full)
+        self.assertIn("others unknown", full)
+        self.assertNotIn("none running", full)
+        self.assertNotIn("port 8000", full)
+        self.assertIn("drop", dict(cluster_status.review(records, serve=True)[1]))
+        service = records.inventory["services"][0]
+        service["state"] = "degraded"
+        service["ranks"].append({"rank": "1", "node": "worker", "running": True})
+        self.assertIsNone(project_others(records.inventory, [])[service["conf"]]["port"])
+        full = " ".join(cluster_status.home_block(records, [], width=44).split())
+        self.assertIn("degraded on", full)
+        self.assertNotIn("port 8000", full)
+        self.assertIn("stop-save", dict(cluster_status.review(records, serve=True)[1]))
+
     def test_every_screen_fits_the_width(self):
         import unittest.mock  # noqa: F401
         records = self.records(body(missing=MISSING, found=FOUND, untrusted=[

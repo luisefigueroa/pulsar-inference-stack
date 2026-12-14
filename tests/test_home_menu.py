@@ -256,7 +256,11 @@ class FirstRun(MenuHarness):
         result = self.run_home(["Complete SSH setup…", "Exit"], PULSAR_COLD_ROOT="")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.menus(), [SSH_PENDING, SSH_PENDING])
-        self.assertIn("Next: Complete SSH setup…", " ".join(result.stdout.split()))
+        text = " ".join(result.stdout.split())
+        self.assertIn("Cluster 2 machines SSH setup incomplete", text)
+        self.assertIn("Next: Complete SSH setup…", text)
+        self.assertNotIn("Topology", text)
+        self.assertNotIn("SSH trust", text)
         # Guided setup reuses the saved membership and records the identities.
         self.assertEqual(self.commands(), ["topology setup"])
 
@@ -367,9 +371,9 @@ class FirstRun(MenuHarness):
         self.assertEqual([self.menus()[0], self.menus()[1]], [FIRST_RUN, HOME])
         self.assertFalse((self.root / ".env").exists())
         # The changed status is printed again before the new home.
-        self.assertEqual(result.stdout.count("Topology  not confirmed"), 1)
+        self.assertEqual(result.stdout.count("Cluster   not confirmed"), 1)
         self.assertEqual(result.stdout.count("Cluster    2 machines"), 1)
-        self.assertLess(result.stdout.index("Topology  not confirmed"), result.stdout.index("Cluster    2 machines"))
+        self.assertLess(result.stdout.index("Cluster   not confirmed"), result.stdout.index("Cluster    2 machines"))
 
 
 class Help(MenuHarness):
@@ -678,7 +682,7 @@ class StatusBlock(MenuHarness):
         lines = [line for line in self.run_home(["Exit"], COLUMNS="80").stdout.splitlines() if line.strip()]
         attention = lines[[line.split()[0] for line in lines].index("Attention"):]
         self.assertIn("did not answer", attention[0])
-        self.assertIn("and 2 more; Cluster… shows them", attention[1])
+        self.assertIn("and 2 more → Cluster… → Review detected changes…", attention[1])
         self.assertIn("Register existing model files…",
                       " ".join(" ".join(attention[2:]).split()))
 
@@ -704,9 +708,9 @@ class StatusBlock(MenuHarness):
         result = self.run_home(["Exit"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines()[1:4], [
-            "Cluster    2 machines · not checked yet; Cluster… looks",
-            "Services   not observed yet; Running services… looks",
-            "Storage    not observed yet; Storage… reads it"])
+            "Cluster    2 machines · Not checked → Cluster… → Check cluster health",
+            "Services   Not checked → Running services…",
+            "Storage    Not checked → Storage…"])
         self.assertNotIn("Attention", result.stdout)
         self.assertEqual(self.commands(), [])
         self.assertEqual(list((self.root / "saved").iterdir()), [])
@@ -790,8 +794,8 @@ class StatusBlock(MenuHarness):
                                                            checked("fixture-remote", answered=None)]))
         result = self.run_home(["Exit"])
         text = self.block(result)
-        self.assertIn("Cluster 2 machines · not observed at the last check less than a minute ago; Cluster… looks "
-                      "again", text)
+        self.assertIn("Cluster 2 machines · not observed at the last check less than a minute ago "
+                      "→ Cluster… → Check cluster health", text)
         self.assertNotIn("0 of 2", text)
         self.assertNotIn("Attention", text)
         self.saved_changes.write_text(saved_changes(check=[checked("fixture-local"),
@@ -827,7 +831,8 @@ class StatusBlock(MenuHarness):
                                                     check=[checked("fixture-local")]))
         result = self.run_home(["Exit"])
         text = self.block(result)
-        self.assertIn("Cluster 2 machines · not checked since membership was saved; Cluster… looks", text)
+        self.assertIn("Cluster 2 machines · not checked since membership was saved "
+                      "→ Cluster… → Check cluster health", text)
         self.assertNotIn("Attention", text)
         self.assertNotIn("did not answer", text)
 
@@ -838,20 +843,140 @@ class StatusBlock(MenuHarness):
         result = self.run_home(["Exit"])
         text = self.block(result)
         self.assertIn("Attention fixture-remote: rsync not found; install rsync on this node (less than a minute "
-                      "ago); Cluster… has the details", text)
+                      "ago) → Cluster… → Check cluster health", text)
         # A warning, such as a missing hf CLI, is not an attention item.
         self.assertNotIn("hf CLI", text)
         (self.root / "elsewhere.env").write_text("PULSAR_COLD_ROOT=/var/tmp/archives\n")
         (self.root / ".env").symlink_to(self.root / "elsewhere.env")
         self.again()
         result = self.run_home(["Exit"])
-        self.assertIn("Attention the archive location setting could not be read; Cluster… → Settings… says how to "
-                      "fix it", self.block(result))
+        self.assertIn("Attention the archive location setting could not be read → Storage… → Archives… → "
+                      "Archive location…", self.block(result))
+
+    def test_unavailable_machines_and_failed_identities_name_different_destinations(self):
+        changes = json.loads(saved_changes(check=[checked("fixture-local"), checked("fixture-remote", answered=False)]))
+        changes["check"]["identities"] = "failed"
+        self.saved_changes.write_text(json.dumps(changes))
+        result = self.run_home(["Exit"], LINES="40")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.block(result)
+        self.assertIn("fixture-remote did not answer the last check (less than a minute ago) → "
+                      "Cluster… → Check cluster health", text)
+        self.assertIn("SSH identities did not match (less than a minute ago) → Cluster… → Manage machines…", text)
+        self.assertEqual(self.commands(), [])
+
+    def test_collapsed_warnings_keep_their_own_cluster_destinations(self):
+        for count in (1, 3):
+            with self.subTest(missing=count):
+                self.again()
+                changes = json.loads(saved_changes(
+                    missing=["fixture-remote", "fixture-third", "fixture-fourth"][:count],
+                    check=[checked("fixture-local", failures=["missing tool"]),
+                           checked("fixture-remote", answered=False)]))
+                changes["check"]["identities"] = "failed"
+                self.saved_changes.write_text(json.dumps(changes))
+                result = self.run_home(["Exit"], COLUMNS="80", LINES="40")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                text = self.block(result)
+                self.assertIn("Cluster… → Review detected changes…", text)
+                self.assertIn("missing tool (less than a minute ago) → Cluster… → Check cluster health", text)
+                self.assertIn("SSH identities did not match (less than a minute ago) → Cluster… → Manage machines…",
+                              text)
+                self.assertEqual(self.commands(), [])
+
+    def test_a_compact_mixed_warning_never_sends_every_issue_to_membership_review(self):
+        changes = json.loads(saved_changes(
+            missing=["fixture-remote"],
+            check=[checked("fixture-local", failures=["missing tool"]), checked("fixture-remote", answered=False)]))
+        changes["check"]["identities"] = "failed"
+        self.saved_changes.write_text(json.dumps(changes))
+        for width, height in ((44, 24), (32, 24), (80, 12)):
+            with self.subTest(width=width, height=height):
+                self.again()
+                result = self.run_home(["Exit"], COLUMNS=str(width), LINES=str(height))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                text = self.block(result)
+                self.assertIn("issues → Cluster…", text)
+                if height == 12:
+                    self.assertNotIn("Review detected changes", text)
+                else:
+                    for action in ("Review detected changes…", "Check cluster health", "Manage machines…"):
+                        self.assertIn(action, text)
+                self.assertEqual(self.commands(), [])
+
+    def test_missing_files_point_to_the_checked_spec_without_claiming_the_originals_are_gone(self):
+        earlier = utc(datetime.now(timezone.utc) - timedelta(hours=2))
+        first = {**never_checked("a"), "local_state": "missing", "checked_at": earlier,
+                 "home": {"node_id": "node-0", "path": "/fixture/home"}}
+        second = dict(first, spec_id="a" * 12 + "b" * 52, checked_at=utc(datetime.now(timezone.utc)))
+        self.catalog.write_text(json.dumps({"entries": [first, second]}))
+        text = self.block(self.run_home(["Exit"], LINES="40"))
+        self.assertIn("files missing or not prepared for 2 specs. Latest check (less than a minute ago) → "
+                      "Models… → Browse catalog… → spec aaaaaaaaaaaab → Verify files…", text)
+        self.assertNotIn("Register existing model files", text)
+        self.assertEqual(self.commands(), [])
+        for fields in ({"local_state": "unknown"}, {"checked_at": None}, {"checked_at": "invalid"},
+                       {"checked_at": "2100-01-01T00:00:00Z"}, {"historical": True}):
+            with self.subTest(fields=fields):
+                self.again()
+                self.catalog.write_text(json.dumps({"entries": [{**first, **fields}]}))
+                result = self.run_home(["Exit"])
+                self.assertIn("2 machines", self.block(result))
+                self.assertNotIn("Verify files", self.block(result))
+                self.assertEqual(self.commands(), [])
+
+    def test_unavailable_archive_suggests_its_location_until_a_newer_verification(self):
+        spec = {**never_checked("d"), "archive_state": "unavailable", "observation_age_seconds": 7200,
+                "checked_at": utc(datetime.now(timezone.utc) - timedelta(hours=2))}
+        for verified in (False, True):
+            with self.subTest(verified=verified):
+                self.again()
+                if verified:
+                    spec.update(archive={"verified_at": utc(datetime.now(timezone.utc))}, archive_age_seconds=0)
+                self.catalog.write_text(json.dumps({"entries": [spec]}))
+                result = self.run_home(["Exit"], PULSAR_COLD_ROOT=str(self.root / "offline"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                text = self.block(result)
+                self.assertIn("2 machines", text)
+                if verified:
+                    self.assertNotIn("archive unavailable", text)
+                else:
+                    self.assertIn("archive unavailable at last check (2 hours ago) → "
+                                  "Storage… → Archives… → Archive location…", text)
+                self.assertEqual(self.commands(), [])
+
+    def test_compact_home_keeps_the_file_and_archive_routes_with_the_choices(self):
+        first = {**never_checked("a"), "local_state": "missing", "checked_at": utc(datetime.now(timezone.utc)),
+                 "home": {"node_id": "node-0", "path": "/fixture/home"}}
+        for state, route in (("missing", "Models… → Browse catalog… → Verify files…"),
+                             ("archive", "Storage… → Archives… → Archive location…")):
+            if state == "archive":
+                first.update(local_state="unknown", archive_state="unavailable", observation_age_seconds=0)
+            self.catalog.write_text(json.dumps({"entries": [first]}))
+            for columns, lines in (("32", "24"), ("80", "12")):
+                with self.subTest(state=state, columns=columns):
+                    self.again()
+                    result = self.run_home(["Exit"], COLUMNS=columns, LINES=lines, PULSAR_COLD_ROOT=str(self.root))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    text = self.block(result)
+                    self.assertIn(route, text)
+                    self.assertIn("Storage Not checked", text)
+                    self.assertTrue(all(len(row) <= int(columns) for row in result.stdout.splitlines()))
+                    self.assertEqual(self.commands(), [])
+
+    def test_partial_service_identifies_the_row_to_inspect(self):
+        inventory = json.loads(saved_inventory())
+        inventory["services"][0]["state"] = "partial"
+        self.saved_inventory.write_text(json.dumps(inventory))
+        text = self.block(self.run_home(["Exit"]))
+        self.assertIn("Services Running services… → example/model partly running on fixture-remote", text)
+        self.assertIn("seen less than a minute ago", text)
+        self.assertEqual(self.commands(), [])
 
     def test_attention_shows_two_items_and_counts_the_rest(self):
         self.saved_changes.write_text(saved_changes(missing=["fixture-remote", "fixture-third", "fixture-fourth"]))
         result = self.run_home(["Exit"])
-        self.assertIn("and 1 more; Cluster… shows them", self.block(result))
+        self.assertIn("and 1 more → Cluster… → Review detected changes…", self.block(result))
 
     def test_the_block_fits_with_the_home_menu_on_80_by_24(self):
         # The worst case: three nodes with long names, two services, a disk
@@ -1023,6 +1148,7 @@ class StatusBlock(MenuHarness):
         self.assertEqual(result.returncode, 0, result.stderr)
         text = self.block(result)
         self.assertEqual(text.count("unreadable"), 3)
+        self.assertEqual(text.count("Information unavailable"), 3)
         for choice in ("Cluster…", "Running services…", "Storage…"):
             self.assertIn(choice, text)
         for claim in ("ago", "none running", "not checked yet", "not observed yet"):
