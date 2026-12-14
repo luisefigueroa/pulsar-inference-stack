@@ -71,6 +71,12 @@ class Scope(Scenario):
         with self.assertRaises(review.Refusal):
             self.scope()
 
+    def test_failed_probe_summary_refuses_the_stop_even_when_each_machine_answered(self):
+        self.doc["worker"]["status"] = "unreachable"
+        for action in ("stop", "stop-all"):
+            with self.subTest(action=action), self.assertRaisesRegex(review.Refusal, "inventory is incomplete"):
+                self.scope(action)
+
     def test_every_saved_machine_must_be_confirmed_for_both_stop_actions(self):
         for action in ("stop", "stop-all"):
             for name in ("head", self.ranks[0]["node"]):
@@ -640,6 +646,216 @@ REPO_DIR="$SERVICE_FIXTURE"
         c.fixture.path.write_bytes(changed.read_bytes())
         c.fixture.config.write_bytes(Path(str(changed) + ".ssh-config").read_bytes())
         self.refuse(receipt, "stop-all")
+
+    def two_singles(self):
+        c = self.cluster
+        spec, manifest = c.spec(1, 0)
+        plans = [c.plan(spec, manifest, [i]) for i in (0, 1)]
+        for plan in plans:
+            c.run(plan)
+        return spec["spec_id"], plans
+
+    def test_independent_launches_with_different_effective_specs_require_each_record(self):
+        from unittest import mock
+        from release_spec import serving
+        from scripts.container_runtime import build_plan
+
+        def override(spec, selected_id, facts, prepared):
+            effective = serving.apply_overrides(spec, {"container": {"network_mode": "host"}})
+            return build_plan(effective, selected_id, facts, prepared, selected_spec=spec)
+
+        c = self.cluster
+        spec, manifest = c.spec(1, 0)
+        conf = spec["spec_id"]
+        first = c.plan(spec, manifest, [1])
+        with mock.patch("support.service_cluster.build_plan", side_effect=override):
+            second = c.plan(spec, manifest, [2])
+        self.assertNotEqual(second["spec_id"], conf)
+        c.run(first)
+        c.run(second)
+        reference = self.reference()
+        doc = json.loads(Path(reference).read_text())
+        service = doc["services"][0]
+        self.assertIsNone(service["spec_id"])
+        ids = [node["node_id"] for node in c.nodes]
+        records = recorded_bindings(c.store)
+        for action, specs in (("stop", [conf]), ("stop-all", [])):
+            group = review.scope(doc, c.topology_id, ids, records, action, specs)
+            self.assertEqual([s["effective"] for s in group["services"]], [conf, second["spec_id"]])
+            self.assertIn(f"modified recipe [{second['spec_id'][:12]}]", review.question(group))
+            for incomplete in (records[:1], records[1:], records + records[:1]):
+                with self.assertRaises(review.Refusal):
+                    review.scope(doc, c.topology_id, ids, incomplete, action, specs)
+            for change in ("missing", "different", "selected", "aggregate", "same", "repeated"):
+                bad = deepcopy(doc)
+                row = bad["services"][0]
+                one, two = row["ranks"]
+                if change == "missing":
+                    one["labels"].pop(SPEC_LABEL)
+                elif change == "different":
+                    one["labels"][SPEC_LABEL] = "b" * 64
+                elif change == "selected":
+                    one["labels"][SELECTED_SPEC_LABEL] = "b" * 64
+                elif change == "aggregate":
+                    row["spec_id"] = conf
+                elif change == "same":
+                    one["labels"][SPEC_LABEL] = two["labels"][SPEC_LABEL]
+                else:
+                    one["labels"][PLAN_LABEL] = two["labels"][PLAN_LABEL]
+                with self.subTest(action=action, change=change), self.assertRaises(review.Refusal):
+                    review.scope(bad, c.topology_id, ids, records, action, specs)
+        args = ("--reference", reference, "stop", conf)
+        preview = c.script(COMMAND, "preview", *args)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        _, here, there = preview.stdout.splitlines()
+        self.assertNotIn("modified recipe", here)
+        receipt, node, machine, question = there.split("\t")
+        self.assertEqual(node, c.node_id(2))
+        self.assertEqual(machine, f"{c.hostname(2)} (running)")
+        self.assertIn(f"modified recipe [{second['spec_id'][:12]}]", question)
+        result = c.script(COMMAND, "apply", receipt, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(c.removed(), [(c.node_id(2), c.containers[1]["id"])])
+        self.assertTrue(c.recorded(first))
+        self.assertFalse(c.recorded(second))
+
+    def test_a_stop_review_distinguishes_running_and_exited_launches_of_one_recipe(self):
+        c = self.cluster
+        conf, plans = self.two_singles()
+        c.containers[1]["state"] = "exited"
+        c.write()
+        result = c.script(COMMAND, "preview", "stop", conf)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, live, exited = result.stdout.splitlines()
+        group = self.preview("stop-all")
+        for position, (row, status) in enumerate(((live, "running"), (exited, "exited"))):
+            _, node, label, question = row.split("\t")
+            self.assertEqual(node, c.node_id(position))
+            self.assertEqual(label, f"{c.hostname(position)} ({status})")
+            self.assertIn(label, question)
+            self.assertIn(label, self.question)
+        c.containers[1]["state"] = "running"
+        c.write()
+        self.refuse(exited.split("\t")[0], "stop", conf)
+        self.refuse(group, "stop-all")
+        self.assertTrue(all(c.recorded(p) for p in plans))
+
+    def test_a_one_machine_recipe_can_stop_just_the_chosen_launch(self):
+        c = self.cluster
+        spec, (first, second) = self.two_singles()
+        args = ("--reference", self.reference(), "stop", spec)
+        preview = c.script(COMMAND, "preview", *args)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        heading, here, there = preview.stdout.splitlines()
+        self.assertEqual(heading, f"machines\t{spec[:12]}")
+        receipt, node, machine, question = there.split("\t")
+        self.assertEqual(node, c.node_id(1))
+        self.assertNotEqual(here.split("\t")[0], receipt)
+        self.assertEqual(machine, f"{c.nodes[1]['hostname']} (running)")
+        self.assertIn(machine, question)
+        self.assertNotIn(c.nodes[0]["hostname"], question)
+        self.assertIn("Model files, pins and archives are kept", question)
+        self.assertEqual(c.removed(), [])
+        result = c.script(COMMAND, "apply", receipt, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(c.removed(), [(c.node_id(1), c.containers[1]["id"])])
+        self.assertTrue(c.recorded(first))
+        self.assertFalse(c.recorded(second))
+
+    def test_stop_distinguishes_colliding_specs_in_the_picker_and_both_questions(self):
+        c = self.cluster
+        conf, _ = self.two_singles()
+        # Another service on the same machine has the same name and a
+        # modified recipe. Only the last digit distinguishes the three specs.
+        other, effective = [conf[:-1] + digit for digit in "abc" if digit != conf[-1]][:2]
+        spec, manifest = c.spec(1, 1, catalog=False)
+        plan = c.plan(spec, manifest, [1], record=False)
+        container, = c.run(plan, labels={PREFIX + "conf": other, SELECTED_SPEC_LABEL: other, SPEC_LABEL: effective})
+        container["cmd"].extend(["--served-model-name", "example/service-synthetic"])
+        c.write()
+
+        preview = c.script(COMMAND, "preview", "stop", conf)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        header, _, second = preview.stdout.splitlines()
+        receipt, node, machine, question = second.split("\t")
+        self.assertEqual(node, c.node_id(1))
+        self.assertEqual(header, f"machines\t{conf}")
+        self.assertIn(f"[{conf}] on {machine}", question)
+        picked = c.bash(r"""
+. "$REPO_DIR/scripts/ui.sh"
+choose_index() { printf '%s\n' "$1" >&2; echo 1; }
+choose_stop_machine <<<"$PREVIEW"
+""", PREVIEW=preview.stdout.rstrip(), COLUMNS="44")
+        self.assertEqual(picked.returncode, 0, picked.stderr)
+        self.assertLessEqual(max(map(len, picked.stderr.splitlines())), 44)
+        self.assertIn(f"[{conf}]", "".join(picked.stderr.split()))
+        self.assertEqual(picked.stdout.splitlines(), [node, receipt, question])
+        self.assertEqual(machine, f"{c.hostname(1)} (running)")
+        modified = f"[{other}] (modified recipe [{effective}]) on {c.hostname(1)}"
+        self.preview("stop", other)
+        self.assertIn(modified, self.question)
+        self.preview("stop-all")
+        self.assertIn(modified, self.question)
+        self.assertIn(f"[{conf}] on {machine}", self.question)
+
+    def test_stop_all_reviews_both_independent_launches_and_cannot_use_an_individual_approval(self):
+        c = self.cluster
+        spec, plans = self.two_singles()
+        preview = c.script(COMMAND, "preview", "stop", spec)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        receipt = preview.stdout.splitlines()[1].split("\t")[0]
+        self.refuse(receipt, "stop-all")
+        group = self.preview("stop-all")
+        self.refuse(group, "stop", spec)
+        for machine in c.nodes[:2]:
+            self.assertIn(machine["hostname"], self.question)
+        result = c.script(COMMAND, "apply", group, "stop-all")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(c.removed(), [(c.node_id(i), row["id"]) for i, row in enumerate(c.containers)])
+        self.assertFalse(any(c.recorded(plan) for plan in plans))
+
+    def test_no_machine_choice_for_distributed_ambiguous_or_replaced_containers(self):
+        c = self.cluster
+        spec, plans = self.two_singles()
+        reference = self.reference()
+        inventory = json.loads(Path(reference).read_text())
+        service = inventory["services"][0]
+        ids = [node["node_id"] for node in c.nodes]
+        records = recorded_bindings(c.store)
+        self.assertTrue(review.separate_launches(service))
+        duplicate = deepcopy(inventory)
+        for node in duplicate["nodes"].values():
+            node["hostname"] = "same-name"
+        group = review.scope(duplicate, c.topology_id, ids, records, "stop-all", [])
+        for position in (0, 1):
+            self.assertIn(f"same-name [{ids[position]}]", review.question(group))
+        for action in ("restart", "switch", "blocker", "membership"):
+            with self.assertRaises(review.Refusal):
+                review.scope(inventory, c.topology_id, ids, records, action, [spec])
+        for change in ("machine", "plan", "distributed", "unsafe", "unknown"):
+            bad = deepcopy(service)
+            first, second = bad["ranks"]
+            if change == "machine":
+                first["node"] = second["node"]
+            elif change == "plan":
+                first["labels"][PLAN_LABEL] = second["labels"][PLAN_LABEL]
+            elif change == "distributed":
+                first["labels"][PREFIX + "world-size"] = "2"
+            elif change == "unsafe":
+                first["safe_to_stop"] = False
+            else:
+                first["labels"].pop(PLAN_LABEL)
+            self.assertFalse(review.separate_launches(bad), change)
+            with self.assertRaises(review.Refusal):
+                review.scope(dict(inventory, services=[bad]), c.topology_id, ids, records, "stop", [spec])
+        args = ("--reference", reference, "stop", spec)
+        preview = c.script(COMMAND, "preview", *args)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        receipt = preview.stdout.splitlines()[1].split("\t")[0]
+        c.containers[0]["id"] = "f" * 64
+        c.write()
+        self.refuse(receipt, *args)
+        self.assertTrue(all(c.recorded(plan) for plan in plans))
 
     def test_a_nondefault_pair_stops_in_role_order_and_preserves_the_other_service(self):
         c = self.cluster

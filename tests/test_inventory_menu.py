@@ -331,6 +331,19 @@ class Projection(unittest.TestCase):
                    if line.startswith("service\t"))
         self.assertEqual(row, f"RUNNING [{SPEC[:12]}] nvidia/Nemotron-Super-C... · 1 node")
 
+    def test_failed_worker_check_blocks_standalone_stop_for_all_service_types(self):
+        data = snapshot()
+        data["services"].append(outside())
+        managed(data)
+        data["worker"]["status"] = "unreachable"
+        for spec in (None, SPEC, OUTSIDE):
+            with self.subTest(spec=spec):
+                rows = inventory_menu.view(data, CATALOG, spec)
+                self.assertFalse(any(row.startswith(("stopall\t", "stop\t", "confirm\t")) for row in rows))
+                if spec:
+                    self.assertIn(f"logs\t{spec}", rows)
+                self.assertIn("Refresh", " ".join(rows))
+
     # TUI-78: stop --all names every service with the Pulsar-managed label.
     def test_stop_all_question_names_every_managed_service(self):
         data = managed(snapshot())
@@ -720,6 +733,22 @@ else: sys.exit(99)
         self.assertIn("[continue]", choices)
         # The menu after the stop offers no stop --all, since nothing carries the label.
         self.assertTrue(choices.endswith("Refresh inventory\nShow full inventory\nBack\n\n"), choices)
+
+    def test_failed_worker_check_before_confirmation_blocks_both_standalone_stops(self):
+        spec = self.spec["spec_id"]
+        after = managed(snapshot(spec))
+        after["worker"]["status"] = "docker-error"
+        for answers in (["#0", "Stop service", "Back", "Back"], ["Stop every Pulsar service…", "Back"]):
+            with self.subTest(answers=answers):
+                self.setUp()
+                result, calls, choices, questions = self.run_menu(
+                    answers, snapshots=[managed(snapshot(spec)), after], confirms=["yes"])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(questions, "")
+                self.assertFalse(any(call[0] == "stop" for call in calls))
+                self.assertNotIn("No Pulsar service was observed", result.stdout)
+                self.assertIn("Refresh the inventory", " ".join(result.stdout.split()))
+                self.assertEqual(choices.count("Stop every Pulsar service…"), 1)
 
     def test_declined_or_vanished_stop_all_stops_nothing(self):
         spec = self.spec["spec_id"]

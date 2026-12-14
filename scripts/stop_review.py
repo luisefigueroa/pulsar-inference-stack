@@ -7,9 +7,10 @@ import json
 import sys
 
 from model_library.catalog_menu import STOP_KEEPS
+from model_library.file_inventory import id_width
 from model_library.state import Store, checked_id
 from scripts.container_runtime import PLAN_LABEL, PREFIX, SELECTED_SPEC_LABEL, SPEC_LABEL
-from scripts.inventory_menu import rank_order
+from scripts.inventory_menu import SPEC_ID, failed_probe_summary, launch_label, rank_order
 from scripts.service_state import recorded_bindings
 from scripts.service_status import StatusError, check_inventory
 
@@ -94,7 +95,42 @@ def confirmed_owner(service):
     return service.get("ownership") == "managed" and service.get("safe_to_stop") is True
 
 
-def service_scope(service, inventory, machines, records, action):
+def separate_launches(service):
+    """Inventory groups independent one-machine launches by recipe.
+    Never split a distributed service or two claims on one machine."""
+    ranks = service.get("ranks") or []
+    if (len(ranks) < 2 or not confirmed_owner(service) or type(service.get("expected_nodes")) is not int
+            or service["expected_nodes"] != 1 or service.get("expected_ranks") != ["single"]
+            or service.get("observability") != "degraded" or service.get("state") != "degraded"):
+        return False
+    conf = service.get("conf")
+    if not isinstance(conf, str) or not SPEC_ID.fullmatch(conf) or service.get("selected_spec_id") != conf:
+        return False
+    nodes, plans, containers, effective_ids = set(), set(), set(), set()
+    for rank in ranks:
+        labels = rank.get("labels") or {}
+        node, plan = rank.get("node"), labels.get(PLAN_LABEL)
+        cid, effective = rank.get("container_id"), labels.get(SPEC_LABEL)
+        if (not confirmed_owner(rank) or rank.get("rank") != "single" or labels.get(PREFIX + "world-size") != "1"
+                or labels.get(PREFIX + "rank") != "single" or not isinstance(node, str) or node in nodes
+                or labels.get(SELECTED_SPEC_LABEL) != conf or labels.get(PREFIX + "conf") != conf
+                or any(not isinstance(value, str) or not SPEC_ID.fullmatch(value) for value in (cid, effective, plan))
+                or plan in plans or cid in containers
+                or type(rank.get("running")) is not bool or rank.get("stale") is not (not rank["running"])):
+            return False
+        nodes.add(node)
+        plans.add(plan)
+        containers.add(cid)
+        effective_ids.add(effective)
+    # The classifier reports null only when the individual labels disagree
+    # or are missing. Missing labels were ruled out above.
+    effective = next(iter(effective_ids)) if len(effective_ids) == 1 else None
+    return ("spec_id" in service and service["spec_id"] == effective
+            and "matches_selected_spec" in service
+            and service["matches_selected_spec"] is (None if effective is None else effective == conf))
+
+
+def service_scope(service, inventory, machines, records, action, *, instance=None):
     conf = checked_id(service["conf"])
     ranks = sorted(service["ranks"], key=rank_order)
     if not confirmed_owner(service):
@@ -107,15 +143,25 @@ def service_scope(service, inventory, machines, records, action):
             raise Refusal(f"check the recorded guarded trial for [{conf[:12]}]. After its controller exits, "
                           "./pulsar stop SPEC removes the remaining containers without asking")
         raise Refusal(f"could not prove ownership of service [{conf[:12]}]. Check Detailed inventory")
-    # Inventory calls mixed running and exited containers degraded even
-    # when every role is present. Missing roles still need proof of absence.
-    degraded = service.get("state") == "degraded"
+    # An independent launch has one complete role. Only its grouping
+    # under the same recipe caused the duplicate role in the inventory.
+    if instance is not None:
+        require(action in ("stop", "stop-all") and separate_launches(service) and instance in ranks,
+                "cannot select an independent launch on that machine")
+        ranks = [instance]
+    elif len(ranks) > 1 and all(rank.get("rank") == "single" for rank in ranks):
+        if action in ("stop", "stop-all"):
+            raise Refusal("cannot distinguish these launches. Check the machines and launch IDs in Detailed inventory")
+        raise Refusal("this recipe has several launches. Review them separately in Running services")
+    # Mixed running and exited containers are degraded even when every
+    # role is present. Missing roles still need proof of absence.
+    degraded = instance is None and service.get("state") == "degraded"
     if degraded:
         require(all(type(r.get("running")) is bool and r.get("stale") is (not r["running"]) for r in ranks)
                 and {r["running"] for r in ranks} == {True, False},
                 "the degraded service has inconsistent container states")
     partial = service.get("state") == "partial" or (degraded and service.get("observability") == "partial")
-    if not partial:
+    if not partial and instance is None:
         roles = ["single"] if len(ranks) == 1 else [str(i) for i in range(len(ranks))]
         require(ranks and service.get("complete") is True
                 and service.get("observability") == ("degraded" if degraded else "complete")
@@ -148,14 +194,19 @@ def service_scope(service, inventory, machines, records, action):
         return checked_id(value) if value is not None else None
 
     selected, effective, plan = uniform(SELECTED_SPEC_LABEL), uniform(SPEC_LABEL), uniform(PLAN_LABEL)
-    require(selected == service.get("selected_spec_id") and effective == service.get("spec_id")
+    # Only the observed launch label identifies a record this stop may retire.
+    active = [row for row in records if plan and row["plan_id"] == plan]
+    expected = service.get("spec_id")
+    if instance is not None and expected is None:
+        # Independent launches can use distinct overrides. Each must match
+        # its own active record, including the placement checks below.
+        require(len(active) == 1, "cannot verify each machine's modified recipe against its launch record")
+        expected = active[0]["spec_id"]
+    require(selected == service.get("selected_spec_id") and effective == expected
             and ((selected is None and effective is None and plan is None)
                  or (selected == conf and effective)), "the selected and effective recipes cannot be verified")
     if action == "restart":
         require(effective == conf, "ordinary Start cannot reproduce this service")
-    # A recipe can have other records on some of these machines. Only the
-    # observed launch label identifies a record that this stop may retire.
-    active = [row for row in records if plan and row["plan_id"] == plan]
     if partial:
         placement = partial_placement(service, ranks, inventory, machines, active[0] if active else None)
     if active:
@@ -166,7 +217,8 @@ def service_scope(service, inventory, machines, records, action):
                 and all(c["name"] == record["container_name"] for c in containers),
                 "the saved launch record and observed service differ")
     return dict(conf=conf, effective=effective, served=display(service.get("served_name") or "service"),
-                record=active[0] if active else None, containers=containers, placement=placement)
+                record=active[0] if active else None, containers=containers, placement=placement,
+                independent=instance is not None)
 
 
 def scope(inventory, topology_id, node_ids, records, action, specs):
@@ -176,6 +228,7 @@ def scope(inventory, topology_id, node_ids, records, action, specs):
             "cannot read the inventory")
     check_inventory(inventory)
     machines = members(inventory, topology_id, node_ids)
+    require(not failed_probe_summary(inventory), "the inventory is incomplete. Check cluster health and refresh services")
     by_name = {m["key"]: m for m in machines}
     global_stop = action == "stop-all"
     wanted = {checked_id(spec) for spec in specs}
@@ -189,29 +242,35 @@ def scope(inventory, topology_id, node_ids, records, action, specs):
         elif conf not in wanted:
             continue
         require(conf not in targets, "more than one service has the selected identity")
-        targets[conf] = service_scope(service, inventory, by_name, records, action)
+        if action in ("stop", "stop-all") and separate_launches(service):
+            copies = [service_scope(service, inventory, by_name, records, action, instance=rank)
+                      for rank in service["ranks"]]
+            targets[conf] = sorted(copies, key=lambda copy: copy["containers"][0]["position"])
+        else:
+            targets[conf] = [service_scope(service, inventory, by_name, records, action)]
     require(targets and (global_stop or targets.keys() == wanted), "a requested service was not observed")
-    seen = [(r["position"], r["id"]) for s in targets.values() for r in s["containers"]]
+    require(action != "stop" or len(targets) == 1, "select one service")
+    services = [target for key in sorted(targets) for target in targets[key]]
+    seen = [(r["position"], r["id"]) for s in services for r in s["containers"]]
     require(len(seen) == len(set(seen)), "ambiguous service container")
     if global_stop:
         observed = {(m["index"], row["id"]) for m in machines
                     for row in inventory["nodes"][m["key"]]["containers"] if row.get("managed")}
         require(observed == set(seen), "the service list does not cover all managed containers")
-    return dict(action=action, topology_id=topology_id, machines=machines,
-                services=[targets[key] for key in sorted(targets)])
+    return dict(action=action, topology_id=topology_id, machines=machines, services=services)
 
 
 def planned_scope(inventory, original, topology_id, node_ids, records, action, specs):
     """A serving plan cannot inherit approval for a replacement or new conflict."""
     def observe(document):
         result = scope(document, topology_id, node_ids, records, action, specs)
+        if action == "stop":
+            # Keep every observed launch of the chosen recipe for the machine picker.
+            return result
         # Keep the sequence on screen. Switch stops the previous service last.
         by_conf = {service["conf"]: service for service in result["services"]}
         require(specs and set(by_conf) == set(specs), "the plan has no explicit service selection")
         result["services"] = [by_conf[conf] for conf in specs]
-        if action == "stop":
-            # A service card selects only that launch. Other services can change.
-            return result
         # The plan used the other services to decide which steps and
         # placements were possible. Never silently add one to this stop.
         result["managed"] = sorted((member["index"], checked_id(row["id"]))
@@ -248,13 +307,40 @@ def fingerprint(review):
     return hashlib.sha256(json.dumps(review, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def question(review):
+def machine_name(review, position):
+    machine = review["machines"][position]
+    host = machine["host"]
+    if sum(row["host"] == host for row in review["machines"]) > 1:
+        return f"{host} [{display(machine['node_id'])}]"
+    return host
+
+
+def target_machines(review, target):
+    if target["independent"]:
+        container, = target["containers"]
+        return launch_label(machine_name(review, container["position"]), container["status"])
+    return ", ".join(machine_name(review, row["position"]) for row in target["containers"])
+
+
+def preview_width(inventory):
+    """Distinguish all observed recipes before filtering to one service or machine."""
+    ids = [service.get("conf") for service in inventory["services"]]
+    # Independent launches can have no common effective ID in the service row.
+    ids.extend(rank["labels"].get(SPEC_LABEL) for service in inventory["services"]
+               for rank in service["ranks"] if isinstance(rank.get("labels"), dict))
+    return id_width(value for value in ids if isinstance(value, str) and SPEC_ID.fullmatch(value))
+
+
+def question(review, width=None):
+    if width is None:
+        width = id_width(value for target in review["services"]
+                         for value in (target["conf"], target["effective"]) if value)
     names = []
     for target in review["services"]:
-        where = ", ".join(review["machines"][r["position"]]["host"] for r in target["containers"])
-        name = f"{target['served']} [{target['conf'][:12]}]"
+        where = target_machines(review, target)
+        name = f"{target['served']} [{target['conf'][:width]}]"
         if target["effective"] and target["effective"] != target["conf"]:
-            name += f" (modified recipe [{target['effective'][:12]}])"
+            name += f" (modified recipe [{target['effective'][:width]}])"
         remaining, expected = len(target["containers"]), len(target["placement"])
         if remaining < expected:
             name += f" ({remaining} of {expected} containers left)"
@@ -265,9 +351,19 @@ def question(review):
             + f"? {STOP_KEEPS} Other containers and evidence stay.")
 
 
+def selections(review):
+    """An individual Stop can approve only one machine when a recipe runs independently on several."""
+    if review["action"] == "stop" and len(review["services"]) > 1:
+        return [dict(review, services=[target], selected_machine=target["placement"][0])
+                for target in review["services"]]
+    return [review]
+
+
 def steps(review, approved):
     """Return only exact IDs from a fresh, matching inventory. Workers go first."""
-    require(fingerprint(review) == approved, "the reviewed services or machines changed")
+    matches = [option for option in selections(review) if fingerprint(option) == approved]
+    require(len(matches) == 1, "the reviewed services or machines changed")
+    review = matches[0]
     for target in review["services"]:
         for rank in reversed(target["containers"]):
             print("remove", rank["position"], rank["id"], target["conf"], sep="\t")
@@ -319,8 +415,16 @@ def main():
                 raise Refusal("the cluster change could not be confirmed. Review it again") from exc
             review["discovery"] = args.discovery
         if args.approved is None:
-            print(fingerprint(review))
-            print(question(review))
+            width = preview_width(inventory)
+            options = selections(review)
+            if len(options) == 1:
+                print(fingerprint(review))
+                print(question(review, width))
+            else:
+                print("machines", review["services"][0]["conf"][:width], sep="\t")
+                for option in options:
+                    machine = target_machines(option, option["services"][0])
+                    print(fingerprint(option), option["selected_machine"], machine, question(option, width), sep="\t")
         else:
             steps(review, args.approved)
         return 0

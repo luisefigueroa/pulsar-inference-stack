@@ -129,16 +129,31 @@ fi
         self.assertEqual(code, expected, output)
         self.assertEqual("ACTION_CONFIRMED" in output, expected == 0, output)
 
-    def stop_review(self, keys, *, apply=(0,), preview=0, ready=b"machine-0", then=()):
+    def stop_review(self, keys, *, apply=(0,), preview=0, ready=b"machine-0", then=(), machines=()):
         from tests.test_catalog import stop_runner
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        log = stop_runner(root, apply=apply, preview=preview)
+        log = stop_runner(root, apply=apply, preview=preview, machines=machines)
         code, output = self.drive('''
 . "$REPO_DIR/scripts/ui.sh"
 REPO_DIR="$1"
 reviewed_stop stop "$2"
 ''', keys, ready=ready, args=[str(root), "a" * 64], rows=12, columns=44, then=then)
         return code, output, [json.loads(line) for line in log.read_text().splitlines()]
+
+    def test_the_machine_picker_and_the_stop_question_both_default_to_cancellation(self):
+        machines = ("machine-one", "machine-two")
+        for key, status in ((b"\r", 1), (b"\x1b", 1), (b"\x03", 130)):
+            code, output, calls = self.stop_review(key, machines=machines, ready=b"machine-two")
+            self.assertEqual(code, status, output)
+            self.assertEqual(calls, [["preview", "stop", "a" * 64]])
+        for key, status in ((b"\r", 1), (b"y", 0)):
+            code, output, calls = self.stop_review(b"\x1b[A\r", machines=machines, ready=b"machine-two",
+                                                   then=[(b"Stop on machine-two?", key)])
+            self.assertEqual(code, status, output)
+            self.assertEqual(calls[1:], [] if status else [["apply", "0" * 63 + "2", "stop", "a" * 64]])
+        code, output, calls = self.stop_review(b"", machines=machines[:1], ready=b"could not be reviewed")
+        self.assertEqual(code, 3, output)
+        self.assertEqual(calls, [["preview", "stop", "a" * 64]])
 
     def test_a_changed_stop_requires_a_new_decision_on_the_new_machine(self):
         code, output, calls = self.stop_review(b"y", apply=(3, 0), then=[(b"machine-1", b"\r")])
