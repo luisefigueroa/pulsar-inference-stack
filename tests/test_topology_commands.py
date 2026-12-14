@@ -1578,6 +1578,33 @@ class TopologyCommands(unittest.TestCase):
                 self.assertIn("--default=false", args)
                 self.assert_kept(before)
 
+    def test_home_forget_offers_only_reachable_service_checks(self):
+        for state in ("saved", "invalid", "started"):
+            with self.subTest(state=state):
+                f = self.fixture = Fixture(Path(self.enterContext(tempfile.TemporaryDirectory())))
+                files = self.cluster_state()
+                if state == "invalid":
+                    f.path.write_text("{broken")
+                    files[f.path] = f.path.read_bytes()
+                active = {"TOPOLOGY_ACTIVE_AFTER": "2"} if state == "started" else {
+                    "TOPOLOGY_ACTIVE": "0" if state == "invalid" else "1"}
+                self.use_gum(TOPOLOGY_GUM_HOME="0,esc" if state == "invalid" else "4,6", TOPOLOGY_GUM_CLUSTER="4,esc",
+                             TOPOLOGY_CONFIRM_RC="0", PULSAR_COLD_ROOT=str(f.root), COLUMNS="80", **active)
+                code, output = self.interactive(["gum"], "", "")
+                self.assertEqual(code, 0, output)
+                combined = (f.root / "pager.txt").read_text() + output
+                text = " ".join(re.sub(r'\x1b\[[0-9;]*m', '', combined).split())
+                self.assertEqual(len(self.gum_prompts("confirm")), int(state == "started"))
+                self.assertNotIn("stop --all", text)
+                if state == "saved":
+                    self.assertIn("Home → Running services…", text)
+                elif state == "invalid":
+                    self.assertNotIn("Running services", text)
+                    self.assertIn("on this machine with docker ps", text)
+                else:
+                    self.assertIn("a Pulsar service started during review", text)
+                self.assert_kept(files)
+
     def test_interrupt_during_either_forget_check_preserves_all_records(self):
         for at in (1, 2, 3, 4):
             with self.subTest(at=at):
@@ -1792,6 +1819,106 @@ exec "$PY" "$@"
             with self.assertRaisesRegex(ValueError, "backup does not match"):
                 topology_forget.apply(saved, Path(saved["backup_root"]))
         self.assertEqual({path: path.read_bytes() for path in files}, files)
+
+    def test_forget_discards_an_aborted_backup_but_keeps_one_after_partial_removal(self):
+        from scripts import topology_forget
+        f = self.fixture
+        files = self.cluster_state()
+        copyfile = topology_forget.shutil.copyfile
+
+        def change_after_copy(source, target, **kwargs):
+            copyfile(source, target, **kwargs)
+            if target.name == "cluster-changes":
+                f.config.write_bytes(b"newer configuration")
+                files[f.config] = f.config.read_bytes()
+
+        with unittest.mock.patch.dict(os.environ, f.env):
+            saved = topology_forget.plan(ROOT, f.path, f.config, f.root / "overlay.json")
+            root = Path(saved["backup_root"])
+            earlier = root / "earlier"
+            earlier.mkdir(parents=True)
+            with unittest.mock.patch.object(topology_forget.shutil, "copyfile", change_after_copy):
+                with self.assertRaisesRegex(topology_forget.BackupRefused, "changed since the plan"):
+                    topology_forget.apply(saved, root)
+            self.assertEqual(list(root.iterdir()), [earlier])
+            self.assertEqual({path: path.read_bytes() for path in files}, files)
+            saved = topology_forget.plan(ROOT, f.path, f.config, f.root / "overlay.json")
+
+        unlink = Path.unlink
+
+        def fail_second(path, **kwargs):
+            if path == f.config:
+                raise OSError("cannot remove configuration")
+            unlink(path, **kwargs)
+
+        with unittest.mock.patch.object(Path, "unlink", fail_second):
+            with self.assertRaisesRegex(ValueError, "could not remove ssh-config") as failed:
+                topology_forget.apply(saved, root)
+        self.assertIsInstance(failed.exception.__cause__, OSError)
+        self.assertEqual(str(failed.exception.__cause__), "cannot remove configuration")
+        self.assertFalse(f.path.exists())
+        self.assertEqual(f.config.read_bytes(), files[f.config])
+        [backup] = root.glob("forgotten-cluster-*")
+        self.assertIn(str(backup), str(failed.exception))
+        listed = json.loads((backup / "forgotten.json").read_text())
+        self.assertEqual({Path(item["path"]): (backup / item["file"]).read_bytes()
+                          for item in listed["files"]}, files)
+
+    def test_forget_rechecks_the_files_after_writing_the_backup_list(self):
+        from scripts import topology_forget
+        f = self.fixture
+        files = self.cluster_state()
+        with unittest.mock.patch.dict(os.environ, f.env):
+            saved = topology_forget.plan(ROOT, f.path, f.config, f.root / "overlay.json")
+        root = Path(saved["backup_root"])
+        rename = Path.rename
+
+        def update_at_publication(path, target):
+            rename(path, target)
+            f.config.write_bytes(b"newer configuration")
+            files[f.config] = f.config.read_bytes()
+
+        with unittest.mock.patch.object(Path, "rename", update_at_publication):
+            with self.assertRaisesRegex(topology_forget.BackupRefused, "changed since the plan"):
+                topology_forget.apply(saved, root)
+        self.assertEqual(list(root.iterdir()), [])
+        self.assertEqual({path: path.read_bytes() for path in files}, files)
+
+    def test_forget_can_back_up_two_record_names_at_the_same_path(self):
+        from scripts import topology_forget
+        f = self.fixture
+        files = self.cluster_state()
+        source = f.root / "state/service-inventory.json"
+        with unittest.mock.patch.dict(os.environ, f.env):
+            os.environ["PULSAR_STORAGE_BUDGET_FILE"] = str(source)
+            saved = topology_forget.plan(ROOT, f.path, f.config, f.root / "overlay.json")
+        result = topology_forget.apply(saved, Path(saved["backup_root"]))
+        self.assertFalse(source.exists())
+        for name in ("service-inventory", "storage-budget"):
+            self.assertEqual((Path(result["backup"]) / name).read_bytes(), files[source])
+        self.assertTrue((f.root / "state/storage-budget.json").exists())
+
+    def test_forget_preserves_a_newer_configuration_during_removal(self):
+        from scripts import topology_forget
+        f = self.fixture
+        files = self.cluster_state()
+        with unittest.mock.patch.dict(os.environ, f.env):
+            saved = topology_forget.plan(ROOT, f.path, f.config, f.root / "overlay.json")
+        root = Path(saved["backup_root"])
+        unlink = Path.unlink
+
+        def update_configuration(path, **kwargs):
+            unlink(path, **kwargs)
+            if path == f.path:
+                f.config.write_bytes(b"newer configuration")
+
+        with unittest.mock.patch.object(Path, "unlink", update_configuration):
+            with self.assertRaisesRegex(ValueError, "changed since the plan"):
+                topology_forget.apply(saved, root)
+        self.assertFalse(f.path.exists())
+        self.assertEqual(f.config.read_bytes(), b"newer configuration")
+        [backup] = root.glob("forgotten-cluster-*")
+        self.assertEqual((backup / "ssh-config").read_bytes(), files[f.config])
 
     def test_forget_gives_each_file_its_own_backup_copy(self):
         # Configured state files can share a file name in different

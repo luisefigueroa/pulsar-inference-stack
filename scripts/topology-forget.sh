@@ -175,6 +175,9 @@ if [ "$YES" != 1 ]; then
   if [ "$menu" = 1 ]; then acquire_model_library_lifecycle_lock exclusive; fi
   ask_services
   if grep -q $'\trunning$' "$services"; then
+    if [ "$menu" = 1 ]; then
+      die "a Pulsar service started during review. Review the cluster again to see where it runs. No files changed." 1
+    fi
     die "a Pulsar service started on a node that answered; stop it first (./pulsar stop --all --yes), then forget again. No files changed." 1
   fi
   if [[ $menu = 1 && ( "$reviewed_services" != "$(<"$services")" || $reviewed_local != "${#checked_only_here[@]}" ) ]]; then
@@ -182,9 +185,10 @@ if [ "$YES" != 1 ]; then
   fi
 fi
 
-result=$(python3 "$TOOL" apply "$plan" --services "$services" "${checked_only_here[@]}") \
+result=$(python3 "$TOOL" apply "$plan" --report-refusal --services "$services" "${checked_only_here[@]}") \
   || {
     rc=$?
+    [ "$rc" != 3 ] || die "Forget removed no files. Review the saved cluster again." 1
     [ "$rc" = 130 ] || rc=1
     die "Forget could not be verified. Check the saved membership and private backup before trying again." "$rc"
   }

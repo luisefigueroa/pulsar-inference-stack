@@ -195,8 +195,10 @@ def render(document: dict, writer: TerminalWriter | None = None, *, menu: bool =
     quiet = [row["hostname"] for row in services if row["state"] == "none"]
     unseen = [row["hostname"] for row in services if row["state"] == "not-observed"]
     if running and menu:
-        field("Services", f"a Pulsar service runs on {_joined(running)}. Review it under **Running services…**.",
-              markup=True)
+        hint = ("Review it from **Home → Running services…**."
+                if membership == "saved" and not document.get("checked_only_here")
+                else "Review the running containers on this machine with `docker ps`.")
+        field("Services", f"a Pulsar service runs on {_joined(running)}. {hint}", markup=True)
     elif running:
         field("Services", f"a Pulsar service runs on {_joined(running)}; stop it first with "
                           "`./pulsar stop --all --yes`", markup=True)
@@ -262,9 +264,12 @@ def _require_unchanged(files: list[dict]) -> None:
             raise ValueError(f"{item['path']} changed since the plan; review it and forget again")
 
 
-def _apply_locked(document: dict, root: Path, clock) -> dict:
+class BackupRefused(ValueError):
+    """Forget stopped before the first removal."""
+
+
+def _backup(document: dict, present: list[dict], root: Path, clock, pending: ExitStack) -> Path:
     _require_unchanged(document["remove"])
-    present = [item for item in document["remove"] if item["present"]]
     stamp = (clock or (lambda: datetime.now(timezone.utc)))().strftime("%Y%m%dT%H%M%SZ")
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     folder, suffix = root / f"{BACKUP_PREFIX}{stamp}", 1
@@ -275,22 +280,53 @@ def _apply_locked(document: dict, root: Path, clock) -> dict:
         except FileExistsError:
             suffix += 1
             folder = root / f"{BACKUP_PREFIX}{stamp}-{suffix}"
+    pending.callback(folder.rmdir)
     os.chmod(folder, 0o700)
     files = [{"name": item["name"], "path": item["path"], "file": item["name"], "sha256": item["sha256"]}
              for item in present]
     for copy in files:
         target = folder / copy["file"]
+        pending.callback(target.unlink, missing_ok=True)
         shutil.copyfile(copy["path"], target, follow_symlinks=False)
         if _digest(target) != copy["sha256"]:
             raise ValueError(f"{copy['name']} backup does not match the plan; review it and forget again")
         os.chmod(target, 0o600)
     manifest = {"schema_version": SCHEMA_VERSION, "kind": f"{KIND}-backup", "files": files}
-    (folder / "forgotten.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-    os.chmod(folder / "forgotten.json", 0o600)
+    listing = folder / ".pending"
+    pending.callback(listing.unlink, missing_ok=True)
+    listing.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    os.chmod(listing, 0o600)
     # Membership and SSH configuration are separate from the observation locks.
     _require_unchanged(document["remove"])
-    for item in present:
-        Path(item["path"]).unlink(missing_ok=True)
+    final = folder / "forgotten.json"
+    pending.callback(final.unlink, missing_ok=True)
+    listing.rename(final)
+    return folder
+
+
+def _apply_locked(document: dict, root: Path, clock) -> dict:
+    present = [item for item in document["remove"] if item["present"]]
+    # Two configured records may name the same path. Back up both names
+    # but check and remove each path only once.
+    targets = {item["path"]: item for item in present}
+    try:
+        # Discard only this attempt's copies on refusal. Once removal can
+        # start, keep the entire backup even if the first unlink fails.
+        with ExitStack() as pending:
+            folder = _backup(document, present, root, clock, pending)
+            _require_unchanged(document["remove"])
+            pending.pop_all()
+    except (OSError, ValueError) as exc:
+        raise BackupRefused(str(exc)) from exc
+    for index, item in enumerate(targets.values()):
+        # A later file can change while an earlier one is being removed.
+        # Report the backup that belongs to this attempt on partial failure.
+        try:
+            if index:
+                _require_unchanged([item])
+            Path(item["path"]).unlink()
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"could not remove {item['name']}. Check the private backup at {folder}. {exc}") from exc
     return {**document, "result": "forgotten", "backup": str(folder),
             "removed": [item["path"] for item in present]}
 
@@ -313,6 +349,7 @@ def main(argv: list[str] | None = None) -> int:
     applying.add_argument("plan", type=Path)
     applying.add_argument("--services")
     applying.add_argument("--checked-only-here", action="store_true")
+    applying.add_argument("--report-refusal", action="store_true", help="exit 3 if the backup fails before removal")
     args = parser.parse_args(argv)
     try:
         if args.command == "plan":
@@ -333,6 +370,9 @@ def main(argv: list[str] | None = None) -> int:
         result = apply(document, Path(document["backup_root"]))
         print(json.dumps(result, sort_keys=True))
         return 0
+    except BackupRefused as exc:
+        error_line(exc, tag="topology forget")
+        return 3 if args.report_refusal else 1
     except (OSError, ValueError, KeyError, TypeError) as exc:
         error_line(exc, tag="topology forget")
         return 1
