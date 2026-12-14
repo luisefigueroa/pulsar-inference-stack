@@ -105,7 +105,7 @@ elapsed_text() {
 # interruptions themselves.
 report_outcome() {
   PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m scripts.menu_outcome \
-    --action "$1" --label "$2" --subject "$3" --status "$4" --elapsed "$5" "${@:6}"
+    --repo-root "$REPO_DIR" --action "$1" --label "$2" --subject "$3" --status "$4" --elapsed "$5" "${@:6}"
 }
 
 # require_gum WHAT [COMMAND WHAT_IT_DOES]...

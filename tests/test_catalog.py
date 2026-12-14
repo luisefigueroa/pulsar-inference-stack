@@ -1052,6 +1052,32 @@ raise SystemExit(rc)
             ["model-library.sh", "archive", "verify", spec],
         ])
 
+    def test_browse_failed_backup_record_can_leave_files_and_needs_a_fresh_check(self):
+        spec, result, actions, choices, _ = self.browse(
+            ["<enter>", "Advanced operations…", "Storage and archive…", "Create backup…",
+             "Verify files…", "Back", "Back", "Back"],
+            confirms=["yes"], action_rc=2, plan_rc=0, with_home=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = " ".join(result.stdout.split())
+        self.assertIn("The backup may already exist. Use Verify files → Verify backup (all declared archives)", report)
+        self.assertIn("inspect current files before retrying", report)
+        self.assertNotIn("nothing changed", report)
+        self.assertIn("Verify backup (all declared archives)", choices)
+        create = ["model-library.sh", "archive", "create", spec]
+        self.assertEqual(actions, [create + ["--plan", "--json"], create + ["--yes"]])
+
+    def test_browse_interrupted_restore_directs_the_operator_to_the_available_check(self):
+        spec, result, actions, choices, _ = self.browse(
+            ["<enter>", "Advanced operations…", "Restore files…", "fixture-host",
+             "Verify files…", "Back", "Back", "Back"],
+            confirms=["yes"], action_rc=130, plan_rc=0, with_home=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = " ".join(result.stdout.split())
+        self.assertIn("Use Verify files → Check model files to inspect current files before retrying.", report)
+        self.assertNotIn("Use Check now", report)
+        self.assertIn("Check model files", choices)
+        self.assertEqual([command[1:3] for command in actions], [["restore", spec], ["restore", spec]])
+
     def test_browse_applies_only_the_reviewed_file_set_after_explicit_confirmation(self):
         # Record whether the operation received the fingerprint of this exact preview.
         self.ACTION = self.ACTION.replace("raise SystemExit(rc)", """

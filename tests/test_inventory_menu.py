@@ -788,7 +788,8 @@ else: sys.exit(99)
                       "This service was started outside this catalog.", " ".join(questions.split()))
         outcome = " ".join(result.stdout.split())
         self.assertRegex(outcome, rf"✓ Stop finished for experiment-model \[{OUTSIDE[:12]}\] in \d+s ")
-        self.assertIn(f"Same as: ./pulsar stop {OUTSIDE[:12]}", outcome)
+        command = " ".join(result.stdout.replace("\\\n", "").split())
+        self.assertIn(f"Same as: ./pulsar stop {OUTSIDE}", command)
         self.assertIn("[continue]", choices)
 
     def test_view_logs_can_read_an_observed_container_outside_the_catalog(self):

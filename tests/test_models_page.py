@@ -739,7 +739,7 @@ class Plans(unittest.TestCase):
         self.assertEqual(step["command"], ["./pulsar", "model", "purge", SPEC, "--yes"])
         self.assertEqual(step["preview"], ["./pulsar", "model", "purge", SPEC, "--plan", "--json"])
         self.assertTrue(step["preview_now"])
-        self.assertEqual(step["shown"], f"./pulsar model purge {SPEC[:12]} --yes")
+        self.assertEqual(step["shown"], f"./pulsar model purge {SPEC} --yes")
         self.assertEqual(mp.plan_choices(plan), [("cancel", "Cancel"), ("go", "Go ahead")])
 
     def test_archive_setup_cannot_retarget_removal_or_treat_a_partial_scan_as_complete(self):
@@ -1398,7 +1398,7 @@ class Plans(unittest.TestCase):
         plan = mp.compose(cluster([recipe()], files([ready_model()])), f"cluster:{SPEC}")
         text = flat(mp.outcome(plan, done=2, ran=[step["shown"] for step in plan["steps"]], width=100))
         self.assertIn("✓ Done: org/model is removed from the cluster.", text)
-        self.assertIn(f"Same as: ./pulsar model purge {SPEC[:12]} --yes ./pulsar model remove {SPEC[:12]} --yes", text)
+        self.assertIn(f"Same as: ./pulsar model purge {SPEC} --yes ./pulsar model remove {SPEC} --yes", text)
         failed = flat(mp.outcome(plan, done=1, failed=1, rc=1, ran=[step["shown"] for step in plan["steps"]], width=100))
         self.assertIn("✗ Step 2 did not finish: Delete the home of the model files on spark-1 (212 GiB). The reason is "
                       "above. Done: 1 step before it.", failed)
@@ -1445,6 +1445,16 @@ def prepare_preview(*actions):
 
 class LookForFiles(unittest.TestCase):
     """Record model files found on the nodes…: one plan from the page's scan."""
+
+    def test_selected_registration_has_no_equivalent_that_can_download_or_copy(self):
+        collection = files([entry(MODEL, "org/model", [found_home("n0"), lost_copy("n1")], specs=[SPEC])])
+        found = cluster([recipe(home_node=None, snapshot_revision="c" * 40)], collection)
+        plan = mp.compose(found, f"find:{SPEC}")
+        self.assertEqual([step["kind"] for step in plan["steps"]], ["register", "adopt"])
+        ran = [step["shown"] for step in plan["steps"]]
+        for result in (mp.outcome(plan, done=2, ran=ran), mp.outcome(plan, done=1, failed=1, rc=1, ran=ran)):
+            self.assertNotIn("Same as:", result)
+            self.assertNotIn("./pulsar model", result)
 
     def test_downloads_or_copies_that_never_finished_are_said_to_once(self):
         loose = {"path": "/fixture/homes/.pending-y", "kind": "incomplete", "reason": "incomplete staging"}

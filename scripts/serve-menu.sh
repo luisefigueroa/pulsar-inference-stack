@@ -1140,10 +1140,10 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
       same_as "$shown"
       wait_continue "${labels[$choice]}" || return $? ;;
     inspect)
-      "$REPO_DIR/pulsar" models check "${SPEC:0:12}" || rc=$?
+      "$REPO_DIR/pulsar" models check "$SPEC" || rc=$?
       [ "$rc" -ne 130 ] || return 130
       echo
-      same_as "./pulsar models check ${SPEC:0:12}"
+      same_as "./pulsar models check $SPEC"
       wait_continue "Files checked" || return $? ;;
     status)
       local -a checked_cluster=()

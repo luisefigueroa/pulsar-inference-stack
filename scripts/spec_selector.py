@@ -113,6 +113,16 @@ def human_mode(args: list[str]) -> bool:
                    or arg.startswith("--spec-file=") for arg in args)
 
 
+def displayed_command(words: list[str], catalog: Iterable[str]) -> list[str]:
+    """Shorten just the spec argument when this invocation accepts the prefix."""
+    result = list(words)
+    if len(words) > 1 and human_mode(words[2:]):
+        index, required = spec_position(words[1], words[2:])
+        if index is not None and not required and SPEC_ID.fullmatch(words[index + 2]):
+            result[index + 2] = human_reference(words[index + 2], catalog)
+    return result
+
+
 def main(argv: list[str] | None = None) -> int:
     """Usage: spec_selector.py --repo-root DIR COMMAND [ARG ...]
 

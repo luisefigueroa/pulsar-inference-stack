@@ -1247,6 +1247,16 @@ class Widths(unittest.TestCase):
     def page(self, document, entries):
         return services_page.Page(document, entries, names=self.NAMES)
 
+    def test_service_commands_use_the_complete_spec_for_an_ambiguous_prefix(self):
+        row = checked(home=HOME)
+        collision = dict(row, spec_id=SPEC[:12] + "c" * 52)
+        for entries, reference in (([row], SPEC[:12]), ([row, collision], SPEC)):
+            page = self.page(inventory(service(SPEC)), entries)
+            for action in ("check", "logs", "stop"):
+                with self.subTest(action=action, reference=reference):
+                    self.assertEqual(page.command(SPEC, action, shown=True)[2], reference)
+                    self.assertEqual(page.command(SPEC, action)[2], SPEC)
+
     def test_compact_service_summary_keeps_health_and_age_only_for_the_same_launch(self):
         from unittest.mock import patch
         endpoint = {"api_url": "http://127.0.0.1:8000", "api_auth": False, "served_name": "example",
