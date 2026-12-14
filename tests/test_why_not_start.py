@@ -143,7 +143,8 @@ class WhyNotStart(Harness):
         self.blocked("port_in_use")
         result = self.run_menu(["enter"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models › org/model")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.menus(), [["Diagnose startup problems", "Serve a model…", "Check again", "Back"]])
+        self.assertEqual(self.menus(), [["Diagnose startup problems", "Detailed inventory…",
+                                         "Serve a model…", "Check again", "Back"]])
         self.assertEqual(self.commands(), [f"start {SPEC} --dry-run --json"])
 
     def test_serve_from_a_selected_diagnosis_retains_the_full_spec(self):
@@ -172,13 +173,99 @@ class WhyNotStart(Harness):
 
     def test_nested_service_and_cluster_visits_invalidate_the_catalog_capture(self):
         for code, label, command in (("service_exists", "Running services…", "services menu "),
-                                     ("node_unreachable", "Check the cluster now", "cluster check ")):
+                                     ("node_unreachable", "Check cluster health", "cluster check ")):
             with self.subTest(label=label):
                 self.answers = self.root / code
                 self.blocked(code)
                 result = self.run_menu([label, "Back"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
                 self.assertEqual(result.returncode, 4, result.stderr)
                 self.assertEqual(self.commands()[-2:], [f"start {SPEC} --dry-run --json", command])
+
+    def test_home_opens_the_check_or_machine_menu_for_the_blocker_without_running_its_fix(self):
+        setup = self.root / "scripts/topology.sh"
+        setup.write_text('#!/usr/bin/env bash\necho "manage $_PULSAR_MANAGE_MACHINES $*" >> "$PULSAR_LOG"\n')
+        setup.chmod(0o755)
+        dry_run = f"start {SPEC} --dry-run --json"
+        for i, (code, label, command, expected) in enumerate((
+                ("topology_incomplete", "Manage machines…", "manage 1 menu", 4),
+                ("node_unreachable", "Check SSH identities", "ssh-trust check", 0),
+                ("node_unreachable", "Record SSH identities…", "ssh-trust enroll", 4),
+                ("node_unreachable", "Check machines and network", "topology check", 0),
+                ("fabric_incomplete", "Check machines and network", "topology check", 0),
+                ("port_check_failed", "Check machines and network", "topology check", 0),
+                ("docker_unavailable", "Run diagnostics", "doctor", 0))):
+            with self.subTest(code=code, choice=label):
+                self.answers = self.root / f"answers-{i}"
+                self.blocked(code, fix="./pulsar ssh-trust enroll --yes")
+                result = self.run_menu([label, "Check again", "enter"], "--selected-spec", SPEC,
+                                       PULSAR_MENU_PARENT="Home › Models")
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertIn("Previous result", self.text(result))
+                self.assertNotIn("--yes", result.stdout)
+                self.assertEqual(self.commands()[-3:], [dry_run, command, dry_run])
+
+    def test_file_and_image_blockers_share_one_preparation_review_with_back_selected(self):
+        self.blocked("model_files_not_ready", "image_missing")
+        result = self.run_menu(["enter"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus(), [["Diagnose startup problems", "Prepare without starting…",
+                                         "Serve a model…", "Check again", "Back"]])
+        self.assertIn("prepare the missing serving copies", self.text(result))
+        self.assertIn("before staging the serving image", self.text(result))
+        self.assertEqual(self.commands(), [f"start {SPEC} --dry-run --json"])
+
+    def test_missing_originals_recommend_file_sources_without_assuming_a_backup(self):
+        doc = start_blocked("model_files_not_ready")
+        for row in (checked(home=None), checked(snapshots={"target": {"home": HOME}, "draft": {"home": None}})):
+            report = start_reasons.screen(doc, 1, "Checks", home=True, from_plan=True, recipe=row)
+            self.assertIn("a verified backup to restore or a download", " ".join(report.split()))
+            self.assertIn("without a Stop or Start", " ".join(report.split()))
+            self.assertEqual(start_reasons.choices(doc, 1, home=True, from_plan=True),
+                             [("prepare", "Prepare without starting…"), ("review", "Review serving plan…"),
+                              ("again", "Check again"), ("back", "Back")])
+
+    def test_home_offers_ssh_checks_once_and_defaults_to_back(self):
+        self.blocked("node_unreachable", "fabric_incomplete", "node_unreachable")
+        result = self.run_menu(["enter"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Check SSH identities", self.text(result))
+        self.assertEqual(self.menus(), [["Diagnose startup problems", "Check SSH identities",
+                                         "Check machines and network", "Record SSH identities…",
+                                         "Check cluster health", "Check again", "Back"]])
+        self.assertEqual(self.commands(), [f"start {SPEC} --dry-run --json"])
+
+    def test_recommendation_names_the_return_to_an_open_plan(self):
+        for rc, doc in ((0, envelope(passing_checks())), (1, start_blocked("port_in_use"))):
+            with self.subTest(rc=rc):
+                report = start_reasons.screen(doc, rc, "Checks", home=True, from_plan=True)
+                self.assertIn("Review serving plan…", report)
+                self.assertNotIn("Serve a model…", report)
+                expected = [("inventory", "Detailed inventory…")] if rc else []
+                self.assertEqual(start_reasons.choices(doc, rc, home=True, from_plan=True),
+                                 expected + [("review", "Review serving plan…"), ("again", "Check again"),
+                                             ("back", "Back")])
+
+    def test_conflicting_services_are_inspected_by_full_spec_and_never_replaced(self):
+        dry_run = f"start {SPEC} --dry-run --json"
+        for code in ("service_exists", "service_recorded_elsewhere", "start_in_progress"):
+            with self.subTest(blocker=code):
+                self.answers = self.root / code
+                self.blocked(code, fix="./pulsar start --replace")
+                result = self.run_menu(["Inspect this service", "Check again", "enter"], "--selected-spec", SPEC,
+                                       PULSAR_MENU_PARENT="Home › Models")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("--replace", self.text(result))
+                self.assertEqual(self.menus()[-1][1:], ["Inspect this service", "Running services…",
+                                                        "Detailed inventory…", "Check again", "Back"])
+                self.assertEqual(self.commands()[-3:], [dry_run, f"status {SPEC}", dry_run])
+
+    def test_port_conflict_offers_inventory_without_assuming_which_service_to_stop(self):
+        self.blocked("port_in_use")
+        result = self.run_menu(["Detailed inventory…", "Back"], "--selected-spec", SPEC,
+                               PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertIn("Previous result", self.text(result))
+        self.assertEqual(self.commands(), [f"start {SPEC} --dry-run --json", "inventory menu"])
 
     def test_each_blocker_is_said_with_its_fix_as_an_intent(self):
         self.blocked("model_files_not_ready", fix="./pulsar start abababababab --replace --pull-image")
@@ -241,7 +328,51 @@ class WhyNotStart(Harness):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("selected recipe and machines were not confirmed", self.text(result))
         self.assertNotIn("Nothing blocks it", self.text(result))
-        self.assertEqual(self.menus()[-1][1:], ["Run diagnostics", "Check again", "Back"])
+        self.assertEqual(self.menus()[-1][1:], ["Repeat startup checks with full diagnostics",
+                                                "Run diagnostics", "Check again", "Back"])
+
+    def test_full_diagnostics_never_retries_start_and_preserves_the_selected_machine(self):
+        self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home=HOME, local_state="ready"))
+        for i, code in enumerate(("unknown", "memory_check_failed", "model_files_check_failed",
+                                  "image_check_failed", "preflight_failed")):
+            with self.subTest(code=code):
+                self.answers = self.root / f"verbose-{i}"
+                self.blocked(code, fix="./pulsar start --replace --accept-memory-warn --pull-image")
+                self.fixture("start", rc=1)
+                result = self.run_menu(["1", "Repeat startup checks with full diagnostics", "enter"],
+                                       "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+                self.assertEqual(result.returncode, 4, result.stderr)
+                self.assertIn("Previous result", self.text(result))
+                self.assertNotIn("--replace", self.text(result))
+                self.assertEqual(self.commands()[-2:], [f"start {SPEC} --node n1 --dry-run --json",
+                                                        f"start {SPEC} --node n1 --dry-run --verbose"])
+
+    def test_full_diagnostics_preserves_the_status_of_the_previous_check(self):
+        for code in (1, 2, 3):
+            with self.subTest(code=code):
+                self.answers = self.root / f"refused-{code}"
+                self.fixture("start-plan", envelope(passing_checks()), rc=code)
+                result = self.run_menu(["Repeat startup checks with full diagnostics", "Back"],
+                                       "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+                self.assertEqual(result.returncode, 4, result.stderr)
+                self.assertIn("Previous result", self.text(result))
+                self.assertNotIn("Nothing blocks it", self.text(result))
+                self.assertEqual(self.menus()[-1], self.menus()[-2])
+                self.assertIn("Run diagnostics", self.menus()[-1])
+                self.assertNotIn("Serve a model…", self.menus()[-1])
+                self.assertEqual(self.commands()[-2:], [f"start {SPEC} --dry-run --json",
+                                                        f"start {SPEC} --dry-run --verbose"])
+
+    def test_full_diagnostics_revalidates_membership_before_running(self):
+        self.blocked("unknown")
+        pulsar = self.root / "pulsar"
+        pulsar.write_text(pulsar.read_text().replace(
+            "key=start-plan ;;", 'key=start-plan; echo "{}" > "$CLUSTER_TOPOLOGY_FILE" ;;'))
+        result = self.run_menu(["Repeat startup checks with full diagnostics", "enter"], "--selected-spec", SPEC,
+                               PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertIn("Select the recipe again", self.text(result))
+        self.assertEqual(self.commands(), [f"start {SPEC} --dry-run --json"])
 
     def test_checks_that_could_not_run_offer_diagnostics_and_check_again_runs_them_once_more(self):
         self.fixture("start-plan", rc=3)
@@ -319,6 +450,30 @@ class SelectedRecovery(Harness):
         self.assertIn(f"start {SPEC} --node spark-2 --dry-run --json", self.commands())
         self.assertEqual(self.ran(), [])
 
+    def test_prepare_from_diagnosis_keeps_the_pair_and_does_not_plan_a_stop_or_launch(self):
+        from tests.test_serve_pair_question import HOSTS, IDS, RingHarness, recipe, ring_inventory, ring_topology
+        from tests.test_serve_plan import image_plan, prepare_plan
+        topology = ring_topology(self.root)
+        RingHarness.use_topology(self, topology)
+        self.entries(recipe())
+        self.inventory(dict(ring_inventory(), topology_id=topology["topology_id"]))
+        self.fixture("start-plan", start_blocked("model_files_not_ready", "image_missing"), rc=1)
+        self.fixture("prepare-plan", envelope(prepare_plan((IDS[2], "reuse"), (IDS[3], "copy"))))
+        self.fixture("image-plan", envelope(image_plan((2, "ok"), (3, "ok"))))
+        result = self.run_menu(["3", "Prepare without starting…", "Cancel", "Check again", "Back"],
+                               "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        dry_run = f"start {SPEC} --placement-nodes {IDS[2]},{IDS[3]} --dry-run --json"
+        self.assertEqual([line for line in self.commands() if line.startswith("start ")], [dry_run, dry_run])
+        for command in ("model prepare", "image stage"):
+            self.assertIn(f"{command} {SPEC} --placement-nodes {HOSTS[2]},{HOSTS[3]} --plan --json", self.commands())
+        plan = next(menu for menu in self.menus() if menu[0] == "Prepare without starting")
+        self.assertIn("Prepare without starting", plan[1:])
+        self.assertNotIn("Start model", plan)
+        self.assertNotIn("Switch model", plan)
+        self.assertNotIn("Start the service", result.stdout)
+        self.assertEqual(self.ran(), [])
+
     def test_diagnosis_keeps_the_selected_neighbours_in_role_order(self):
         from tests.test_serve_pair_question import HOSTS, IDS, RingHarness, recipe, ring_inventory, ring_topology
         from tests.test_serve_plan import image_plan, prepare_plan
@@ -355,6 +510,22 @@ class Screen(unittest.TestCase):
                     result.write_text(json.dumps(envelope({**valid, **changed})))
                     self.assertEqual(start_reasons.main(["same", "--document", str(result), "--rc", "0",
                                                          "--capture", str(capture)]), expected)
+
+    def test_home_describes_machines_but_keeps_names_and_reported_details(self):
+        checks = [check("topology", "pass"), check("fabric", "pass"),
+                  check("preflight", "fail", "node-2 reported /data/node-cache")]
+        document = start_blocked("model_files_not_ready", "memory_insufficient", "docker_unavailable", checks=checks)
+        document["error"]["details"][0].update(node="node-2", detail="/data/node-cache")
+        text = " ".join(start_reasons.screen(document, 1, "org/node-model", home=True).split())
+        self.assertIn("org/node-model", text)
+        self.assertIn("✓ machines ✓ links between machines", text)
+        self.assertIn("multi-machine preflight: node-2 reported /data/node-cache", text)
+        self.assertIn("on node-2", text)
+        self.assertEqual(text.count("/data/node-cache"), 2)
+        self.assertNotIn("serving node", text)
+        self.assertNotIn("node's prerequisites", text)
+        self.assertIn("prerequisites on each machine", text)
+        self.assertIn("choose one to stop", text)
 
     def test_plan_and_attempt_guidance_name_the_available_action(self):
         for document, rc in ((envelope(passing_checks()), 0), (start_blocked("image_missing"), 1)):

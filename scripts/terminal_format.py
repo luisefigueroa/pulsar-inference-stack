@@ -14,6 +14,8 @@ from typing import TextIO
 
 DEFAULT_WIDTH = 80
 MIN_WIDTH = 32
+# page_output reserves four columns for the Gum pager border and padding.
+PAGER_MIN_WIDTH = MIN_WIDTH - 4
 MAX_WIDTH = 100
 
 
@@ -185,11 +187,11 @@ def _command_roles(text: str) -> list[str | None]:
 class TerminalWriter:
     """Render labeled fields and hanging-indented text without line overflow."""
 
-    def __init__(self, width: int | None = None, stream: TextIO | None = None):
+    def __init__(self, width: int | None = None, stream: TextIO | None = None, *, minimum: int = MIN_WIDTH):
         self.width = (
-            terminal_width()
+            terminal_width(minimum=minimum)
             if width is None
-            else max(MIN_WIDTH, min(width, MAX_WIDTH))
+            else max(minimum, min(width, MAX_WIDTH))
         )
         self.stream = stream or sys.stdout
         self.styles = styles_enabled(self.stream)
@@ -564,7 +566,7 @@ def main(argv: list[str]) -> int:
         for line in sys.stdin.read().splitlines():
             writer.emit(line, markup=True)
     elif argv[:1] == ["--same-as"] and len(argv) == 2:
-        TerminalWriter().emit_command(argv[1], "Same as: ", "  ")
+        TerminalWriter(minimum=PAGER_MIN_WIDTH).emit_command(argv[1], "Same as: ", "  ")
     elif argv[:1] == ["--checks"] and len(argv) >= 2 and len(argv) % 2 == 0:
         emit_checks(argv[1], list(zip(argv[2::2], argv[3::2])))
     elif argv[:1] == ["--status"] and len(argv) == 4:

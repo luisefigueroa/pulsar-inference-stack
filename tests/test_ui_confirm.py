@@ -1443,6 +1443,34 @@ class BundledGumServe(BundledGum):
         self.assertIn("> Clear filters — no matching recipes", output)
         self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
 
+    def test_diagnosis_wraps_words_inside_the_pager_at_32_columns(self):
+        from tests.test_serve_plan import SPEC, start_blocked
+        for style in ("never", "always"):
+            with self.subTest(style=style):
+                root, script = self.fixture()
+                (root / "fixtures/start-plan.json").write_text(json.dumps(start_blocked("node_unreachable")))
+                script = (f'unset NO_COLOR; export PULSAR_COLOR={style} PULSAR_MENU_PARENT="Home › Models"\n'
+                          + script.replace("/serve-menu.sh", "/why-not-start.sh").rstrip() + f" --selected-spec {SPEC}\n")
+                code, output = self.drive(script, b"q", ready=b"navigate", columns=32, rows=24,
+                                          then=[(b"esc back", b"\r")])
+                self.assertEqual(code, 0, output)
+                page = " ".join(ANSI_TEXT.sub("", output).replace("│", " ").split())
+                self.assertIn("did not answer over SSH", page)
+                self.assertIn("Check SSH identities compares the recorded identities with the machines that answer", page)
+                self.assertEqual((root / "pulsar.log").read_text().splitlines(), [f"start {SPEC} --dry-run --json"])
+
+    def test_a_short_diagnosis_opens_before_the_recovery_menu_on_a_short_terminal(self):
+        from tests.test_serve_plan import SPEC, start_blocked
+        root, script = self.fixture()
+        (root / "fixtures/start-plan.json").write_text(json.dumps(start_blocked("node_unreachable")))
+        script = ('export PULSAR_MENU_PARENT="Home › Models"\n'
+                  + script.replace("/serve-menu.sh", "/why-not-start.sh").rstrip() + f" --selected-spec {SPEC}\n")
+        code, output = self.drive(script, b"q", ready=b"navigate", columns=80, rows=12, then=[(b"> Back", b"\r")])
+        self.assertEqual(code, 0, output)
+        self.assertIn("did not answer over SSH", ANSI_TEXT.sub("", output))
+        self.assertIn("Check SSH identities", output)
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), [f"start {SPEC} --dry-run --json"])
+
     def test_diagnosis_reviews_its_exact_recipe_then_returns_to_the_same_card(self):
         from tests.test_serve_plan import OTHER
         root, script = self.fixture()

@@ -143,6 +143,21 @@ class SameAsCommands(unittest.TestCase):
                                  "    --to '/mnt/Bob'\"'\"'s models' --yes"])
         self.assertEqual(shlex.split(" ".join(line.removesuffix(" \\") for line in lines)), argv)
 
+    def test_pager_width_keeps_a_machine_argument_together_on_a_32_column_terminal(self):
+        from scripts.terminal_format import TerminalWriter
+        self.assertEqual(TerminalWriter(width=28).width, 32)
+        argv = ["./pulsar", "start", "abababababab", "--node", "spark-1", "--dry-run"]
+        for style in ("always", "never"):
+            result = subprocess.run([sys.executable, "-m", "scripts.terminal_format", "--same-as", shlex.join(argv)],
+                                    cwd=ROOT, text=True, capture_output=True, timeout=60,
+                                    env=environment(COLUMNS="28", PULSAR_COLOR=style))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = ANSI.sub("", result.stdout).splitlines()
+            self.assertTrue(all(len(line) <= 28 for line in lines), lines)
+            self.assertTrue(all(line.endswith(" \\") for line in lines[:-1]))
+            text = " ".join(line.removesuffix(" \\") for line in lines)
+            self.assertEqual(shlex.split(text.removeprefix("Same as: ")), argv)
+
     def test_the_shell_menus_print_it_the_same_way_styled_or_plain(self):
         command = "./pulsar start abababababab --placement-nodes node-a,node-b,node-c,node-d --dry-run"
         run = lambda **values: subprocess.run(  # noqa: E731

@@ -3,11 +3,9 @@
 # Start's checks without starting, and show each blocker with its fix as a
 # choice. The model is picked from the Serve list's cards, read from saved
 # records only; a one-node recipe asks which machine, as Serve a model… does.
-# The checks are one `./pulsar start SPEC --dry-run --json`. Each fix is an
-# intent, not a single operation: Serve a model… plans the files, the copies
-# and the serving image; Running services…; Check the cluster now; Run
-# diagnostics (scripts/start_reasons.py). Nothing here starts or changes a
-# service, and nothing passes --replace, --pull-image or --accept-memory-warn.
+# Each check runs one dry run or uses a captured result. Recovery opens
+# existing checks and menus. Only explicit choices can change a machine
+# record. Diagnosis cannot approve a replacement, transfer or memory retry.
 set -euo pipefail
 REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
@@ -110,8 +108,8 @@ read_target() {
 # check SPEC HOST: keep the dry run until Back or an explicit Check again.
 check() {
   local spec="$1" host="$2" rc choice action label screen rows back ref
-  local path="" model="" check_rc=0 home_rows=0 target="" current fresh
-  local -a placement=() actions=() labels=() previous=() requested=() report=() command=() selection=()
+  local path="" model="" check_rc=0 home_rows=0 target="" current fresh verbose=0 width
+  local -a placement=() actions=() labels=() previous=() requested=() report=() command=() selection=() mode=()
   [ -z "$host" ] || requested=(--node "$host")
   case "$host" in
     *,*) placement=(--placement-nodes "$host") ;;
@@ -132,7 +130,6 @@ check() {
   fi
   while true; do
     if [ "${#previous[@]}" -eq 0 ]; then
-      check_rc=0
       if [ -n "$WHY_PATH" ]; then
         # A correction may have removed the recipe or changed the machines
         # behind the default placement. Recheck only for a new dry run.
@@ -149,8 +146,22 @@ check() {
           return 1
         fi
         CATALOG=$fresh target=$current
-        command=(env "_PULSAR_SERVE_TOPOLOGY=${selection[0]}")
+        command=(env -u PULSAR_LAUNCH_PLAN_OUT -u PULSAR_START_BLOCKERS_FILE -u PULSAR_START_CHECKS_FILE
+          "_PULSAR_SERVE_TOPOLOGY=${selection[0]}")
       fi
+      if [ "$verbose" = 1 ]; then
+        # Detailed output is a report. It grants no permission and cannot
+        # replace the structured evidence from Start or Check again.
+        rc=0
+        _UI_PAGER_LINES=0 page_output "Checking startup with full diagnostics…" \
+          "${command[@]}" "$REPO_DIR/pulsar" start "$spec" "${placement[@]}" --dry-run --verbose || rc=$?
+        [ "$rc" -ne 130 ] || return 130
+        verbose=0 DISCARD_CAPTURE=1
+        previous=(--previous)
+        [ "$FROM_ATTEMPT" = 0 ] || previous+=(--attempt)
+        continue
+      fi
+      check_rc=0
       spin "Running Start's checks without starting…" bash -c '"$@" 2>"$0"' "$WORK/start.err" \
         "${command[@]}" "$REPO_DIR/pulsar" start "$spec" "${placement[@]}" --dry-run --json >"$WORK/start.json" || check_rc=$?
       [ "$check_rc" -ne 130 ] || return 130
@@ -174,18 +185,22 @@ check() {
       actions+=("$action")
       labels+=("$label")
     done <<<"$rows"
-    screen=$(printf '%s' "$CATALOG" | reasons screen --document "$WORK/start.json" --rc "$check_rc" \
+    # The report is already rendered when it enters the pager. Reserve
+    # its border before wrapping so the pager does not split words again.
+    width=$(_ui_terminal_columns) || width=""
+    if [[ $width =~ ^[0-9]+$ ]] && ((width > 4)); then width=$((width - 4)); fi
+    screen=$(printf '%s' "$CATALOG" | COLUMNS_SEEN="$width" reasons screen --document "$WORK/start.json" --rc "$check_rc" \
       --spec-id "$spec" --with-selection "${report[@]}" "${PLAN_OPTIONS[@]}" "${previous[@]}") || return $?
     IFS=$'\t' read -r ref model <<<"${screen%%$'\n'*}"
     screen=${screen#*$'\n'}
     if [ -n "$WHY_PATH" ]; then path="$WHY_PATH › $model"; home_rows=1; fi
     [ -z "$SELECTED_SPEC" ] || path=$WHY_PATH
     if [ "$FROM_ATTEMPT" = 0 ]; then
-      screen+=$'\n\n'$(same_as "./pulsar start $ref${host:+ ${placement[*]}} --dry-run")
+      screen+=$'\n\n'$(COLUMNS="$width" same_as "./pulsar start $ref${host:+ ${placement[*]}} --dry-run")
     fi
     # Above its choices when both fit the terminal's rows, as a plan is; else in the pager.
     if rows=$(_ui_terminal_rows) && [ $(($(printf '%s\n' "$screen" | wc -l) + 1 + ${#labels[@]} + home_rows + 5)) -gt "$rows" ]; then
-      page_output "" bash -c 'printf "%s\n" "$1"' _ "$screen" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
+      _UI_PAGER_LINES=0 page_output "" bash -c 'printf "%s\n" "$1"' _ "$screen" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
     else
       printf '\n%s\n' "$screen"
     fi
@@ -197,25 +212,40 @@ check() {
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
     rc=0 action=${actions[$choice]}
     case "$action" in
-      serve)
+      prepare|serve)
         if [ -n "$WHY_PATH" ]; then
+          mode=()
+          [ "$action" != prepare ] || mode=(--ready)
           PULSAR_MENU_PARENT="$path" _PULSAR_DIAGNOSIS_TARGET="$target" \
-            "$REPO_DIR/scripts/serve-menu.sh" --selected-spec "$spec" "${requested[@]}" || rc=$?
+            "$REPO_DIR/scripts/serve-menu.sh" "${mode[@]}" --selected-spec "$spec" "${requested[@]}" || rc=$?
         else
           "$REPO_DIR/scripts/serve-menu.sh" || rc=$?
         fi ;;
+      # Status finds the actual recorded machines, including a service
+      # blocking a different placement of this same recipe.
+      inspect) _UI_PAGER_LINES=0 page_output "Checking this service…" \
+        env "_PULSAR_SERVE_TOPOLOGY=${selection[0]}" "$REPO_DIR/pulsar" status "$spec" || rc=$? ;;
+      inventory) PULSAR_MENU_PARENT="$path" "$REPO_DIR/pulsar" inventory menu || rc=$? ;;
       services) PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/services-menu.sh" || rc=$? ;;
-      cluster) PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/cluster-overview.sh" || rc=$? ;;
+      cluster|health) PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/cluster-overview.sh" || rc=$? ;;
+      machines) PULSAR_MENU_PARENT="$path" _PULSAR_MANAGE_MACHINES=1 "$REPO_DIR/scripts/topology.sh" menu || rc=$? ;;
+      network) _UI_PAGER_LINES=0 page_output "Checking machines and network…" "$REPO_DIR/pulsar" topology check || rc=$? ;;
+      ssh) _UI_PAGER_LINES=0 page_output "Checking SSH identities…" "$REPO_DIR/pulsar" ssh-trust check || rc=$? ;;
+      enroll) PULSAR_MENU_PARENT="$path" "$REPO_DIR/pulsar" ssh-trust enroll || rc=$? ;;
       diagnostics) page_output "Running diagnostics…" "$REPO_DIR/pulsar" doctor || rc=$? ;;
       review)
         [ "$FROM_ATTEMPT" = 0 ] || DISCARD_CAPTURE=1
         return 0 ;;
+      verbose) previous=(); verbose=1; continue ;;
       again) previous=(); FROM_ATTEMPT=0; continue ;;
       *) return 0 ;;
     esac
     [[ $rc != 90 && $rc != 130 ]] || return "$rc"
     [ -n "$path" ] || return 0
-    if [[ ( $action = serve && $rc != 0 ) || $action = services || $action = cluster ]]; then DISCARD_CAPTURE=1; fi
+    case "$action" in
+      prepare|serve) [ "$rc" = 0 ] || DISCARD_CAPTURE=1 ;;
+      services|inventory|cluster|health|machines|enroll) DISCARD_CAPTURE=1 ;;
+    esac
     previous=(--previous)
     [ "$FROM_ATTEMPT" = 0 ] || previous+=(--attempt)
   done
