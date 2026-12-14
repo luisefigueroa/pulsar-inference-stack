@@ -33,10 +33,20 @@ reasons() { python3 -m scripts.start_reasons "$@" ${COLUMNS_SEEN:+--width "$COLU
 text() { python3 -m scripts.terminal_format --text; }
 same_as() { python3 -m scripts.terminal_format --same-as "$1"; }
 TITLE="Why will a model not start?"
-SELECTED_SPEC=""
+SELECTED_SPEC="" CAPTURE="" CAPTURE_RC=0 FROM_ATTEMPT=0
+PLAN_CHECK=() PLAN_OPTIONS=()
 if [ "$#" != 0 ]; then
-  [[ $# = 2 && $1 = --selected-spec && ${2:-} =~ ^[a-f0-9]{64}$ && -n ${PULSAR_MENU_PARENT:-} ]] || exit 2
+  [[ $1 = --selected-spec && ${2:-} =~ ^[a-f0-9]{64}$ && -n ${PULSAR_MENU_PARENT:-} ]] || exit 2
   SELECTED_SPEC=$2
+  shift 2
+  if [[ ( ${1:-} = --from-plan || ${1:-} = --from-attempt ) && $# = 5 && $5 =~ ^[0-9]+$ ]]; then
+    [ "$1" != --from-attempt ] || FROM_ATTEMPT=1
+    PLAN_CHECK=(--from-plan "$2" --node "$3" --diagnosis)
+    PLAN_OPTIONS=(--from-plan)
+    host=$3 CAPTURE=$4 CAPTURE_RC=$5
+    shift 5
+  fi
+  [ "$#" = 0 ] || exit 2
 fi
 [ -z "${PULSAR_MENU_PARENT:-}" ] || TITLE="Diagnose startup problems"
 WHY_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › $TITLE}"
@@ -93,8 +103,8 @@ choose_node() {
 # Do not let an incomplete answer turn the selected machines into a default.
 read_target() {
   mapfile -t selection <<<"$1"
-  [[ ${#selection[@]} = 3 && ${selection[0]} =~ ^[a-f0-9]{64}$ && ${selection[1]} =~ ^[a-f0-9]{64}$ &&
-     -n ${selection[2]} ]]
+  [[ ${#selection[@]} = 4 && ${selection[0]} =~ ^[a-f0-9]{64}$ && ${selection[1]} =~ ^[a-f0-9]{64}$ &&
+     ( ${selection[2]} = unavailable || ${selection[2]} =~ ^[a-f0-9]{64}$ ) && -n ${selection[3]} ]]
 }
 
 # check SPEC HOST: keep the dry run until Back or an explicit Check again.
@@ -107,6 +117,19 @@ check() {
     *,*) placement=(--placement-nodes "$host") ;;
     ?*) placement=(--node "$host") ;;
   esac
+  # A restart has no earlier dry run. Bind even the first check to the
+  # ordered machines confirmed when the operator opened the plan result.
+  if [ "${#PLAN_CHECK[@]}" -gt 0 ]; then
+    target=$3
+    read_target "$target" || return 1
+  fi
+  if [ -n "$CAPTURE" ]; then
+    # Reuse the plan or attempt result until the operator chooses Check again.
+    cp -- "$CAPTURE" "$WORK/start.json" || return $?
+    check_rc=$CAPTURE_RC
+    previous=(--previous)
+    [ "$FROM_ATTEMPT" = 0 ] || previous+=(--attempt)
+  fi
   while true; do
     if [ "${#previous[@]}" -eq 0 ]; then
       check_rc=0
@@ -126,15 +149,26 @@ check() {
           return 1
         fi
         CATALOG=$fresh target=$current
-        report=("--machines=${selection[2]}")
         command=(env "_PULSAR_SERVE_TOPOLOGY=${selection[0]}")
       fi
       spin "Running Start's checks without starting…" bash -c '"$@" 2>"$0"' "$WORK/start.err" \
         "${command[@]}" "$REPO_DIR/pulsar" start "$spec" "${placement[@]}" --dry-run --json >"$WORK/start.json" || check_rc=$?
       [ "$check_rc" -ne 130 ] || return 130
+      if [ -n "$CAPTURE" ]; then
+        if [[ $check_rc != "$CAPTURE_RC" ]]; then
+          DISCARD_CAPTURE=1
+        else
+          reasons same --document "$WORK/start.json" --rc "$check_rc" --capture "$CAPTURE" || {
+            [ "$?" != 130 ] || return 130
+            DISCARD_CAPTURE=1
+          }
+        fi
+      fi
     fi
+    if [ -n "$target" ]; then report=("--machines=${selection[3]}" --service "${selection[2]}"); fi
     actions=() labels=() back=""
-    rows=$(reasons choices --document "$WORK/start.json" --rc "$check_rc") || return $?
+    rows=$(reasons choices --document "$WORK/start.json" --rc "$check_rc" --spec-id "$spec" \
+      "${report[@]}" "${PLAN_OPTIONS[@]}") || return $?
     while IFS=$'\t' read -r action label; do
       if [ "$action" = back ]; then back=${#actions[@]}; fi
       actions+=("$action")
@@ -146,7 +180,9 @@ check() {
     screen=${screen#*$'\n'}
     if [ -n "$WHY_PATH" ]; then path="$WHY_PATH › $model"; home_rows=1; fi
     [ -z "$SELECTED_SPEC" ] || path=$WHY_PATH
-    screen+=$'\n\n'$(same_as "./pulsar start $ref${host:+ ${placement[*]}} --dry-run")
+    if [ "$FROM_ATTEMPT" = 0 ]; then
+      screen+=$'\n\n'$(same_as "./pulsar start $ref${host:+ ${placement[*]}} --dry-run")
+    fi
     # Above its choices when both fit the terminal's rows, as a plan is; else in the pager.
     if rows=$(_ui_terminal_rows) && [ $(($(printf '%s\n' "$screen" | wc -l) + 1 + ${#labels[@]} + home_rows + 5)) -gt "$rows" ]; then
       page_output "" bash -c 'printf "%s\n" "$1"' _ "$screen" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
@@ -171,30 +207,36 @@ check() {
       services) PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/services-menu.sh" || rc=$? ;;
       cluster) PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/cluster-overview.sh" || rc=$? ;;
       diagnostics) page_output "Running diagnostics…" "$REPO_DIR/pulsar" doctor || rc=$? ;;
-      again) previous=(); continue ;;
+      review)
+        [ "$FROM_ATTEMPT" = 0 ] || DISCARD_CAPTURE=1
+        return 0 ;;
+      again) previous=(); FROM_ATTEMPT=0; continue ;;
       *) return 0 ;;
     esac
     [[ $rc != 90 && $rc != 130 ]] || return "$rc"
     [ -n "$path" ] || return 0
     if [[ ( $action = serve && $rc != 0 ) || $action = services || $action = cluster ]]; then DISCARD_CAPTURE=1; fi
     previous=(--previous)
+    [ "$FROM_ATTEMPT" = 0 ] || previous+=(--attempt)
   done
 }
 
 # A selected recipe returns directly to its caller. Never substitute another
 # catalog entry, including when the selected one was removed or restricted.
 if [ -n "$SELECTED_SPEC" ]; then
-  printf '%s' "$CATALOG" | serve_plan selected --spec-id "$SELECTED_SPEC" || {
+  plan_target=$(printf '%s' "$CATALOG" | serve_plan selected --spec-id "$SELECTED_SPEC" "${PLAN_CHECK[@]}") || {
     [ "$?" != 130 ] || exit 130
-    wait_continue "Recipe unavailable" || exit $?
+    reason="Recipe unavailable"
+    [ "${#PLAN_CHECK[@]}" = 0 ] || reason="Review recipe and machines"
+    wait_continue "$reason" || exit $?
     exit 1
   }
   rc=0
-  host=$(choose_node "$SELECTED_SPEC") || rc=$?
+  if [ "${#PLAN_OPTIONS[@]}" = 0 ]; then host=$(choose_node "$SELECTED_SPEC") || rc=$?; fi
   [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
   [ "$rc" = 0 ] || exit 0
   DISCARD_CAPTURE=0
-  check "$SELECTED_SPEC" "$host" || rc=$?
+  check "$SELECTED_SPEC" "$host" "$plan_target" || rc=$?
   [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
   [ "$DISCARD_CAPTURE" = 0 ] || exit 4
   exit "$rc"

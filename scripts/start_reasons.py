@@ -2,7 +2,7 @@
 """Why will a model not start?: Start's own checks, without starting, in plain words.
 
     python3 -m scripts.start_reasons screen --document FILE --rc N --spec-id SPEC [--width N] < CATALOG_JSON
-    python3 -m scripts.start_reasons choices --document FILE --rc N
+    python3 -m scripts.start_reasons choices --document FILE --rc N --spec-id SPEC
 
 The document is what `./pulsar start SPEC --dry-run --json` printed: its
 `checks` (scripts/start_checks.py), and on a refusal the blocker records in
@@ -92,11 +92,16 @@ def read(document: Any, rc: int) -> tuple[list[dict], list[dict], str | None]:
     if not isinstance(document, dict):
         return [], [], f"its answer was not readable (exit {rc})"
     if document.get("ok") is True and isinstance(document.get("result"), dict):
-        checks = document["result"].get("checks") or []
-        return [check for check in checks if isinstance(check, dict)], [], None
+        from scripts.start_checks import complete_dry_run
+        result = document["result"]
+        if document.get("schema_version") != 1 or rc != 0 or not complete_dry_run(result):
+            return [], [], "the dry run did not confirm every required check"
+        return result["checks"], [], None
     error = document.get("error") if isinstance(document.get("error"), dict) else {}
-    records = [record for record in error.get("details") or [] if isinstance(record, dict) and record.get("blocker")]
-    checks = [check for check in error.get("checks") or [] if isinstance(check, dict)]
+    details, results = error.get("details"), error.get("checks")
+    records = [record for record in (details if isinstance(details, list) else [])
+               if isinstance(record, dict) and isinstance(record.get("blocker"), str) and record["blocker"]]
+    checks = [check for check in (results if isinstance(results, list) else []) if isinstance(check, dict)]
     if not records:
         return checks, [], clean(error.get("message") or f"exit {rc}")
     return checks, records, None
@@ -126,7 +131,7 @@ def check_lines(checks: list[dict]) -> list[tuple[str, str]]:
     for check in checks:
         name = check.get("id")
         outcome = check.get("outcome")
-        if name is None or outcome not in severity:
+        if not isinstance(name, str) or not isinstance(outcome, str) or outcome not in severity:
             continue
         if name not in worst or severity[outcome] > severity[worst[name]["outcome"]]:
             worst[name] = check
@@ -169,13 +174,15 @@ def blockers(records: list[dict]) -> list[tuple[str, str | None]]:
 
 
 def screen(document: Any, rc: int, title: str, *, width: int | None = None, previous: bool = False,
-           machines: str = "") -> str:
+           machines: str = "", attempt: bool = False) -> str:
     output = io.StringIO()
     out = TerminalWriter(width=width, stream=output)
     out.emit(title, role="heading")
     if machines:
         out.field("Machines", clean(machines), label_width=10)
-    if previous:
+    if attempt:
+        out.emit("Recorded during the last Start attempt. **Check again** runs checks without starting.", markup=True)
+    elif previous:
         out.emit("Previous result. Choose **Check again** to see what changed.", markup=True)
     checks, records, failure = read(document, rc)
     if failure is not None and not checks:
@@ -215,6 +222,20 @@ def choices(document: Any, rc: int) -> list[tuple[str, str]]:
     return found + [("again", "Check again"), ("back", "Back")]
 
 
+def failed_start(checks: str, blockers: str) -> dict:
+    """Use records from this attempt only, including any checks Start could not reach."""
+    from scripts.start_blockers import read as read_blockers
+    from scripts.start_checks import read as read_checks
+
+    try:
+        results = read_checks(checks)
+        reasons = read_blockers(blockers)
+    except (ValueError, OSError, KeyError, TypeError):
+        results, reasons = [], []
+    return {"ok": False, "error": {"checks": results, "details": reasons,
+                                   "message": "Start did not finish and recorded no specific blocker"}}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -223,15 +244,51 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--document", required=True)
         command.add_argument("--rc", type=int, default=0)
         command.add_argument("--width", type=int)
-    sub.choices["screen"].add_argument("--spec-id", required=True)
+        command.add_argument("--spec-id", required=True)
+        command.add_argument("--service")
+        command.add_argument("--machines", default="")
+    failed = sub.add_parser("failed")
+    failed.add_argument("--checks", required=True)
+    failed.add_argument("--blockers", required=True)
+    compare = sub.add_parser("same")
+    compare.add_argument("--document", required=True)
+    compare.add_argument("--rc", type=int, required=True)
+    compare.add_argument("--capture", required=True)
+    compare.add_argument("--width", type=int)
+    sub.choices["choices"].add_argument("--from-plan", action="store_true")
     sub.choices["screen"].add_argument("--with-selection", action="store_true")
     sub.choices["screen"].add_argument("--previous", action="store_true")
-    sub.choices["screen"].add_argument("--machines", default="")
+    sub.choices["screen"].add_argument("--attempt", action="store_true")
     args = parser.parse_args(argv)
+    if args.command == "failed":
+        print(json.dumps(failed_start(args.checks, args.blockers)))
+        return 0
     try:
         document = json.loads(Path(args.document).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         document = None
+    if args.command == "same":
+        # Compare the recipe, ordered service, checks and blockers. Ignore unrelated report metadata.
+        try:
+            captured = json.loads(Path(args.capture).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return 1
+        if not isinstance(document, dict) or not isinstance(captured, dict) or document.get("ok") != captured.get("ok"):
+            return 1
+        if document.get("ok") is True:
+            current, original = document.get("result"), captured.get("result")
+            if not isinstance(current, dict) or not isinstance(original, dict):
+                return 1
+            keys = ("spec_id", "selected_spec_id", "matches_selected_spec", "service_id")
+            if any(current.get(key) != original.get(key) for key in keys) or read(document, args.rc)[2]:
+                return 1
+        return int(read(document, args.rc) != read(captured, args.rc))
+    if isinstance(document, dict) and document.get("ok") is True:
+        result = document.get("result")
+        if (not isinstance(result, dict) or result.get("spec_id") != args.spec_id
+                or result.get("selected_spec_id") != args.spec_id or result.get("matches_selected_spec") is not True
+                or (args.service is not None and result.get("service_id") != args.service)):
+            document = {"ok": False, "error": {"message": "the selected recipe and machines were not confirmed"}}
     if args.command == "screen":
         try:
             entries = json.load(sys.stdin).get("entries") or []
@@ -241,10 +298,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.with_selection:
             ref = human_reference(args.spec_id, (entry["spec_id"] for entry in entries))
             print(ref, model, sep="\t")
-        sys.stdout.write(screen(document, args.rc, f"Why will {model} not start?",
-                                width=args.width or terminal_width(), previous=args.previous, machines=args.machines))
+        title = f"Start did not finish for {model}" if args.attempt else f"Why will {model} not start?"
+        sys.stdout.write(screen(document, args.rc, title, width=args.width or terminal_width(),
+                                previous=args.previous, machines=args.machines, attempt=args.attempt))
     else:
         for action, label in choices(document, args.rc):
+            if action == "serve" and args.from_plan:
+                action, label = "review", "Review serving plan…"
             print(f"{action}\t{label}")
     return 0
 

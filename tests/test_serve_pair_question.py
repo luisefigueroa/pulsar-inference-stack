@@ -235,7 +235,7 @@ class PairQuestion(RingHarness):
         self.assertIn(f"{QUESTION}\t1", self.default_log.read_text().splitlines())
         self.assertEqual(self.menus()[4], self.menus()[1])
         self.assertEqual(self.menus()[5][1:], ["Cancel", "Start model", "Prepare without starting",
-                                                "Change plan…", "Recipe details…"])
+                                                "Change plan…", "Recipe details…", "Diagnose startup problems…"])
         self.assertIn("No running services will stop.", result.stdout)
         placement = f"--placement-nodes {HOSTS[2]},{HOSTS[3]}"
         self.assertIn(f"model prepare {SPEC} {placement} --plan --json", self.commands())

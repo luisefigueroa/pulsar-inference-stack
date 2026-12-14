@@ -1466,7 +1466,7 @@ class BundledGumServe(BundledGum):
         root, script = self.fixture()
         code, output = self.drive("export PULSAR_MENU_PARENT=Home\n" + script,
                                   b"\x1b[B\r", ready=b"running on spark-1", columns=100, rows=36, then=[
-            (b"> Cancel", b"\x1b[A\r"), (b"> Recipe details", b"\x1b[B" * 2 + b"\r"),
+            (b"> Cancel", b"\x1b[A" * 2 + b"\r"), (b"> Recipe details", b"\x1b[B" * 2 + b"\r"),
             (b"3 nodes", b"\x1b"), (b"> Compare with another recipe", b"\x1b"),
             (b"> Cancel", b"\x1b"), (b"running on spark-1", b"\x03")])
         self.assertEqual(code, 130, output)
