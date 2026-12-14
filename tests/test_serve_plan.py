@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import shlex
 from pathlib import Path
 import sys
 import tempfile
@@ -566,6 +567,23 @@ class Compose(unittest.TestCase):
         self.assertEqual(plan["steps"][0]["sentence"].replace(serve.KEEP, " "),
                          "Remove the containers of org/model, which is partly running, on spark-1 and spark-2; "
                          "Start does not replace a service. Model files are kept.")
+
+    def test_shown_commands_preserve_full_ids_options_and_quoted_paths(self):
+        catalog = [{"spec_id": SPEC}, {"spec_id": OTHER}]
+        collision = catalog + [{"spec_id": SPEC[:12] + "c" * 52}]
+        for words, entries in (
+                (["start", SPEC], collision), (["stop", SPEC], collision),
+                (["model", "purge", SPEC, "--yes"], catalog),
+                (["model", "remove", SPEC, "--plan"], catalog),
+                (["model", "move", "--manifest", "/model files/a'b.json", "--node", OTHER], catalog),
+                (["start", SPEC, "--spec-file", "a b.json"], catalog),
+                (["status", SPEC, "--json"], catalog), (["start", SPEC], [])):
+            command = ["./pulsar", *words]
+            with self.subTest(words=words):
+                self.assertEqual(shlex.split(serve.shown(command, entries)), command)
+        args = ["./pulsar", "models", "check", "--node", OTHER, SPEC]
+        self.assertEqual(shlex.split(serve.shown(args, catalog)), [*args[:-1], SPEC[:12]])
+        self.assertEqual(args[-1], SPEC)
 
     def test_the_outcome_names_commands_by_prefix_where_their_human_mode_takes_one(self):
         state = row()
@@ -1188,6 +1206,23 @@ class PageAuthority(unittest.TestCase):
 
 class Cli(unittest.TestCase):
     """The menu's protocol: compose writes the plan; steps, command and choices read it."""
+
+    def test_home_outcome_omits_acquire_for_registration_but_keeps_prepare_and_start(self):
+        state = row()
+        plan = serve.compose(state, [state], names=NAMES, inventory=inventory(),
+                             sources=[{"snapshot": None, "kind": "register", "node": "n0"}],
+                             previews={"image": envelope(image_plan((0, "ok"), (1, "ok"), (2, "ok")))})
+        plan["review"] = serve.review_identity(state, [state], NAMES)
+        self.assertEqual([step["kind"] for step in plan["steps"]], ["register", "prepare", "start"])
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("sys.stdout", io.StringIO()) as output:
+            path = Path(tmp) / "plan.json"
+            path.write_text(json.dumps(plan))
+            self.assertEqual(serve.main(["outcome", "--plan", str(path), "--repo-root", tmp, "--width", "100",
+                                         "--done", "3", "--ran-step", "0", "--ran-step", "1", "--ran-step", "2"]), 0)
+        text = output.getvalue()
+        self.assertNotIn("model acquire", text)
+        self.assertIn(f"./pulsar model prepare {SPEC[:12]} --yes", text)
+        self.assertIn(f"./pulsar start {SPEC[:12]}", text)
 
     def test_the_list_filters_locally_and_keeps_its_serving_restrictions(self):
         rows = [checked(model_id="org/Model.A", geometry={"nodes": 1, "tp": 1, "pp": 1}),

@@ -3154,7 +3154,9 @@ def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ra
         if plan.get("archive_first") and all(step["kind"] == "archive" for step in steps[:done]) and (
                 halted is not None or steps[failed]["kind"] == "archive"):
             out.emit("No removal ran. Check the backups and the files again.")
-    if ran:
+    # Selected registration forbids downloads and copies. The public acquire
+    # and prepare commands can do both if the files change after the scan.
+    if ran and not plan.get("target", "").startswith("find:"):
         out.blank()
         out.emit("Same as:")
         for command in ran:

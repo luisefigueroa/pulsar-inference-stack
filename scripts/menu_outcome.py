@@ -2,8 +2,9 @@
 """One outcome per menu operation, worded by what its exit status means.
 
 Exit statuses follow the CLI contract (docs/CONTRACT.md): 1 is a known "no",
-2 is a request rejected before any action, and 3 is an outcome Stack could
-not establish. "No" and "couldn't tell" must not read alike: Live status exit
+2 normally means rejection before action, and 3 is an unconfirmed outcome.
+An archive can return 2 while saving a record after copying the files.
+"No" and "couldn't tell" must not read alike: Live status exit
 1 means starting is safe, while exit 3 means it is not. The command's own
 output, printed above this outcome, holds the reasons. An interruption has
 its own report: the menu cannot confirm cleanup or partial effects, even when
@@ -14,18 +15,16 @@ from __future__ import annotations
 
 import argparse
 import os
+from pathlib import Path
 import re
 import shlex
 import sys
 
 from model_library.node_names import NodeNames
+from scripts.spec_selector import ROOT, catalog_ids, displayed_command
 from scripts.terminal_format import TerminalWriter, command_lines
 
 INSPECTIONS = {"status", "check", "readiness", "image-check", "verify"}
-# The inspection that establishes an action's effect when its outcome is unknown.
-RECHECK = {"start": "Live status", "stop": "Live status",
-           "image-stage": "Launch options → Check serving image"}
-STORAGE_RECHECK = "Check now"
 REJECTED = "the reason is above; if it names an invalid argument, please report a menu bug"
 
 # A "no" from each action: (glyph, headline, detail).
@@ -47,16 +46,30 @@ NO_DEFAULT = ("✗", "{label} was refused or failed for {subject}.", "the reason
 STORAGE = ("acquire", "restore", "prepare", "move", "archive", "pin", "unpin", "purge", "remove")
 # What to inspect after an interruption, before retrying the operation.
 INTERRUPTED_NEXT = {
-    **dict.fromkeys(STORAGE, "Use Check now to inspect current files before retrying. "
+    **dict.fromkeys(STORAGE, "Use {inspection} to inspect current files before retrying. "
                              "Retained staging may be recoverable by the same operation."),
-    **dict.fromkeys(("start", "stop"), "Use Live status to inspect the service before retrying Start or Stop."),
-    "image-stage": "Use Launch options → Check serving image before retrying staging.",
+    **dict.fromkeys(("start", "stop"), "Use {inspection} to inspect the service before retrying Start or Stop."),
+    "image-stage": "Use {inspection} before retrying staging.",
+    "archive": "The backup may already exist. Use {inspection} before retrying.",
 }
 INTERRUPTED_INSPECTION = "Rerun this inspection when ready; its partial output may be incomplete."
 
 
+def _recheck(action: str, browse: bool) -> str:
+    """Name the inspection in the same menu that ran the operation."""
+    from model_library.catalog_menu import BROWSE_LABELS, BROWSE_PATHS, LABELS, operation_groups
+
+    check = {"start": "status", "stop": "status", "image-stage": "image-check",
+             "archive": "verify"}.get(action, "check")
+    if browse:
+        group = operation_groups(check, browse=True)[0]
+        return f"{BROWSE_PATHS[group]} → {BROWSE_LABELS[check]}"
+    group = {"image-check": "Launch options → ", "verify": "Storage and archive → "}
+    return group.get(check, "") + LABELS[check]
+
+
 def outcome(action: str, label: str, subject: str, status: int, elapsed: str,
-            *, preview: bool = False, recorded: bool = False) -> tuple[str, str | None]:
+            *, preview: bool = False, recorded: bool = False, browse: bool = False) -> tuple[str, str | None]:
     """Return the headline and an optional detail line for one operation."""
     if preview:
         return _preview(label, subject, status)
@@ -70,6 +83,11 @@ def outcome(action: str, label: str, subject: str, status: int, elapsed: str,
                 f"exit {status} · {found}")
     if status == 1:
         glyph, headline, detail = NO.get(action, NO_DEFAULT)
+    elif status == 2 and action == "archive":
+        # The controller can fail to save the record after the copy was verified.
+        glyph, headline, detail = (
+            "✗", "{label} did not finish for {subject}.",
+            f"The backup may already exist. Use {_recheck(action, browse)} before retrying.")
     elif status == 2:
         glyph, headline, detail = (
             "✗", "{label} was rejected before it ran for {subject}; nothing changed.",
@@ -84,7 +102,7 @@ def outcome(action: str, label: str, subject: str, status: int, elapsed: str,
     elif status == 3:
         glyph, headline, detail = (
             "?", "The outcome of {label} for {subject} is not established.",
-            f"use {RECHECK.get(action, STORAGE_RECHECK)} before retrying")
+            f"use {_recheck(action, browse)} before retrying")
     else:
         glyph, headline, detail = ("✗", "{label} failed for {subject}.", "details are above")
     return (f"{glyph} " + headline.format(label=label, subject=subject),
@@ -92,29 +110,29 @@ def outcome(action: str, label: str, subject: str, status: int, elapsed: str,
 
 
 def interruption(action: str, label: str, subject: str, status: int,
-                 elapsed: str) -> tuple[str, list[str]]:
+                 elapsed: str, *, browse: bool = False) -> tuple[str, list[str]]:
     """Return the headline and detail lines for an interrupted operation."""
+    follow_up = (INTERRUPTED_NEXT[action].format(inspection=_recheck(action, browse))
+                 if action in INTERRUPTED_NEXT else INTERRUPTED_INSPECTION)
     return (f"Interruption requested: {label} for {subject} after {elapsed}.",
             [f"exit {status} · this menu has not confirmed cleanup or partial effects; "
              "review the command output above",
-             INTERRUPTED_NEXT.get(action, INTERRUPTED_INSPECTION)])
+             follow_up])
 
 
 # The operator command behind each internal script the menu runs.
 SCRIPT_COMMANDS = {"pulsar": [], "status.sh": ["status"], "down.sh": ["stop"]}
-SPEC_ID = re.compile(r"^[0-9a-f]{64}$")
 
 
-def operator_command(argv: list[str], hostnames: dict[str, str] | NodeNames | None = None) -> str | None:
+def operator_command(argv: list[str], hostnames: dict[str, str] | NodeNames | None = None,
+                     *, repo: Path = ROOT) -> str | None:
     """The ./pulsar command equivalent to ARGV, as the menu ran it, or None.
 
     Environment assignments, the Connect card wrapper and --json are the
     menu's own plumbing and are left out; every other flag, including --yes
     and --accept-memory-warn, appears only because the menu passed it. A spec
-    ID is shortened to the 12 characters a person can type wherever the
-    command accepts a prefix. Use a hostname only if it identifies the machine.
+    ID uses a unique prefix where allowed. Only unambiguous hostnames replace IDs.
     """
-    from scripts.spec_selector import MIN_PREFIX, spec_position
     words = list(argv)
     if words[:1] == ["env"]:
         words = words[1:]
@@ -134,14 +152,11 @@ def operator_command(argv: list[str], hostnames: dict[str, str] | NodeNames | No
     command = sub + [word for word in rest if word != "--json"]
     if not command:
         return None
-    index, required = spec_position(command[0], command[1:])
-    if index is not None and not required and SPEC_ID.match(command[index + 1]):
-        command[index + 1] = command[index + 1][:MIN_PREFIX]
     names = hostnames if isinstance(hostnames, NodeNames) else NodeNames(hostnames)
     for position, word in enumerate(command[:-1]):
         if word == "--node":
             command[position + 1] = names.selector(command[position + 1])
-    return shlex.join(["./pulsar", *command])
+    return shlex.join(displayed_command(["./pulsar", *command], catalog_ids(repo)))
 
 
 def _preview(label: str, subject: str, status: int) -> tuple[str, str]:
@@ -159,6 +174,8 @@ def _preview(label: str, subject: str, status: int) -> tuple[str, str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Print a menu operation's outcome.")
+    parser.add_argument("--repo-root", type=Path, default=ROOT)
+    parser.add_argument("--browse", action="store_true", help="name recovery actions in Browse catalog")
     parser.add_argument("--action", required=True)
     parser.add_argument("--label", required=True)
     parser.add_argument("--subject", required=True)
@@ -171,10 +188,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="the command the menu ran, last; the card names its ./pulsar equivalent")
     args = parser.parse_args(argv)
     if args.interrupted:
-        headline, details = interruption(args.action, args.label, args.subject, args.status, args.elapsed)
+        headline, details = interruption(args.action, args.label, args.subject, args.status, args.elapsed,
+                                         browse=args.browse)
     else:
         headline, detail = outcome(args.action, args.label, args.subject, args.status, args.elapsed,
-                                   preview=args.preview, recorded=args.recorded)
+                                   preview=args.preview, recorded=args.recorded, browse=args.browse)
         details = [detail] if detail else []
     writer = TerminalWriter()
     # The leading ✓ or ✗ takes the pass or fail style.
@@ -186,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
     for detail in details:
         writer.emit(detail, initial_indent="  ")
     if args.command:
-        same = operator_command(args.command, NodeNames.saved())
+        same = operator_command(args.command, NodeNames.saved(args.repo_root), repo=args.repo_root)
         if same:
             # Every menu action is also a command: name it so it can be repeated or
             # scripted. When it does not fit beside the label it moves to its own

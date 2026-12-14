@@ -35,6 +35,7 @@ import argparse
 import io
 import json
 from pathlib import Path
+import shlex
 import sys
 import textwrap
 import time
@@ -52,6 +53,7 @@ from scripts.cluster_status import ACTIVE_STATES, KEEP, service_name  # noqa: E4
 from scripts.inventory_menu import (SPEC_ID, failed_probe_summary, gpu_process_parts, launch_summary,  # noqa: E402
                                     project, project_others, read_only_line, service_selection, stop_all_question,
                                     unobserved_hosts)
+from scripts.spec_selector import human_reference  # noqa: E402
 from scripts.terminal_format import MAX_WIDTH, MIN_WIDTH, TerminalWriter, terminal_width  # noqa: E402
 
 LABEL_WIDTH = 10
@@ -324,10 +326,9 @@ class Page:
         return found + everything + [("back", "Back")]
 
     def command(self, conf: str, action: str, *, shown: bool = False) -> list[str]:
-        """The command behind ACTION; SHOWN names a catalog spec by its 12-character
-        prefix and a machine by its unambiguous hostname or ID."""
+        """Show an unambiguous catalog reference and machine selector."""
         service, outside = self.service(conf)
-        spec = conf[:12] if shown and not outside else conf
+        spec = human_reference(conf, (row["spec_id"] for row in self.entries)) if shown and not outside else conf
         node = service.get("node_id") if not outside else None
         place = ["--node", self.names.selector(node) if shown else node] if node else []
         if action == "check":
@@ -725,7 +726,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{action}\t{label}")
         elif args.command == "command":
             command = page.command(args.conf, args.action, shown=args.shown)
-            print(" ".join(command) if args.shown else "\n".join(command))
+            print(shlex.join(command) if args.shown else "\n".join(command))
         elif args.command == "question":
             question = page.question(None if args.all else args.conf)
             if question is None:

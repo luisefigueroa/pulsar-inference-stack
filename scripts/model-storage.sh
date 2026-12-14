@@ -178,7 +178,8 @@ run_operation() {
   shift 4
   CATALOG_RAN=1
   # The outcome names the ./pulsar command equivalent to what ran.
-  local -a command=("$@")
+  local -a command=("$@") context=()
+  [ "$BROWSE_PAGE" = 0 ] || context=(--browse)
   [ "$action" != check ] || result=$(mktemp)
   case "$action" in start|status) set -- "$REPO_DIR/scripts/with-connect-card.sh" "$@" ;; esac
   printf '\n→ %s %s. Ctrl-C requests interruption; this menu returns when the command exits.\n' "$label" "$model" \
@@ -223,7 +224,7 @@ run_operation() {
       image-stage) LAST_RESULT[$spec]=image-interrupted ;;
       check) LAST_RESULT[$spec]=check-interrupted ;;
     esac
-    report_outcome "$action" "$label" "$model" "$rc" "$took" --interrupted --command "${command[@]}"
+    report_outcome "$action" "$label" "$model" "$rc" "$took" "${context[@]}" --interrupted --command "${command[@]}"
   elif [ "$rc" -ne 0 ] && [ "$action" = check ] && [ "${LAST_RESULT[$spec]:-}" = check ]; then
     report_outcome check "$label" "$model" "$rc" "$took" --recorded --command "${command[@]}"
   else
@@ -232,14 +233,14 @@ run_operation() {
         status|verify|check|readiness|image-check|image-stage) ;;
         *) LAST_RESULT[$spec]="$action" LAST_AT[$spec]=$(date +%s) ;;
       esac
-    elif [ "$rc" -ne 2 ]; then
-      # A failed storage change may have partial effects, so an earlier
-      # success no longer describes the files. Exit 2 changed nothing.
+    elif [[ $rc != 2 || $action = archive ]]; then
+      # A failed storage change invalidates the last success. Creating an
+      # archive can return 2 while recording a copy that already exists.
       case "$action" in
         acquire|restore|prepare|move|archive|pin|unpin|purge|remove) LAST_RESULT[$spec]=storage-failed ;;
       esac
     fi
-    report_outcome "$action" "$label" "$model" "$rc" "$took" --command "${command[@]}"
+    report_outcome "$action" "$label" "$model" "$rc" "$took" "${context[@]}" --command "${command[@]}"
   fi
   if [ -n "$spec" ]; then
     case "$action" in

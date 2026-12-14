@@ -2111,7 +2111,7 @@ class NeedsEverything(Harness):
         self.fixture("acquire", rc=130)
         result = self.run_menu(["0", "Go ahead", "Check its files now (read-only)", "Continue"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.ran(), [f"model acquire {SPEC} --node spark-1 --yes", "models check abababababab"])
+        self.assertEqual(self.ran(), [f"model acquire {SPEC} --node spark-1 --yes", f"models check {SPEC}"])
         self.assertIn("Its outcome is not confirmed; inspect before retrying.", " ".join(result.stdout.split()))
 
     def test_without_a_usable_hf_cli_the_download_node_blocks_and_change_offers_another(self):

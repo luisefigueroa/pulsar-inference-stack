@@ -50,6 +50,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sys
 from typing import Any
 
@@ -67,7 +68,7 @@ from model_library.catalog_menu import (ARCHIVE_LOCATION, SERVICE_STATES, CARD_N
                                         taken_over_reason)
 from model_library.node_names import NodeNames  # noqa: E402
 from model_library.render import short_size  # noqa: E402
-from scripts.spec_selector import human_reference  # noqa: E402
+from scripts.spec_selector import displayed_command, human_reference  # noqa: E402
 from scripts.terminal_format import MAX_WIDTH, MIN_WIDTH, TerminalWriter, terminal_width  # noqa: E402
 
 # The model list's readiness phrases, one per recipe. Each has a row under
@@ -827,19 +828,9 @@ def spec_ref(spec_id: str, entries: list[dict]) -> str:
     return spec_id
 
 
-# Commands whose human mode accepts a catalog spec's 12-character prefix
-# (scripts/spec_selector.py); the outcome shows them that way.
-SHORTENED = ("start", "stop", "status", "model", "models", "logs")
-
-
 def shown(command: list[str], entries: list[dict]) -> str:
-    """COMMAND as the outcome names it under Same as: a catalog spec by its
-    12-character prefix where the command's human mode accepts one."""
-    catalog = {entry["spec_id"] for entry in entries}
-    words = list(command)
-    if len(words) > 1 and words[1] in SHORTENED and "--json" not in words:
-        words = [word[:12] if word in catalog else word for word in words]
-    return " ".join(words)
+    """Show a pasteable command with an unambiguous spec reference."""
+    return shlex.join(displayed_command(command, (entry["spec_id"] for entry in entries)))
 
 
 def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | None = None,
@@ -2579,10 +2570,11 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(json.dumps(inspection))
         elif args.command == "outcome":
-            # The reviewed operation stopped a fixed group. Separate CLI
-            # commands would select their targets again on each invocation.
+            # Home stops a fixed group and registers only existing files.
+            # The public commands can select new containers or download files.
             ran = [plan["steps"][index].get("shown") or " ".join(plan["steps"][index]["command"])
-                   for index in args.ran_step if not (plan.get("review") and plan["steps"][index]["kind"] == "stop")]
+                   for index in args.ran_step
+                   if not (plan.get("review") and plan["steps"][index]["kind"] in ("stop", "register"))]
             # Removing this recipe's own leftover containers stops nothing that served.
             others = {item["conf"] for item in plan.get("stopped") or []}
             stopped = any(plan["steps"][index]["kind"] == "stop" and index != args.failed

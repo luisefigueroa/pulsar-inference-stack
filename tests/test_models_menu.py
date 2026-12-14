@@ -971,7 +971,8 @@ class FreeUpSpace(Menu):
         self.assertIn("Its home on spark-1, the copy Pulsar keeps, stays, so serving it again copies from there, "
                       "with no download.", text)
         self.assertIn("✓ Done: org/model is removed from spark-2 and spark-3.", text)
-        self.assertIn(f"Same as: ./pulsar model purge {SPEC[:12]} --yes", text)
+        commands_shown = " ".join(result.stdout.replace("\\\n", "").split())
+        self.assertIn(f"Same as: ./pulsar model purge {SPEC} --yes", commands_shown)
         # The plan's preview, its own again at its turn, the purge, then a new scan for the page.
         self.assertEqual(self.commands(), SCAN + [f"model purge {SPEC} --plan --json"] * 2
                          + [f"model purge {SPEC} --yes"] + SCAN)
@@ -1110,8 +1111,9 @@ class FreeUpSpace(Menu):
         self.assertLess(start + 2, commands.index(f"model purge {SPEC} --yes"))
         # Remove home's own preview runs only at its turn, after Purge.
         self.assertEqual(self.commands().count(f"model remove {SPEC} --plan --json"), 1)
-        self.assertIn(f"Same as: ./pulsar model archive create {SPEC[:12]} --yes ./pulsar model purge {SPEC[:12]} "
-                      f"--yes ./pulsar model remove {SPEC[:12]} --yes", text)
+        commands_shown = " ".join(result.stdout.replace("\\\n", "").split())
+        self.assertIn(f"Same as: ./pulsar model archive create {SPEC[:12]} --yes ./pulsar model purge {SPEC} "
+                      f"--yes ./pulsar model remove {SPEC} --yes", commands_shown)
         self.assert_plain_choices()
 
     def test_a_preview_that_reads_stdin_does_not_take_the_previews_after_it(self):
