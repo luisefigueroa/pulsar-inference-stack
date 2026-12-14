@@ -271,8 +271,19 @@ class FirstRun(MenuHarness):
         self.assertEqual(pages.read_text(), "\n")
         self.assertEqual(result.stdout.count("Next: Complete SSH setup…"), 3)
 
-    def test_failed_saved_information_returns_home_and_ctrl_c_exits(self):
+    def test_local_membership_alone_opens_serving_without_ssh_setup(self):
         self.enroll(schema1(1))
+        saved = self.root / ".cluster-topology.json"
+        before = saved.read_bytes()
+        result = self.run_home(["Serve a model…", "Exit"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus(), [HOME, HOME])
+        self.assertEqual(self.commands(), ["serve menu "])
+        self.assertEqual(self.catalog_log.read_text(), "list --json\n" * 2)
+        self.assertEqual(saved.read_bytes(), before)
+
+    def test_failed_saved_information_returns_home_and_ctrl_c_exits(self):
+        self.enroll(schema1(2))
         result = self.run_home(["View saved cluster information", "enter"], PULSAR_RC="1,130")
         self.assertEqual(result.returncode, 130, result.stderr)
         self.assertEqual(self.menus(), [SSH_PENDING, SSH_PENDING])

@@ -45,8 +45,10 @@ Browsing reads saved information; it does not download files or check whether a
 model is running. When you are ready to operate a recipe, choose **Set up this
 cluster…**: it checks this machine, finds the others, checks each one's
 prerequisites, then saves the cluster and records its SSH identities, each with
-its own question. If you saved membership but did not record SSH identities,
-choose **Complete SSH setup…** to reuse that membership.
+its own question. If saved membership includes remote machines and SSH
+identities are missing, choose **Complete SSH setup…** to reuse that
+membership. Local serving needs no SSH. You can record identities later
+under **Cluster… → Manage machines… → Record SSH identities…**.
 After setup, Home shows saved cluster, service and storage information with
 the age of each observation. Choose **Serve a model…** to review a plan or
 **Running services…** to inspect services. Use **Cluster… → Check cluster health** to check machines.

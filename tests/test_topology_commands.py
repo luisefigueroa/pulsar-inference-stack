@@ -757,9 +757,9 @@ class TopologyCommands(unittest.TestCase):
         f = self.fixture
         f.path.unlink(); f.config.unlink()
         f.env.pop('NO_COLOR', None)
-        # Leave discovery, then save one machine but decline its identity.
-        # The next visit records only the identity and reaches configured Home.
-        self.use_gum(TOPOLOGY_GUM_HOME='0,0,0,esc', TOPOLOGY_GUM_REVIEW='esc,0',
+        # Save two machines but decline SSH enrollment. The next visit
+        # records only the identities and reaches configured Home.
+        self.use_gum(TOPOLOGY_GUM_HOME='0,0,0,esc', TOPOLOGY_GUM_REVIEW='esc,1,0', TOPOLOGY_GUM_INPUT='alias-1',
                      TOPOLOGY_CONFIRM_RC='0,1,0', TOPOLOGY_GUM_COMPLETE='esc', PULSAR_SETUP_ROOT=str(f.root))
         result, output = self.interactive(['gum'], '', '')
         self.assertEqual(result, 0, output)
@@ -768,9 +768,9 @@ class TopologyCommands(unittest.TestCase):
         self.assertEqual([rows[0] for rows in homes], ['Set up this cluster…', 'Set up this cluster…',
                                                        'Complete SSH setup…', 'Serve a model…'])
         self.assertEqual(['View saved cluster information' in rows for rows in homes], [False, False, True, False])
-        identity = ("Record these SSH identities? fixture-rank-0 · new "
+        identity = ("Record these SSH identities? fixture-rank-0 · new fixture-rank-1 · new "
                     "Save the verified identities and SSH endpoints. Membership stays the same.")
-        membership = ("Save cluster membership with 1 machine? Include fixture-rank-0. "
+        membership = ("Save cluster membership with 2 machines? Include fixture-rank-0, fixture-rank-1. "
                       "Keep model files. Record SSH identities separately before serving.")
         self.assertEqual(self.gum_prompts('confirm'), [membership, identity, identity])
         self.assertTrue(json.loads(f.path.read_text())['validation']['ssh_identity_enrolled'])
@@ -784,6 +784,28 @@ class TopologyCommands(unittest.TestCase):
                                         "Check machine requirements", "Review and save membership",
                                         "Review and record SSH identities"), 1):
             self.assertIn(f"Step {number} of 5 · {title}", text)
+
+    def test_declining_the_local_identity_keeps_home_available_without_claiming_setup_success(self):
+        f = self.fixture
+        f.path.unlink()
+        f.config.unlink()
+        self.use_gum(TOPOLOGY_GUM_HOME="0,esc", TOPOLOGY_GUM_REVIEW="0",
+                     TOPOLOGY_CONFIRM_RC="0,1", PULSAR_SETUP_ROOT=str(f.root))
+        rc, output = self.interactive(["gum"], "", "")
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(self.gum_prompts("confirm"), [
+            "Save cluster membership with 1 machine? Include fixture-rank-0. "
+            "Keep model files. Local serving needs no SSH. Guided setup checks SSH identities separately.",
+            "Record these SSH identities? fixture-rank-0 · new "
+            "Save the verified identities and SSH endpoints. Membership stays the same.",
+        ])
+        self.assertEqual(self.menu_choices()["Pulsar Inference Stack"][0], "Serve a model…")
+        self.assertIn("Setup step did not complete", output)
+        self.assertNotIn("Setup complete", output)
+        saved = json.loads(f.path.read_text())
+        self.assertEqual(saved["schema_version"], 1)
+        self.assertEqual([node["ssh_host"] for node in saved["nodes"]], ["local"])
+        self.assertFalse(f.config.exists())
 
     def test_guided_setup_can_open_the_archive_editor_or_return_without_writing(self):
         from tests.test_cluster_menu import FORBIDDEN

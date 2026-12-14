@@ -194,7 +194,7 @@ choose **What the labels mean**. JSON output keeps its own values
 | Cluster: saved check unreadable | The saved changes record could not be read. The next **Check cluster health** replaces it. |
 | Checked: links verified, links failed | Whether the last check found working RoCE links between every pair of cabled nodes. Failed links name their fix in the check's report. |
 | Checked: SSH identities verified, SSH identities did not match | Whether each node presented the SSH identity Pulsar recorded for it at the last check. A mismatch means a reinstalled machine or a changed host key; the report says how to verify and record it again. |
-| Checked: SSH identities recorded, SSH identities not recorded | Recorded SSH identities (*SSH trust*) still need verification. If identities are missing, choose **Complete SSH setup…** on Home. |
+| Checked: SSH identities recorded, SSH identities not recorded | Recorded SSH identities (*SSH trust*) still need verification. For missing identities, choose **Complete SSH setup…** or **Cluster… → Manage machines… → Record SSH identities…**. |
 | Changes: none noticed | The last discovery found the machines exactly as saved, with its age. |
 | Changes: did not answer | A saved machine did not answer the last discovery. Pulsar cannot tell whether it is down or gone. **Review detected changes…** lets you keep the machine or save the cluster without it. |
 | Changes: kept as only down | You chose to keep a node that did not answer. It stays under **Attention** until it answers, and Pulsar asks again only when a later check sees different changes. |
@@ -311,12 +311,15 @@ opens. The first choice depends on those records.
 | --- | --- | --- |
 | No membership | **Set up this cluster…** | `./pulsar topology setup` |
 | Invalid membership | **Forget invalid cluster configuration…** | `./pulsar topology forget` |
-| Membership saved without SSH identities | **Complete SSH setup…** | `./pulsar topology setup` |
+| Saved membership includes remote machines without recorded SSH identities | **Complete SSH setup…** | `./pulsar topology setup` |
+| Confirmed membership with only this machine or with SSH identities recorded | **Serve a model…** | `./pulsar start SPEC --dry-run` previews a start |
 
 If you cancel before saving membership, start setup again. If you cancel
-after saving, setup reuses that membership. Review and confirm the SSH
-identities, even for one machine. Once Pulsar records them, Home offers
-**Serve a model…**. Archives are optional.
+after saving, setup reuses that membership. Local serving needs no SSH.
+Guided setup and `./pulsar topology check` still check SSH identities,
+even for one machine. To record identities later, choose
+**Cluster… → Manage machines… → Record SSH identities…**.
+Review the fingerprints before confirming. Archives are optional.
 
 Home reports a failed setup step before it displays the menu again.
 Opening Home reads local files without contacting nodes. After setup, choose
@@ -480,13 +483,15 @@ addresses and stays private under the ignored `.pulsar/` folder.
 `configure` displays discovered membership and changes, then asks before saving.
 Noninteractive use requires explicit `--yes`. Active services or an unobservable
 required node block replacement; the check repeats after confirmation. It never
-stops services for you. After saving membership, record SSH identities separately.
+stops services for you. If the cluster includes remote machines, record SSH
+identities separately before serving. Local serving on this machine alone needs
+no SSH. Guided setup still checks identities before it reports success.
 Use **Cluster… → Manage machines… → Record SSH identities…** or run
 `./pulsar ssh-trust enroll`. Choose **Cluster… → Review detected changes…**
 to inspect changes. To add an address, choose **Cluster… → Manage machines…
 → Look for a machine by address…**. Review the candidates before saving.
 Pulsar runs `topology configure --candidate HOST` with your added addresses.
-After saving, Home checks whether SSH setup is complete.
+After saving, Home checks whether remote machines still require SSH setup.
 `topology setup` reuses valid saved membership and never adds machines to it.
 Candidates apply only to a fresh setup or to diagnostic discovery for invalid
 saved membership. With valid saved membership, `setup --candidate HOST` exits
@@ -2472,7 +2477,7 @@ Home shows the [next setup step](#confirm-membership-and-ssh-trust) first.
 **Browse catalog (read-only)…**, **Help and troubleshooting…** and **Exit**
 are always available.
 
-When membership is confirmed and SSH setup is incomplete, **View saved
+When remote machines still require SSH setup, **View saved
 cluster information** appears below the catalog. It runs `./pulsar topology show`
 to display saved machine names, positions and control addresses without
 contacting any machine. Close the report with Esc or `q` to return to Home.
