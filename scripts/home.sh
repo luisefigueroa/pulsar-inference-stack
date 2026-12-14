@@ -57,14 +57,14 @@ advanced_menu() {
   done
 }
 
-# Help and troubleshooting…: after setup, Why will a model not start?
+# Help and troubleshooting…: after setup, Diagnose startup problems…
 # (scripts/why-not-start.sh); then diagnostics, the guides and the command
 # reference, each opening in the pager and returning here. Advanced is
 # available after setup. Back or Esc returns home.
 help_menu() {
   local choice rc selected=0 path="Home › Help and troubleshooting"
   local -a labels=() actions=()
-  if [ "$complete" = 1 ]; then labels+=("Why will a model not start?"); actions+=(why); fi
+  if [ "$complete" = 1 ]; then labels+=("Diagnose startup problems…"); actions+=(why); fi
   labels+=("Run diagnostics (checks nodes now)" "What the words mean" "What the labels mean" "How serving works"
     "Command reference")
   actions+=(doctor terms labels workflow reference)

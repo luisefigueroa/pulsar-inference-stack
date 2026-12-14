@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,6 +42,13 @@ def catalog_ids(repo: Path) -> list[str]:
     if not releases.is_dir():
         return []
     return sorted(path.stem for path in releases.glob("*.json") if SPEC_ID.match(path.stem))
+
+
+def human_reference(spec_id: str, catalog: Iterable[str]) -> str:
+    """Shorten a spec only when the displayed prefix resolves to it alone."""
+    prefix = spec_id[:MIN_PREFIX]
+    found = {candidate for candidate in catalog if candidate.startswith(prefix)}
+    return prefix if found == {spec_id} else spec_id
 
 
 def matches(repo: Path, prefix: str) -> list[str]:

@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.spec_selector import human_reference  # noqa: E402
 from scripts.terminal_format import TerminalWriter, terminal_width  # noqa: E402
 
 # Start's checks by what they look at, in its order (scripts/start_checks.py CHECK_IDS).
@@ -167,10 +168,13 @@ def blockers(records: list[dict]) -> list[tuple[str, str | None]]:
     return found
 
 
-def screen(document: Any, rc: int, title: str, *, width: int | None = None, previous: bool = False) -> str:
+def screen(document: Any, rc: int, title: str, *, width: int | None = None, previous: bool = False,
+           machines: str = "") -> str:
     output = io.StringIO()
     out = TerminalWriter(width=width, stream=output)
     out.emit(title, role="heading")
+    if machines:
+        out.field("Machines", clean(machines), label_width=10)
     if previous:
         out.emit("Previous result. Choose **Check again** to see what changed.", markup=True)
     checks, records, failure = read(document, rc)
@@ -220,8 +224,9 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--rc", type=int, default=0)
         command.add_argument("--width", type=int)
     sub.choices["screen"].add_argument("--spec-id", required=True)
-    sub.choices["screen"].add_argument("--with-model", action="store_true")
+    sub.choices["screen"].add_argument("--with-selection", action="store_true")
     sub.choices["screen"].add_argument("--previous", action="store_true")
+    sub.choices["screen"].add_argument("--machines", default="")
     args = parser.parse_args(argv)
     try:
         document = json.loads(Path(args.document).read_text(encoding="utf-8"))
@@ -233,10 +238,11 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, AttributeError):
             entries = []
         model = next((clean(row["model_id"]) for row in entries if row.get("spec_id") == args.spec_id), "it")
-        if args.with_model:
-            print(model)
+        if args.with_selection:
+            ref = human_reference(args.spec_id, (entry["spec_id"] for entry in entries))
+            print(ref, model, sep="\t")
         sys.stdout.write(screen(document, args.rc, f"Why will {model} not start?",
-                                width=args.width or terminal_width(), previous=args.previous))
+                                width=args.width or terminal_width(), previous=args.previous, machines=args.machines))
     else:
         for action, label in choices(document, args.rc):
             print(f"{action}\t{label}")

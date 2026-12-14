@@ -318,7 +318,7 @@ class Harness(unittest.TestCase):
         wrapper = self.root / "bin/python3"
         first, body = wrapper.read_text().split("\n", 1)
         wrapper.write_text(first + "\n" + r'''
-if [[ $1 = -m && ( $2 = scripts.serve_plan || $2 = scripts.models_page ) ]]; then
+if [[ $1 = -m && ( $2 = scripts.serve_plan || $2 = scripts.models_page || $2 = scripts.start_reasons ) ]]; then
     if [[ ( $FAIL_READ = recovery && $3 = outcome && " $* " = *" --choices "* ) ||
           ( $FAIL_READ = save-flags && $3 = entry && $4 = --save-flags ) ||
           ( $3 = "$FAIL_READ" && " $* " != *" --preview "* ) ]]; then

@@ -36,24 +36,28 @@ TITLE="Why will a model not start?"
 SELECTED_SPEC=""
 if [ "$#" != 0 ]; then
   [[ $# = 2 && $1 = --selected-spec && ${2:-} =~ ^[a-f0-9]{64}$ && -n ${PULSAR_MENU_PARENT:-} ]] || exit 2
-  SELECTED_SPEC=$2 TITLE="Diagnose startup problems"
+  SELECTED_SPEC=$2
 fi
+[ -z "${PULSAR_MENU_PARENT:-}" ] || TITLE="Diagnose startup problems"
 WHY_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › $TITLE}"
 
-if ! CATALOG=$("$REPO_DIR/pulsar" models list --json); then
+CATALOG=$("$REPO_DIR/pulsar" models list --json) || {
+  [ "$?" != 130 ] || exit 130
   printf '\n✗ The catalog could not be read; the reason is above.\n'
   wait_continue "Catalog error" || exit $?
   exit 0
-fi
+}
 
 # The Serve list's cards, as KIND<TAB>TEXT lines (serve_plan.py list).
 CARD_IDS=() CARD_OPTIONS=()
 read_cards() {
   local line kind body heading=""
-  CARD_IDS=() CARD_OPTIONS=()
+  CARD_IDS=() CARD_OPTIONS=() CARD_QUERY="" CARD_COUNTS=()
   while IFS= read -r line; do
     kind=${line%%$'\t'*} body=${line#*$'\t'}
     case "$kind" in
+      search) CARD_QUERY=$body ;;
+      machines) CARD_COUNTS+=("$body") ;;
       heading) heading=$body ;;
       spec) CARD_IDS+=("${body%%$'\t'*}"); CARD_OPTIONS+=("${heading:+$heading$'\n'}${body#*$'\t'}"); heading="" ;;
       line) [ "${#CARD_OPTIONS[@]}" -eq 0 ] || CARD_OPTIONS[-1]+=$'\n'"$body" ;;
@@ -66,31 +70,38 @@ read_cards() {
 # The standalone screen uses its existing one-machine hostname selector.
 choose_node() {
   local spec="$1" kind first second title="" default="" start="" index
-  local -a ids=() labels=() hosts=() pairs=()
+  local -a machines=() labels=() hosts=() pairs=()
   local rows
-  [ -z "$SELECTED_SPEC" ] || pairs=(--pairs)
+  [ -z "$WHY_PATH" ] || pairs=(--pairs)
   rows=$(printf '%s' "$CATALOG" | serve_plan nodes --spec-id "$spec" "${pairs[@]}") || return $?
   while IFS=$'\t' read -r kind first second; do
     case "$kind" in
       title) title=$first ;;
       default) default=$first ;;
-      node) ids+=("$first"); labels+=("$second"); hosts+=("${second%% — *}") ;;
+      node) machines+=("$first"); labels+=("$second"); hosts+=("${second%% — *}") ;;
       line) [ "${#labels[@]}" -eq 0 ] || labels[-1]+=$'\n'"$first" ;;
     esac
   done <<<"$rows"
-  [ "${#ids[@]}" -gt 0 ] || return 0
-  for index in "${!ids[@]}"; do [ "${ids[$index]}" != "$default" ] || start=$index; done
+  [ "${#machines[@]}" -gt 0 ] || return 0
+  for index in "${!machines[@]}"; do [ "${machines[$index]}" != "$default" ] || start=$index; done
   index=$(_UI_MENU_PATH="${WHY_PATH:+$WHY_PATH › $title}" PULSAR_CHOOSE_DEFAULT="$start" \
     choose_index "$title" "${labels[@]}" "Back") || return $?
-  [ "$index" -lt "${#ids[@]}" ] || return 1
-  if [ -n "$SELECTED_SPEC" ]; then printf '%s\n' "${ids[$index]}"; else printf '%s\n' "${hosts[$index]}"; fi
+  [ "$index" -lt "${#machines[@]}" ] || return 1
+  if [ -n "$WHY_PATH" ]; then printf '%s\n' "${machines[$index]}"; else printf '%s\n' "${hosts[$index]}"; fi
+}
+
+# Do not let an incomplete answer turn the selected machines into a default.
+read_target() {
+  mapfile -t selection <<<"$1"
+  [[ ${#selection[@]} = 3 && ${selection[0]} =~ ^[a-f0-9]{64}$ && ${selection[1]} =~ ^[a-f0-9]{64}$ &&
+     -n ${selection[2]} ]]
 }
 
 # check SPEC HOST: keep the dry run until Back or an explicit Check again.
 check() {
-  local spec="$1" host="$2" rc choice action label screen rows back
-  local path="" model="" check_rc=0 home_rows=0
-  local -a placement=() actions=() labels=() previous=() requested=()
+  local spec="$1" host="$2" rc choice action label screen rows back ref
+  local path="" model="" check_rc=0 home_rows=0 target="" current fresh
+  local -a placement=() actions=() labels=() previous=() requested=() report=() command=() selection=()
   [ -z "$host" ] || requested=(--node "$host")
   case "$host" in
     *,*) placement=(--placement-nodes "$host") ;;
@@ -99,23 +110,43 @@ check() {
   while true; do
     if [ "${#previous[@]}" -eq 0 ]; then
       check_rc=0
+      if [ -n "$WHY_PATH" ]; then
+        # A correction may have removed the recipe or changed the machines
+        # behind the default placement. Recheck only for a new dry run.
+        rc=0
+        fresh=$("$REPO_DIR/pulsar" models list --json) || rc=$?
+        if [ "$rc" = 0 ]; then
+          current=$(printf '%s' "$fresh" | serve_plan selected --diagnosis --spec-id "$spec" "${requested[@]}") || rc=$?
+        fi
+        [ "$rc" != 130 ] || return 130
+        if [[ $rc != 0 || ( -n $target && $target != "$current" ) ]] || ! read_target "$current"; then
+          printf '\nThe recipe or machines could not be confirmed. Select the recipe again.\n' | text
+          DISCARD_CAPTURE=1
+          wait_continue "Review selection" || return $?
+          return 1
+        fi
+        CATALOG=$fresh target=$current
+        report=("--machines=${selection[2]}")
+        command=(env "_PULSAR_SERVE_TOPOLOGY=${selection[0]}")
+      fi
       spin "Running Start's checks without starting…" bash -c '"$@" 2>"$0"' "$WORK/start.err" \
-        "$REPO_DIR/pulsar" start "$spec" "${placement[@]}" --dry-run --json >"$WORK/start.json" || check_rc=$?
+        "${command[@]}" "$REPO_DIR/pulsar" start "$spec" "${placement[@]}" --dry-run --json >"$WORK/start.json" || check_rc=$?
       [ "$check_rc" -ne 130 ] || return 130
     fi
     actions=() labels=() back=""
+    rows=$(reasons choices --document "$WORK/start.json" --rc "$check_rc") || return $?
     while IFS=$'\t' read -r action label; do
       if [ "$action" = back ]; then back=${#actions[@]}; fi
       actions+=("$action")
       labels+=("$label")
-    done < <(reasons choices --document "$WORK/start.json" --rc "$check_rc")
+    done <<<"$rows"
     screen=$(printf '%s' "$CATALOG" | reasons screen --document "$WORK/start.json" --rc "$check_rc" \
-      --spec-id "$spec" --with-model "${previous[@]}") || return $?
-    model=${screen%%$'\n'*}
+      --spec-id "$spec" --with-selection "${report[@]}" "${previous[@]}") || return $?
+    IFS=$'\t' read -r ref model <<<"${screen%%$'\n'*}"
     screen=${screen#*$'\n'}
     if [ -n "$WHY_PATH" ]; then path="$WHY_PATH › $model"; home_rows=1; fi
     [ -z "$SELECTED_SPEC" ] || path=$WHY_PATH
-    screen+=$'\n\n'$(same_as "./pulsar start ${spec:0:12}${host:+ ${placement[*]}} --dry-run")
+    screen+=$'\n\n'$(same_as "./pulsar start $ref${host:+ ${placement[*]}} --dry-run")
     # Above its choices when both fit the terminal's rows, as a plan is; else in the pager.
     if rows=$(_ui_terminal_rows) && [ $(($(printf '%s\n' "$screen" | wc -l) + 1 + ${#labels[@]} + home_rows + 5)) -gt "$rows" ]; then
       page_output "" bash -c 'printf "%s\n" "$1"' _ "$screen" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
@@ -131,10 +162,11 @@ check() {
     rc=0 action=${actions[$choice]}
     case "$action" in
       serve)
-        if [ -n "$SELECTED_SPEC" ]; then
-          PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/serve-menu.sh" --selected-spec "$spec" "${requested[@]}" || rc=$?
+        if [ -n "$WHY_PATH" ]; then
+          PULSAR_MENU_PARENT="$path" _PULSAR_DIAGNOSIS_TARGET="$target" \
+            "$REPO_DIR/scripts/serve-menu.sh" --selected-spec "$spec" "${requested[@]}" || rc=$?
         else
-          PULSAR_MENU_PARENT="$path" PULSAR_MENU_FOCUS_SPEC="$spec" "$REPO_DIR/scripts/serve-menu.sh" || rc=$?
+          "$REPO_DIR/scripts/serve-menu.sh" || rc=$?
         fi ;;
       services) PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/services-menu.sh" || rc=$? ;;
       cluster) PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/cluster-overview.sh" || rc=$? ;;
@@ -144,7 +176,7 @@ check() {
     esac
     [[ $rc != 90 && $rc != 130 ]] || return "$rc"
     [ -n "$path" ] || return 0
-    if [[ $rc = 4 || $action = services || $action = cluster ]]; then DISCARD_CAPTURE=1; fi
+    if [[ ( $action = serve && $rc != 0 ) || $action = services || $action = cluster ]]; then DISCARD_CAPTURE=1; fi
     previous=(--previous)
   done
 }
@@ -152,10 +184,11 @@ check() {
 # A selected recipe returns directly to its caller. Never substitute another
 # catalog entry, including when the selected one was removed or restricted.
 if [ -n "$SELECTED_SPEC" ]; then
-  if ! printf '%s' "$CATALOG" | serve_plan selected --spec-id "$SELECTED_SPEC"; then
+  printf '%s' "$CATALOG" | serve_plan selected --spec-id "$SELECTED_SPEC" || {
+    [ "$?" != 130 ] || exit 130
     wait_continue "Recipe unavailable" || exit $?
     exit 1
-  fi
+  }
   rc=0
   host=$(choose_node "$SELECTED_SPEC") || rc=$?
   [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
@@ -167,24 +200,41 @@ if [ -n "$SELECTED_SPEC" ]; then
   exit "$rc"
 fi
 
-focus="" start=0
+focus="" start=0 FILTER_MODEL="" FILTER_MACHINES=0
 while true; do
-  read_cards < <(printf '%s' "$CATALOG" | serve_plan list)
-  if [ "${#CARD_IDS[@]}" -eq 0 ]; then
+  filters=()
+  [ -z "$WHY_PATH" ] || filters=("--search=$FILTER_MODEL" --machines "$FILTER_MACHINES")
+  cards=$(printf '%s' "$CATALOG" | serve_plan list "${filters[@]}") || exit $?
+  read_cards <<<"$cards"
+  if [[ ${#CARD_IDS[@]} = 0 && -z $FILTER_MODEL && $FILTER_MACHINES = 0 ]]; then
     printf '\nThe catalog has no recipe this Stack can start.\n'
     wait_continue "$TITLE" || exit $?
     exit 0
   fi
-  [ -z "$focus" ] || start=$(menu_position "$focus" "${CARD_IDS[@]}")
-  index=$(_UI_MENU_PATH="$WHY_PATH" PULSAR_CHOOSE_DEFAULT="$start" \
-    choose_index "$TITLE" "${CARD_OPTIONS[@]}" "Back") \
-    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; exit 0; }
+  if [ -n "$WHY_PATH" ]; then
+    start=$(menu_position "$focus" "${CARD_IDS[@]}")
+    choose_recipe_index "$TITLE" "$WHY_PATH" "$start" "$CARD_QUERY" "${CARD_OPTIONS[@]}" "Back" \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; exit 0; }
+    [ -n "$RECIPE_INDEX" ] || continue
+    index=$RECIPE_INDEX
+  else
+    index=$(choose_index "$TITLE" "${CARD_OPTIONS[@]}" "Back") \
+      || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
+  fi
   [ "$index" -lt "${#CARD_IDS[@]}" ] || exit 0
   [ -z "$WHY_PATH" ] || focus=${CARD_IDS[$index]}
   rc=0
   host=$(choose_node "${CARD_IDS[$index]}") || rc=$?
   [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
   [ "$rc" -eq 0 ] || continue
+  DISCARD_CAPTURE=0
   check "${CARD_IDS[$index]}" "$host" || rc=$?
   [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
+  if [ "$DISCARD_CAPTURE" = 1 ]; then
+    CATALOG=$("$REPO_DIR/pulsar" models list --json) || {
+      [ "$?" != 130 ] || exit 130
+      wait_continue "Catalog unavailable" || exit $?
+      exit 1
+    }
+  fi
 done

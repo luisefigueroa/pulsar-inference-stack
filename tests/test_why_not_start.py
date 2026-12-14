@@ -2,6 +2,7 @@
 with its fix as an intent. Driven with doubles for ui.sh, ./pulsar and the
 menus a fix opens (tests/test_serve_menu.build_root); nothing here reaches
 Docker, SSH, a GPU or the Hub."""
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -47,6 +48,85 @@ class WhyNotStart(Harness):
     def text(self, result):
         return " ".join(result.stdout.split())
 
+    def test_help_keeps_the_chosen_machine_and_spec_through_a_correction_and_recheck(self):
+        from tests.test_serve_menu import UI_DOUBLE
+        (self.root / "scripts/ui.sh").write_text((ROOT / "scripts/ui.sh").read_text() + UI_DOUBLE)
+        self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home=HOME, local_state="ready"))
+        self.blocked("model_files_not_ready")
+        result = self.run_menu(["enter", "1", "Serve a model…", "Check again", "Back", "Back"],
+                               PULSAR_MENU_PARENT="Home › Help and troubleshooting")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Filter by machine count…", self.menus()[0])
+        dry_run = f"start {SPEC} --node n1 --dry-run --json"
+        self.assertEqual(self.commands(), [dry_run, f"serve menu --selected-spec {SPEC} --node n1", dry_run])
+        self.assertEqual(self.menus()[0], self.menus()[-1])
+        self.assertIn("Previous result", result.stdout)
+
+    def test_failed_recipe_or_recovery_list_never_dispatches_its_choices(self):
+        from tests.test_serve_menu import UI_DOUBLE
+        (self.root / "scripts/ui.sh").write_text((ROOT / "scripts/ui.sh").read_text() + UI_DOUBLE)
+        self.blocked("model_files_not_ready")
+        failure = self.fail_plan_read()
+        for read in ("list", "choices"):
+            for code in (2, 130):
+                with self.subTest(read=read, code=code):
+                    self.answers = self.root / f"{read}-{code}"
+                    self.log.unlink(missing_ok=True)
+                    self.choose_log.unlink(missing_ok=True)
+                    result = self.run_menu(["enter", "Back"], PULSAR_MENU_PARENT="Home › Help and troubleshooting",
+                                           FAIL_READ=read, FAIL_OUTPUT="partial", FAIL_READ_RC=str(code), **failure)
+                    self.assertEqual(result.returncode, code if read == "list" or code == 130 else 0, result.stderr)
+                    self.assertEqual(self.commands(), [] if read == "list" else [f"start {SPEC} --dry-run --json"])
+                    self.assertFalse(any("Serve a model…" in menu for menu in self.menus()))
+                    if read == "list":
+                        self.assertEqual(self.menus(), [])
+
+    def test_missing_machine_selection_or_interrupted_read_never_runs_the_dry_run(self):
+        from tests.test_serve_menu import UI_DOUBLE
+        (self.root / "scripts/ui.sh").write_text((ROOT / "scripts/ui.sh").read_text() + UI_DOUBLE)
+        failure = self.fail_plan_read()
+        for code in (0, 130):
+            with self.subTest(code=code):
+                self.answers = self.root / f"selected-{code}"
+                result = self.run_menu(["enter", "Continue", "Back"], PULSAR_MENU_PARENT="Home › Help and troubleshooting",
+                                       FAIL_READ="selected", FAIL_OUTPUT="empty", FAIL_READ_RC=str(code), **failure)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(self.commands(), [])
+                if code == 0:
+                    self.assertIn("Select the recipe again", self.text(result))
+
+    def test_check_again_refuses_a_missing_recipe_or_different_default_machines(self):
+        for change in ("membership", "catalog"):
+            with self.subTest(change=change):
+                self.answers = self.root / change
+                self.log.unlink(missing_ok=True)
+                self.blocked("service_exists")
+                topology = json.loads(self.topology.read_text())
+                nodes = topology["nodes"]
+                nodes[1], nodes[2] = nodes[2], nodes[1]
+                for rank, node in enumerate(nodes):
+                    node["rank"] = rank
+                updated = self.root / "changed"
+                updated.write_text(json.dumps(topology if change == "membership" else {"entries": []}))
+                path = "CLUSTER_TOPOLOGY_FILE" if change == "membership" else "CATALOG_FILE"
+                (self.root / "scripts/services-menu.sh").write_text(
+                    f'#!/usr/bin/env bash\ncat "$TMPDIR/changed" > "${path}"\n')
+                result = self.run_menu(["Running services…", "Check again", "enter"], "--selected-spec", SPEC,
+                                       PULSAR_MENU_PARENT="Home › Models")
+                self.assertEqual(result.returncode, 4, result.stderr)
+                self.assertIn("Select the recipe again", self.text(result))
+                self.assertEqual(self.commands(), [f"start {SPEC} --dry-run --json"])
+
+    def test_selected_diagnosis_shows_a_pasteable_command_for_a_shared_spec_prefix(self):
+        with (self.root / "scripts/ui.sh").open("a") as ui:
+            ui.write('\n_ui_terminal_columns() { echo "$COLUMNS"; }\n')
+        self.entries(checked(home=HOME), checked(home=HOME, model_id="org/other", spec_id=SPEC[:12] + "d" * 52))
+        self.blocked("port_in_use")
+        result = self.run_menu(["Back"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models", COLUMNS="120")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.commands(), [f"start {SPEC} --dry-run --json"])
+        self.assertIn(f"Same as: ./pulsar start {SPEC} --dry-run", self.text(result))
+
     def test_selected_diagnosis_runs_one_dry_run_and_returns_to_the_recipe(self):
         self.blocked("port_in_use")
         result = self.run_menu(["enter"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models › org/model")
@@ -59,6 +139,24 @@ class WhyNotStart(Harness):
         result = self.run_menu(["Serve a model…", "Back"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.commands(), [f"start {SPEC} --dry-run --json", f"serve menu --selected-spec {SPEC}"])
+
+    def test_failed_diagnostics_keep_the_previous_result_and_return_to_the_selected_recipe(self):
+        self.fixture("start-plan", rc=3)
+        self.fixture("other", rc=1)
+        result = self.run_menu(["Run diagnostics", "Back"], "--selected-spec", SPEC,
+                               PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Previous result. Choose Check again", self.text(result))
+        self.assertEqual(self.menus()[1], self.menus()[0])
+        self.assertEqual(self.commands(), [f"start {SPEC} --dry-run --json", "doctor"])
+
+    def test_interrupted_diagnostics_leave_the_selected_recipe(self):
+        self.fixture("start-plan", rc=3)
+        self.fixture("other", rc=130)
+        result = self.run_menu(["Run diagnostics"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(len(self.menus()), 1)
+        self.assertEqual(self.commands(), [f"start {SPEC} --dry-run --json", "doctor"])
 
     def test_nested_service_and_cluster_visits_invalidate_the_catalog_capture(self):
         for code, label, command in (("service_exists", "Running services…", "services menu "),
@@ -156,6 +254,27 @@ class SelectedRecovery(Harness):
     MENUS = ("why-not-start.sh", *Harness.MENUS)
     MENU = "why-not-start.sh"
 
+    def test_default_machines_changed_while_opening_serve_refuse_the_plan(self):
+        from tests.test_serve_menu import NOTHING_RUNNING
+        self.entries(checked(home=HOME, local_state="ready"))
+        self.inventory(NOTHING_RUNNING)
+        self.fixture("start-plan", start_blocked("port_in_use"), rc=1)
+        topology = json.loads(self.topology.read_text())
+        nodes = topology["nodes"]
+        nodes[1], nodes[2] = nodes[2], nodes[1]
+        for rank, node in enumerate(nodes):
+            node["rank"] = rank
+        (self.root / "changed").write_text(json.dumps(topology))
+        pulsar = self.root / "pulsar"
+        pulsar.write_text(pulsar.read_text().replace(
+            "key=inventory ;;", 'key=inventory; cat "$TMPDIR/changed" > "$CLUSTER_TOPOLOGY_FILE" ;;'))
+        result = self.run_menu(["Serve a model…", "enter", "Back"], "--selected-spec", SPEC,
+                               PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertIn("machines changed since diagnosis", result.stderr)
+        self.assertEqual(self.menus()[1], ["Review recipe and machines", "Continue"])
+        self.assertEqual(self.commands(), [f"start {SPEC} --dry-run --json", "inventory --json"])
+
     def test_diagnosis_and_plan_use_the_same_machine_without_a_second_question(self):
         from tests.test_serve_menu import NOTHING_RUNNING
         from tests.test_serve_plan import image_plan, prepare_plan
@@ -168,6 +287,7 @@ class SelectedRecovery(Harness):
                                PULSAR_MENU_PARENT="Home › Models")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.commands()[0], f"start {SPEC} --node n1 --dry-run --json")
+        self.assertIn("Machines spark-2", " ".join(result.stdout.split()))
         self.assertIn(f"start {SPEC} --node spark-2 --dry-run --json", self.commands())
         self.assertEqual(self.ran(), [])
 
@@ -185,6 +305,7 @@ class SelectedRecovery(Harness):
                                PULSAR_MENU_PARENT="Home › Models")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.commands()[0], f"start {SPEC} --placement-nodes {IDS[2]},{IDS[3]} --dry-run --json")
+        self.assertIn(f"Machines {HOSTS[2]} → {HOSTS[3]}", " ".join(result.stdout.split()))
         self.assertIn(f"start {SPEC} --placement-nodes {HOSTS[2]},{HOSTS[3]} --dry-run --json", self.commands())
         plan = next(menu for menu in self.menus() if menu[0] == "Serve model")
         self.assertIn("Start model", plan)

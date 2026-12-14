@@ -1443,21 +1443,24 @@ class BundledGumServe(BundledGum):
         self.assertIn("> Clear filters — no matching recipes", output)
         self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
 
-    def test_diagnosis_highlights_its_recipe_and_only_check_again_repeats_the_dry_run(self):
+    def test_diagnosis_reviews_its_exact_recipe_then_returns_to_the_same_card(self):
         from tests.test_serve_plan import OTHER
         root, script = self.fixture()
         script = ('export PULSAR_MENU_PARENT="Home › Help and troubleshooting"\n'
                   + script.replace("/serve-menu.sh", "/why-not-start.sh"))
         code, output = self.drive(script, b"\x1b[B\r", ready=b"3 nodes", columns=110, rows=40, then=[
-            (b"> Back", b"\x1b[A" * 2 + b"\r"), (b"running on spark-1", b"\x1b"),
+            (b"> Back", b"\x1b[A" * 2 + b"\r"), (b"> Cancel", b"\x1b"),
             (b"> Back", b"\x1b[A\r"), (b"> Back", b"\r"), (b"3 nodes", b"\x03")])
         self.assertEqual(code, 130, output)
-        self.assertIn("Home › Help and troubleshooting › Why will a model not start? › org/other › Serve a model", output)
+        self.assertIn("Home › Help and troubleshooting › Diagnose startup problems › org/other › Serve model", output)
         self.assertIn("Previous result. Choose Check again", ANSI_TEXT.sub("", output))
         self.assertEqual([line for screen in views(output, 40, 110) for line in screen if line.startswith("> ")],
-                         ["> org/model", "> Back", "> org/other", "> Back", "> Back", "> org/other"])
+                         ["> org/model", "> Back", "> Cancel", "> Back", "> Back", "> org/other"])
         dry_run = f"start {OTHER} --dry-run --json"
-        self.assertEqual((root / "pulsar.log").read_text().splitlines(), [dry_run, "inventory --json", dry_run])
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), [
+            dry_run, "inventory --json", f"model prepare {OTHER} --plan --json",
+            f"image stage {OTHER} --plan --json", dry_run, dry_run])
+        self.assertNotIn("  Home", next(frame for frame in views(output, 40, 110) if "> Cancel" in frame))
 
     def test_comparison_returns_to_details_then_cancel_then_the_selected_recipe(self):
         root, script = self.fixture()

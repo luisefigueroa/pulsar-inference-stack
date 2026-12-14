@@ -20,7 +20,7 @@ FIRST_RUN = ["Pulsar Inference Stack", "Set up this cluster…", "Browse catalog
 SSH_PENDING = [FIRST_RUN[0], "Complete SSH setup…", FIRST_RUN[2], "View saved cluster information", *FIRST_RUN[3:]]
 HELP = ["Help and troubleshooting", "Run diagnostics (checks nodes now)", "What the words mean",
         "What the labels mean", "How serving works", "Command reference", "Back"]
-HELP_AFTER_SETUP = [HELP[0], "Why will a model not start?", *HELP[1:-1], "Advanced: single operations…", "Back"]
+HELP_AFTER_SETUP = [HELP[0], "Diagnose startup problems…", *HELP[1:-1], "Advanced: single operations…", "Back"]
 ADVANCED = ["Advanced: single operations", "Catalog and storage", "Model files and disk space (checks nodes now)",
             "Live service inventory", "Cluster topology", "Archive storage configuration", "Back"]
 sys.path.insert(0, str(ROOT))
@@ -390,7 +390,7 @@ class Help(MenuHarness):
 
     def test_after_setup_help_first_offers_why_a_model_will_not_start(self):
         self.enroll()
-        result = self.run_home(["Help and troubleshooting…", "Why will a model not start?", "Back", "Exit"])
+        result = self.run_home(["Help and troubleshooting…", "Diagnose startup problems…", "Back", "Exit"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.menus()[1], HELP_AFTER_SETUP)
         self.assertEqual(self.commands(), ["why menu "])
