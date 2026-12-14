@@ -1,6 +1,8 @@
 """Recovery evidence for a guided Start. No action here starts or stops a service."""
 from __future__ import annotations
 
+from pathlib import Path
+
 from model_library.catalog import start_support
 from model_library.catalog_menu import guided_recipe
 from model_library.state import checked_id
@@ -107,6 +109,20 @@ def unavailable(plan):
                       for conf, role, model in targets(plan)], "eligible": []}
 
 
+def started_containers(receipt, count):
+    """Read the complete launch receipt in role order. A missing receipt cannot identify any logs."""
+    if not receipt:
+        return {}
+    try:
+        ids = [checked_id(item) for item in Path(receipt).read_text(encoding="utf-8").splitlines()]
+    except (OSError, ValueError):
+        return {}
+    if len(ids) != count or len(set(ids)) != count:
+        return {}
+    roles = ["single"] if count == 1 else [str(i) for i in range(count)]
+    return dict(zip(roles, ids))
+
+
 def log_evidence(plan, ranks, machines):
     """Match observed containers to the requested recipe and ordered machines."""
     from scripts.container_runtime import PLAN_LABEL, PREFIX, SELECTED_SPEC_LABEL, SPEC_LABEL
@@ -205,7 +221,7 @@ def inspection(plan, document, catalog):
     return {"lines": lines, "eligible": eligible, "logs": logs}
 
 
-def refresh(plan, current, catalog):
+def refresh(plan, current, catalog, *, started_ids=None):
     """A missing inventory means unknown. A missing catalog prevents any retry."""
     try:
         entries = []
@@ -213,6 +229,13 @@ def refresh(plan, current, catalog):
                 and type(catalog.get("schema_version")) is int and catalog["schema_version"] == 1
                 and isinstance(catalog.get("entries"), list) and all(isinstance(row, dict) for row in catalog["entries"])):
             entries = catalog["entries"]
-        return inspection(plan, current, entries)
+        report = inspection(plan, current, entries)
+        logs = report["logs"]
+        if logs:
+            # One replacement must not hide the other roles of this attempt.
+            original = started_containers(started_ids, len(plan["serving"]))
+            kept = {role: cid for role, cid in original.items() if logs["containers"].get(role) == cid}
+            report["logs"] = {**logs, "containers": kept} if kept else None
+        return report
     except UNAVAILABLE:
         return unavailable(plan)

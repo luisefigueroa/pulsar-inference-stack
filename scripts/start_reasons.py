@@ -343,8 +343,8 @@ def permits_logs(records: list[dict], service: str) -> bool:
 
 def failed_logs(recovery: str, launch: str, containers: str) -> dict | None:
     """Only the observed containers of this Start can supply the shortcut."""
-    from model_library.state import checked_id
     from scripts.container_runtime import validate_plan
+    from scripts.serve_recovery import started_containers
 
     try:
         evidence = json.loads(Path(recovery).read_text())["logs"]
@@ -352,18 +352,13 @@ def failed_logs(recovery: str, launch: str, containers: str) -> dict | None:
         if (plan["lifecycle_action"] != "start" or not plan["matches_selected_spec"]
                 or plan["plan_id"] != evidence["plan_id"] or not evidence["containers"]):
             return None
-        # A second Start can use the same plan. Only offer the original
-        # containers that remain on their recorded machines after cleanup.
-        ids = [checked_id(item) for item in Path(containers).read_text().splitlines()]
-        if len(ids) != len(plan["ranks"]) or len(set(ids)) != len(ids):
-            return None
-        roles = ["single"] if len(ids) == 1 else [str(i) for i in range(len(ids))]
-        original = dict(zip(roles, ids))
+        # Recheck every retained role against the receipt before offering logs.
+        original = started_containers(containers, len(plan["ranks"]))
         observed = evidence["containers"]
         if any(role not in original or original[role] != item for role, item in observed.items()):
             return None
         return {"spec": plan["selected_spec_id"], "service": plan["service_id"],
-                "ids": [original[role] for role in roles if role in observed]}
+                "ids": [cid for role, cid in original.items() if role in observed]}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 

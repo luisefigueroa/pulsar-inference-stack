@@ -796,6 +796,7 @@ recovery_inspection() {
     if [ "$rc" = 0 ]; then inputs+=(--catalog "$WORK/recovery-catalog.json"); fi
   fi
   [ "$rc" != 130 ] || return 130
+  [ -z "$STARTED_IDS" ] || inputs+=(--started-ids "$STARTED_IDS")
   serve_plan recovery --plan "$PLAN" "${inputs[@]}" "$@"
 }
 
