@@ -1515,7 +1515,7 @@ emit_frame() {
 
     def reviewed(self, spec, *, apply=(0,)):
         self.reviews = stop_runner(self.root / "shell", apply=apply)
-        return {"PULSAR_MENU_PARENT": "Home › Help and troubleshooting › Advanced"}
+        return {"PULSAR_MENU_PARENT": "Home › Running services › Detailed inventory"}
 
     def test_a_catalog_stop_from_home_uses_only_the_reviewed_service(self):
         self.UI = (ROOT / "scripts/ui.sh").read_text() + self.UI
@@ -2332,7 +2332,7 @@ catalog_menu() {
                     self.setUp()
                 _, result, actions, choices, questions = self.run_menu(
                     ["#0", group, action, "fixture-host", "Back", "Back"], with_home=True,
-                    env_extra=lambda _: {"PULSAR_MENU_PARENT": "Home › Help and troubleshooting › Advanced"})
+                    env_extra=lambda _: {"PULSAR_MENU_PARENT": "Home › Running services › Detailed inventory"})
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(len(actions), 1)
                 self.assertEqual(questions, "")
@@ -2344,7 +2344,7 @@ catalog_menu() {
         _, result, actions, _, questions = self.run_menu(
             ["#0", "Published results", "Check now (suggested)", "<esc>",
              "Storage and archive…", "Move home", "<esc>", "Back", "Back", "Back"],
-            with_home=True, env_extra=lambda _: {"PULSAR_MENU_PARENT": "Home › Help and troubleshooting › Advanced"})
+            with_home=True, env_extra=lambda _: {"PULSAR_MENU_PARENT": "Home › Running services › Detailed inventory"})
         self.assertEqual(result.returncode, 0, result.stderr)
         # Check now is first. Do not return to Published results after the machine question.
         self.assertEqual(self.cursor("Choose one operation")[2], "0")

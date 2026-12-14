@@ -10,8 +10,7 @@
 # Guided setup uses saved membership when only SSH setup remains. Invalid
 # membership goes to the Forget preview. Before SSH setup, saved membership
 # opens directly from Home. Browsing stays read-only.
-# After setup, Help and troubleshooting… holds Advanced: single operations…,
-# including the existing Model files page.
+# Help includes startup diagnosis only after setup.
 set -euo pipefail
 REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 if [ ! -t 0 ] && [ "${PULSAR_FORCE_MENU:-0}" != 1 ]; then exec "$REPO_DIR/pulsar" help; fi
@@ -36,41 +35,13 @@ catalog_menu() {
   [ "$rc" -eq 0 ] || review_catalog_error "$rc" || return $?
 }
 
-# Advanced holds the configured menus under Help after setup.
-advanced_menu() {
-  local choice rc selected=0 path="Home › Help and troubleshooting › Advanced"
-  while true; do
-    rc=0
-    choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$selected" choose_index "Advanced: single operations" "Catalog and storage" \
-      "Model files and disk space (checks nodes now)" "Live service inventory" "Cluster topology" \
-      "Archive storage configuration" "Back") || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
-    selected=$choice
-    case "$choice" in
-      0) PULSAR_MENU_PARENT="$path" catalog_menu || rc=$? ;;
-      1) PULSAR_MENU_PARENT="$path" "$REPO_DIR/pulsar" models files || rc=$? ;;
-      2) PULSAR_MENU_PARENT="$path" "$REPO_DIR/pulsar" inventory menu || rc=$? ;;
-      3) PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/topology.sh" menu || rc=$? ;;
-      4) PULSAR_MENU_PARENT="$path" "$REPO_DIR/pulsar" configure archive-root menu || rc=$? ;;
-      *) return 0 ;;
-    esac
-    [[ $rc != 90 && $rc != 130 ]] || return "$rc"
-  done
-}
-
-# Help and troubleshooting…: after setup, Diagnose startup problems…
-# (scripts/why-not-start.sh); then diagnostics, the guides and the command
-# reference, each opening in the pager and returning here. Advanced is
-# available after setup. Back or Esc returns home.
+# Back or Esc returns to Home. Closing a guide returns to its row.
 help_menu() {
   local choice rc selected=0 path="Home › Help and troubleshooting"
   local -a labels=() actions=()
   if [ "$complete" = 1 ]; then labels+=("Diagnose startup problems…"); actions+=(why); fi
-  labels+=("Run diagnostics (checks nodes now)" "What the words mean" "What the labels mean" "How serving works"
-    "Command reference")
-  actions+=(doctor terms labels workflow reference)
-  if [ "$complete" = 1 ]; then labels+=("Advanced: single operations…"); actions+=(advanced); fi
-  labels+=("Back")
-  actions+=(back)
+  labels+=("Run diagnostics" "How serving works" "Glossary" "Status labels" "Command reference" "Back")
+  actions+=(doctor workflow terms labels reference back)
   while true; do
     choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$selected" choose_index "Help and troubleshooting" "${labels[@]}") \
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
@@ -84,7 +55,6 @@ help_menu() {
       labels) page_output "" "$REPO_DIR/pulsar" help labels || rc=$? ;;
       workflow) page_output "" "$REPO_DIR/pulsar" help workflow || rc=$? ;;
       reference) page_output "" "$REPO_DIR/pulsar" help || rc=$? ;;
-      advanced) advanced_menu || rc=$? ;;
       *) return 0 ;;
     esac
     [[ $rc != 90 && $rc != 130 ]] || return "$rc"

@@ -255,6 +255,17 @@ class Help(unittest.TestCase):
                 self.assertTrue(sentence.endswith(".") and ". " not in sentence, sentence)
         self.assertIn("preparing does not start a service", " ".join(text.split()))
 
+    def test_help_describes_the_configured_routes_for_diagnosis_and_recipe_operations(self):
+        for args in (("help",), ("help", "workflow")):
+            with self.subTest(args=args):
+                page = " ".join(self.run_help(args, 100).split())
+                self.assertIn("Help and troubleshooting… → Diagnose startup problems…", page)
+                self.assertNotIn("Advanced: single operations", page)
+                if "workflow" in args:
+                    self.assertIn("Models… → Register existing model files…", page)
+                    self.assertIn("Models… → Browse catalog…", page)
+                    self.assertIn("Advanced operations…", page)
+
     def test_unknown_help_topic_names_the_topics(self):
         result = subprocess.run([str(ROOT / "pulsar"), "help", "glossary"], stdin=subprocess.DEVNULL,
                                 text=True, capture_output=True, timeout=60)

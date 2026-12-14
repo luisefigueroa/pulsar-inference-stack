@@ -296,7 +296,6 @@ def double_main():
             choice_env = {'Pulsar Inference Stack': 'TOPOLOGY_GUM_HOME',
                           'Cluster': 'TOPOLOGY_GUM_CLUSTER',
                           'Help and troubleshooting': 'TOPOLOGY_GUM_HELP',
-                          'Advanced': 'TOPOLOGY_GUM_ADVANCED',
                           'Review discovered machines': 'TOPOLOGY_GUM_REVIEW',
                           'Setup complete': 'TOPOLOGY_GUM_COMPLETE',
                           'Archive storage': 'TOPOLOGY_GUM_ARCHIVES',

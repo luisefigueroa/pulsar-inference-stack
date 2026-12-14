@@ -18,11 +18,9 @@ MODELS = ["Home › Models", "Browse catalog…", "Models on this cluster…", "
 FIRST_RUN = ["Pulsar Inference Stack", "Set up this cluster…", "Browse catalog (read-only)…",
              "Help and troubleshooting…", "Exit"]
 SSH_PENDING = [FIRST_RUN[0], "Complete SSH setup…", FIRST_RUN[2], "View saved cluster information", *FIRST_RUN[3:]]
-HELP = ["Help and troubleshooting", "Run diagnostics (checks nodes now)", "What the words mean",
-        "What the labels mean", "How serving works", "Command reference", "Back"]
-HELP_AFTER_SETUP = [HELP[0], "Diagnose startup problems…", *HELP[1:-1], "Advanced: single operations…", "Back"]
-ADVANCED = ["Advanced: single operations", "Catalog and storage", "Model files and disk space (checks nodes now)",
-            "Live service inventory", "Cluster topology", "Archive storage configuration", "Back"]
+HELP = ["Help and troubleshooting", "Run diagnostics", "How serving works", "Glossary", "Status labels",
+        "Command reference", "Back"]
+HELP_AFTER_SETUP = [HELP[0], "Diagnose startup problems…", *HELP[1:]]
 sys.path.insert(0, str(ROOT))
 from tests.test_cluster_menu import FORBIDDEN  # noqa: E402
 from tests.test_setup_status import schema1, schema2_enrolled  # noqa: E402
@@ -373,14 +371,14 @@ class Help(MenuHarness):
         self.assertEqual(menus[1], HELP)
         self.assertEqual([menu[0] for menu in menus],
                          ["Pulsar Inference Stack"] + ["Help and troubleshooting"] * 6 + ["Pulsar Inference Stack"])
-        self.assertEqual(self.commands(), ["doctor", "help terms", "help labels", "help workflow", "help"])
+        self.assertEqual(self.commands(), ["doctor", "help workflow", "help terms", "help labels", "help"])
         # Every page goes to the pager; only diagnostics, which probe nodes, show a spinner.
         self.assertEqual(pages.read_text(), "Running diagnostics…\n\n\n\n\n")
         self.assertNotIn("probe:", self.pulsar_log.read_text())
 
     def test_help_returns_home_on_esc_and_a_failed_page_returns_to_help(self):
         self.enroll()
-        result = self.run_home(["Help and troubleshooting…", "What the words mean", "esc", "Exit"], PULSAR_RC="1")
+        result = self.run_home(["Help and troubleshooting…", "Glossary", "esc", "Exit"], PULSAR_RC="1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.commands(), ["help terms"])
         self.assertEqual([menu[0] for menu in self.menus()],
@@ -409,43 +407,35 @@ class Help(MenuHarness):
                 self.assertEqual(result.returncode, 130, result.stderr)
                 self.assertEqual(len(self.menus()), menus)
 
-    def test_advanced_holds_todays_menus_unchanged(self):
+    def test_help_after_setup_offers_only_diagnosis_diagnostics_and_the_guides(self):
         self.enroll()
-        result = self.run_home(["Help and troubleshooting…", "Advanced: single operations…",
-                                "Catalog and storage", "Model files and disk space (checks nodes now)",
-                                "Live service inventory", "Cluster topology", "Archive storage configuration",
-                                "Back", "Back", "Exit"])
+        result = self.run_home(["Help and troubleshooting…", *HELP_AFTER_SETUP[1:], "Exit"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.menus()[2], ADVANCED)
-        self.assertEqual(self.commands(), ["models menu", "models files", "inventory menu", "topology menu",
-                                           "configure archive-root menu"])
-        self.assertEqual([menu[0] for menu in self.menus()][-3:],
-                         ["Advanced: single operations", "Help and troubleshooting", "Pulsar Inference Stack"])
+        self.assertEqual(self.menus(), [HOME] + [HELP_AFTER_SETUP] * 7 + [HOME])
+        self.assertEqual(self.commands(), ["why menu ", "doctor", "help workflow", "help terms", "help labels", "help"])
 
-    def test_help_and_advanced_restore_the_choice_when_a_child_returns(self):
+    def test_help_and_home_restore_the_choice_when_a_child_returns(self):
         self.enroll()
-        result = self.run_home(["Help and troubleshooting…", "Advanced: single operations…", "Cluster topology",
-                                "enter", "Back", "enter", "Back", "Back", "Exit"])
+        result = self.run_home(["Help and troubleshooting…", "Status labels", "enter", "Back", "enter", "Back", "Exit"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.commands(), ["topology menu", "topology menu"])
-        self.assertEqual(self.menus(), [HOME, HELP_AFTER_SETUP, ADVANCED, ADVANCED, ADVANCED,
-                                        HELP_AFTER_SETUP, ADVANCED, HELP_AFTER_SETUP, HOME])
+        self.assertEqual(self.commands(), ["help labels", "help labels"])
+        self.assertEqual(self.menus(), [HOME, HELP_AFTER_SETUP, HELP_AFTER_SETUP, HELP_AFTER_SETUP, HOME,
+                                        HELP_AFTER_SETUP, HOME])
 
-    def test_home_from_an_advanced_catalog_skips_both_parents_without_an_error(self):
+    def test_home_from_browse_catalog_skips_models_without_an_error(self):
         self.enroll()
-        result = self.run_home(["Help and troubleshooting…", "Advanced: single operations…",
-                                "Catalog and storage", "Exit"], PULSAR_RC="90")
+        result = self.run_home(["Models…", "Browse catalog…", "Exit"], PULSAR_RC="90")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.menus(), [HOME, HELP_AFTER_SETUP, ADVANCED, HOME])
-        self.assertEqual(self.commands(), ["models menu"])
+        self.assertEqual(self.menus(), [HOME, MODELS, HOME])
+        self.assertEqual(self.commands(), ["models menu (browse)"])
         self.assertNotIn("could not be displayed", result.stdout)
 
-    def test_a_catalog_error_under_advanced_waits_before_the_menu_returns(self):
+    def test_a_catalog_error_under_models_waits_before_the_menu_returns(self):
         self.enroll()
-        result = self.run_home(["Help and troubleshooting…", "Advanced: single operations…",
-                                "Catalog and storage", "0", "Back", "Back", "Exit"], PULSAR_RC="2")
+        result = self.run_home(["Models…", "Browse catalog…", "0", "Back", "Exit"], PULSAR_RC="2")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.menus()[3], ["Catalog error", "Continue"])
+        self.assertEqual(self.menus(), [HOME, MODELS, ["Catalog error", "Continue"], MODELS, HOME])
+        self.assertEqual(self.commands(), ["models menu (browse)"])
         self.assertIn("✗ The catalog could not be displayed; review the error above.\n  exit 2\n", result.stdout)
 
 
@@ -467,8 +457,6 @@ class Home(MenuHarness):
         result = self.run_home(["Serve a model…", "Running services…", "Models…", "Models on this cluster…",
                                 "Back", "Storage…", "Cluster…", "Exit"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        # Each intent is its own page; today's catalog menu, inventory menu and Model files page
-        # stay under Advanced.
         self.assertEqual(self.commands(), ["serve menu ", "services menu ", "models menu --local", "models menu --storage",
                                            "cluster menu "])
         self.assertEqual(self.menus(), [HOME, HOME, HOME, MODELS, MODELS, HOME, HOME, HOME])
@@ -1053,18 +1041,12 @@ class Scripts(unittest.TestCase):
 
 
 class Vocabulary(MenuHarness):
-    """Every choice label outside Advanced names what the operator wants (design rule 1)."""
+    """Every Home, Models and Help choice names the task."""
 
     def labels(self):
-        """Each choice of every menu the runs drew, outside Advanced and the menus it opens."""
-        found = []
-        for menu in self.menus():
-            if menu[0].startswith("Advanced"):
-                continue
-            found += menu[1:]
-        return found
+        return [label for menu in self.menus() for label in menu[1:]]
 
-    def test_no_choice_outside_advanced_uses_a_low_level_term(self):
+    def test_no_choice_uses_a_low_level_term(self):
         runs = (
             (None, ["Help and troubleshooting…", "Back", "Exit"]),
             ("{broken", ["Exit"]),
@@ -1089,7 +1071,7 @@ class Vocabulary(MenuHarness):
         self.assertIn("View saved cluster information", labels)
         self.assertIn("Forget invalid cluster configuration…", labels)
         self.assertIn("Serve a model…", labels)
-        for label in MODELS[1:]:
+        for label in [*MODELS[1:], *HELP_AFTER_SETUP[1:]]:
             self.assertIn(label, labels)
         self.assertEqual([label for label in labels if FORBIDDEN.search(label)], [])
 

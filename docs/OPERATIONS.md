@@ -112,7 +112,7 @@ must not overlap directories managed as removable homes or prepared copies.
 
 Commands and guides use these terms. Public flags, environment variables,
 JSON fields, and container labels retain their existing names. The menu's
-**Help and troubleshooting… → What the words mean** and `./pulsar help terms` show this table.
+**Help and troubleshooting… → Glossary** and `./pulsar help terms` show this table.
 
 | Term | Meaning |
 | --- | --- |
@@ -146,11 +146,14 @@ The catalog list, a spec's frame and `./pulsar models list` describe each spec
 with these words; the **Model files and disk space** page and `./pulsar model
 files` describe each model's files with the *Model files* rows. The home
 screen's status uses the *Cluster*, *Serving*, *Disk* and *Attention* rows, and
-the **Cluster…** frame the *Checked*, *Changes* and *Issues* rows. Each label is
-written as `Field: words`; the field is where the words appear. The menu's **Help and troubleshooting… → What the labels mean**, the catalog list's
-**What the labels mean** and `./pulsar help labels` show this table. JSON output
-keeps its own values (`local_state`, `archive_state`, `state`); only the words
-below are for reading.
+the **Cluster…** frame the *Checked*, *Changes* and *Issues* rows.
+Each label uses `Field: words`. The field identifies where the label appears.
+
+To read this table, choose **Help and troubleshooting… → Status labels**
+or run `./pulsar help labels`. From **Models… → Browse catalog…**, choose
+**Status labels**. In the standalone catalog (`./pulsar models menu`),
+choose **What the labels mean**. JSON output keeps its own values
+(`local_state`, `archive_state`, `state`).
 
 | Label | Meaning |
 | --- | --- |
@@ -244,7 +247,7 @@ below are for reading.
 | Services: Started outside this catalog, for example by an experiment | A Pulsar-managed service whose spec this checkout does not publish. The page can show its logs and stop it; it has no recipe to check, restart or switch from. |
 | Services: not offered | **Restart…** or **Stop…** is left out for the reason given, for example a service started from a modified recipe, or on other nodes than Start would use. |
 | Services: Pulsar cannot see everything the service runs | **Stop…** is not offered while the named node does not answer the service inventory: Stop removes the service on every node, and Pulsar cannot see what runs on that one. Choose **Back**, then the page again once it answers. |
-| Why: not run: an earlier blocker ended the checks | **Why will a model not start?** shows each of Start's checks; Start stops at the first blocking group, so later checks did not run. It does not mean they passed. After the fix, **Check again** runs them. |
+| Why: not run: an earlier blocker ended the checks | **Diagnose startup problems…** lists the checks that Start skipped after a blocker. These checks have no result. Correct the problem and select **Check again**. |
 | Why: Nothing blocks it | Start's checks all passed without starting. **Serve a model…** starts it, after its plan. |
 | Why: Start's checks could not run | The dry run gave no answer Pulsar could read, for the reason given. **Run diagnostics** checks Docker, the GPUs and every node's prerequisites. |
 | Models: free, room for … of copies | Under **Storage…**, a node's free disk space from the model files scan, then what it can still copy from the storage budget: the smaller of disk free after the reserve and the copy budget left. |
@@ -316,10 +319,9 @@ identities, even for one machine. Once Pulsar records them, Home offers
 **Serve a model…**. Archives are optional.
 
 Home reports a failed setup step before it displays the menu again.
-Opening Home reads local files without contacting nodes. After cluster setup, open
-`./pulsar` and choose **Cluster…** (see [Cluster…](#cluster)); today's topology
-menu is under **Help and troubleshooting… → Advanced: single operations… →
-Cluster topology**. The same actions are available directly:
+Opening Home reads local files without contacting nodes. After setup, choose
+**Cluster… → Manage machines…** to check machines or review membership.
+The [Cluster](#cluster) commands also work directly.
 
 ```sh
 ./pulsar topology setup
@@ -478,15 +480,13 @@ addresses and stays private under the ignored `.pulsar/` folder.
 `configure` displays discovered membership and changes, then asks before saving.
 Noninteractive use requires explicit `--yes`. Active services or an unobservable
 required node block replacement; the check repeats after confirmation. It never
-stops services for you. Saving a discovery establishes membership, not enrolled
-SSH trust; **Review what changed…** records the identities after a save, or run
-`./pulsar ssh-trust enroll` afterward. For an existing cluster, a machine that
-discovery finds appears under **Cluster… → Review what changed…**; to add one by
-address, choose **Help and troubleshooting… → Advanced: single operations… →
-Cluster topology → Change membership… → Configure membership or add a
-machine** to use the same
-candidate review. It runs `topology configure --candidate HOST` with your added
-addresses, then returns to the menu for separate enrollment after saving.
+stops services for you. After saving membership, record SSH identities separately.
+Use **Cluster… → Manage machines… → Record SSH identities…** or run
+`./pulsar ssh-trust enroll`. Choose **Cluster… → Review detected changes…**
+to inspect changes. To add an address, choose **Cluster… → Manage machines…
+→ Look for a machine by address…**. Review the candidates before saving.
+Pulsar runs `topology configure --candidate HOST` with your added addresses.
+After saving, Home checks whether SSH setup is complete.
 `topology setup` reuses valid saved membership and never adds machines to it.
 Candidates apply only to a fresh setup or to diagnostic discovery for invalid
 saved membership. With valid saved membership, `setup --candidate HOST` exits
@@ -1183,8 +1183,8 @@ states each fact with where it came from and its age: the service inventory
 holds the model, state, nodes, port and served model name, and **Check it
 now** adds the API address, whether a key is required and the health answer.
 
-**Live service inventory**, under **Help and troubleshooting… → Advanced:
-single operations…**, opens `inventory menu`, unchanged. Select an
+**Running services… → Detailed inventory…** opens the inventory menu.
+The standalone command is `./pulsar inventory menu`. Select an
 observed service whose spec is published in the catalog, then choose
 **Detailed status**, **Service logs** or **Stop service**. These invoke the
 existing status, logs and stop commands. One-node services use the node ID recorded in the inventory;
@@ -1454,8 +1454,8 @@ Refresh model information before trying again.
 After success, **Review registered files…** checks each registered folder again.
 Select a file set when several were registered. The model menu opens for those exact files.
 
-Under **Help and troubleshooting…** → **Advanced: single operations…**, the
-catalog menu works one spec at a time: choose **Model files and disk space
+The standalone catalog (`./pulsar models menu`) works one spec at a time.
+Choose **Model files and disk space
 (checks nodes now)** in the catalog list first. When that scan found the home folder of a
 required snapshot with no recorded home, the recipe's Files field reads `files
 found on <host>, not in Pulsar's records; Download checks them`, and the
@@ -1627,10 +1627,9 @@ In the catalog menu, a blocked plan offers **Stop** for that Pulsar service
 
 ### Model files across the nodes
 
-Choose **Help and troubleshooting… → Advanced: single operations… → Model files
-and disk space (checks nodes now)**, or the same choice in the catalog list;
-both open the same page. For plans organized by task, use
-**Models… → Models on this cluster…** instead. The Model files page
+Use **Storage… → File inventory…** to inspect files by machine.
+For a single model, choose **Models… → Models on this cluster…**.
+The standalone catalog also offers **Model files and disk space (checks nodes now)**. The Model files page
 lists model snapshots across every confirmed node,
 including managed downloads that have no catalog recipe. You do not need to open
 each recipe to see placement. Entering this menu always checks nodes and their
@@ -1761,7 +1760,7 @@ remain explicit decisions.
 
 | Symptom | First check | Next action |
 | --- | --- | --- |
-| A model will not start | **Help and troubleshooting… → Why will a model not start?**, or `./pulsar start SPEC --dry-run` | Follow the fix each blocker names; in the menu each is a choice. |
+| A model will not start | **Help and troubleshooting… → Diagnose startup problems…**, or `./pulsar start SPEC --dry-run` | Review each blocker. Use an available correction or follow the guidance for problems outside Pulsar. |
 | Setup incomplete or a node unreachable | `./pulsar topology show`, then `./pulsar topology check` | Repair membership, SSH trust, or connectivity using [topology setup](#configure-topology-and-storage). |
 | A confirmed node is gone for good | `./pulsar topology detect`, which names it as missing | Save membership without it with `./pulsar topology configure --remove-missing`; see [Inspect or change membership](#inspect-or-change-membership). |
 | Saved membership is invalid, or this checkout should start over | `./pulsar topology forget --plan` | `./pulsar topology forget` keeps a private backup copy; then run `./pulsar topology setup`. |
@@ -1897,12 +1896,12 @@ Returning from a destination selects that choice again if it is still available.
 
 | Choice | Opens | Same as |
 | --- | --- | --- |
-| **Serve a model…** | The steps the model still needs. Review each required stop separately. see [Serve a model…](#serve-a-model). The full catalog controls remain under **Help and troubleshooting… → Advanced: single operations…**. | The commands each plan lists; its outcome names those that ran |
+| **Serve a model…** | The steps the model still needs. Review each required stop separately. See [Serve a model…](#serve-a-model). | The plan lists the commands. The result shows which commands ran. |
 | **Running services…** | What runs, how to connect, and Restart, Switch and Stop; see [Running services…](#running-services). **Detailed inventory…** opens the inventory menu. | `./pulsar inventory`, then the commands each choice names |
 | **Models…** | [Browse catalog](#models) from saved records, or choose **Models on this cluster…** to check files and disk space. | `./pulsar models list`, or `./pulsar model files` and `./pulsar model budget` |
 | **Storage…** | [Disk usage and file management](#models-and-disk-space). Select a task with the arrow keys and Enter. | `./pulsar model files` and `./pulsar model budget`, then the commands each plan lists |
 | **Cluster…** | The cluster's one place; see [Cluster…](#cluster). | `./pulsar topology show`, then the commands below |
-| **Help and troubleshooting…** | Diagnostics, the guides and Advanced; see [Help and troubleshooting…](#help-and-troubleshooting). | `./pulsar help` |
+| **Help and troubleshooting…** | [Startup diagnosis, diagnostics and guides](#help-and-troubleshooting). | `./pulsar help` |
 | **Exit** | Leaves the menu; Esc does too. | |
 
 The [summary](#catalog-labels) shows the age of each saved observation.
@@ -2566,49 +2565,37 @@ when a saved record changed. Its choices:
 
 ### Help and troubleshooting…
 
-**Help and troubleshooting…**, before and after setup, offers:
+Help offers diagnostics and guides before and after setup. Startup diagnosis requires a configured cluster.
 
 | Choice | Same as |
 | --- | --- |
-| **Why will a model not start?**, after setup only: see below | `./pulsar start SPEC --dry-run` |
-| **Run diagnostics (checks nodes now)** | `./pulsar doctor` |
-| **What the words mean**: the [terms](#terms) above | `./pulsar help terms` |
-| **What the labels mean**: the [catalog labels](#catalog-labels) | `./pulsar help labels` |
-| **How serving works**: one sentence for each step from Download to Purge | `./pulsar help workflow` |
+| **Diagnose startup problems…** | `./pulsar start SPEC --dry-run` for the selected machines |
+| **Run diagnostics** | `./pulsar doctor` |
+| **How serving works** | `./pulsar help workflow` |
+| [Glossary](#terms) | `./pulsar help terms` |
+| [Status labels](#catalog-labels) | `./pulsar help labels` |
 | **Command reference** | `./pulsar help` |
-| **Advanced: single operations…**, after setup only | today's menus, below |
 
-Each page opens in the pager; closing it returns here, and **Back** or Esc
-returns home.
+Close a guide to return to Help. **Back** or Esc returns to Home.
 
-**Why will a model not start?** lists the recipes as **Serve a model…** does,
-from saved records only, and asks a one-node recipe's machine. It then runs
-Start's checks without starting (`./pulsar start SPEC --dry-run --json`) and
-shows each check: passed, failed with what it found, or not run because an
-earlier blocker ended the checks (see the [Why labels](#catalog-labels)). Each
-blocker is said in plain words with its fix, and each fix is a choice that
-names an intent, not a single operation: **Serve a model…** (its plan gets the
-files, the copies and the serving image, and stops a Pulsar service in the
-way), **Running services…**, **Check the cluster now** or **Run diagnostics**.
-Returning from one of these screens shows the previous result. **Serve a model…**
-highlights the same recipe when it is available. It waits for your choice.
-**Check again** runs the checks once more. It starts nothing and passes no
-flag a plan would need authority for. **Advanced: single operations…** keeps
-the older menus, including **Catalog and storage** (`./pulsar models menu`),
-**Model files and disk space (checks nodes now)** (`./pulsar models files`),
-**Live service inventory** (`./pulsar inventory menu`), **Cluster topology**
-(`./pulsar topology menu`) and **Archive storage configuration**
-(`./pulsar configure archive-root menu`).
+**Diagnose startup problems…** lists recipes from saved records. Select a
+recipe and, when needed, a machine or an ordered pair. Pulsar checks startup
+without starting a service. The report distinguishes passed, failed and skipped
+checks. See the [Why labels](#catalog-labels).
 
-Inside **Advanced**, **Back** or Esc returns to the screen you came from.
-For example, **Open in catalog** returns to the service in **Live service inventory**
-if it still exists. **Home** skips those screens. It does not run a new check.
+Choose an available correction. Some problems, such as a missing cable,
+require work outside Pulsar. Returning to the report shows the previous result.
+**Check again** repeats the checks for the same selection.
+Review any new plan before proceeding. Pulsar asks separately before it stops a service.
 
 ### Catalog operations and confirmations
 
-The catalog menu (`./pulsar`, then **Catalog and storage** under **Help and
-troubleshooting… → Advanced: single operations…**, or `./pulsar models menu`) stays open
-until **Back** or **Exit**; each operation returns to the same recipe with its
+Open **Models… → Browse catalog…** and choose a recipe. **Advanced operations…**
+contains individual actions for that recipe. **Back** or Esc returns to the
+previous screen. **Home** skips intermediate screens.
+
+The standalone catalog (`./pulsar models menu`) stays open until **Back**
+or **Exit**. Each operation returns to the same recipe with its
 result and any recovery guidance. It lists operations in lifecycle order and keeps storage
 maintenance under **Storage and archive**. Where the terminal is wide enough,
 each choice adds what it does, such as **Prepare — copy files to every serving

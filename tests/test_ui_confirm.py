@@ -1188,16 +1188,18 @@ class BundledGumIntentHome(BundledGum):
         self.assertTrue(any(f"{model} › Compare recipes" in view for view in screens), screens)
         self.assertTrue(any("> Compare recipes" in view for view in screens))
 
-    def test_home_from_the_full_catalog_returns_directly_to_help_on_home(self):
+    def test_home_from_advanced_operations_skips_the_recipe_catalog_and_models(self):
         script = self.fixture() + 'exec "$REPO_DIR/scripts/home.sh"\n'
-        code, output = self.drive(script, b"\x1b[A" * 2 + b"\r", ready=b"esc exit", rows=32, then=[
-            (b"Advanced: single operations", b"\x1b[A" * 2 + b"\r"),
-            (b"Archive storage configuration", b"\r"), (b"Browse catalog", b"\x1b[A\r"),
+        code, output = self.drive(script, b"\x1b[B" * 2 + b"\r", ready=b"esc exit", rows=32, then=[
+            (b"Checks files", b"\r"), (b"Browse catalog", b"\r"),
+            (b"Compare recipes", b"\x1b[A" * 5 + b"\r"), (b"Launch options", b"\x1b[A\r"),
             (b"esc exit", b"\x1b")])
         self.assertEqual(code, 0, output)
-        self.assertIn("Home › Help and troubleshooting › Advanced › Browse catalog", output)
-        self.assertEqual(output.count("Archive storage configuration"), 1)
-        self.assertIn("> Help and troubleshooting…", views(output, 32, 80)[-2])
+        self.assertIn("Home › Models › Browse catalog", output)
+        self.assertIn("› Advanced operations", output)
+        self.assertEqual(output.count("Checks files"), 1)
+        self.assertEqual(output.count("Compare recipes"), 1)
+        self.assertIn("> Models…", views(output, 32, 80)[-2])
 
     def test_ctrl_c_in_a_nested_catalog_exits_the_session(self):
         script = self.fixture() + 'exec "$REPO_DIR/scripts/home.sh"\n'
