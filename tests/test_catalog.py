@@ -881,7 +881,7 @@ raise SystemExit(rc)
         self.assertEqual(result.stdout.count("Checked reviewed membership"), len(actions))
         return spec, result, actions, questions
 
-    def catalog_failure_logs(self, receipt):
+    def catalog_failure_logs(self, receipt, *, diagnostics=False):
         self.ACTION = self.ACTION.replace("raise SystemExit(rc)", """
 if sys.argv[1] == "start" and os.environ.get("_PULSAR_START_IDS_OUT") and fixture.get("receipt"):
     with open(os.environ["_PULSAR_START_IDS_OUT"], "x") as stream:
@@ -890,12 +890,16 @@ if sys.argv[1] == "logs":
     print("Log targets", os.environ.get("_PULSAR_LOG_CONTAINERS", "none"))
 raise SystemExit(rc)
 """)
+        steps = ["Run checks with full diagnostics"] if diagnostics else []
+        blockers = [{"blocker": "container_exited", "stage": "launch"}]
+        if diagnostics:
+            # Offer both routes together to exercise a diagnostic refresh inside the same recovery menu.
+            blockers.append("preflight_failed")
         spec, result, actions, _, _ = self.browse(
-            ["<enter>", "Advanced operations…", "Start only…", "fixture-host", "Service logs",
+            ["<enter>", "Advanced operations…", "Start only…", "fixture-host", *steps, "Service logs",
              "Back", "Back", "Back", "Back"],
             confirms=["yes"], env_extra=self.start_membership,
-            launch={"start_rc": 1, "receipt": receipt,
-                    "blockers": [{"blocker": "container_exited", "stage": "launch"}]})
+            launch={"start_rc": 1, "dry_rc": 1, "receipt": receipt, "blockers": blockers})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(actions[0], ["pulsar", "start", spec, "--node", "fixture-node"])
         return spec, result, actions[1:]
@@ -903,6 +907,12 @@ raise SystemExit(rc)
     def test_catalog_recovery_logs_keep_the_ids_of_the_failed_start(self):
         spec, result, reads = self.catalog_failure_logs("a" * 64)
         self.assertEqual(reads, [["pulsar", "logs", spec]])
+        self.assertIn("Log targets " + "a" * 64, result.stdout)
+
+    def test_catalog_diagnostics_cannot_discard_the_failed_launch_log_targets(self):
+        spec, result, reads = self.catalog_failure_logs("a" * 64, diagnostics=True)
+        self.assertEqual(reads, [["pulsar", "start", spec, "--node", "fixture-node", "--dry-run", "--verbose"],
+                                 ["pulsar", "logs", spec]])
         self.assertIn("Log targets " + "a" * 64, result.stdout)
 
     def test_catalog_recovery_without_a_receipt_never_reads_spec_wide_logs(self):

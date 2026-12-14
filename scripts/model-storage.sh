@@ -525,7 +525,8 @@ start_choices() {
           env PULSAR_START_BLOCKERS_FILE="$blockers" "$REPO_DIR/pulsar" start "$spec" "$@" --dry-run --verbose
         [ "$OPERATION_INTERRUPTED" -eq 0 ] || return 0
         [ "$OPERATION_RC" -ne 0 ] || return 0
-        dry_run=--dry-run receipt="" ;;
+        # Diagnostics do not launch new containers. Keep the failed attempt's log targets.
+        dry_run=--dry-run ;;
       *)
         OPERATION_RC=-1 OPERATION_INTERRUPTED=0
         perform_action "${kinds[$choice]}" "${labels[$choice]}" "$spec" || rc=$?

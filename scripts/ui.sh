@@ -961,7 +961,8 @@ selected_service_logs() {
     ids=$(python3 -m scripts.inventory_menu --inventory "$inventory" --spec-id "$spec" --log-containers) || return $?
   fi
   [[ $ids =~ ^[0-9a-f]{64}(,[0-9a-f]{64})*$ ]] || return 2
-  _UI_PAGER_LINES=0 _PULSAR_LOG_CONTAINERS="$ids" page_output "Reading service logs…" "$REPO_DIR/pulsar" logs "$spec"
+  local _UI_PAGER_LINES=0
+  page_output "Reading service logs…" env "_PULSAR_LOG_CONTAINERS=$ids" "$REPO_DIR/pulsar" logs "$spec"
 }
 
 # wait_continue [HEADER]
