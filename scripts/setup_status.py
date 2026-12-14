@@ -50,16 +50,28 @@ def catalog_spec_count(repo: Path) -> int:
     return sum(1 for path in releases.iterdir() if path.is_file() and SPEC_FILENAME.fullmatch(path.name))
 
 
+def local_membership(nodes: list[dict]) -> bool:
+    """A verified cluster needs no remote connection only when its sole endpoint is local."""
+    return len(nodes) == 1 and nodes[0].get("ssh_host") == "local"
+
+
 def _topology_view(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {"status": "missing", "nodes": None, "trust": "not-enrolled"}
     try:
-        # Use the same local checks as topology show. Even one machine
-        # needs recorded SSH identities before topology check can succeed.
+        # Validate saved membership even when there is no remote machine.
         topology = extract_topology(load_json(path))
         validate_manifest(topology, require_verified=True)
-        trust = "enrolled" if topology_has_ssh_trust(topology) else "not-enrolled"
-        return {"status": "confirmed", "nodes": len(topology["nodes"]), "trust": trust}
+        nodes = topology["nodes"]
+        if topology_has_ssh_trust(topology):
+            trust = "enrolled"
+        elif local_membership(nodes):
+            # Local operations need no SSH. Guided setup and topology check
+            # still require explicit enrollment to report success.
+            trust = "not-required"
+        else:
+            trust = "not-enrolled"
+        return {"status": "confirmed", "nodes": len(nodes), "trust": trust}
     except TopologyPlatformError:
         # A broken platform reference is not a reason to forget membership.
         raise

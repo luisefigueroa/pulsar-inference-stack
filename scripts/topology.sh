@@ -180,8 +180,9 @@ manage_machines() {
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
     selected=$choice rc=0
     case "$choice" in
-      0) page_output "" "$0" show || rc=$? ;;
-      1) page_output "Checking machines and network…" "$0" check || rc=$? ;;
+      # Even one machine can scroll out of view when the menu returns.
+      0) _UI_PAGER_LINES=0 page_output "" "$0" show || rc=$? ;;
+      1) _UI_PAGER_LINES=0 page_output "Checking machines and network…" "$0" check || rc=$? ;;
       2|3)
         candidates=()
         if [ "$choice" = 3 ]; then
@@ -202,7 +203,7 @@ manage_machines() {
         # Configure shows a fresh proposal and asks before it saves.
         _PULSAR_SETUP_CONFIGURE=1 "$0" configure || rc=$?
         [ "$rc" -ne 0 ] || return 90 ;;
-      5) page_output "Checking SSH identities…" "$REPO_DIR/scripts/topology-ssh-trust.sh" check || rc=$? ;;
+      5) _UI_PAGER_LINES=0 page_output "Checking SSH identities…" "$REPO_DIR/scripts/topology-ssh-trust.sh" check || rc=$? ;;
       6) "$REPO_DIR/scripts/topology-ssh-trust.sh" enroll || rc=$? ;;
       7)
         PULSAR_MENU_PARENT="$path › Run guided setup" "$0" setup || rc=$?

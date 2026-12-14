@@ -1041,7 +1041,7 @@ class BundledGumIntentHome(BundledGum):
 
     def test_before_setup_the_primary_choice_fits_at_44_columns(self):
         from tests.test_setup_status import schema1
-        for document, label, show_saved in ((schema1(1), "Complete SSH setup…", True),
+        for document, label, show_saved in ((schema1(2), "Complete SSH setup…", True),
                                             ({}, "Forget invalid cluster configuration…", False)):
             with self.subTest(label=label):
                 code, output = self.drive(self.before_setup(document), b"\x1b",
@@ -1061,7 +1061,7 @@ class BundledGumIntentHome(BundledGum):
         pulsar.write_text('#!/bin/sh\n[ "$*" = "topology setup" ] || exit 130\nexit 1\n')
         pulsar.chmod(0o755)
         topology = root / "topology.json"
-        topology.write_text(json.dumps(schema1(1)))
+        topology.write_text(json.dumps(schema1(2)))
         script = ('export PYTHONPATH="$REPO_DIR" PULSAR_COLD_ROOT=\n'
                   f'export CLUSTER_TOPOLOGY_FILE={shlex.quote(str(topology))}\n'
                   f'exec {shlex.quote(str(root / "scripts/home.sh"))}\n')
@@ -1078,7 +1078,32 @@ class BundledGumIntentHome(BundledGum):
 
     def test_one_saved_machine_stays_visible_on_a_short_terminal(self):
         from tests.test_setup_status import schema1
-        code, output = self.drive(self.before_setup(schema1(1)), b"\x1b[B\x1b[B\r",
+        fixture = self.fixture()
+        path = Path(re.search(r"CLUSTER_TOPOLOGY_FILE=([^ ]+)", fixture)[1])
+        path.write_text(json.dumps(schema1(1)))
+        before = path.read_bytes()
+        down = b"\x1b[B"
+        code, output = self.drive(fixture + 'exec "$REPO_DIR/scripts/home.sh"\n', down * 4 + b"\r",
+                                  ready=b"esc exit", rows=12, then=[
+                                      (b"Run diagnostics", down * 2 + b"\r"),
+                                      (b"Show saved machines", b"\r"),
+                                      (b"Control: 192.0.2.10", b"q"),
+                                      (b"Show saved machines", b"\x1b"),
+                                      (b"Run diagnostics", b"\x1b"),
+                                      (b"esc exit", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        self.assertIn("> Serve a model…", output)
+        self.assertNotIn("Complete SSH setup…", output)
+        self.assertEqual(before, path.read_bytes())
+        _, opened, page = output.partition("\x1b[?1049h")
+        self.assertTrue(opened, output)
+        report = ANSI_TEXT.sub("", page.split("\x1b[?1049l", 1)[0])
+        self.assertIn("rank-0 (position 0)", report)
+        self.assertIn("Control: 192.0.2.10", report)
+
+    def test_saved_machines_stay_visible_before_ssh_setup_on_a_short_terminal(self):
+        from tests.test_setup_status import schema1
+        code, output = self.drive(self.before_setup(schema1(2)), b"\x1b[B\x1b[B\r",
                                   ready=b"View saved cluster information", rows=12,
                                   then=[(b"Control: 192.0.2.10", b"q"),
                                         (b"View saved cluster information", b"\x1b")])

@@ -41,9 +41,10 @@ REFERENCE = [
     ("Set up this checkout", [
         ("pulsar", "Open the menu on a terminal with Gum. Before setup, the first choice depends on saved "
                    "membership and SSH identities. Home offers **Set up this cluster…**, **Complete SSH setup…** "
-                   "or a preview under **Forget invalid cluster configuration…**. If membership is confirmed and "
-                   "SSH setup is incomplete, **View saved cluster information** lists machines without contacting "
-                   "them. Read-only catalog details and **Help and troubleshooting…** are available. After setup, "
+                   "or a preview under **Forget invalid cluster configuration…**. Local serving needs no SSH. "
+                   "With remote machines awaiting SSH setup, **View saved cluster information** lists machines "
+                   "without contacting them. Read-only catalog details and **Help and troubleshooting…** "
+                   "are available. After setup, "
                    "Home offers **Serve a model…**, **Running services…**, **Models…**, **Storage…**, **Cluster…** "
                    "and **Help and troubleshooting…**. **Models… → Browse catalog…** reads saved records. "
                    "**Models on this cluster…** and **Storage…** can check files and disk space. "
@@ -267,8 +268,9 @@ def emit_labels(writer: TerminalWriter, rows: list[tuple[str, str]]) -> None:
 
 def emit_workflow(writer: TerminalWriter) -> None:
     writer.emit("How serving works", role="heading")
-    writer.emit("Choose **Set up this cluster…** first. If membership is already saved and identities are missing, "
-                "choose **Complete SSH setup…**. Then choose **Serve a model…** and a recipe. "
+    writer.emit("Choose **Set up this cluster…** first. Local serving needs no SSH. "
+                "For saved membership with remote machines awaiting SSH setup, choose **Complete SSH setup…**. "
+                "Then choose **Serve a model…** and a recipe. "
                 "Review the required steps and the selected machines. Pulsar checks each step before it runs. "
                 "It asks separately before it stops a service. **Prepare without starting…** leaves services alone. "
                 "Use **Running services…** to inspect a service, connect to it, restart, switch or stop it. "

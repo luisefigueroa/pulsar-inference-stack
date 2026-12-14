@@ -129,6 +129,8 @@ def machine_label(node: dict, machines: list[dict]) -> str:
 
 def membership(document: dict) -> None:
     """Summarize the verified proposal that passed the membership and service checks."""
+    from scripts.setup_status import local_membership
+
     nodes = document["topology"]["nodes"]
     missing = document["saved_membership"]["missing"]
     machines = nodes + missing
@@ -138,7 +140,10 @@ def membership(document: dict) -> None:
     if missing:
         print("Leave out " + ", ".join(machine_label(node, machines) for node in missing) + ".")
         print("No response. Services on those machines are unknown.")
-    print("Keep model files. Record SSH identities separately before serving.")
+    if local_membership(nodes):
+        print("Keep model files. Local serving needs no SSH. Guided setup checks SSH identities separately.")
+    else:
+        print("Keep model files. Record SSH identities separately before serving.")
 
 
 def identities(report: dict, out: TerminalWriter, *, question: bool) -> None:

@@ -1,4 +1,5 @@
 """Local setup status uses saved files only."""
+from contextlib import redirect_stdout
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts.setup_status import build, render_text
+from scripts.setup_steps import membership
 from scripts.terminal_format import TerminalWriter
 from scripts.topology_manifest import normalize_host_keys, topology_digest, topology_has_ssh_trust
 from tests.support.topology_fixture import node_probe
@@ -89,7 +91,7 @@ class SetupStatus(unittest.TestCase):
         document = build(self.repo, {})
         self.assertEqual(document["next_action"], "set-up-topology")
         self.assertEqual(document["next_label"], "Set up this cluster…")
-        for nodes in (1, 2):
+        for nodes in (2, 3):
             with self.subTest(nodes=nodes):
                 self.write_topology(schema1(nodes))
                 document = build(self.repo, {})
@@ -97,6 +99,50 @@ class SetupStatus(unittest.TestCase):
                 self.assertEqual(document["ssh_trust"]["status"], "not-enrolled")
                 self.assertEqual(document["next_action"], "enroll-ssh-trust")
                 self.assertEqual(document["next_label"], "Complete SSH setup…")
+
+    def test_only_a_verified_local_machine_can_open_home_without_ssh_enrollment(self):
+        local = schema1(1)
+        self.write_topology(local)
+        document = build(self.repo, {})
+        self.assertTrue(document["complete"])
+        self.assertEqual(document["ssh_trust"]["status"], "not-required")
+        self.assertNotIn("next_action", document)
+        self.assertNotIn("next_label", document)
+        self.assertFalse(topology_has_ssh_trust(local))
+
+        other = schema1(1)
+        other["nodes"][0]["ssh_host"] = "other"
+        other["topology_id"] = topology_digest(other)
+        self.write_topology(other)
+        document = build(self.repo, {})
+        self.assertFalse(document["complete"])
+        self.assertEqual(document["ssh_trust"]["status"], "not-enrolled")
+        self.assertEqual(document["next_action"], "enroll-ssh-trust")
+        self.assertEqual(document["next_label"], "Complete SSH setup…")
+
+        local["validation"]["connectivity_verified"] = False
+        local["topology_id"] = topology_digest(local)
+        self.write_topology(local)
+        document = build(self.repo, {})
+        self.assertFalse(document["complete"])
+        self.assertEqual(document["topology"]["status"], "invalid")
+        self.assertEqual(document["next_label"], "Forget invalid cluster configuration…")
+
+    def test_membership_review_and_home_agree_on_when_ssh_is_required(self):
+        for count, address, local in ((1, "local", True), (1, "other", False), (2, "local", False)):
+            with self.subTest(count=count, address=address):
+                topology = schema1(count)
+                topology["nodes"][0]["ssh_host"] = address
+                topology["topology_id"] = topology_digest(topology)
+                self.write_topology(topology)
+                status = build(self.repo, {})
+                self.assertEqual(status["topology"]["status"], "confirmed")
+                self.assertEqual(status["complete"], local)
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    membership({"topology": topology, "saved_membership": {"missing": []}})
+                self.assertEqual("Local serving needs no SSH." in out.getvalue(), local)
+                self.assertEqual("Record SSH identities separately before serving." in out.getvalue(), not local)
 
     def test_invalid_membership_cannot_offer_setup_or_configured_home(self):
         for change in ({"topology_id": "a" * 64}, {"validation": "bad"}, {"nodes": [None]},

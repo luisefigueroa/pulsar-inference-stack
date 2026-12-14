@@ -260,6 +260,8 @@ class Help(unittest.TestCase):
             with self.subTest(args=args):
                 page = " ".join(self.run_help(args, 100).split())
                 self.assertIn("Help and troubleshooting… → Diagnose startup problems…", page)
+                self.assertIn("Local serving needs no SSH.", page)
+                self.assertIn("remote machines awaiting SSH setup", page)
                 self.assertNotIn("Advanced: single operations", page)
                 if "workflow" in args:
                     self.assertIn("Models… → Register existing model files…", page)
