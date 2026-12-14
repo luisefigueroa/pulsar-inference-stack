@@ -386,7 +386,9 @@ class TopologyCommands(unittest.TestCase):
         review = path + " › Review discovered machines"
         self.assertEqual(self.gum_prompts("choose"), ["Pulsar Inference Stack", "Home › Cluster", path, review,
                                                       review, path, path, "Home › Cluster", "Pulsar Inference Stack"])
-        self.assertEqual(self.gum_prompts("confirm"), ["Save cluster membership with 2 machines?"] * 2)
+        membership = ("Save cluster membership with 2 machines? Include fixture-rank-0, fixture-rank-1. "
+                      "Keep model files. Record SSH identities separately before serving.")
+        self.assertEqual(self.gum_prompts("confirm"), [membership] * 2)
         self.assertEqual(output.count("Added: alias-1"), 2)
         self.assertEqual(before, (f.path.read_bytes(), f.config.read_bytes()))
 
@@ -534,6 +536,90 @@ class TopologyCommands(unittest.TestCase):
         self.assertEqual(self.gum_prompts('confirm'), ['Record these SSH identities?'])
         self.assertEqual(f.path.read_bytes(), before)
 
+    def test_machine_identity_review_shows_each_full_fingerprint_and_declines_by_default(self):
+        f = self.fixture
+        before = f.path.read_bytes(), f.config.read_bytes()
+        self.use_gum(TOPOLOGY_GUM_HOME="4,6", TOPOLOGY_GUM_CLUSTER="2,esc", TOPOLOGY_GUM_CHOICE="6,esc",
+                     TOPOLOGY_CONFIRM_RC="1", COLUMNS="110", PULSAR_COLD_ROOT=str(f.root))
+        rc, output = self.interactive(["gum"], "", "")
+        self.assertEqual(rc, 0, output)
+        page = (f.root / "pager.txt").read_text()
+        [question] = self.gum_prompts("confirm")
+        [confirm] = [args for tool, args in f.calls() if tool == "gum" and args[:1] == ["confirm"]]
+        self.assertIn("--default=false", confirm)
+        for node in f.topology["nodes"]:
+            self.assertIn(node["hostname"], page)
+            self.assertIn(node["hostname"] + " · unchanged", question)
+            for key in node["ssh_host_keys"]:
+                self.assertIn(key["fingerprint"], page)
+                self.assertNotIn(key["public_key"], page + question)
+        self.assertEqual(before, (f.path.read_bytes(), f.config.read_bytes()))
+
+    def test_incomplete_or_interrupted_identity_review_cannot_save_ssh_trust(self):
+        cases = (("empty state", 1), ("no fingerprints", 1), ("question", 130),
+                 ("recheck", 130), ("before write", 130))
+        for failed, expected in cases:
+            with self.subTest(failed=failed):
+                f = self.fixture = Fixture(Path(self.enterContext(tempfile.TemporaryDirectory())))
+                before = f.path.read_bytes(), f.config.read_bytes()
+                self.use_gum(TOPOLOGY_CONFIRM_RC="0", TOPOLOGY_REVIEW_FAILURE=failed,
+                             PULSAR_MENU_PARENT="Home › Cluster › Manage machines")
+                code, output = self.interactive(["ssh-trust", "enroll"], "", "")
+                self.assertEqual(code, expected, output)
+                self.assertEqual(len(self.gum_prompts("confirm")), int(failed in ("recheck", "before write")))
+                self.assertEqual((f.path.read_bytes(), f.config.read_bytes()), before)
+
+    def test_enrollment_needs_the_complete_proposal_and_cannot_save_a_changed_one(self):
+        other = Fixture(Path(self.enterContext(tempfile.TemporaryDirectory())), nodes=1)
+        for failed in ("incomplete proposal", "changed proposal"):
+            with self.subTest(failed=failed):
+                f = self.fixture = Fixture(Path(self.enterContext(tempfile.TemporaryDirectory())))
+                before = f.path.read_bytes(), f.config.read_bytes()
+                # Even a valid membership is wrong if it omits a machine.
+                (f.root / "incomplete.json").write_bytes(other.path.read_bytes())
+                self.use_gum(TOPOLOGY_CONFIRM_RC="0", TOPOLOGY_REVIEW_FAILURE=failed,
+                             PULSAR_MENU_PARENT="Home › Cluster › Manage machines")
+                code, output = self.interactive(["ssh-trust", "enroll"], "", "")
+                self.assertEqual(code, 1, output)
+                self.assertEqual(len(self.gum_prompts("confirm")), int(failed == "changed proposal"))
+                self.assertEqual((f.path.read_bytes(), f.config.read_bytes()), before)
+                self.assertNotIn("Traceback", output)
+
+    def test_setup_cannot_rewrite_membership_or_ssh_during_a_launch(self):
+        for args in (["topology", "configure", "--remove-missing"], ["ssh-trust", "enroll"]):
+            with self.subTest(args=args):
+                f = self.fixture = Fixture(Path(self.enterContext(tempfile.TemporaryDirectory())),
+                                           nodes=3 if args[0] == "topology" else 2)
+                before = f.path.read_bytes(), f.config.read_bytes()
+                self.use_gum(TOPOLOGY_UNREACHABLE="1" if args[0] == "topology" else "",
+                             TOPOLOGY_CONFIRM_RC="0", PULSAR_MODEL_LIBRARY_LOCK_TIMEOUT_SECONDS="0",
+                             PULSAR_MENU_PARENT="Home › Cluster › Manage machines")
+                lock = f.root / "model-library/lifecycle.lock"
+                lock.parent.mkdir(exist_ok=True)
+                with lock.open("a") as handle:
+                    fcntl.flock(handle, fcntl.LOCK_SH)
+                    code, output = self.interactive(args, "", "")
+                self.assertEqual(code, 1, output)
+                self.assertIn("busy", output)
+                self.assertEqual(len(self.gum_prompts("confirm")), 1)
+                self.assertEqual((f.path.read_bytes(), f.config.read_bytes()), before)
+
+    def test_enrollment_preserves_a_concurrent_change_during_menu_review(self):
+        other = Fixture(Path(self.enterContext(tempfile.TemporaryDirectory())), nodes=1, enrolled=False)
+        for change in ("membership", "config"):
+            with self.subTest(change=change):
+                f = self.fixture = Fixture(Path(self.enterContext(tempfile.TemporaryDirectory())))
+                before = f.path.read_bytes(), f.config.read_bytes()
+                (f.root / "concurrent-topology.json").write_bytes(other.path.read_bytes())
+                self.use_gum(TOPOLOGY_CONFIRM_RC="0", TOPOLOGY_CHANGE_AT_TRUST=change, COLUMNS="110",
+                             PULSAR_MENU_PARENT="Home" if change == "config" else "Home › Cluster › Manage machines")
+                code, output = self.interactive(["ssh-trust", "enroll"], "", "")
+                self.assertEqual(code, 1, output)
+                self.assertIn("membership or SSH configuration changed", " ".join(output.split()))
+                expected = ((other.path.read_bytes(), before[1]) if change == "membership"
+                            else (before[0], b"updated while reviewing"))
+                self.assertEqual((f.path.read_bytes(), f.config.read_bytes()), expected)
+
     def test_service_started_during_confirmation_blocks_save(self):
         f = self.fixture
         before = f.path.read_bytes()
@@ -675,7 +761,7 @@ class TopologyCommands(unittest.TestCase):
         # Leave discovery, then save one machine but decline its identity.
         # The next visit records only the identity and reaches configured Home.
         self.use_gum(TOPOLOGY_GUM_HOME='0,0,0,esc', TOPOLOGY_GUM_REVIEW='esc,0',
-                     TOPOLOGY_CONFIRM_RC='0,1,0')
+                     TOPOLOGY_CONFIRM_RC='0,1,0', TOPOLOGY_GUM_COMPLETE='esc', PULSAR_SETUP_ROOT=str(f.root))
         result, output = self.interactive(['gum'], '', '')
         self.assertEqual(result, 0, output)
         menus = (json.loads(line) for line in (f.root/'menus.jsonl').read_text().splitlines())
@@ -683,10 +769,43 @@ class TopologyCommands(unittest.TestCase):
         self.assertEqual([rows[0] for rows in homes], ['Set up this cluster…', 'Set up this cluster…',
                                                        'Complete SSH setup…', 'Serve a model…'])
         self.assertEqual(['View saved cluster information' in rows for rows in homes], [False, False, True, False])
-        self.assertEqual(self.gum_prompts('confirm'), ['Save cluster membership with 1 machine?',
-                                                      'Record these SSH identities?', 'Record these SSH identities?'])
+        identity = ("Record these SSH identities? fixture-rank-0 · new "
+                    "Save the verified identities and SSH endpoints. Membership stays the same.")
+        membership = ("Save cluster membership with 1 machine? Include fixture-rank-0. "
+                      "Keep model files. Record SSH identities separately before serving.")
+        self.assertEqual(self.gum_prompts('confirm'), [membership, identity, identity])
         self.assertTrue(json.loads(f.path.read_text())['validation']['ssh_identity_enrolled'])
         self.assertTrue(f.config.is_file())
+        [result_path] = [p for p in self.gum_prompts("choose") if p.endswith(" › Setup complete")]
+        self.assertEqual(result_path, "Home › Complete SSH setup › Setup complete")
+        self.assertEqual(self.menu_choices()[result_path], ["Archive location… (optional)", "Back"])
+        self.assertFalse((f.root / ".env").exists())
+        text = " ".join(re.sub(r'\x1b\[[0-9;]*m', '', output).split())
+        for number, title in enumerate(("Identify this machine", "Discover and review machines",
+                                        "Check machine requirements", "Review and save membership",
+                                        "Review and record SSH identities"), 1):
+            self.assertIn(f"Step {number} of 5 · {title}", text)
+
+    def test_guided_setup_can_open_the_archive_editor_or_return_without_writing(self):
+        from tests.test_cluster_menu import FORBIDDEN
+        f = self.fixture
+        before = f.path.read_bytes(), f.config.read_bytes()
+        self.use_gum(TOPOLOGY_GUM_HOME="4,esc", TOPOLOGY_GUM_CLUSTER="2,esc",
+                     TOPOLOGY_GUM_CHOICE="7,esc", TOPOLOGY_GUM_COMPLETE="0,esc", TOPOLOGY_GUM_ARCHIVES="esc",
+                     COLUMNS="128", PULSAR_SETUP_ROOT=str(f.root))
+        result, output = self.interactive(["gum"], "", "")
+        self.assertEqual(result, 0, output)
+        path = "Home › Cluster › Manage machines › Run guided setup › Setup complete"
+        self.assertEqual(self.gum_prompts("choose")[-4:], [path, path + " › Archive storage", path,
+                                                           "Pulsar Inference Stack"])
+        labels = self.menu_choices()[path]
+        self.assertEqual(labels, ["Archive location… (optional)", "Back", "Home"])
+        # Home is the navigation action added by the shared menu.
+        for label in labels[:-1]:
+            self.assertIsNone(FORBIDDEN.search(label))
+        self.assertEqual(self.gum_prompts("confirm"), [])
+        self.assertEqual(before, (f.path.read_bytes(), f.config.read_bytes()))
+        self.assertFalse((f.root / ".env").exists())
 
     def test_fresh_setup_cancel_never_reaches_enrollment(self):
         f = self.fixture
@@ -715,6 +834,36 @@ class TopologyCommands(unittest.TestCase):
         self.assertEqual(result, 130, output)
         self.assertEqual(before, (f.path.read_bytes(), f.config.read_bytes()))
         self.assertEqual(self.gum_prompts('confirm'), ['Record these SSH identities?'])
+
+    def test_interrupted_prerequisite_check_cannot_offer_a_membership_save(self):
+        f = self.fixture
+        f.path.unlink(); f.config.unlink()
+        self.use_gum(TOPOLOGY_CONFIRM_RC="0", PULSAR_MENU_PARENT="Home › Set up this cluster",
+                     TOPOLOGY_GUM_COMPLETE="esc")
+        wrapper = f.root / "ssh-check"
+        wrapper.write_text("""#!/usr/bin/env bash
+if [[ $* = *--prerequisites-only* ]]; then exit 130; fi
+exec "$TEST_SSH" "$@"
+""")
+        wrapper.chmod(0o700)
+        f.env.update(TEST_SSH=f.env["PULSAR_SSH"], PULSAR_SSH=str(wrapper))
+        result, output = self.interactive(["topology", "setup", "--candidate", "alias-1"], "", "")
+        self.assertEqual(result, 130, output)
+        self.assertEqual(self.gum_prompts("confirm"), [])
+        self.assertFalse(f.path.exists())
+        self.assertFalse(f.config.exists())
+
+    def test_missing_or_invalid_discovery_never_reports_all_prerequisites_met(self):
+        path = self.fixture.root / "incomplete-discovery.json"
+        for data in (None, "{}", '{"nodes": []}'):
+            with self.subTest(data=data):
+                if data is not None:
+                    path.write_text(data)
+                result = subprocess.run([sys.executable, str(ROOT / "scripts/setup_steps.py"), "machines", str(path)],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("Run discovery again before saving", result.stderr)
 
     def test_fresh_setup_ctrl_c_never_reaches_enrollment(self):
         f = self.fixture
@@ -759,8 +908,7 @@ class TopologyCommands(unittest.TestCase):
                 candidates = ' '.join(args)
                 self.assertIn(f"error: setup doesn't add machines to saved membership; {hosts} not added.", text)
                 self.assertIn(f'To add a machine, run ./pulsar topology configure {candidates}', text)
-                self.assertIn('Help and troubleshooting… → Advanced: single operations… → Cluster topology → '
-                              'Change membership… → Configure membership or add a machine', text)
+                self.assertIn('Cluster… → Manage machines… → Look for a machine by address…', text)
                 self.assertIn(f'To discover without saving, run ./pulsar topology detect {candidates}', text)
                 self.assertNotIn('interactive terminal', text)
         self.assertEqual(f.calls(), [])
@@ -1288,6 +1436,18 @@ class TopologyCommands(unittest.TestCase):
         self.assertEqual(identity, ['alias-1', 'alias-1'])
         self.assertEqual(self.changes()['result'], 'unchanged')
 
+    def test_membership_save_cannot_skip_a_machine_after_confirmation(self):
+        for failed, expected in (("partial", 1), ("identity", 130)):
+            with self.subTest(failed=failed):
+                f = self.three_nodes()
+                before = f.path.read_bytes(), f.config.read_bytes()
+                self.use_gum(TOPOLOGY_UNREACHABLE="1", TOPOLOGY_CONFIRM_RC="0", TOPOLOGY_REVIEW_FAILURE=failed,
+                             PULSAR_MENU_PARENT="Home › Cluster › Manage machines")
+                code, output = self.interactive(["topology", "configure", "--remove-missing"], "", "")
+                self.assertEqual(code, expected, output)
+                self.assertEqual(len(self.gum_prompts("confirm")), 1)
+                self.assertEqual((f.path.read_bytes(), f.config.read_bytes()), before)
+
     def test_remove_missing_asks_a_question_that_names_the_node_and_starts_on_no(self):
         f = self.three_nodes()
         before = f.path.read_bytes()
@@ -1299,6 +1459,26 @@ class TopologyCommands(unittest.TestCase):
         confirms = [args for tool, args in f.calls() if tool == 'gum' and args[:1] == ['confirm']]
         self.assertIn('--default=false', confirms[0])
         self.assertEqual(f.path.read_bytes(), before)
+
+    def test_menu_membership_review_names_the_retained_and_unreachable_machines(self):
+        f = self.three_nodes()
+        before = f.path.read_bytes(), f.config.read_bytes()
+        self.use_gum(TOPOLOGY_UNREACHABLE="1", TOPOLOGY_CONFIRM_RC="1", PULSAR_MENU_PARENT="Home")
+        rc, output = self.interactive(["topology", "configure", "--remove-missing"], "", "")
+        self.assertEqual(rc, 0, output)
+        [confirm] = [args for tool, args in f.calls() if tool == "gum" and args[:1] == ["confirm"]]
+        self.assertIn("--default=false", confirm)
+        [question] = self.gum_prompts("confirm")
+        self.assertIn("Include fixture-rank-0, fixture-rank-2.", question)
+        self.assertIn("Leave out fixture-rank-1. No response. Services on those machines are unknown.", question)
+        self.assertIn("Keep model files. Record SSH identities separately before serving.", question)
+        self.assertEqual(before, (f.path.read_bytes(), f.config.read_bytes()))
+
+    def test_duplicate_machine_names_identify_the_exact_membership_change(self):
+        from scripts.setup_steps import machine_label
+        nodes = [{"hostname": "shared", "node_id": identifier} for identifier in ("remaining", "missing")]
+        labels = [machine_label(node, nodes) for node in nodes]
+        self.assertEqual(labels, ["shared (remaining)", "shared (missing)"])
 
     def test_remove_missing_never_drops_a_node_that_answered(self):
         f = self.three_nodes()

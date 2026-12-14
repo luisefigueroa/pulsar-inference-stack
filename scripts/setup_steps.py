@@ -21,8 +21,10 @@ appended to FILE, and `summary` lists them at the end. `machines` prints
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
+import stat
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,7 +68,7 @@ def machine(hostname: str, probe: dict | None, prerequisites: dict | None, *, di
             found.append(("fail", f"{reason}; this machine cannot be a member until it is fixed"))
     if prerequisites is None or not isinstance(prerequisites.get("prerequisites"), dict):
         found.append(("warn", "prerequisites not checked: the machine did not answer the check; "
-                              "**Check the cluster now** checks them again later"))
+                              "**Check cluster health** checks them again later"))
     else:
         passed = []
         for level, identifier, message in rows(prerequisites, noun="machine"):
@@ -97,8 +99,71 @@ def summary(findings: Path, out: TerminalWriter) -> None:
         out.field(item["level"].upper(), f"{item['machine']}: {item['message']}", indent=2, label_width=LABEL_WIDTH,
                   label_role=item["level"], markup=True)
     out.emit("Warnings do not stop serving: a machine without the hf CLI or a Hub login can still serve, and "
-             "only a model downloaded to it needs them. **Check the cluster now**, under **Cluster…**, checks "
+             "only a model downloaded to it needs them. **Check cluster health**, under **Cluster…**, checks "
              "them again.", markup=True)
+
+
+def trust_state(membership: Path, config: Path) -> str:
+    """Compare both enrollment inputs without exposing their contents."""
+    digests = []
+    for path in (membership, config):
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            if path == membership:
+                raise
+            digests.append("absent")
+            continue
+        if not stat.S_ISREG(mode):
+            raise ValueError("expected a regular file")
+        digests.append(hashlib.sha256(path.read_bytes()).hexdigest())
+    return "-".join(digests)
+
+
+def machine_label(node: dict, machines: list[dict]) -> str:
+    name = node["hostname"]
+    if sum(other["hostname"] == name for other in machines) > 1:
+        return f"{name} ({node['node_id']})"
+    return name
+
+
+def membership(document: dict) -> None:
+    """Summarize the verified proposal that passed the membership and service checks."""
+    nodes = document["topology"]["nodes"]
+    missing = document["saved_membership"]["missing"]
+    machines = nodes + missing
+    noun = "machine" if len(nodes) == 1 else "machines"
+    print(f"Save cluster membership with {len(nodes)} {noun}?")
+    print("Include " + ", ".join(machine_label(node, machines) for node in nodes) + ".")
+    if missing:
+        print("Leave out " + ", ".join(machine_label(node, machines) for node in missing) + ".")
+        print("No response. Services on those machines are unknown.")
+    print("Keep model files. Record SSH identities separately before serving.")
+
+
+def identities(report: dict, out: TerminalWriter, *, question: bool) -> None:
+    """Use the verified proposal for both the complete fingerprints and the decision."""
+    if question:
+        print("Record these SSH identities?")
+        for node in report["nodes"]:
+            print(f"{machine_label(node, report['nodes'])} · {node['state']}")
+        print("Save the verified identities and SSH endpoints. Membership stays the same.")
+        return
+    out.emit("Review SSH identities", role="heading")
+    out.emit("Compare each fingerprint with an independently trusted record for that machine.")
+    for node in report["nodes"]:
+        out.blank()
+        name = machine_label(node, report["nodes"])
+        out.emit(f"{name} · {node['ssh_host']} · {node['state']}", role="heading")
+        if node["state"] == "changed":
+            out.emit("Previously recorded")
+            for fingerprint in node["before"]:
+                out.emit(fingerprint)
+        out.emit("Proposed fingerprints")
+        for fingerprint in node["after"]:
+            out.emit(fingerprint)
+    out.blank()
+    out.emit("If the cluster identity changes, prepare the model again before serving.")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -118,6 +183,15 @@ def main(argv: list[str] | None = None) -> int:
     found.add_argument("discovery")
     last = sub.add_parser("summary")
     last.add_argument("--findings", type=Path, required=True)
+    proposed = sub.add_parser("membership")
+    proposed.add_argument("verified", type=Path)
+    state = sub.add_parser("trust-state")
+    state.add_argument("membership", type=Path)
+    state.add_argument("config", type=Path)
+    trust = sub.add_parser("identities")
+    trust.add_argument("membership", type=Path)
+    trust.add_argument("proposal", type=Path)
+    trust.add_argument("--question", action="store_true")
     args = parser.parse_args(argv)
     out = TerminalWriter()
     if args.command == "step":
@@ -127,11 +201,40 @@ def main(argv: list[str] | None = None) -> int:
         machine(args.hostname, _load(args.probe), _load(args.prerequisites), discovered=args.discovered,
                 findings=args.findings, out=out, this_machine=args.this_machine)
     elif args.command == "machines":
-        document = _load(args.discovery) or {}
-        topology = document.get("topology") if isinstance(document.get("topology"), dict) else document
-        for node in (topology or {}).get("nodes") or []:
-            if node.get("ssh_host") and node.get("ssh_host") != "local" and node.get("hostname"):
-                print(f"{node['ssh_host']}\t{node['hostname']}")
+        from scripts.topology_manifest import extract_topology, load_json, validate_manifest
+
+        try:
+            topology = extract_topology(load_json(args.discovery))
+            validate_manifest(topology, require_verified=True)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            print("Cannot verify the discovered machines. Run discovery again before saving.", file=sys.stderr)
+            return 1
+        for node in topology["nodes"][1:]:
+            print(f"{node['ssh_host']}\t{node['hostname']}")
+    elif args.command == "membership":
+        membership(json.loads(args.verified.read_text(encoding="utf-8")))
+    elif args.command == "trust-state":
+        try:
+            print(trust_state(args.membership, args.config))
+        except (ValueError, OSError):
+            print("Cannot confirm saved membership and SSH configuration.", file=sys.stderr)
+            return 1
+    elif args.command == "identities":
+        from scripts.topology_manifest import extract_topology, load_json, trust_diff
+
+        # Render from the two complete manifests. A separate list of
+        # changes could omit a machine or a key while still parsing as JSON.
+        try:
+            current = extract_topology(load_json(args.membership))
+            proposed = extract_topology(load_json(args.proposal))
+            report = trust_diff(current, proposed)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            print("Cannot verify the SSH identities. Review the saved machines again.", file=sys.stderr)
+            return 1
+        if [node["node_id"] for node in current["nodes"]] != [node["node_id"] for node in report["nodes"]]:
+            print("The proposed SSH identities do not match the saved machines.", file=sys.stderr)
+            return 1
+        identities(report, out, question=args.question)
     else:
         summary(args.findings, out)
     return 0

@@ -382,14 +382,15 @@ fi
 # leaves out. Discovery already refused any missing node that answered.
 declare -a unanswered_ids=() unanswered_names=()
 if [ "$REMOVE_MISSING" = 1 ]; then
+  unanswered_rows=$(python3 -c 'import json,sys
+for item in json.load(open(sys.argv[1]))["saved_membership"]["missing"]:
+    if item.get("answered") is False: print(item["node_id"] + "\t" + item["hostname"])
+' "$verified") || topology_review_failure "$?" "cannot verify the missing machines"
   while IFS=$'\t' read -r unanswered_id unanswered_name; do
     [ -n "$unanswered_id" ] || continue
     unanswered_ids+=("$unanswered_id")
     unanswered_names+=("$unanswered_name")
-  done < <(python3 -c 'import json,sys
-for item in json.load(open(sys.argv[1]))["saved_membership"]["missing"]:
-    if item.get("answered") is False: print(item["node_id"] + "\t" + item["hostname"])
-' "$verified")
+  done <<<"$unanswered_rows"
 fi
 unanswered_list=""
 if [ "${#unanswered_names[@]}" -gt 0 ]; then
@@ -403,16 +404,16 @@ fi
 # only a node left out under --remove-missing may fail to answer.
 if [ -f "$CLUSTER_TOPOLOGY_FILE" ]; then
   require_topology_rewrite_idle "$CLUSTER_TOPOLOGY_FILE" "${unanswered_ids[@]}" \
-    || die "existing cluster is not idle; stop managed services and restore access to every node"
+    || topology_review_failure "$?" "existing cluster is not idle; stop managed services and restore access to every node"
 fi
 require_topology_rewrite_idle "$verified" \
-  || die "proposed cluster is not idle; stop managed services and restore access to every node"
+  || topology_review_failure "$?" "proposed cluster is not idle; stop managed services and restore access to every node"
 
 echo
 impact_args=(--new "$verified" --state-root "$PULSAR_MODEL_LIBRARY_DIR")
 [ ! -f "$CLUSTER_TOPOLOGY_FILE" ] || impact_args+=(--old "$CLUSTER_TOPOLOGY_FILE")
 python3 "$REPO_DIR/scripts/topology_storage_impact.py" "${impact_args[@]}" \
-  || die "managed storage impact could not be inspected; topology was not changed"
+  || topology_review_failure "$?" "managed storage impact could not be inspected; topology was not changed"
 echo
 if [ "$PLAN" = 1 ]; then
   echo "PREVIEW ONLY"
@@ -447,8 +448,16 @@ if [ "$YES" != 1 ]; then
   question="Save cluster membership with $node_count $machine_word?"
   [ -z "$unanswered_list" ] \
     || question="Save cluster membership with $node_count $machine_word, without $unanswered_list, which did not answer?"
-  if confirm "$question"; then
-    :
+  if [[ ${PULSAR_MENU_PARENT:-} = Home || ${PULSAR_MENU_PARENT:-} = "Home › "* ]]; then
+    question=$(python3 "$REPO_DIR/scripts/setup_steps.py" membership "$verified") || exit $?
+    [ -n "$question" ] || die "cannot show the membership confirmation"
+  fi
+  if confirm "$question" no; then
+    # Serialize the final service checks and membership write with Start,
+    # Forget and SSH enrollment. Never hold the lock over a menu question.
+    if [[ ${PULSAR_MENU_PARENT:-} = Home || ${PULSAR_MENU_PARENT:-} = "Home › "* ]]; then
+      acquire_model_library_lifecycle_lock exclusive
+    fi
   else
     confirmation_rc=$?
     log "aborted — topology not modified"
@@ -461,9 +470,9 @@ fi
 
 # Recheck after the human prompt so a newly started service blocks saving.
 if [ -f "$CLUSTER_TOPOLOGY_FILE" ]; then
-  require_topology_rewrite_idle "$CLUSTER_TOPOLOGY_FILE" "${unanswered_ids[@]}" || die "existing cluster is not idle"
+  require_topology_rewrite_idle "$CLUSTER_TOPOLOGY_FILE" "${unanswered_ids[@]}" || topology_review_failure "$?" "existing cluster is not idle"
 fi
-require_topology_rewrite_idle "$verified" || die "proposed cluster is not idle"
+require_topology_rewrite_idle "$verified" || topology_review_failure "$?" "proposed cluster is not idle"
 if [ -f "$tmpdir/saved-before.json" ]; then
   cmp -s "$tmpdir/saved-before.json" "$CLUSTER_TOPOLOGY_FILE" \
     || die "saved membership changed during discovery; review it and retry"
