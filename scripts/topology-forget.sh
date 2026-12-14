@@ -75,6 +75,9 @@ ask_node_services() {
   fi
   # Interrupting a menu check cancels Forget, even after confirmation.
   if [[ $menu = 1 && $rc = 130 ]]; then exit 130; fi
+  if [[ $menu = 1 && $rc != 0 && -n $running ]]; then
+    die "the service check on $hostname returned output and failed. Review it before forgetting. No files changed." 1
+  fi
   if [ "$rc" != 0 ]; then
     printf '%s\tnot-observed\n' "$hostname" >>"$services"
     return 0
@@ -185,17 +188,27 @@ if [ "$YES" != 1 ]; then
   fi
 fi
 
+unknown_result() {
+  local rc=1
+  [ "$1" != 130 ] || rc=130
+  die "Forget could not be verified. Check the saved membership and private backup before trying again." "$rc"
+}
+
 result=$(python3 "$TOOL" apply "$plan" --report-refusal --services "$services" "${checked_only_here[@]}") \
   || {
     rc=$?
     [ "$rc" != 3 ] || die "Forget removed no files. Review the saved cluster again." 1
-    [ "$rc" = 130 ] || rc=1
-    die "Forget could not be verified. Check the saved membership and private backup before trying again." "$rc"
+    unknown_result "$rc"
   }
 if [ "$JSON" = 1 ]; then
   printf '%s\n' "$result"
 else
-  backup=$(printf '%s' "$result" | python3 -c 'import json,sys; print(json.load(sys.stdin)["backup"])')
+  if [ "$menu" = 1 ]; then
+    backup=$(python3 "$TOOL" "${render_args[@]}" --receipt <<<"$result") || unknown_result "$?"
+    [[ $backup =~ [^[:space:]] ]] || unknown_result 1
+  else
+    backup=$(printf '%s' "$result" | python3 -c 'import json,sys; print(json.load(sys.stdin)["backup"])')
+  fi
   echo
   echo "FORGOTTEN"
   print_hanging "  Result    " "This checkout no longer has a saved cluster. Model files, archives and records are unchanged."

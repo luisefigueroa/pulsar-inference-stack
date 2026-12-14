@@ -151,6 +151,17 @@ def _joined(names: list[str]) -> str:
     return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
 
 
+def check_service_rows(document: dict) -> None:
+    """A successful but incomplete machine list cannot establish what was checked."""
+    services = document["services"]
+    if document["membership"] == "saved" and not document["checked_only_here"]:
+        complete = [row["hostname"] for row in services] == [node["hostname"] for node in document["nodes"]]
+    else:
+        complete = len(services) == 1
+    if not complete or any(row["state"] not in ("running", "none", "not-observed") for row in services):
+        raise ValueError("the service check does not cover the machines in the plan. Review the cluster again")
+
+
 def question(document: dict) -> str:
     """Keep the identity, effect and limits of a menu review beside the answer."""
     if document["membership"] == "saved":
@@ -331,6 +342,17 @@ def _apply_locked(document: dict, root: Path, clock) -> dict:
             "removed": [item["path"] for item in present]}
 
 
+def checked_backup(document: dict, result: dict) -> Path:
+    """Use a removal reply only when it describes this plan and its private backup."""
+    backup = Path(result["backup"])
+    removed = [item["path"] for item in document["remove"] if item["present"]]
+    if (backup.parent != Path(document["backup_root"]) or not backup.name.startswith(BACKUP_PREFIX)
+            or result != dict(document, result="forgotten", removed=removed, backup=str(backup))
+            or not (backup / "forgotten.json").is_file()):
+        raise ValueError("the removal reply does not match the Forget plan")
+    return backup
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -345,6 +367,7 @@ def main(argv: list[str] | None = None) -> int:
     rendering.add_argument("--json", action="store_true")
     rendering.add_argument("--menu", action="store_true")
     rendering.add_argument("--question", action="store_true")
+    rendering.add_argument("--receipt", action="store_true")
     applying = sub.add_parser("apply")
     applying.add_argument("plan", type=Path)
     applying.add_argument("--services")
@@ -360,7 +383,11 @@ def main(argv: list[str] | None = None) -> int:
         document["services"] = _services(args.services)
         document["checked_only_here"] = bool(args.checked_only_here)
         if args.command == "render":
-            if args.json:
+            if args.menu or args.question:
+                check_service_rows(document)
+            if args.receipt:
+                print(checked_backup(document, json.load(sys.stdin)))
+            elif args.json:
                 print(json.dumps(document, sort_keys=True))
             elif args.question:
                 print(question(document))

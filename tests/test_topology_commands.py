@@ -1628,6 +1628,33 @@ class TopologyCommands(unittest.TestCase):
                 self.assertFalse(self.gum_prompts("confirm"))
                 self.assert_kept(before)
 
+    def test_forget_blocks_incomplete_machine_lists_and_partial_service_replies(self):
+        for at in range(5):
+            with self.subTest(at=at):
+                f = self.fixture = Fixture(Path(self.enterContext(tempfile.TemporaryDirectory())))
+                files = self.cluster_state()
+                flags = {"TOPOLOGY_PARTIAL_DOCKER_AT": str(at)} if at else {
+                    "TOPOLOGY_EMPTY_FORGET_MACHINES": "1", "TOPOLOGY_ACTIVE": "1"}
+                self.use_gum(_PULSAR_MENU_FORGET="1", TOPOLOGY_CONFIRM_RC="0", **flags)
+                code, output = self.interactive(["topology", "forget"], "", "")
+                self.assertEqual(code, 1, output)
+                if at:
+                    self.assertIn("returned output and failed", " ".join(output.split()))
+                else:
+                    self.assertIn("the review is unavailable", output)
+                    self.assertIn("does not cover", " ".join((f.root / "pager.txt").read_text().split()))
+                self.assertEqual(len(self.gum_prompts("confirm")), int(at > 2))
+                self.assert_kept(files)
+
+    def test_forget_requires_a_matching_removal_reply_before_reporting_success(self):
+        files = self.cluster_state()
+        self.use_gum(_PULSAR_MENU_FORGET="1", TOPOLOGY_CONFIRM_RC="0", TOPOLOGY_WRONG_FORGET_REPLY="1")
+        code, output = self.interactive(["topology", "forget"], "", "")
+        self.assertEqual(code, 1, output)
+        self.assertIn("Check the saved membership and private backup", " ".join(output.split()))
+        self.assertNotIn("FORGOTTEN", output)
+        self.assert_kept(files)
+
     def test_empty_forget_review_cannot_reach_confirmation(self):
         before = self.cluster_state()
         self.use_gum(_PULSAR_MENU_FORGET="1", TOPOLOGY_CONFIRM_RC="0", TOPOLOGY_EMPTY_FORGET_REVIEW="1")
