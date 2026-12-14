@@ -40,7 +40,7 @@ class RingRefusalWords(unittest.TestCase):
             state = row(geometry={'nodes': nodes, 'tp': nodes, 'pp': 1})
             return serve.readiness(state, order=RING_NAMES.order, archive_location='disabled', sizes={},
                                    service=None, ring=ring)
-        self.assertEqual(phrase(3, True), 'needs every one of its nodes cabled to the others; the cluster is a ring')
+        self.assertEqual(phrase(3, True), 'needs every machine cabled to every other machine; the cluster is a ring')
         self.assertEqual(phrase(4, True), phrase(3, True))
         self.assertNotIn('ring', phrase(2, True))
         self.assertEqual(phrase(2, True), phrase(2, False))

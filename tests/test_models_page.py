@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT))
 from model_library.node_names import NodeNames  # noqa: E402
 from scripts import models_page as mp  # noqa: E402
 from tests.test_catalog_menu import checked  # noqa: E402
-from tests.test_cluster_menu import FORBIDDEN  # noqa: E402
+from tests.test_cluster_menu import FORBIDDEN, STANDALONE_FORBIDDEN  # noqa: E402
 
 G = 1024**3
 T = 1024**4
@@ -207,7 +207,7 @@ class Page(unittest.TestCase):
             home("n0", binding()), location("n1", "prepared", binding(), state="missing")], specs=[SPEC])])
         row = {**recipe(), "local_state": "missing"}
         text = flat(mp.page(cluster([row], document), width=100))
-        self.assertIn(" needs copying to 2 nodes · 424 GiB · not kept", text)
+        self.assertIn(" needs copying to 2 machines · 424 GiB · not kept", text)
 
     def test_a_node_that_did_not_answer_is_unknown_not_absent(self):
         nodes = [node("n0", "spark-1"), node("n1", "spark-2"), node("n2", "spark-3", unread=True)]
@@ -271,7 +271,7 @@ class Page(unittest.TestCase):
             with self.subTest(action=action):
                 self.assertLessEqual(len(hint), 40)
                 self.assertEqual(hint, hint[0] + hint[1:].rstrip("."))
-                self.assertIsNone(FORBIDDEN.search(hint), hint)
+                self.assertIsNone(STANDALONE_FORBIDDEN.search(hint), hint)
         found = cluster([recipe()], files([ready_model()]))
         for width in (80, 60, 44):
             for _, _, card in mp.page_cards(found, width):
@@ -368,7 +368,7 @@ class FreeUpSpace(unittest.TestCase):
         cases = (
             (outside[:1], [], "a recipe outside this catalog"),
             (outside, [], "5 recipes outside this catalog"),
-            (outside[:2], [OTHER], "org/model (2 nodes) and 2 recipes outside this catalog"),
+            (outside[:2], [OTHER], "org/model (2 machines) and 2 recipes outside this catalog"),
         )
         for sharers, catalog, expected in cases:
             with self.subTest(expected=expected):
@@ -501,7 +501,7 @@ class FreeUpSpace(unittest.TestCase):
                 labels += [label for _, label in mp.intent_choices(found, intent)]
             self.assertTrue(labels)
             for label in labels:
-                self.assertIsNone(FORBIDDEN.search(label), label)
+                self.assertIsNone(STANDALONE_FORBIDDEN.search(label), label)
 
 
 def write_backup(root, model="org/model", size=3):
@@ -1011,7 +1011,7 @@ class Plans(unittest.TestCase):
         self.assertEqual(plan["blocked"], [])
         first, second = plan["steps"][:2]
         self.assertEqual(first["facts"]["nodes"], [])
-        self.assertEqual(flat(first["sentence"]), "Release the copies of org/model (3 nodes); their files stay for "
+        self.assertEqual(flat(first["sentence"]), "Release the copies of org/model (3 machines); their files stay for "
                                                   "the steps after it, and this step deletes none.")
         # Once the first Purge ran, the copy is the second recipe's alone, so its Purge deletes it: the
         # plan says so, and that step's own preview at its turn is what the plan said.
@@ -1020,7 +1020,7 @@ class Plans(unittest.TestCase):
         self.assertIn(flat(first["sentence"]), decision)
         self.assertIn(flat(second["sentence"]), decision)
         self.assertIn("this step deletes none", decision)
-        self.assertEqual(flat(second["sentence"]), "Delete the copies of org/model (2 nodes) on spark-2 (212 GiB).")
+        self.assertEqual(flat(second["sentence"]), "Delete the copies of org/model (2 machines) on spark-2 (212 GiB).")
         last = purge_preview(("n0", "release-binding"), ("n1", "remove-copy"), spec=OTHER)
         self.assertEqual(mp.assess(second, other, 0, NAMES)[0], "differs")
         self.assertEqual(mp.assess(second, last, 0, NAMES), ("same", ""))
@@ -1036,7 +1036,7 @@ class Plans(unittest.TestCase):
         first, second = mp.compose(found, f"cluster:{SPEC}")["steps"][:2]
         # The first recipe's own copy goes with it; the copy it shares waits for the second recipe's Purge.
         self.assertEqual((first["facts"]["spec"], first["facts"]["nodes"]), (SPEC, ["n2"]))
-        self.assertEqual(flat(first["sentence"]), "Delete the copies of org/model (3 nodes) on spark-3 (212 GiB).")
+        self.assertEqual(flat(first["sentence"]), "Delete the copies of org/model (3 machines) on spark-3 (212 GiB).")
         self.assertEqual((second["facts"]["spec"], second["facts"]["nodes"]), (OTHER, ["n1"]))
         # The scan the page shows is not changed by planning from it.
         self.assertEqual(mp.purge_facts(found, OTHER)["freed"], {})

@@ -66,8 +66,8 @@ class Renders(unittest.TestCase):
                                               archive_location='disabled', order=self.names.order, repo=self.repo,
                                               ring=True)
                 text = '\n'.join(line.split('\t')[-1] for line in lines if line != 'gap') + '\n'
-                self.fits('serve-list', text, width, '4 nodes · needs downloading',
-                          'needs 3 nodes cabled in a closed loop; the ring has 4 nodes')
+                self.fits('serve-list', text, width, '4 machines · needs downloading',
+                          'needs 3 machines cabled in a closed loop; the ring has 4 machines')
 
     def test_the_serve_plan(self):
         for width in WIDTHS:
@@ -80,7 +80,7 @@ class Renders(unittest.TestCase):
                 three = serve_plan.compose(self.row(self.three), self.entries, names=self.names,
                                            inventory=inventory(), sizes={})
                 self.fits('serve-plan-three-nodes', serve_plan.render(three, width=width), width,
-                          f'Start refuses it: {tm.RING_LOOP}; on this ring only all 4 nodes form one.')
+                          f'Start refuses it: {tm.RING_LOOP}; on this ring only all 4 machines form one.')
 
     def test_why_will_it_not_start(self):
         for width in WIDTHS:

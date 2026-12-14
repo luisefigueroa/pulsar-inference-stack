@@ -1145,9 +1145,9 @@ class FreeUpSpace(Menu):
                                 "Go ahead", "Continue", "Back", "Back"])
         self.assertEqual(result.returncode, 0, result.stderr)
         text = self.text(result)
-        self.assertIn("1. Release the copies of org/model (3 nodes); their files stay for the steps after it, and "
+        self.assertIn("1. Release the copies of org/model (3 machines); their files stay for the steps after it, and "
                       "this step deletes none.", text)
-        self.assertIn("2. Delete the copies of org/model (2 nodes) on spark-2 (212 GiB).", text)
+        self.assertIn("2. Delete the copies of org/model (2 machines) on spark-2 (212 GiB).", text)
         self.assertEqual(self.ran(), [f"model purge {SPEC} --yes", f"model purge {OTHER} --yes",
                                       f"model remove {SPEC} --yes"])
         self.assertIn("✓ Done: org/model is removed from the cluster.", text)
@@ -1190,7 +1190,7 @@ class FreeUpSpace(Menu):
         self.assertEqual(len(menus), 3)
         self.assertIn(SPEC[:12], menus[0][1])
         self.assertIn(OTHER[:12], menus[0][2])
-        self.assertIn("Which node should keep the files?\t1", self.default_log.read_text())
+        self.assertIn("Which machine should keep the files?\t1", self.default_log.read_text())
         self.assertIn("Which recipe should move the files?\t1", self.default_log.read_text())
         self.assertEqual(self.commands().count("model files --json"), 2)
 
@@ -1386,7 +1386,7 @@ class FilesWithNoRecipe(Menu):
                                            "Back"])
         self.assertIn("org/model (212 GiB) stays on spark-1: its copies on spark-1, spark-2 and spark-3 depend on it",
                       text)
-        self.assertEqual(self.menus()[2], ["Which node should keep the files?",
+        self.assertEqual(self.menus()[2], ["Which machine should keep the files?",
                                            "spark-1 (1.80 TiB free after its reserve)",
                                            "spark-3 (1.80 TiB free after its reserve)", "Back"])
         self.assertEqual(self.menus()[3], ["Move a model to another node", "Cancel", "Go ahead"])
@@ -1766,6 +1766,7 @@ class DownloadWithoutARecipe(Menu):
             with self.subTest(hostname=hostname):
                 machines = [node("n0", "shared"), node("n1", hostname), node("n2", "spark-3")]
                 self.fixture("files", envelope(files([], nodes=machines)))
+                self.machine_labels = (f"{hostname} [n1]",)
                 result = self.form(NEW, "main", "1", "2", "Back")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(f"{hostname} [n1]", self.menus()[0])
@@ -1789,7 +1790,7 @@ class DownloadWithoutARecipe(Menu):
         self.fixture("acquire-plan", acquire_plan())
         result = self.run_menu([DOWNLOAD, NEW, "main", "0", "Cancel", "Back"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.menus()[1], ["Which node should keep the files?", "head [n1]", "Back"])
+        self.assertEqual(self.menus()[1], ["Which machine should keep the files?", "head [n1]", "Back"])
         self.assertEqual(self.commands(), SCAN + [self.PLAN.replace("spark-2", "n1")])
 
     def test_form_repeats_only_invalid_fields_and_refreshes_review_after_back(self):
@@ -2009,7 +2010,7 @@ class DownloadWithoutARecipe(Menu):
         self.assertEqual((self.root / "input.log").read_text().splitlines(),
                          ["Which model on Hugging Face?\tORG/NAME",
                           f"Which commit, branch or tag of {NEW}?\tmain"])
-        self.assertEqual(self.menus()[1], ["Which node should keep the files?", "spark-1", "spark-2", "spark-3", "Back"])
+        self.assertEqual(self.menus()[1], ["Which machine should keep the files?", "spark-1", "spark-2", "spark-3", "Back"])
         self.assertEqual(self.menus()[2], ["Download a model", "Cancel", "Download 212 GiB to spark-2"])
         # The cursor starts on Cancel.
         self.assertIn("Download a model\t0", self.default_log.read_text())
@@ -2242,8 +2243,8 @@ class DownloadWithoutARecipe(Menu):
         self.fixture("files", envelope(files([], nodes=nodes)))
         result = self.run_menu([DOWNLOAD, NEW, "main", "Continue", "Back"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("No node answered the check, so there is nowhere to download to.", self.text(result))
-        self.assertNotIn("Which node should keep the files?", [menu[0] for menu in self.menus()])
+        self.assertIn("No machine answered the check, so there is nowhere to download to.", self.text(result))
+        self.assertNotIn("Which machine should keep the files?", [menu[0] for menu in self.menus()])
         self.assertEqual(self.commands(), SCAN)
 
     def test_what_is_typed_never_reaches_a_command_unless_it_is_a_model_name_and_a_ref(self):

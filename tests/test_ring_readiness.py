@@ -185,7 +185,7 @@ class SameState(unittest.TestCase):
             ((view(0, "n2"),), "needs its files checked on node-a or node-c"),
             ((view(0, "n2"), view(0, "n3")), "needs its files checked on node-a, node-c or node-d"),
             ((view(0, "n1"), view(0, "n2"), view(0, "n3")),
-             "needs its files checked on node-a, node-b, node-c or 1 more node"),
+             "needs its files checked on node-a, node-b, node-c or 1 more machine"),
         )
         for copies, expected in cases:
             with self.subTest(expected=expected):
@@ -200,7 +200,7 @@ class SameState(unittest.TestCase):
         self.assertEqual(serve.readiness(state, order=names.order, archive_location="disabled", sizes=SIZES,
                                          service=None, ring=True, host=names, pairs=serve.ring_pairs(topology),
                                          topology_id=CURRENT),
-                         "needs its files checked on node-a, node-b, node-c or 2 more nodes")
+                         "needs its files checked on node-a, node-b, node-c or 2 more machines")
 
     def test_a_default_in_another_state_keeps_the_separate_clause(self):
         cases = (

@@ -93,13 +93,13 @@ class Readiness(unittest.TestCase):
 
     def test_one_phrase_per_recipe_from_saved_records(self):
         self.assertEqual(self.phrase(checked(home=HOME, local_state="ready")), "ready to start (checked 2 hours ago)")
-        self.assertEqual(self.phrase(checked(home=HOME, local_state="missing")), "needs copying to 2 nodes · 424 GiB")
+        self.assertEqual(self.phrase(checked(home=HOME, local_state="missing")), "needs copying to 2 machines · 424 GiB")
         self.assertEqual(self.phrase(row()), "needs downloading · 212 GiB")
         self.assertEqual(self.phrase(checked(archive_state="verified")), "needs restoring from its archive")
         # An archive is no source while archives are not configured.
         self.assertEqual(self.phrase(checked(archive_state="verified"), archive="disabled"),
                          "needs downloading · 212 GiB")
-        self.assertEqual(self.phrase(row(), order=("n0", "n1")), "needs 3 nodes; the cluster has 2 nodes")
+        self.assertEqual(self.phrase(row(), order=("n0", "n1")), "needs 3 machines; the cluster has 2 machines")
         self.assertEqual(self.phrase(row(start_supported=False, start_unsupported_reason="guard_unsupported")),
                          "start unsupported")
         self.assertEqual(self.phrase(row(geometry={"nodes": 1, "tp": 1, "pp": 1}, home=HOME)),
@@ -136,14 +136,92 @@ class Readiness(unittest.TestCase):
             self.assertIsNone(FORBIDDEN.search(text), text)
             self.assertLessEqual(len(text), 78)
         flat = " ".join(" ".join(texts).split())
-        self.assertIn("context 1M · 3 nodes · ready to start", flat)
-        self.assertIn("context 256K · 3 nodes · ready to start", flat)
+        self.assertIn("context 1M · 3 machines · ready to start", flat)
+        self.assertIn("context 256K · 3 machines · ready to start", flat)
         # Only the image differs: 8 characters of its digest.
         self.assertIn("image 22222222", flat)
         # Nothing differs: numbered in catalog order.
         self.assertIn("recipe 1 of 2", flat)
         self.assertIn("recipe 2 of 2", flat)
         self.assertEqual([line.split("\t")[0] for line in lines].count("heading"), 3)
+
+    def test_historical_recipes_do_not_change_serve_cards_or_plan_titles(self):
+        past, first, second = [checked(spec_id=letter * 64, model_id="org/twin-image",
+                                      image={"digest": "sha256:" + "1" * 8 + digit * 56})
+                               for letter, digit in zip("abc", "345")]
+        past["historical"] = True
+        other = checked(spec_id="d" * 64, model_id="org/twin-image", image={"digest": "sha256:" + "6" * 64})
+
+        def cards(entries):
+            return serve.list_lines(entries, width=44, inventory=None, archive_location="disabled",
+                                    order=NAMES.order, repo=Path(repo))
+
+        def title(row, entries):
+            return serve.compose(row, entries, names=NAMES, node=None, sizes=SIZES, inventory=inventory())["title"]
+
+        with tempfile.TemporaryDirectory() as repo:
+            for current in ([first], [first, second], [first, other]):
+                with self.subTest(specs=[row["spec_id"][:1] for row in current]):
+                    self.assertEqual(cards([past, *current]), cards(current))
+                    for row in current:
+                        self.assertEqual(title(row, [past, *current]), title(row, current))
+
+    def test_recipes_with_matching_short_image_names_keep_their_numbers_when_filtered(self):
+        for shared in (8, 12, 63):
+            rows = [checked(spec_id=letter * 64, model_id="org/twin-image",
+                            image={"digest": "sha256:" + "1" * shared + digit * (64 - shared)})
+                    for letter, digit in zip("abc", "345")]
+            for width in (32, 44, 80, 120):
+                with self.subTest(width=width, shared=shared), tempfile.TemporaryDirectory() as repo:
+                    lines = serve.list_lines(rows, width=width, inventory=None, archive_location="disabled",
+                                             order=NAMES.order, repo=Path(repo),
+                                             leave_out=frozenset([rows[1]["spec_id"]]))
+                    cards = [line.split("\t") for line in lines if line.startswith("spec\t")]
+                    self.assertEqual([card[1] for card in cards], [rows[0]["spec_id"], rows[2]["spec_id"]])
+                    for card, number in zip(cards, (1, 3)):
+                        self.assertIn(f"recipe {number} of 3", card[2])
+                    for line in lines:
+                        visible = line.split("\t")[-1]
+                        self.assertLessEqual(len(visible), width)
+                        self.assertIsNone(FORBIDDEN.search(visible), visible)
+            for number, state in enumerate(rows, 1):
+                plan = serve.compose(state, rows, names=NAMES, node=None, sizes=SIZES, inventory=inventory())
+                self.assertIn(f"org/twin-image (recipe {number} of 3)", plan["title"])
+                self.assertIn(state["spec_id"], plan["steps"][-1]["command"])
+
+    def test_capacity_warning_fits_as_the_first_or_only_card_fact(self):
+        for width in (32, 44, 80, 120):
+            for states in ([row()], [row(), row(spec_id="b" * 64, geometry={"nodes": 1, "tp": 1, "pp": 1})]):
+                with self.subTest(width=width, recipes=len(states)), tempfile.TemporaryDirectory() as repo:
+                    lines = serve.list_lines(states, width=width, inventory=None, archive_location="disabled",
+                                             order=NAMES.order[:2], repo=Path(repo))
+                    cards = [line.split("\t")[-1] for line in lines if line != "gap"]
+                    self.assertTrue(all(len(text) <= width for text in cards), cards)
+                    flat = " ".join(" ".join(cards).split())
+                    self.assertEqual(flat.count("3 machines"), 1, flat)
+                    self.assertIn("needs 3 machines; the cluster has 2 machines", flat)
+
+    def test_recipe_cards_and_review_name_machines_without_changing_identifiers(self):
+        rows = [checked(geometry={"nodes": count, "tp": 1, "pp": count}, spec_id=digit * 64,
+                        model_id="org/node-1", home=HOME) for count, digit in ((1, "a"), (2, "b"))]
+        for width in (32, 44, 80, 120):
+            with self.subTest(width=width), tempfile.TemporaryDirectory() as repo:
+                lines = serve.list_lines(rows, width=width, inventory=None, archive_location="disabled",
+                                         order=NAMES.order, repo=Path(repo))
+                cards = [line.split("\t")[-1] for line in lines if line != "gap"]
+                self.assertTrue(all(len(text) <= width for text in cards), cards)
+                self.assertIn("org/node-1", " ".join(cards))
+                self.assertIn("needs copying to 1 machine", " ".join(" ".join(cards).split()))
+                self.assertEqual(" ".join(cards).count("1 machine"), 2, cards)
+                self.assertEqual(" ".join(cards).count("2 machines"), 1, cards)
+                for state, count in zip(rows, ("1 machine", "2 machines")):
+                    self.assertEqual(sum(card.strip().startswith(count) for card in cards), 1, cards)
+                    review = serve.review_identity(state, rows, NAMES)
+                    self.assertIn(f"Recipe  {count} · tensor parallel 1", review[1])
+                    self.assertIn(state["spec_id"][:12], review[0])
+                self.assertNotRegex(" ".join(cards), r"\d+ nodes?\b")
+        self.assertEqual(self.phrase(rows[0], service={"state": "running", "hosts": []}),
+                         "running on machines not identified")
 
     def test_the_machine_question_starts_where_the_files_are_and_uses_no_low_level_noun(self):
         state = checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home={**HOME, "node_id": "n1"},

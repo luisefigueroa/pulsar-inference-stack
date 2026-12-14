@@ -123,7 +123,7 @@ capture_inventory() {
   local now rc=0
   now=$(date +%s)
   if [ -s "$INVENTORY" ] && [ "$INVENTORY_AT" -gt 0 ] && [ $((now - INVENTORY_AT)) -lt 60 ]; then return 0; fi
-  spin "Checking running services on every node…" bash -c '"$@" 2>"$0"' "$WORK/inventory.err" \
+  spin "Checking running services on every machine…" bash -c '"$@" 2>"$0"' "$WORK/inventory.err" \
     "$REPO_DIR/pulsar" inventory --json >"$INVENTORY.next" || rc=$?
   [ "$rc" -ne 130 ] || return 130
   # A successful partial inventory still names each unobserved machine.
@@ -314,7 +314,7 @@ read_cards() {
 
 # choose_node SPEC [REQUIRED [CURRENT [--resume]]]: a one-node recipe's machine, as its node_id; a two-node
 # recipe's pair of neighbours on a ring, as their node_ids in role order
-# (ID,ID); nothing for any other recipe, which serves on the saved node order.
+# (ID,ID); nothing for any other recipe, which serves on the saved machine order.
 # A choice too wide continues on "line" rows. Back returns 1, Home 90, Ctrl-C 130.
 choose_node() {
   local spec="$1" requested="${2:-}" kind first second title="" default="" start="" index
@@ -380,11 +380,11 @@ PLAN="$WORK/plan.json"
 
 preview_title() {
   case "$1" in
-    files) echo "Looking for model files on every node…" ;;
+    files) echo "Looking for model files on every machine…" ;;
     restore:*) echo "Planning the restore…" ;;
     hf) echo "Checking hf where the files would be downloaded…" ;;
     prepare) echo "Planning the copies…" ;;
-    image) echo "Checking the serving image on each node…" ;;
+    image) echo "Checking the serving image on each machine…" ;;
     start) echo "Running Start's checks without starting…" ;;
     *) echo "Checking…" ;;
   esac
@@ -496,7 +496,7 @@ change_menu() {
     labels+=("Restore the files from the archive instead"); actions+=(archive)
   fi
   if [ "$files" = 1 ] && [ "${#destinations[@]}" -gt 1 ]; then
-    labels+=("Keep the files on another node…"); actions+=(destination)
+    labels+=("Original file location…"); actions+=(destination)
   fi
   # A pull from the registry needs authority of its own, so it is offered by name.
   if [ "$image" = copy ]; then
@@ -508,7 +508,7 @@ change_menu() {
     printf '\nNothing else in this plan can be changed. To serve it on another pair, choose Cancel and the recipe again.\n' | text
     return 0
   elif [ "${#labels[@]}" -eq 0 ]; then
-    printf '\nNothing in this plan can be changed: it serves on the saved node order.\n' | text
+    printf '\nNothing in this plan can be changed: it serves on the saved machine order.\n' | text
     return 0
   fi
   choice=$(_UI_MENU_PATH="$path" _UI_KEEP_PARENT=1 choose_index "Change the plan" "${labels[@]}" "Back") \
@@ -531,8 +531,8 @@ change_menu() {
     pull) IMAGE_SOURCE=pull ;;
     copy) IMAGE_SOURCE=${SERVE_PATH:+copy} ;;
     destination)
-      choice=$(_UI_MENU_PATH="${path:+$path › Which node should keep the files?}" _UI_KEEP_PARENT=2 \
-        choose_index "Which node should keep the files?" "${names[@]}" "Back") \
+      choice=$(_UI_MENU_PATH="${path:+$path › Which machine should keep the files?}" _UI_KEEP_PARENT=2 \
+        choose_index "Which machine should keep the files?" "${names[@]}" "Back") \
         || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
       [ "$choice" -lt "${#destinations[@]}" ] || return 0
       FILES_NODE=${destinations[$choice]} ;;
@@ -870,7 +870,7 @@ import json, sys
 d=json.load(open(sys.argv[1]))
 raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")=="ok" for n in d["nodes"].values()))
 ' "$INVENTORY" "$NODE"; then
-        failed=$index halted="the selected node could not be rechecked before start"
+        failed=$index halted="the selected machine could not be rechecked before start"
         break
       fi
     fi

@@ -44,6 +44,7 @@ what is serving. Output for the Bash menu is tab-separated lines.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import io
 import json
 import os
@@ -80,7 +81,7 @@ READINESS = {
     "restore": "needs restoring from its archive",
     "download": "needs downloading · {size}",
     "too-big": "needs {needed}; the cluster has {have}",
-    "ring": "needs every one of its nodes cabled to the others; the cluster is a ring",
+    "ring": "needs every machine cabled to every other machine; the cluster is a ring",
     "loop": "needs {needed} cabled in a closed loop; the ring has {have}",
     "unsupported": "start unsupported",
     "unknown": "size unknown",
@@ -343,6 +344,10 @@ def ring_pattern(row: dict) -> bool:
     return row["geometry"]["nodes"] > 1 and declares(row.get("container_env"))
 
 
+def machine_count(count: int) -> str:
+    return node_count(count, unit="machine")
+
+
 def readiness(row: dict, *, order: list[str], archive_location: str, sizes: dict,
               service: dict | None, ring: bool = False, host=None, pairs: list[tuple[str, str]] = (),
               topology_id: str | None = None, archives: dict | None = None) -> str:
@@ -360,7 +365,7 @@ def readiness(row: dict, *, order: list[str], archive_location: str, sizes: dict
     is the default placement's alone. "ready to start" carries the age of the
     saved check it rests on."""
     if service and service["state"] in ACTIVE:
-        hosts = ", ".join(service["hosts"]) or "nodes not identified"
+        hosts = ", ".join(service["hosts"]) or "machines not identified"
         if service["state"] == "running":
             return READINESS["running"].format(hosts=hosts)
         return READINESS["service"].format(state=SERVICE_STATES[service["state"]], hosts=hosts)
@@ -368,11 +373,11 @@ def readiness(row: dict, *, order: list[str], archive_location: str, sizes: dict
     if start_unsupported(row):
         return READINESS["unsupported"]
     if order and nodes > len(order):
-        return READINESS["too-big"].format(needed=node_count(nodes), have=node_count(len(order)))
+        return READINESS["too-big"].format(needed=machine_count(nodes), have=machine_count(len(order)))
     if ring and nodes > 2 and not ring_pattern(row):
         return READINESS["ring"]
     if ring and nodes > 2 and nodes != len(order):
-        return READINESS["loop"].format(needed=node_count(nodes), have=node_count(len(order)))
+        return READINESS["loop"].format(needed=machine_count(nodes), have=machine_count(len(order)))
     missing = without_home(row)
     if missing:
         if all(archive_available(row, name, archive_location, archives=archives) for name in missing):
@@ -392,7 +397,7 @@ def readiness(row: dict, *, order: list[str], archive_location: str, sizes: dict
     total = [sizes.get(name) for name in members(row)]
     text = (short_size(sum(total) * count) if total and all(value is not None for value in total)
             else READINESS["unknown"])
-    return READINESS["copy"].format(count=node_count(count), size=text)
+    return READINESS["copy"].format(count=machine_count(count), size=text)
 
 
 def keep_pairs(text: str, room: int) -> str:
@@ -474,7 +479,7 @@ def same_state(row: dict, default: list[str], recorded: list[tuple[str, ...]], h
     named = [placement_words(host, placement) for placement in recorded[:2 if one else 1]]
     rest = len(recorded) - len(named)
     if rest:
-        others = _count(rest, "more node" if one else "more pair", "more nodes" if one else "more pairs")
+        others = _count(rest, "more machine" if one else "more pair", "more machines" if one else "more pairs")
     else:
         others = named.pop()
     return READINESS["verify-or"].format(hosts=", ".join([placement_words(host, default), *named]), others=others)
@@ -497,17 +502,22 @@ def copies_needed(row: dict, serving: list[str]) -> int:
     return len(nodes_needing_copies(row, serving))
 
 
+def _listed_recipes(entries: list[dict]) -> list[dict]:
+    """The Serve catalog before temporary search, comparison and machine filters."""
+    return [row for row in entries if not row.get("historical")]
+
+
 def _facts(rows: list[dict]) -> dict[str, list[str]]:
     """What tells each recipe apart from others of its model, without a digest or
     spec ID long enough to read as one (FORBIDDEN in the vocabulary test): an
-    image is named by 8 characters. Recipes that differ in none of these facts
-    are numbered in catalog order."""
+    image is named by 8 characters. Number recipes in catalog order when
+    their displayed facts match, including after shortening image digests."""
     found: dict[str, list[str]] = {}
-    for spec, facts in distinguishing_facts(rows).items():
+    for spec, facts in distinguishing_facts(rows, unit="machine").items():
         words = []
         for part in facts.sets[0]:
-            if part.startswith("image ") and re.fullmatch(r"image [0-9a-f]{12,}", part):
-                part = part[:len("image ") + 8]
+            if match := re.fullmatch(r"image (?:sha256:)?([0-9a-f]{8})[0-9a-f]{4,}", part):
+                part = "image " + match[1]
             words.append(part)
         found[spec] = words if facts.unique else []
     groups: dict[str, list[str]] = {}
@@ -515,8 +525,9 @@ def _facts(rows: list[dict]) -> dict[str, list[str]]:
         groups.setdefault(row.get("model_id"), []).append(row["spec_id"])
     for specs in groups.values():
         if len(specs) > 1:
+            counts = Counter(tuple(found.get(spec, ())) for spec in specs)
             for index, spec in enumerate(specs, 1):
-                if not found.get(spec):
+                if not found.get(spec) or counts[tuple(found[spec])] > 1:
                     found[spec] = [f"recipe {index} of {len(specs)}"]
     return found
 
@@ -533,8 +544,9 @@ def list_lines(entries: list[dict], *, width: int, inventory: dict | None, archi
     phrases name their nodes (see readiness); on a ring each part of the
     phrase is a card part of its own, so a line breaks only between them."""
     width = max(MIN_WIDTH, min(MAX_WIDTH, width))
-    facts, names = _facts(entries), short_model_names(entries)
-    shown = [row for row in entries if not row.get("historical") and row["spec_id"] not in leave_out]
+    recipes = _listed_recipes(entries)
+    facts, names = _facts(recipes), short_model_names(recipes)
+    shown = [row for row in recipes if row["spec_id"] not in leave_out]
     lines = []
     for index, row in enumerate(shown):
         if index == 0 or shown[index - 1].get("model_id") != row.get("model_id"):
@@ -548,16 +560,18 @@ def list_lines(entries: list[dict], *, width: int, inventory: dict | None, archi
                            sizes=snapshot_sizes(repo, row["spec_id"]),
                            service=own_service(row, inventory, entries), ring=ring, host=host, pairs=pairs,
                            topology_id=topology_id)
-        # The node count, unless a fact or the phrase already names it.
-        count = node_count(row["geometry"]["nodes"])
-        if count not in parts and not phrase.startswith(f"needs {count}"):
+        # Keep one machine count, even when it also distinguishes this recipe.
+        count = machine_count(row["geometry"]["nodes"])
+        if phrase.startswith(f"needs {count}"):
+            parts = [part for part in parts if part != count]
+        elif count not in parts:
             parts.append(count)
         if (row.get("review") or {}).get("status") == "withdrawn":
             parts.insert(0, "withdrawn")
         if ring and host is not None:
             parts += [keep_pairs(part, width - CARD_WRAP_COLUMN) for part in phrase.split(" · ")]
         else:
-            parts.append(phrase)
+            parts.extend(phrase.split(" · "))
         text = _card(parts, width)
         lines.append(f"spec\t{row['spec_id']}\t{text[0]}")
         lines += [f"line\t{line}" for line in text[1:]]
@@ -571,7 +585,8 @@ def _card(parts: list[str], width: int) -> list[str]:
     space (KEEP) in a part holds its words on one line; it prints as a space."""
     import textwrap
     hang = " " * CARD_WRAP_COLUMN
-    lines = [" " * CARD_SPEC_COLUMN + clean(parts[0])]
+    lines = textwrap.wrap(clean(parts[0]), width, initial_indent=" " * CARD_SPEC_COLUMN,
+                          subsequent_indent=hang, break_long_words=True, break_on_hyphens=False)
     for part in parts[1:]:
         part = KEEP.join(clean(piece) for piece in part.split(KEEP))
         if len(lines[-1]) + 3 + len(part) <= width:
@@ -630,7 +645,7 @@ def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, checks: di
     if not available and unknown:
         return [f"unavailable\tNo eligible machine was established. Could not check: {unobserved}."]
     if not available:
-        return ["unavailable\tNo confirmed node passed the Docker and cold-start memory checks."]
+        return ["unavailable\tNo confirmed machine passed the Docker and cold-start memory checks."]
     preferred = recorded_node(row)
     default = min((n for n in names.order if n in available),
                   key=lambda n: (*available[n][:2], n != preferred, -available[n][2]))
@@ -700,7 +715,7 @@ def file_sources(row: dict, *, serving: list[str], order: list[str], archive_loc
     files found on a node with no record naming them, then the archive, then
     a download. SOURCE (archive or download) is the operator's Change…, which
     skips found files. FILES_NODE is where restored or downloaded files go:
-    the first serving node unless the operator changes it (D9); a multi-node
+    the first serving machine unless the operator changes it (D9); a multi-node
     recipe keeps them on a node that home_nodes allows, one of its serving
     nodes where it can. NOT_FOUND names snapshots whose found files
     Download's own plan did not take."""
@@ -860,7 +875,8 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
     # Named nodes (the pair question, or Restart of a service Start ran on
     # them): Prepare, the image and Start name them, in the same order.
     placement = placement_args(row, names, serving, node)
-    told = [part for part in (_facts(entries).get(spec) or []) if part != node_count(nodes)]
+    facts = _facts(_listed_recipes(entries)).get(spec, [])
+    told = [part for part in facts if part != machine_count(nodes)]
     plan: dict = {"kind": PLAN_KIND, "spec_id": spec, "model_id": model, "ready_only": ready_only,
                   "restart": restart, "pair_choice": bool(node and "," in node and asks_for_a_pair(row, names)),
                   "title": (f"{'Get' if ready_only else 'Restart' if restart else 'Serve'} {model}"
@@ -873,7 +889,7 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
         blocked.append(f"This Stack cannot start this recipe: {start_unsupported(row)}.")
         return plan
     if not serving:
-        blocked.append(f"It needs {node_count(nodes)}; the cluster has {node_count(len(order))}."
+        blocked.append(f"It needs {machine_count(nodes)}; the cluster has {machine_count(len(order))}."
                        if nodes > 1 else "No machine was chosen to serve it.")
         return plan
     if names.ring and nodes > 2 and not ring_pattern(row):
@@ -882,13 +898,13 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
         return plan
     if names.ring and nodes > 2 and nodes != len(order):
         from scripts.topology_manifest import RING_LOOP
-        blocked.append(f"Start refuses it: {RING_LOOP}; on this ring only all {node_count(len(order))} form one.")
+        blocked.append(f"Start refuses it: {RING_LOOP}; on this ring only all {machine_count(len(order))} form one.")
         return plan
     silent = [names(item) for item in serving if item in unanswered]
     if silent:
         blocked.append(f"{_list(silent)} did not answer the last cluster check, so Pulsar cannot tell whether "
                        f"{'it is' if len(silent) == 1 else 'they are'} down or gone. Review detected changes… "
-                       "under Cluster… keeps or leaves out a node that does not answer.")
+                       "under Cluster… keeps or leaves out a machine that does not answer.")
     # What runs now, from one inventory: this recipe's own service, and others on its nodes.
     if inventory_error or not inventory:
         blocked.append(f"Running services could not be checked: {inventory_error or 'no inventory'}. "
@@ -952,7 +968,7 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
     # 1. Files: found, restored or downloaded, per required snapshot without a home.
     for found in sources or []:
         name, kind, where = found["snapshot"], found["kind"], found["node"]
-        host = names(where) if where else "the first serving node"
+        host = names(where) if where else "the first serving machine"
         selector = names.selector(where) if where else host
         snapshot = ["--snapshot", str(name)] if name is not None else []
         what = "the model files" if name in (None, "target") else f"the files of {name}, a model it also loads"
@@ -1000,7 +1016,7 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
             blocker, warning = hf_finding(hf, host) if hf is not None else (
                 None, f"hf on {host} was not checked")
             if blocker:
-                blocked.append(blocker + " Change… keeps the files on another node.")
+                blocked.append(blocker + " Change… keeps the files on another machine.")
                 plan["change_node"] = True
             if warning:
                 plan["warnings"].append(warning)
@@ -1080,7 +1096,7 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
             error = error or {"message": "its preview did not return a plan"}
             blocked.append(f"Copying the files cannot be planned: {clean(error.get('message') or 'its preview failed')}.")
             step["facts"] = {"copy_to": without_every_snapshot(serving)}
-            step["sentence"] = "Copy the model files to the serving nodes that lack them."
+            step["sentence"] = "Copy the model files to the serving machines that lack them."
             step["changes"] = "writes prepared copies"
         else:
             # No home yet, or no preview: Prepare's own plan runs when its turn comes.
@@ -1130,12 +1146,12 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
     # 4. Whatever is in the way, stopped directly before Start.
     if not ready_only:
         if service and service["state"] not in ("running",):
-            where = _list(service["hosts"]) or "its nodes"
+            where = _list(service["hosts"]) or "its machines"
             words = SERVICE_STATES.get(service["state"], service["state"])
             stops = [{"conf": spec, "name": model, "hosts": service["hosts"], "port": None, "mib": None,
                       "own": True, "words": words}] + stops
         for stop in stops:
-            where = _list(stop["hosts"]) or "its nodes"
+            where = _list(stop["hosts"]) or "its machines"
             held = []
             if stop.get("port"):
                 held.append(f"port {stop['port']}")
@@ -1273,9 +1289,9 @@ def _restart(plan: dict, row: dict, entries: list[dict], inventory: dict, servic
     current = service_nodes(inventory, spec)
     if current != plan["serving"] or len(set(current)) != len(current):
         blocked.append(f"{model} runs on {_list(observed['hosts'])}, but Start serves it on {_list(hosts)}, so a "
-                       "restart would not use the same nodes.")
+                       "restart would not use the same machines.")
     plan["coexisting"] = [item["conf"] for item in beside]
-    where = _list(observed["hosts"]) or "its nodes"
+    where = _list(observed["hosts"]) or "its machines"
     start = ["./pulsar", "start", ref, *placement]
     plan["steps"] += [
         {"kind": "stop", "authority": True, "projected": False, "node": None,
@@ -1284,7 +1300,7 @@ def _restart(plan: dict, row: dict, entries: list[dict], inventory: dict, servic
          "changes": f"removes the service containers on {where}",
          "command": ["./pulsar", "stop", spec_ref(spec, entries)], "preview": None},
         {"kind": "start", "authority": False, "projected": True, "node": None, "facts": {},
-         "sentence": ("Start it again on the same nodes and wait until it answers. This can take several "
+         "sentence": ("Start it again on the same machines and wait until it answers. This can take several "
                       "minutes. " + key_sentence(plan.get("api_key"))),
          "changes": f"starts the service on {where}", "command": start, "preview": None}]
     plan["stopped"].append({"conf": spec, "name": model, "hosts": list(observed["hosts"]), "in_catalog": True,
@@ -1332,9 +1348,9 @@ def save_plan(services: list[list[str]], *, remove_missing: bool, brief: bool, w
         out.blank()
         out.emit("Pulsar will:")
     steps = [f"Stop {name} on {hosts}. Its model files are kept." for name, hosts in services]
-    change = "without the missing nodes" if remove_missing else "as it is now"
+    change = "without the missing machines" if remove_missing else "as it is now"
     steps.append(f"Ask before saving the cluster {change}.")
-    steps.append("For multiple nodes, show the SSH fingerprints and ask before recording them.")
+    steps.append("For multiple machines, show the SSH fingerprints and ask before recording them.")
     for index, sentence in enumerate(steps, 1):
         number = "" if brief else f"  {index}. "
         out.emit(sentence, number, " " * len(number))
@@ -1578,7 +1594,7 @@ def review_identity(row: dict, entries: list[dict], names: NodeNames) -> list[st
     """Identify the recipe and the original files behind a Home plan."""
     spec = row["spec_id"]
     prefix = human_reference(spec, (entry["spec_id"] for entry in entries))
-    lines = [f"Selected spec  {prefix}", f"Recipe  {recipe_text(row['geometry'])}"]
+    lines = [f"Selected spec  {prefix}", f"Recipe  {recipe_text(row['geometry'], unit='machine')}"]
     for role, member in members(row).items():
         home = (member.get("home") or {}).get("node_id")
         location = names(home) if home else "no recorded location"
@@ -1641,7 +1657,7 @@ def render(plan: dict, *, width: int | None = None) -> str:
     steps = plan["steps"]
     if not steps:
         out.emit("No steps are available." if plan["blocked"] else
-                 "Nothing to do: the files are ready on every serving node.")
+                 "Nothing to do: the files are ready on every serving machine.")
     else:
         out.emit("Planned steps:" if plan["blocked"] else "Pulsar will:")
         for index, step in enumerate(steps, 1):
@@ -1783,7 +1799,7 @@ def check_step(plan: dict, index: int, preview: Any, rc: int = 0, *, names: Node
         extra = sorted(found - approved - set(plan.get("coexisting") or []))
         if extra:
             other = next((stop["name"] for stop in stops if stop["conf"] == extra[0]), extra[0][:12])
-            return "differs", f"{other} now runs on a serving node too, and the plan did not say to stop it"
+            return "differs", f"{other} now runs on a serving machine too, and the plan did not say to stop it"
         if facts["conf"] not in found:
             return "skip", "it no longer runs"
         return "same", ""
@@ -1840,10 +1856,10 @@ def check_step(plan: dict, index: int, preview: Any, rc: int = 0, *, names: Node
         if lacking is None:
             return "blocked", "the image preview did not return its plan"
         if not lacking:
-            return "skip", "the image is already on every serving node"
+            return "skip", "the image is already on every serving machine"
         mode = "pull" if document.get("mode") == "pull-exact-digest" else "copy"
         if mode != facts["mode"] or set(lacking) - set(facts["nodes"]):
-            return "differs", "the image would be staged on other nodes or another way than the plan said"
+            return "differs", "the image would be staged on other machines or another way than the plan said"
         return "same", ""
     return "same", ""
 
@@ -1957,7 +1973,7 @@ def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ra
             # is the operator's own choice here, never part of the plan.
             out.emit("Start refused only because free memory is below the recommended headroom"
                      + (f": {memory}." if memory else ".")
-                     + " Starting anyway can fail or slow other work on those nodes.")
+                     + " Starting anyway can fail or slow other work on those machines.")
             if not guided or "memory" in eligible:
                 choices_.append(("memory", f"Start {plan['model_id']} with less free memory than recommended"))
         if interrupted and step["kind"] in FILE_STEPS + ("prepare",):
@@ -2043,7 +2059,7 @@ def not_checked_text(repo: Path, now=None, *, width: int | None = None) -> str:
     output = io.StringIO()
     TerminalWriter(width=width, stream=output).emit(
         f"The cluster check did not finish: {issues}. Pulsar can still serve on the cluster as saved; a plan "
-        "that needs a node that does not answer stops before it changes anything.", "✗ ", "  ", prefix_role="fail")
+        "that needs a machine that does not answer stops before it changes anything.", "✗ ", "  ", prefix_role="fail")
     return output.getvalue()
 
 
