@@ -2141,8 +2141,10 @@ opens the inventory menu. The list refreshes on return because that menu
 can stop a service. A Stop or Start also invalidates the previous observation.
 
 `No Pulsar service is running` requires a complete inventory. Otherwise
-the list names any machines that did not answer. An unreadable inventory
-leaves **Refresh services**, **Detailed inventory…** and **Back** available.
+the list names any machines that did not answer. An incomplete or unreadable
+inventory offers **Run diagnostics** (`./pulsar doctor`). Closing the report
+returns to the same choices. Use **Refresh services** to check again or
+open **Detailed inventory…**.
 See the [Services labels](#catalog-labels).
 
 Each service has one name on every screen, as home's Serving line has it:
@@ -2178,6 +2180,7 @@ The card also lists GPU work and containers outside Pulsar's control.
 | **View logs** | Show the output of its containers. | `./pulsar logs SPEC` |
 | **Verify running service** | Check the recorded effective recipe, containers and model files on every serving machine. | `./pulsar observe --service-id ID --json` with inventory checks before and after |
 | **Refresh service information** | Update the observed state and placement. | `./pulsar inventory --json` |
+| **Show report again** | When the service report does not fit above the choices, reopen it in the viewer. | Uses the captured report. |
 | **Open in catalog…** | Open the selected spec with the captured service information. | `./pulsar models show SPEC` |
 | **Restart…** | Stop then Start of the same recipe on the same nodes, as a two-step plan that starts on **Cancel** and runs as **Serve a model…**'s plans do. A pair Start ran on named nodes starts again on them, in the same order. Not offered for a modified recipe, or when Start would not run it on the nodes it runs on; the card says why. | `./pulsar stop SPEC`, then `./pulsar start SPEC` (with `--placement-nodes` for a pair on named nodes) |
 | **Switch to another model…** | The Serve list; the plan it builds stops this service directly before Start, even when the new recipe uses other nodes. | the plan's commands |

@@ -199,7 +199,7 @@ def capture_for_menu(cache, work, *, since=0, force=False):
         # files. No completion time suffices. Start a new scan under the lock.
         since = float("inf")
     progress = TerminalWriter()
-    changed = "Storage or cluster settings changed during the check. Choose Look again."
+    changed = "Storage or cluster settings changed during the check. Refresh this page."
     for section, title in zip(SECTIONS, ("Checking model files on every node…", "Reading storage budgets…")):
         announced = False
         while due(cache.record(section, scope), cache.generation(section), time.time(), since=since):

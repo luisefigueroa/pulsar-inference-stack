@@ -1587,6 +1587,26 @@ class BundledGumServe(BundledGum):
                                      json.loads((root / "fixtures/inventory.json").read_text()))
                 self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
 
+    def test_a_short_service_screen_keeps_both_recipe_ids_and_can_reopen_the_report(self):
+        from tests.test_services_menu import inventory, service
+        from tests.test_serve_plan import SPEC
+        effective = "e" * 64
+        for columns, rows in ((80, 12), (32, 24)):
+            with self.subTest(columns=columns, rows=rows):
+                root, script = self.fixture()
+                document = inventory(dict(service(SPEC, matches=False), selected_spec_id=SPEC, spec_id=effective))
+                (root / "fixtures/inventory.json").write_text(json.dumps(document))
+                script = "export PULSAR_MENU_PARENT=Home\n" + script.replace("/serve-menu.sh", "/services-menu.sh")
+                code, out = self.drive(script, b"\r", ready=b"esc back", columns=columns, rows=rows, then=[
+                    (b"esc back", b"\x1b[A\r"), (b"navigate", b"q"), (b"esc back", b"\x1b"), (b"esc back", b"\x03")])
+                self.assertEqual(code, 130, out)
+                screen = " ".join(" ".join(views(out, rows, columns)[1]).split())
+                self.assertIn(f"Modified recipe · selected [{SPEC[:12]}] · effective [{effective[:12]}]", screen)
+                self.assertIn("Show report again", screen)
+                self.assertIn("> View logs", screen)
+                self.assertIn("Published", out)
+                self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
+
     def test_switch_returns_to_the_same_service_then_the_same_list_item(self):
         from tests.test_services_menu import inventory, service
         from tests.test_serve_plan import SPEC, OTHER

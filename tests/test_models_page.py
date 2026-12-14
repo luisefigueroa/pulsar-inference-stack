@@ -411,6 +411,25 @@ class FreeUpSpace(unittest.TestCase):
         self.assertIn("What removing org/model would free on spark-3 is unknown: its files there could not be fully "
                       "checked, so nothing is offered for it. Choose Look again.", [text for text, _ in blocked])
         self.assertTrue(mp.compose(found, f"purge:{SPEC}")["blocked"])
+        found.caller = "storage"
+        self.assertIn("Choose Refresh storage information.", flat(mp.intent_screen(found, "free", width=32)))
+
+    def test_storage_guidance_names_the_actual_refresh_backup_and_download_routes(self):
+        source = cluster([recipe()], files([], nodes=[node("n0", "spark-1", unread=True)]))
+        source.caller = "storage"
+        for intent in ("free", "move"):
+            screen = flat(mp.intent_screen(source, intent, width=44))
+            self.assertIn("Refresh storage information", screen)
+            self.assertNotIn("Look again", screen)
+        source = cluster([], files([new_model()]))
+        source.caller = "storage"
+        for intent, heading in (("backup", "Back up a model"), ("check", "Verify backups"),
+                                ("move", "Move model files")):
+            screen = flat(mp.intent_screen(source, intent, width=44))
+            self.assertTrue(screen.startswith(heading), screen)
+        for intent in ("free", "backup", "move"):
+            self.assertIn("Download a model without a recipe", flat(mp.intent_screen(source, intent)))
+        self.assertIn("Back up a model…", flat(mp.intent_screen(source, "check")))
 
     def test_cleanup_orders_positive_and_zero_before_unknown_and_counts_every_unfinished_copy(self):
         stages = [{"path": f"/fixture/views/.pending-{i}", "kind": "incomplete",

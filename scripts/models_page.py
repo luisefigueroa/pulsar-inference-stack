@@ -218,6 +218,7 @@ class Cluster:
                  pairs: list[tuple[str, str]] = (), topology_id: str | None = None,
                  saved: dict[str, str] | None = None, budget_checked_at: str | None = None,
                  archive_root: str | None = None):
+        self.caller = ""
         self.saved = dict(saved or {})
         from model_library.file_inventory import _unread
         # A saved ring's neighbouring pairs (serve_plan.ring_pairs) and the saved
@@ -239,6 +240,20 @@ class Cluster:
         self.facts = _facts(self.entries)
 
     # -- names ----------------------------------------------------------------
+
+    def action(self, label: str) -> str:
+        """Name the choice visible from this menu, preserving the standalone wording."""
+        if not self.caller:
+            return label
+        return {
+            "Look again": "Refresh storage information" if self.caller == "storage" else "Refresh model information",
+            DOWNLOAD_LABEL: "Models… → Download a model without a recipe…",
+            READY_LABEL: "Models… → Browse catalog… → Prepare without starting",
+            FIND_LABEL: "Models… → Register existing model files…",
+            CHECK_LABEL: "Verify backups…",
+            BACKUP_LABEL: "Back up a model…",
+            MOVE_LABEL: "Move model files…",
+        }.get(label, label)
 
     def hostname(self, node_id: str | None) -> str:
         for node in self.nodes:
@@ -444,10 +459,15 @@ class Cluster:
 # ---------------------------------------------------------------------------
 
 NO_MANIFEST = "their manifest, the list of the files and their hashes, is not saved in this checkout"
-# What saves it: Download's own reuse writes the manifest of files it finds on the node it is given.
 SAVE_MANIFEST = (f"{DOWNLOAD_LABEL} saves it: choose it for the same model, commit and node; it keeps the files "
                  "there and downloads nothing.")
 
+
+def save_manifest_hint(cluster: Cluster) -> str:
+    if not cluster.caller:
+        return SAVE_MANIFEST
+    return (f"{cluster.action(DOWNLOAD_LABEL)} saves it. Choose the same model, commit and node. "
+            "Pulsar keeps the files there and downloads nothing.")
 
 
 def _model(entry: dict) -> str:
@@ -783,12 +803,12 @@ def page(cluster: Cluster, *, width: int | None = None) -> str:
     holders = [item["node"] for item in found["register"]] + [node for item in found["adopt"] for node in item["nodes"]]
     if holders:
         # Catalog files the scan found that no record names: on no line above, so said here.
-        out.emit(f"Files Pulsar has no record of are on {cluster.hosts(holders)}; {FIND_LABEL} records them.",
+        out.emit(f"Files Pulsar has no record of are on {cluster.hosts(holders)}; {cluster.action(FIND_LABEL)} records them.",
                  label(), more)
     if first and cluster.unread:
         out.emit("No model files were confirmed. Files on unchecked nodes are unknown.", label(), indent)
     elif first:
-        out.emit(f"No model in the catalog has files on the cluster. Serve a model… or {READY_LABEL} brings one.",
+        out.emit(f"No model in the catalog has files on the cluster. Serve a model… or {cluster.action(READY_LABEL)} brings one.",
                  label(), indent)
     others = [row for row in cluster.entries if row["spec_id"] not in shown_specs]
     if others and shown_specs and not cluster.unread:
@@ -932,7 +952,7 @@ def free_options(cluster: Cluster) -> tuple[list[dict], list[tuple[str, tuple[st
         verb = "does" if len(cluster.unread) == 1 else "do"
         blocked.append((f"{hosts} could not be checked, so the files and room there are unknown, not absent. "
                         f"Removing, moving or keeping files needs every node to answer, so nothing is offered "
-                        f"until {hosts} {verb}; choose Look again.", None))
+                        f"until {hosts} {verb}. Choose {cluster.action('Look again')}.", None))
         return removable, blocked
     facts = {spec: purge_facts(cluster, spec) for spec in cluster.catalog}
     for spec, fact in facts.items():
@@ -949,8 +969,8 @@ def free_options(cluster: Cluster) -> tuple[list[dict], list[tuple[str, tuple[st
         if fact["unknown_on"]:
             # Purge needs every copy observed; a size without them would read as the whole.
             blocked.append((f"What removing {name} would free on {cluster.hosts(fact['unknown_on'])} is unknown: its "
-                            "files there could not be fully checked, so nothing is offered for it. Choose Look "
-                            "again.", None))
+                            "files there could not be fully checked, so nothing is offered for it. "
+                            f"Choose {cluster.action('Look again')}.", None))
             continue
         unfinished = fact["unfinished"]
         if fact["freed"]:
@@ -997,7 +1017,7 @@ def free_options(cluster: Cluster) -> tuple[list[dict], list[tuple[str, tuple[st
             # Copies with no home recorded: no command of this page selects them.
             blocked.append((f"{what}, and they have no home recorded, so this page does not remove them.", None))
         elif item["stays"] == NO_MANIFEST:
-            blocked.append((f"{what}, and {NO_MANIFEST}, so this page does not remove them. {SAVE_MANIFEST}",
+            blocked.append((f"{what}, and {NO_MANIFEST}, so this page does not remove them. {save_manifest_hint(cluster)}",
                             None))
         elif item["stays"]:
             blocked.append((f"{what}. They stay: {item['stays']}.", None))
@@ -1259,7 +1279,7 @@ def move_page_options(cluster: Cluster) -> tuple[list[tuple[str, str]], list[str
     if cluster.unread:
         hosts = cluster.hosts(cluster.unread)
         lines.append(f"{hosts} could not be checked, and a move needs every node to answer, so nothing is offered. "
-                     "Choose Look again on the page before this one.")
+                     f"Choose {cluster.action('Look again')} on the previous page.")
         return [("back", "Back")], lines
     for entry in cluster.snapshots:
         locations = entry.get("locations") or []
@@ -1288,7 +1308,7 @@ def move_page_options(cluster: Cluster) -> tuple[list[tuple[str, str]], list[str
         elif home.get("container_references") != []:
             stays = "the containers there could not be checked"
         elif not entry.get("catalog_specs") and entry["snapshot_manifest_id"] not in cluster.saved:
-            stays = f"{STATUS_WORDS['unused']}, and {NO_MANIFEST}. {SAVE_MANIFEST.rstrip('.')}"
+            stays = f"{STATUS_WORDS['unused']}, and {NO_MANIFEST}. {save_manifest_hint(cluster).rstrip('.')}"
         elif not move_destinations(cluster, entry["snapshot_manifest_id"]):
             stays = "no other node can take it: none has room for it, or none serves its recipe"
         else:
@@ -1361,7 +1381,7 @@ def keep_options(cluster: Cluster) -> tuple[list[tuple[str, str]], list[str]]:
                 lines.append(f"{name}: whether its copies are kept could not be read.")
             else:
                 lines.append(f"{name} has no copies on its serving nodes, so there is nothing to keep yet; "
-                             f"{READY_LABEL} makes them.")
+                             f"{cluster.action(READY_LABEL)} makes them.")
             continue
         if loose:
             lines.append(f"{name}: {STATUS_WORDS['not-kept']} on {cluster.hosts(loose)}"
@@ -1391,7 +1411,7 @@ def backup_options(cluster: Cluster) -> tuple[list[tuple[str, str]], list[str]]:
         if not item["archived"] and item["file"] and item["home"].get("state") == "present":
             choices.append(("backup-files:" + item["id"], f"Back up {item['name']}"))
         elif not item["archived"] and not item["file"]:
-            line += f" This page cannot back it up: {NO_MANIFEST}. {SAVE_MANIFEST}"
+            line += f" This page cannot back it up: {NO_MANIFEST}. {save_manifest_hint(cluster)}"
         lines.append(line)
     return choices + [("back", "Back")], lines
 
@@ -1412,21 +1432,21 @@ def check_options(cluster: Cluster) -> tuple[list[tuple[str, str]], list[str]]:
         if item["file"]:
             choices.append(("check-files:" + item["id"], f"Check the archive of {item['name']}"))
         else:
-            line += f" This page cannot check it: {NO_MANIFEST}. {SAVE_MANIFEST}"
+            line += f" This page cannot check it: {NO_MANIFEST}. {save_manifest_hint(cluster)}"
         lines.append(line)
     return choices + [("back", "Back")], lines
 
 
-INTENTS = {"keep": (KEEP_LABEL.rstrip("…"),
+INTENTS = {"keep": (KEEP_LABEL,
                     "Pulsar marks a model's copies as kept (pinned), so Free up space… never offers them and "
                     "Purge refuses them until you stop keeping it."),
-           "backup": (BACKUP_LABEL.rstrip("…"),
+           "backup": (BACKUP_LABEL,
                       "Pulsar copies every required set of a model's files from its home into the archive. An "
                       "archive already there is verified, never replaced."),
-           "move": (MOVE_LABEL.rstrip("…"),
+           "move": (MOVE_LABEL,
                     "Pulsar copies a model's home, the copy it keeps, to the node you choose, checks every file "
                     "there, then deletes it on the old node. Nothing is lost if the move stops."),
-           "check": (CHECK_LABEL.rstrip("…"),
+           "check": (CHECK_LABEL,
                      "Pulsar reads each archive of a model and compares it with its expected file hashes. "
                      "Nothing is changed.")}
 
@@ -1441,6 +1461,7 @@ def intent_screen(cluster: Cluster, intent: str, *, width: int | None = None) ->
     output = io.StringIO()
     out = TerminalWriter(width=width, stream=output)
     title, explain = INTENTS[intent]
+    title = cluster.action(title).rstrip("…")
     _, lines = INTENT_OPTIONS[intent](cluster)
     out.emit(title, role="heading")
     out.blank()
@@ -1454,7 +1475,7 @@ def intent_screen(cluster: Cluster, intent: str, *, width: int | None = None) ->
         out.emit({"keep": "No model has copies on the cluster to keep.",
                   "move": "No model has a home on the cluster to move.",
                   "backup": "No model has files on the cluster to back up.",
-                  "check": f"No model has an archive recorded. {BACKUP_LABEL} makes one."}[intent])
+                  "check": f"No model has an archive recorded. {cluster.action(BACKUP_LABEL)} makes one."}[intent])
     for line in lines:
         out.emit(line, "  ", "    ")
     return output.getvalue().replace(KEEP, " ")
@@ -1599,7 +1620,7 @@ def find_items(cluster: Cluster, selected: str = "") -> dict:
             name = clean(entry.get("model_id") or "the model")
             if not location.get("bindings_observed", True):
                 cannot.append(f"A copy of {name} on {cluster.host(node)}: the records there could not be read, so "
-                              "whether Pulsar has a record of it is unknown. Choose Look again.")
+                              f"whether Pulsar has a record of it is unknown. Choose {cluster.action('Look again')}.")
                 continue
             match = _folder_recipe(cluster, entry, location)
             if match is None:
@@ -1712,7 +1733,7 @@ def compose(cluster: Cluster, target: str, *, previews: dict | None = None, arch
             "notes": [], "footer": [], "choices": [], "done": "", "archive_first": archive_first}
     if cluster.unread and kind in ("purge", "cluster", "move", "clear", "keep", "unkeep", "files", "move-files"):
         plan["blocked"].append(f"{cluster.hosts(cluster.unread)} could not be checked, and this needs every node "
-                               "to answer. Choose Look again once it does.")
+                               f"to answer. Choose {cluster.action('Look again')} once it does.")
     builder = {"purge": _purge_plan, "clear": _purge_plan, "cluster": _cluster_plan, "move": _move_plan,
                "keep": _pin_plan, "unkeep": _pin_plan, "backup": _backup_plan, "check": _check_plan,
                "find": _find_plan, "restore": _restore_plan, "files": _files_plan, "move-files": _files_move_plan,
@@ -2117,7 +2138,7 @@ def _purge_plan(cluster: Cluster, plan: dict, spec: str) -> None:
                                "first; this plan never does that on its own.")
     if fact.get("unknown_on") and not cluster.unread:
         plan["blocked"].append(f"Its files on {cluster.hosts(fact['unknown_on'])} could not be fully checked, so what "
-                               "this would delete there is unknown. Choose Look again.")
+                               f"this would delete there is unknown. Choose {cluster.action('Look again')}.")
     for text, _ in _users_text(cluster, spec, [item for item in fact.get("users") or []]):
         plan["blocked"].append(text)
     home = (f"Its home on {cluster.hosts(fact['homes'])}, the copy Pulsar keeps, stays, so serving it again copies "
@@ -2348,7 +2369,7 @@ def _files_backup_plan(cluster: Cluster, plan: dict, manifest: str) -> None:
     if cluster.archive_location != "configured":
         plan["blocked"].append("Backups need the archive location; Cluster… → Settings… sets it.")
     if item["archived"]:
-        plan["notes"].append(f"Archived already; {_archive_words(item)}. {CHECK_LABEL} checks it again.")
+        plan["notes"].append(f"Archived already; {_archive_words(item)}. {cluster.action(CHECK_LABEL)} checks it again.")
     else:
         plan["steps"].append(_files_archive_step(cluster, item))
     plan["footer"] = ["Nothing on the nodes changes. No archive is replaced or deleted."]
@@ -2361,7 +2382,7 @@ def _files_check_plan(cluster: Cluster, plan: dict, manifest: str) -> None:
     if cluster.archive_location != "configured":
         plan["blocked"].append("Checking archives needs the archive location; Cluster… → Settings… sets it.")
     if not item["archived"]:
-        plan["notes"].append(f"No archive recorded; {BACKUP_LABEL} makes one.")
+        plan["notes"].append(f"No archive recorded; {cluster.action(BACKUP_LABEL)} makes one.")
     else:
         plan["steps"].append(_step(
             "verify", f"Read the archive of {item['name']} ({_size(item['size'])}) and compare it with its expected "
@@ -2395,7 +2416,7 @@ def _pin_plan(cluster: Cluster, plan: dict, spec: str) -> None:
                                 "copies": _copy_scope(cluster, spec, purge=False)},
                                authority=False, entries=cluster.entries))
     if not pinned and not loose:
-        plan["blocked"].append(f"{name} has no copies on its serving nodes to keep; {READY_LABEL} "
+        plan["blocked"].append(f"{name} has no copies on its serving nodes to keep; {cluster.action(READY_LABEL)} "
                                "makes them.")
     plan["footer"] = ["Nothing is copied or deleted."]
     plan["done"] = f"{name} is kept on the cluster" if pin else f"{name} is no longer kept"
@@ -2440,7 +2461,7 @@ def _backup_plan(cluster: Cluster, plan: dict, spec: str) -> None:
         what = _what(row, snapshot)
         if kind == "verified":
             plan["notes"].append(f"{what[0].upper() + what[1:]}: archived already, verified "
-                                 f"{age_text(age) if age is not None else '(age unknown)'}; {CHECK_LABEL} checks "
+                                 f"{age_text(age) if age is not None else '(age unknown)'}; {cluster.action(CHECK_LABEL)} checks "
                                  "it again.")
             continue
         location = homes.get(snapshot)
@@ -2472,7 +2493,7 @@ def _check_plan(cluster: Cluster, plan: dict, spec: str) -> None:
     for snapshot, (kind, _) in cluster.archives(spec).items():
         what = _what(row, snapshot)
         if kind not in ("verified", "present"):
-            plan["notes"].append(f"{what[0].upper() + what[1:]}: no archive recorded; {BACKUP_LABEL} makes one.")
+            plan["notes"].append(f"{what[0].upper() + what[1:]}: no archive recorded; {cluster.action(BACKUP_LABEL)} makes one.")
             continue
         size = _size(cluster.snapshot_size(spec, snapshot))
         args = _snapshot_args(row, snapshot)
@@ -2638,7 +2659,8 @@ def _find_plan(cluster: Cluster, plan: dict, selected: str) -> None:
     if items["unknown"]:
         hosts = cluster.hosts(items["unknown"])
         plan["unknown"] = (f"{hosts} could not be checked, so the files there are unknown, not absent, and nothing "
-                           f"is offered there. Choose Look again once {'it answers' if len(items['unknown']) == 1 else 'they answer'}.")
+                           f"is offered there. Choose {cluster.action('Look again')} once "
+                           f"{'it answers' if len(items['unknown']) == 1 else 'they answer'}.")
     for item in items["register"]:
         row = cluster.catalog[item["spec"]]
         host = cluster.host(item["node"])
@@ -3164,6 +3186,7 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--budget")
         command.add_argument("--catalog", help="the catalog list JSON; standard input when omitted")
         command.add_argument("--archive-location", choices=sorted(ARCHIVE_LOCATION))
+        command.add_argument("--caller", choices=("models", "storage"), default="")
     for name in ("render", "steps", "choices-of"):
         command = sub.add_parser(name)
         command.add_argument("--plan", required=True)
@@ -3211,6 +3234,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 entries = _entries(sys.stdin)
             cluster = _cluster(args, entries)
+            cluster.caller = args.caller
             if args.command == "local":
                 local_menu(cluster, args.selected, info=args.info, width=width)
             elif args.command == "after-backup":
