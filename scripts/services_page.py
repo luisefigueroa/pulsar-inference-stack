@@ -141,11 +141,15 @@ class Page:
         self.from_home = from_home
         self.repo_root = repo_root
         self.incomplete = ""
+        self.unconfirmed_stop = False
         if from_home and not self.unobserved:
             # A structurally valid inventory can omit a machine entirely. Check the
             # same membership as the stop review before showing an empty list.
-            from scripts.stop_review import Refusal, members
+            from scripts.stop_review import Refusal, confirmed_owner, members, stop_candidate
             from scripts.topology_manifest import TopologyError, extract_topology
+            # A disputed service can be read-only and absent from the selectable list.
+            self.unconfirmed_stop = any(stop_candidate(item) and not confirmed_owner(item)
+                                        for item in inventory["services"])
             try:
                 members(inventory, extract_topology(topology or {}).get("topology_id"), self.names.order)
             except (Refusal, TopologyError) as exc:
@@ -265,11 +269,11 @@ class Page:
             if from_home:
                 actions = [("again", "Refresh services"), ("inventory", "Detailed inventory…")]
                 listed = self.order()
-                if partial:
+                if partial or (not listed and self.unconfirmed_stop):
                     actions.append(("doctor", "Run diagnostics"))
                 elif not listed:
                     actions.insert(0, ("serve", "Serve a model…"))
-                elif all(not self.service(key)[0]["stop_reason"] for key, _ in listed):
+                elif not self.unconfirmed_stop and all(not self.service(key)[0]["stop_reason"] for key, _ in listed):
                     actions += everything
                 return actions + [("back", "Back")]
             if not self.order():
@@ -358,6 +362,8 @@ class Page:
             elif self.blind:
                 out.emit(f"{STATUS_WORDS['none-seen']}, but a node could not be observed, so what runs there is "
                          "unknown, not absent.", role="heading")
+            elif self.unconfirmed_stop:
+                out.emit("Pulsar could not verify service ownership. Check Detailed inventory.", role="heading")
             else:
                 out.emit(f"{STATUS_WORDS['none-running']}.", role="heading")
             field("Seen", f"{STATUS_WORDS['seen']} {self.age}")
@@ -366,6 +372,8 @@ class Page:
             out.emit("1 Pulsar service" if count == 1 else f"{count} Pulsar services", role="heading")
             field("Seen", f"{STATUS_WORDS['seen']} {self.age}")
             self._unknown(field)
+            if self.unconfirmed_stop and not self.blind:
+                field("Stop all", "Pulsar could not verify every service. Check Detailed inventory.", "warn")
         else:
             self._card(conf, out, field, heading=heading)
             self._unknown(field)

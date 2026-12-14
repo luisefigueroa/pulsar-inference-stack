@@ -1169,6 +1169,9 @@ else:"""))
         self.assertEqual(preview[-3:], ["switch", SPEC, OTHER])
         self.assertEqual(applied, ["apply", "0" * 64, *preview[1:]])
         self.assertEqual(self.ran(), [f"start {SPEC}"])
+        shown = " ".join(result.stdout.rsplit("Same as:", 1)[-1].split())
+        self.assertIn(f"./pulsar start {SPEC[:12]}", shown)
+        self.assertNotIn("./pulsar stop", shown)
 
     def test_changed_identity_requires_a_new_plan_and_does_not_offer_restoration(self):
         log = self.reviewed_stops(apply=(3,))
@@ -1181,6 +1184,17 @@ else:"""))
         self.assertEqual(self.menus()[-1][1:], ["Plan again from the state as it is now", "Back"])
         self.assertIn("Start did not run.", result.stdout)
         self.assertNotIn("Still serving", result.stdout)
+
+    def test_a_busy_lifecycle_lock_cannot_report_a_partial_stop_or_continue_to_start(self):
+        log = self.reviewed_stops(apply=(75,))
+        result = self.run_menu(["Restart service", "yes", "enter"], "--restart", OTHER, PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([json.loads(line)[0] for line in log.read_text().splitlines()], ["preview", "apply"])
+        self.assertEqual(self.ran(), [])
+        self.assertEqual(self.menus()[-1][1:], ["Plan again from the state as it is now", "Back"])
+        self.assertIn("Nothing was stopped.", result.stdout)
+        self.assertIn("Stop and Start did not run.", result.stdout)
+        self.assertNotIn("Stop did not finish.", result.stdout)
 
     def test_a_partial_stop_cannot_continue_or_offer_an_automatic_retry(self):
         log = self.reviewed_stops(apply=(1,))

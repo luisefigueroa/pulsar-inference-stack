@@ -214,14 +214,24 @@ def _recorded(store, row):
     return binding(plan)
 
 
-def recorded_bindings(store, *, skip_invalid=False):
+def recorded_bindings(store, *, skip_invalid=False, selected_spec_id=None, observed_plan_ids=()):
     """The binding of every active service record. A retired record's plan is
     kept as history and proves nothing about a container. SKIP_INVALID leaves
-    out a record whose plan does not validate, which then proves nothing."""
+    out a record whose plan does not validate, which then proves nothing.
+    A selected stop checks every index for that spec and every observed
+    launch ID. Keep duplicate bindings so an ambiguous index cannot pass."""
     result = []
     for row in store.records('services'):
         try:
-            result.append(_recorded(store, row))
+            if selected_spec_id is not None:
+                spec = checked_id(row['selected_spec_id'])
+                plan_id = checked_id(row['plan_id'])
+                if spec != selected_spec_id and plan_id not in observed_plan_ids:
+                    continue
+            active = _recorded(store, row)
+            if selected_spec_id is not None and (active['selected_spec_id'] != spec or active['plan_id'] != plan_id):
+                raise ValueError('service index differs from saved plan')
+            result.append(active)
         except (ValueError, KeyError, TypeError):
             if not skip_invalid:
                 raise

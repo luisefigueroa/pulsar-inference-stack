@@ -160,6 +160,12 @@ reviewed_stop stop "$2"
         self.assertEqual(calls, [["preview", "stop", "a" * 64]])
         self.assertNotIn("Stop the service", output)
 
+    def test_a_busy_lifecycle_lock_precedes_any_removal_and_never_retries(self):
+        code, output, calls = self.stop_review(b"y", apply=(75,))
+        self.assertEqual(code, 3, output)
+        self.assertIn("Nothing was stopped.", output)
+        self.assertEqual([c[0] for c in calls], ["preview", "apply"])
+
     def test_a_partial_stop_is_not_retried(self):
         code, output, calls = self.stop_review(b"y", apply=(1,))
         self.assertEqual(code, 2, output)

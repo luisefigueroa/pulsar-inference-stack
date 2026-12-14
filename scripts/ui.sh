@@ -848,6 +848,10 @@ reviewed_stop() {
     "$runner" apply "$approval" "$@" || rc=$?
     case "$rc" in
       0) return 0 ;;
+      75)
+        STOP_APPLY_STARTED=0
+        printf '\nThe model library is busy. Nothing was stopped. Review the services when it is free.\n'
+        return 3 ;;
       3)
         STOP_REVIEW_CHANGED=1
         # A service can be reviewed again only against its original

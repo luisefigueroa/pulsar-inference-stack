@@ -40,7 +40,7 @@ def members(inventory, topology_id, node_ids):
                 "the inventory and saved machine order differ")
         host = display(node.get("hostname") or name)
         require(node.get("probe_status") == "ok" and isinstance(node.get("containers"), list),
-                f"could not check containers on {host}")
+                f"could not check containers on {host}. Check cluster health and refresh the service list")
         found[index] = dict(index=index, node_id=node_ids[index], key=name, host=host)
     require(node_ids and len(set(node_ids)) == len(node_ids) == len(found),
             "the inventory does not cover the saved cluster")
@@ -84,11 +84,29 @@ def partial_placement(service, ranks, inventory, machines, record):
     return placement
 
 
+def stop_candidate(service):
+    """Stop all must account for every claim of Pulsar management, including disputed ones."""
+    return service.get("ownership") in ("managed", "mismatch") or any(
+        (r.get("labels") or {}).get(PREFIX + "managed") == "true" for r in service["ranks"])
+
+
+def confirmed_owner(service):
+    return service.get("ownership") == "managed" and service.get("safe_to_stop") is True
+
+
 def service_scope(service, inventory, machines, records, action):
     conf = checked_id(service["conf"])
-    require(service.get("ownership") == "managed" and service.get("safe_to_stop") is True,
-            f"could not prove ownership of service [{conf[:12]}]")
     ranks = sorted(service["ranks"], key=rank_order)
+    if not confirmed_owner(service):
+        # An exited trial can have a valid recorded placement that the
+        # ordinary inventory cannot prove. Never substitute a direct stop.
+        plans = {(r.get("labels") or {}).get(PLAN_LABEL) for r in ranks}
+        if any(row.get("guarded") and row["selected_spec_id"] == conf == service.get("selected_spec_id")
+               and row["spec_id"] == service.get("spec_id") and row["topology_id"] == inventory["topology_id"]
+               and plans == {row["plan_id"]} for row in records):
+            raise Refusal(f"check the recorded guarded trial for [{conf[:12]}]. After its controller exits, "
+                          "./pulsar stop SPEC removes the remaining containers without asking")
+        raise Refusal(f"could not prove ownership of service [{conf[:12]}]. Check Detailed inventory")
     # Inventory calls mixed running and exited containers degraded even
     # when every role is present. Missing roles still need proof of absence.
     degraded = service.get("state") == "degraded"
@@ -166,8 +184,7 @@ def scope(inventory, topology_id, node_ids, records, action, specs):
     for service in inventory["services"]:
         conf = service.get("conf")
         if global_stop:
-            if service.get("ownership") not in ("managed", "mismatch") and not any(
-                    (r.get("labels") or {}).get(PREFIX + "managed") == "true" for r in service["ranks"]):
+            if not stop_candidate(service):
                 continue
         elif conf not in wanted:
             continue
@@ -274,7 +291,17 @@ def main():
     store = Store(args.state_root)
     try:
         inventory = json.load(sys.stdin)
-        inputs = args.topology, args.node, recorded_bindings(store), args.action, args.spec
+        # A broken plan for an unrelated service cannot contribute
+        # evidence to an individual stop. Group stops check all records.
+        if args.action == "stop" and len(args.spec) == 1:
+            spec = checked_id(args.spec[0])
+            observed = {(rank.get("labels") or {}).get(PLAN_LABEL)
+                        for service in inventory["services"] if service.get("conf") == spec
+                        for rank in service["ranks"]}
+            records = recorded_bindings(store, selected_spec_id=spec, observed_plan_ids=observed)
+        else:
+            records = recorded_bindings(store)
+        inputs = args.topology, args.node, records, args.action, args.spec
         if args.reference:
             with open(args.reference, encoding="utf-8") as stream:
                 review = planned_scope(inventory, json.load(stream), *inputs)
