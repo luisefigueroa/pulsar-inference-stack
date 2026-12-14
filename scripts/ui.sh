@@ -510,6 +510,7 @@ choose_recipe_index() {
 # where it can (see _ui_card_page). Long plain labels become cards too.
 # PULSAR_CHOOSE_DEFAULT=N starts the cursor on option N.
 # _UI_CHOOSE_ABOVE reserves rows for a summary above this menu.
+# _UI_OPTIONAL_GAPS counts trailing newlines added to group single-line actions.
 # Ordinary submenus can pass their path in _UI_MENU_PATH. From the third
 # submenu on, Home follows Back and returns 90 through each caller. A
 # standalone command, confirmation, input or report has no menu path.
@@ -570,6 +571,11 @@ choose_index() {
     rows=$((rows - extra))
     if [[ ${_UI_CHOOSE_ABOVE:-} =~ ^[1-9][0-9]*$ ]]; then rows=$((rows - _UI_CHOOSE_ABOVE)); fi
     limit=$((rows - 6))
+    # Drop optional separators before paging. Only now do we know the
+    # height of the wrapped title and whether the list includes Home.
+    if [[ ${_UI_OPTIONAL_GAPS:-} =~ ^[1-9][0-9]*$ ]] && (( $# + _UI_OPTIONAL_GAPS + 5 > rows )); then
+      set -- "${@%$'\n'}"
+    fi
   fi
   for option in "$@"; do
     [[ "$option" != *$'\n'* ]] || formatted=1

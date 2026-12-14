@@ -959,6 +959,18 @@ raise SystemExit(rc)
         self.assertEqual(actions, [["pulsar", "start", spec, "--node", "fixture-node"]])
         self.assertIn("serving machines changed", result.stderr)
 
+    def test_catalog_heading_distinguishes_saved_results_from_a_filtered_list(self):
+        self.UI += '\nprompt_input() { _pop "$MENU_ANSWERS"; }\n'
+        _, result, actions, choices, questions = self.browse(
+            ["Search by model name…", "EXAMPLE/", "Back"],
+            env_extra=lambda _: {"FIXTURE_ROWS": "24", "FIXTURE_COLUMNS": "80"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count("Showing all catalog specs"), 1)
+        self.assertEqual(result.stdout.count("Showing matching catalog specs"), 1)
+        self.assertEqual(result.stdout.count("File information from saved observations"), 2)
+        self.assertIn("Search by model name… (EXAMPLE/)", choices)
+        self.assertEqual((actions, questions), ([], ""))
+
     def test_browse_submenus_are_local_and_offer_all_eligible_actions_in_plain_words(self):
         from tests.test_cluster_menu import FORBIDDEN
         from model_library.catalog_menu import BROWSE_LABELS
