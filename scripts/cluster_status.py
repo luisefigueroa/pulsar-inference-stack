@@ -93,7 +93,7 @@ STATUS_WORDS = {
     "room-for": "room for",
     "past": "past its reserve or copy budget by",
     "headroom": "headroom not observed",
-    "not-observed-yet": "not observed yet",
+    "not-checked": "Not checked",
     "none-running": "none running",
     "unknown": "unknown",
     "remain": "remain",
@@ -231,7 +231,7 @@ def answered_text(records: Records, *, compact: bool = False, home: bool = False
         return STATUS_WORDS["since-saved"] + (route if home else f"; {CHECK} looks")
     changes = records.changes
     if not changes:
-        return "Not checked" + route if home else f"{STATUS_WORDS['not-checked-yet']}; {CHECK} looks"
+        return STATUS_WORDS["not-checked"] + route if home else f"{STATUS_WORDS['not-checked-yet']}; {CHECK} looks"
     total = len(records.nodes)
     check = _check(records)
     checked = _stamp((check or {}).get("checked_at"))
@@ -436,7 +436,7 @@ def serving_rows(records: Records, entries: list[dict], room: int) -> list[str]:
     if records.inventory_unreadable:
         return [unavailable]
     if records.inventory is None:
-        return [f"Not checked → {RUNNING}"]
+        return [f"{STATUS_WORDS['not-checked']} → {RUNNING}"]
     try:
         texts, unknown = service_texts(records, entries, room, home=True)
     except ValueError:
@@ -463,7 +463,7 @@ def disk_text(records: Records, *, compact: bool = False) -> str:
     if records.budget_unreadable:
         return f"Information unavailable (saved budget unreadable) → {STORAGE}"
     if records.budget is None:
-        return f"Not checked → {STORAGE}"
+        return f"{STATUS_WORDS['not-checked']} → {STORAGE}"
     # Only use the saved budget of each current machine. Missing amounts
     # must not disappear into a total or an apparently healthy minimum.
     saved_room = {node["node_id"]: can_still_copy(node) for node in records.budget["nodes"]}
@@ -581,7 +581,7 @@ def _compact_services(records: Records, entries: list[dict]) -> str:
     if records.inventory_unreadable:
         return f"inventory unreadable → {RUNNING}"
     if records.inventory is None:
-        return f"Not checked → {RUNNING}"
+        return f"{STATUS_WORDS['not-checked']} → {RUNNING}"
     try:
         live, others = _service_groups(records, entries)
     except ValueError:
@@ -676,7 +676,7 @@ def home_block(records: Records, entries: list[dict], *, width: int | None = Non
         # At three rows, an unchecked storage budget leaves room for
         # a route. Never replace a measured budget or an unreadable one.
         if not records.budget and not records.budget_unreadable:
-            inline = render(cluster, services, f"Not checked · {extras[0]}", [])
+            inline = render(cluster, services, f"{STATUS_WORDS['not-checked']} · {extras[0]}", [])
             if inline.count("\n") <= max_lines:
                 return inline
         extras.pop()
