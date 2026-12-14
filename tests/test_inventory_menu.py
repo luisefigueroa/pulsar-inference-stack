@@ -128,6 +128,17 @@ class Projection(unittest.TestCase):
 
 
     # TUI-77: the age, the nodes in rank order, and what each row runs on.
+    def test_distinct_machines_remain_visible_when_their_names_match(self):
+        catalog = [{**CATALOG[0], "nodes": 2}]
+        live = snapshot(count=2)
+        live["nodes"]["head"]["hostname"] = live["nodes"]["worker"]["hostname"] = "same"
+        live["services"].append(outside())
+        managed(live)
+        self.assertEqual(inventory_menu.project(live, catalog)[SPEC]["hosts"], ["same [node-0]", "same [node-1]"])
+        self.assertEqual(inventory_menu.project_others(live, catalog)[OUTSIDE]["hosts"], ["same [node-0]"])
+        question = inventory_menu.stop_all_question(live, {SPEC: catalog[0]})
+        self.assertIn("same [node-0], same [node-1]", question)
+
     def test_observed_age_and_nodes_in_rank_order(self):
         catalog = [{**CATALOG[0], "nodes": 2}]
         data = snapshot(count=2)

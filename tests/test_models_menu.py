@@ -1412,6 +1412,38 @@ class DownloadWithoutARecipe(Menu):
         ui.write_text((ROOT / "scripts/ui.sh").read_text() + UI_DOUBLE)
         return self.run_menu(answers, "--download", PULSAR_MENU_PARENT="Home › Models", **extra)
 
+    def test_download_uses_the_selected_id_for_aliases_and_duplicate_hostnames(self):
+        self.fixture("acquire-plan", acquire_plan())
+        for hostname in ("head", "local", "this-node", "shared"):
+            with self.subTest(hostname=hostname):
+                machines = [node("n0", "shared"), node("n1", hostname), node("n2", "spark-3")]
+                self.fixture("files", envelope(files([], nodes=machines)))
+                result = self.form(NEW, "main", "1", "2", "Back")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"{hostname} [n1]", self.menus()[0])
+                if hostname == "shared":
+                    self.assertIn("shared [n0]", self.menus()[0])
+                self.assertIn(f"Download 212 GiB to {hostname} [n1]", self.menus()[1])
+                check = self.CHECK.replace("spark-2", "n1")
+                run = check.replace("--plan --json", f"--manifest-out {self.manifest()} --yes")
+                self.assertEqual(self.commands(), SCAN + [self.PLAN.replace("spark-2", "n1"), check, run])
+                self.assertIn(f"Same as: ./pulsar {run}", self.text(result).replace(" \\ ", " "))
+
+    def test_download_rejects_the_wrong_machine_even_with_duplicate_hostnames(self):
+        self.fixture("files", envelope(files([], nodes=[node("n0", "shared"), node("n1", "shared")])))
+        self.fixture("acquire-plan", acquire_plan(host="n0"))
+        result = self.form(NEW, "main", "1", "Continue", "Cancel")
+        self.assertEqual(self.commands(), SCAN + [self.PLAN.replace("spark-2", "n1")])
+        self.assertIn("did not confirm the selected machine", self.text(result))
+
+    def test_standalone_download_omits_unidentified_machines_and_reuses_the_selected_id(self):
+        self.fixture("files", envelope(files([], nodes=[node("", "unidentified"), node("n1", "head")])))
+        self.fixture("acquire-plan", acquire_plan())
+        result = self.run_menu([DOWNLOAD, NEW, "main", "0", "Cancel", "Back"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.menus()[1], ["Which node should keep the files?", "head [n1]", "Back"])
+        self.assertEqual(self.commands(), SCAN + [self.PLAN.replace("spark-2", "n1")])
+
     def test_form_repeats_only_invalid_fields_and_refreshes_review_after_back(self):
         self.fixture("acquire-plan", acquire_plan(host="n0"), nth=1)
         self.fixture("acquire-plan", acquire_plan())

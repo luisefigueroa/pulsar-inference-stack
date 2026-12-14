@@ -31,6 +31,47 @@ class TopologyCommands(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.fixture = Fixture(Path(self.temporary.name))
 
+    def test_serve_and_its_command_resolve_a_remote_machine_named_head(self):
+        from model_library.node_names import NodeNames
+        from scripts.serve_plan import placement_args
+
+        with tempfile.TemporaryDirectory() as folder:
+            f = Fixture(Path(folder), probes=[node_probe(0), dict(node_probe(1), hostname='head')])
+            names = NodeNames({n['node_id']: n['hostname'] for n in f.topology['nodes']})
+            target = f.topology['nodes'][1]['node_id']
+            args = placement_args({'geometry': {'nodes': 1}}, names, [target], target)
+            self.assertEqual(args[0], '--node')
+            script = '. scripts/lib.sh && resolve_single_node_placement "$1" && printf "%s" "$SINGLE_NODE_ID"'
+            result = subprocess.run(['bash', '-c', script, '_', args[1]], cwd=ROOT, env=f.env,
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, target)
+            self.assertFalse(any(tool in ('docker', 'ssh') for tool, _ in f.calls()))
+
+    def test_machine_names_that_match_other_connection_addresses_use_ids(self):
+        from model_library.node_names import NodeNames
+        from scripts.download_page import nodes
+        from scripts.menu_outcome import operator_command
+        from scripts.serve_plan import placement_args
+
+        for host in ('alias-1', '192.0.2.11'):
+            with self.subTest(hostname=host), tempfile.TemporaryDirectory() as folder:
+                f = Fixture(Path(folder), probes=[dict(node_probe(0), hostname=host), node_probe(1)])
+                names = NodeNames.from_path(f.path)
+                target = f.topology['nodes'][0]['node_id']
+                args = placement_args({'geometry': {'nodes': 1}}, names, [target], target)
+                self.assertEqual(args, ['--node', target])
+                shown = operator_command(['./pulsar', 'start', 'a' * 64, *args], names)
+                self.assertTrue(shown.endswith(' --node ' + target), shown)
+                scan = {'nodes': [dict(item, status='observed', error=None) for item in f.topology['nodes']]}
+                self.assertEqual(nodes(scan, names)[0], (target, target, f'{host} [{target}]'))
+                script = '. scripts/lib.sh && resolve_single_node_placement "$1" && printf "%s" "$SINGLE_NODE_ID"'
+                result = subprocess.run(['bash', '-c', script, '_', args[1]], cwd=ROOT, env=f.env,
+                                        text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, target)
+                self.assertEqual(f.calls(), [])
+
     def test_show_is_saved_only_and_root_gum_alias_is_available(self):
         f = self.fixture
         before = f.path.read_bytes()

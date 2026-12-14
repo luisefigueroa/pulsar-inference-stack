@@ -520,6 +520,36 @@ class ArchiveRestore(unittest.TestCase):
         rows = list(mp.archive_restore.choices(source, SPEC, *args))
         return [(value, label) for kind, value, label in rows if kind == "option"]
 
+    def test_restore_preview_and_apply_keep_a_remote_machine_named_head(self):
+        source = self.source()
+        source.nodes[1]["hostname"] = "head"
+        source.names = NodeNames({**NAMES.hostnames, "n1": "head"}, NAMES.order)
+        plan = mp.compose(source, self.target, previews={"0": (restore_preview(self.archive, self.key), 0)})
+        self.assertEqual(plan["blocked"], [])
+        step, = plan["steps"]
+        for command in (step["preview"], step["command"]):
+            self.assertEqual(command[command.index("--node") + 1], "n1")
+        self.assertEqual(step["facts"]["hostname"], "head")
+
+    def test_restore_distinguishes_matching_hostnames_in_the_choice_and_review(self):
+        source = self.source()
+        source.nodes[1]["hostname"] = source.nodes[2]["hostname"] = "same"
+        source.names = NodeNames({**NAMES.hostnames, "n1": "same", "n2": "same"}, NAMES.order)
+        destinations = dict(mp.archive_restore.destinations(source, self.row))
+        for node in ("n1", "n2"):
+            with self.subTest(node=node):
+                label = f"same [{node}]"
+                self.assertEqual(destinations[node], label)
+                preview = restore_preview(self.archive, self.key, selected_node=node)
+                target = f"restore:{SPEC}:{self.key}:{node}"
+                plan = mp.compose(source, target, previews={"0": (preview, 0)})
+                self.assertEqual(plan["blocked"], [])
+                step, = plan["steps"]
+                self.assertEqual(step["facts"]["hostname"], "same")
+                for command in (step["preview"], step["command"]):
+                    self.assertEqual(command[command.index("--node") + 1], node)
+                self.assertIn(label, flat(mp.render(plan, width=44)))
+
     def test_conflicting_roles_block_restore_in_either_catalog_order(self):
         target = dict(model_id="org/model", model_commit="c" * 40, snapshot_manifest_id=self.key, home=None)
         for draft in (dict(target, model_id="org/draft"), dict(target, model_commit="d" * 40)):

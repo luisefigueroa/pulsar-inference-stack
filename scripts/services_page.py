@@ -240,17 +240,19 @@ class Page:
                 return "the node it runs on was not identified"
             return None
         order = self.names.order
-        serving = [self.names(node) for node in order[:nodes]] if len(order) >= nodes else []
-        if list(service["hosts"]) != serving:
+        placement = self.placement(conf)
+        if len(placement) != nodes or len(set(placement)) != nodes:
+            return "the inventory did not identify a distinct machine for each role"
+        if placement != order[:nodes]:
             # Start runs it again on its own nodes when it accepts them
             # (scripts/start_placement.py) and they are cabled as the recipe
             # needs, as the launch check reads the saved links.
             from scripts.release_consumer import ring_pattern
             from scripts.start_placement import cabling_refusal, ordinary_start_refusal
-            placement = self.placement(conf)
-            if placement and self.topology is not None:
+            if self.topology is not None:
                 return (ordinary_start_refusal(self.topology, placement, guarded=False)
                         or cabling_refusal(self.topology, placement, loop=ring_pattern(row.get("container_env"))))
+            serving = [self.names(node) for node in order[:nodes]] if len(order) >= nodes else []
             return (f"it runs on {_list(service['hosts'])}, but Start serves it on "
                     f"{_list(serving) or 'nodes the cluster does not have'}")
         return None
@@ -313,11 +315,11 @@ class Page:
 
     def command(self, conf: str, action: str, *, shown: bool = False) -> list[str]:
         """The command behind ACTION; SHOWN names a catalog spec by its 12-character
-        prefix and a node by its hostname, as the outcome's Same as does."""
+        prefix and a machine by its unambiguous hostname or ID."""
         service, outside = self.service(conf)
         spec = conf[:12] if shown and not outside else conf
         node = service.get("node_id") if not outside else None
-        place = ["--node", self.names(node) if shown else node] if node else []
+        place = ["--node", self.names.selector(node) if shown else node] if node else []
         if action == "check":
             return ["./pulsar", "status", spec, *place]
         if action == "logs":

@@ -18,6 +18,7 @@ import re
 import shlex
 import sys
 
+from model_library.node_names import NodeNames
 from scripts.terminal_format import TerminalWriter, command_lines
 
 INSPECTIONS = {"status", "check", "readiness", "image-check", "verify"}
@@ -104,14 +105,14 @@ SCRIPT_COMMANDS = {"pulsar": [], "status.sh": ["status"], "down.sh": ["stop"]}
 SPEC_ID = re.compile(r"^[0-9a-f]{64}$")
 
 
-def operator_command(argv: list[str], hostnames: dict[str, str] | None = None) -> str | None:
+def operator_command(argv: list[str], hostnames: dict[str, str] | NodeNames | None = None) -> str | None:
     """The ./pulsar command equivalent to ARGV, as the menu ran it, or None.
 
     Environment assignments, the Connect card wrapper and --json are the
     menu's own plumbing and are left out; every other flag, including --yes
     and --accept-memory-warn, appears only because the menu passed it. A spec
     ID is shortened to the 12 characters a person can type wherever the
-    command accepts a prefix, and a --node value is named by its hostname.
+    command accepts a prefix. Use a hostname only if it identifies the machine.
     """
     from scripts.spec_selector import MIN_PREFIX, spec_position
     words = list(argv)
@@ -136,9 +137,10 @@ def operator_command(argv: list[str], hostnames: dict[str, str] | None = None) -
     index, required = spec_position(command[0], command[1:])
     if index is not None and not required and SPEC_ID.match(command[index + 1]):
         command[index + 1] = command[index + 1][:MIN_PREFIX]
+    names = hostnames if isinstance(hostnames, NodeNames) else NodeNames(hostnames)
     for position, word in enumerate(command[:-1]):
         if word == "--node":
-            command[position + 1] = (hostnames or {}).get(command[position + 1], command[position + 1])
+            command[position + 1] = names.selector(command[position + 1])
     return shlex.join(["./pulsar", *command])
 
 
@@ -184,8 +186,7 @@ def main(argv: list[str] | None = None) -> int:
     for detail in details:
         writer.emit(detail, initial_indent="  ")
     if args.command:
-        from model_library.node_names import NodeNames
-        same = operator_command(args.command, NodeNames.saved().hostnames)
+        same = operator_command(args.command, NodeNames.saved())
         if same:
             # Every menu action is also a command: name it so it can be repeated or
             # scripted. When it does not fit beside the label it moves to its own

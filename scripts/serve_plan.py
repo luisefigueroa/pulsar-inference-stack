@@ -166,11 +166,11 @@ def placement_args(row: dict, names: NodeNames, serving: list[str], node: str | 
     one-node recipe's machine; a multi-node recipe's nodes in role order when
     NODE named them and they differ from the default order (role rank r on
     saved rank r). Otherwise nothing: Start uses the default order."""
-    hosts = [names(item) for item in serving]
+    selectors = [names.selector(item) for item in serving]
     if row["geometry"]["nodes"] == 1:
-        return ["--node", hosts[0]] if hosts else []
+        return ["--node", selectors[0]] if selectors else []
     if node and "," in node and serving and serving != list(names.order[:len(serving)]):
-        return ["--placement-nodes", ",".join(hosts)]
+        return ["--placement-nodes", ",".join(selectors)]
     return []
 
 
@@ -951,6 +951,7 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
     for found in sources or []:
         name, kind, where = found["snapshot"], found["kind"], found["node"]
         host = names(where) if where else "the first serving node"
+        selector = names.selector(where) if where else host
         snapshot = ["--snapshot", str(name)] if name is not None else []
         what = "the model files" if name in (None, "target") else f"the files of {name}, a model it also loads"
         size = sizes.get(name)
@@ -961,8 +962,8 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
             step["sentence"] = (f"Check and record {what} found on {host}, which Pulsar has no record of; nothing "
                                 "is downloaded when they match. They become its home, the copy Pulsar keeps.")
             step["changes"] = f"records the files on {host}"
-            step["command"] = ["./pulsar", "model", "acquire", ref, *snapshot, "--node", host, "--yes"]
-            step["preview"] = ["./pulsar", "model", "acquire", ref, *snapshot, "--node", host, "--plan", "--json"]
+            step["command"] = ["./pulsar", "model", "acquire", ref, *snapshot, "--node", selector, "--yes"]
+            step["preview"] = ["./pulsar", "model", "acquire", ref, *snapshot, "--node", selector, "--plan", "--json"]
             step["projected"] = True
         elif kind == "restore":
             preview = previews.get(f"restore:{name}")
@@ -985,14 +986,14 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
             step["sentence"] = (f"Restore {what} from the archive to {host} ({amount}{free}). They become its "
                                 "home, the copy Pulsar keeps.")
             step["changes"] = f"writes {amount} on {host}"
-            step["command"] = ["./pulsar", "model", "restore", ref, *snapshot, "--node", host, "--yes"]
-            step["preview"] = ["./pulsar", "model", "restore", ref, *snapshot, "--node", host, "--plan", "--json"]
+            step["command"] = ["./pulsar", "model", "restore", ref, *snapshot, "--node", selector, "--yes"]
+            step["preview"] = ["./pulsar", "model", "restore", ref, *snapshot, "--node", selector, "--plan", "--json"]
         else:
             step["sentence"] = (f"Download {what} from Hugging Face to {host} ({amount}). They become its home, "
                                 "the copy Pulsar keeps.")
             step["changes"] = f"writes {amount} on {host}"
-            step["command"] = ["./pulsar", "model", "acquire", ref, *snapshot, "--node", host, "--yes"]
-            step["preview"] = ["./pulsar", "model", "acquire", ref, *snapshot, "--node", host, "--plan", "--json"]
+            step["command"] = ["./pulsar", "model", "acquire", ref, *snapshot, "--node", selector, "--yes"]
+            step["preview"] = ["./pulsar", "model", "acquire", ref, *snapshot, "--node", selector, "--plan", "--json"]
             step["projected"] = True
             blocker, warning = hf_finding(hf, host) if hf is not None else (
                 None, f"hf on {host} was not checked")
@@ -1168,7 +1169,7 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
                 # order, named as Start names them; unknown nodes offer no restart.
                 ran_on = service_nodes(inventory, stop["conf"]) if own is not None and not single else []
                 known = single or len(ran_on) == (own or {}).get("geometry", {}).get("nodes")
-                where_again = (["--node", names(again)] if again else
+                where_again = (["--node", names.selector(again)] if again else
                                placement_args(own, names, ran_on, ",".join(ran_on)) if not single and known else [])
                 restart = (["./pulsar", "start", stop["conf"], *where_again]
                            if own is not None and not modified and (again or (not single and known)) else None)
@@ -1266,7 +1267,9 @@ def _restart(plan: dict, row: dict, entries: list[dict], inventory: dict, servic
         blocked.append(f"Pulsar cannot stop {model}: {clean(observed['stop_reason']).rstrip('.')}.")
     if observed["modified"]:
         blocked.append(f"{model} was started from a modified recipe, so Start would not start the same service.")
-    if list(observed["hosts"]) != list(hosts):
+    # Two machines can have the same hostname. Each role must stay on its original machine.
+    current = service_nodes(inventory, spec)
+    if current != plan["serving"] or len(set(current)) != len(current):
         blocked.append(f"{model} runs on {_list(observed['hosts'])}, but Start serves it on {_list(hosts)}, so a "
                        "restart would not use the same nodes.")
     plan["coexisting"] = [item["conf"] for item in beside]
@@ -2062,7 +2065,7 @@ def preview_requests(row: dict, entries: list[dict], *, names: NodeNames, node: 
         snapshot = ["--snapshot", name] if item["snapshot"] is not None else []
         if item["kind"] == "restore":
             requests.append((f"restore:{name}", ["./pulsar", "model", "restore", ref, *snapshot, "--node",
-                                                 names(item["node"]), "--plan", "--json"]))
+                                                 names.selector(item["node"]), "--plan", "--json"]))
         elif item["kind"] == "download" and ("hf", [item["node"]]) not in requests:
             requests.append(("hf", [item["node"]]))
     if not sources:

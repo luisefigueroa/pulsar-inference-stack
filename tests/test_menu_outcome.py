@@ -143,6 +143,14 @@ class OutcomeCommand(unittest.TestCase):
 class SameAs(unittest.TestCase):
     SPEC = "ab" * 32
 
+    def test_commands_preserve_machine_ids_for_aliases_and_ambiguous_names(self):
+        import shlex
+        for host in ("head", "local", "this-node", "worker", "rank-2", "0", "n0", "same", "a,b", "--yes"):
+            with self.subTest(host=host):
+                names = {"n0": "same", "n1": host}
+                ran = ["./pulsar", "start", self.SPEC, "--node", "n1"]
+                self.assertEqual(shlex.split(menu_outcome.operator_command(ran, names))[-2:], ["--node", "n1"])
+
     def test_internal_commands_become_the_operator_command(self):
         spec, names = self.SPEC, {"n1": "spark-2"}
         cases = [
