@@ -793,7 +793,8 @@ raise SystemExit(rc)
     def run_menu(self, answers, confirms=(), plan=None, action_rc=0, archive_root="/fixture/archive", guarded=False,
                  with_home=False, observation=None, check_observation=None, check_rc=None, launch=None, review=None,
                  menu_args=(), additional_specs=(), empty_catalog=False, plan_rc=None, interrupt_parent=False,
-                 inventory=None, inventory_rc=0, env_extra=None, speculative=False, home_node="node-a", nodes=None):
+                 inventory=None, inventory_rc=0, env_extra=None, speculative=False, home_node="node-a",
+                 entry=("model-storage.sh", "menu"), nodes=None):
         spec = self.add_spec(guarded=guarded, speculative=speculative)
         if review is not None:
             spec["review"] = review
@@ -850,7 +851,7 @@ raise SystemExit(rc)
         python = binary / "python3"
         python.write_text('#!/usr/bin/env bash\nif [ "${1:-}" = -m ] && [ "${2:-}" = model_library.catalog ]; then shift 2; exec '+sys.executable+' -m model_library.catalog --repo-root '+str(shell_root)+' "$@"; fi\nexec '+sys.executable+' "$@"\n')
         python.chmod(0o700); env["PATH"] = str(binary) + os.pathsep + os.environ["PATH"]
-        result = subprocess.run(["bash", str(scripts / "model-storage.sh"), "menu", *menu_args], env=env, text=True, capture_output=True)
+        result = subprocess.run(["bash", str(scripts / entry[0]), entry[1], *menu_args], env=env, text=True, capture_output=True)
         log = files["action.log"]
         actions = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
         choices = files["choices.log"].read_text()
@@ -1050,6 +1051,43 @@ raise SystemExit(rc)
             ["pulsar", "model", "info", spec, "--full", "--node", "fixture-node"],
             ["model-library.sh", "archive", "verify", spec],
         ])
+
+    def test_browse_applies_only_the_reviewed_file_set_after_explicit_confirmation(self):
+        # Record whether the operation received the fingerprint of this exact preview.
+        self.ACTION = self.ACTION.replace("raise SystemExit(rc)", """
+if "--yes" in sys.argv:
+    from model_library.menu_review import fingerprint
+    with open(os.environ["PLAN_FILE"]) as stream:
+        document = json.load(stream)
+    if os.environ.get("_PULSAR_STORAGE_REVIEW") == fingerprint(sys.argv[1], sys.argv[2], document):
+        print("Matched the storage review")
+raise SystemExit(rc)
+""")
+        choose = ["Advanced operations…", "Restore files…",
+                  "draft · example/model @ " + "e" * 40 + " · no original location recorded", "fixture-host"]
+        spec, result, actions, choices, questions = self.browse(
+            ["<enter>", *choose, "Back", *choose, "Back", "Back", "Back"],
+            confirms=["<enter>", "yes"], with_home=True, speculative=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        restore = ["model-library.sh", "restore", spec, "--snapshot", "draft", "--node", "fixture-node"]
+        self.assertEqual(actions, [restore + ["--plan", "--json"]] * 2 + [restore + ["--yes"]])
+        self.assertEqual(questions.count(f"Spec [{spec[:12]}] · draft · example/model @ " + "e" * 40), 2)
+        self.assertNotIn("target", questions)
+        self.assertEqual(result.stdout.count("Matched the storage review"), 1)
+        self.assertIn("Nothing changed.", result.stdout)
+
+    def test_browse_removal_runs_only_after_confirming_the_original_files(self):
+        plan = {"kind": "pulsar-home-removal-plan", "eligible": True, "blockers": [],
+                "home": {"node_id": "fixture-node"}}
+        spec, result, actions, _, questions = self.browse(
+            ["<enter>", "Advanced operations…", "Storage and archive…", "Remove original files…",
+             "Back", "Back", "Back", "Back"], confirms=["yes"], with_home=True, plan=plan, archive_root="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        remove = ["model-library.sh", "remove", spec]
+        self.assertEqual(actions, [remove + ["--plan", "--json"], remove + ["--yes"]])
+        self.assertIn(f"Spec [{spec[:12]}] · example/model @ " + "a" * 40, questions)
+        self.assertIn("originals on fixture-node", questions)
+        self.assertIn("Recovery requires a usable archive or an available download source.", questions)
 
     def test_browse_restores_only_the_selected_file_set_and_keeps_its_revision_visible(self):
         spec, result, actions, choices, questions = self.browse([
@@ -1791,6 +1829,40 @@ emit_frame() {
     def reviewed(self, spec, *, apply=(0,)):
         self.reviews = stop_runner(self.root / "shell", apply=apply)
         return {"PULSAR_MENU_PARENT": "Home › Running services › Detailed inventory"}
+
+    def test_storage_file_inventory_keeps_the_reviewed_stop_route(self):
+        manifest = self.put_home(self.add_spec())
+        self.UI = (ROOT / "scripts/ui.sh").read_text() + self.UI
+        self.ACTION = self.ACTION.replace('    fixture = json.loads(os.environ["LAUNCH_FIXTURE"])', """
+    if sys.argv[1:] == ["models", "files"]:
+        script = os.path.join(os.path.dirname(sys.argv[0]), "scripts", "model-storage.sh")
+        os.execvp("bash", ["bash", script, "files"])
+    fixture = json.loads(os.environ["LAUNCH_FIXTURE"])""")
+
+        def storage(spec):
+            shell = self.root / "shell"
+            self.reviews = stop_runner(shell)
+            for name in ("models-menu.sh", "menu-settings.sh"):
+                shutil.copy(ROOT / "scripts" / name, shell / "scripts" / name)
+            # Only the initial Storage selection is scripted. The file menu and review are real.
+            (shell / "scripts/storage_overview.py").write_text(
+                'from pathlib import Path\nimport sys\n'
+                'if sys.argv[3] == "disk":\n'
+                '    (Path(sys.argv[2]) / "selection").write_text("files")\n'
+                '    raise SystemExit(20)\n')
+            return {**self.file_inventory(manifest=manifest)(spec), "PULSAR_MENU_SESSION": str(self.root),
+                    "PULSAR_MENU_PARENT": ""}
+
+        spec, result, actions, choices, questions = self.run_menu(
+            ["#0", "Stop service…", "Stop service…", "Back", "Back"],
+            confirms=["<enter>", "yes"], with_home=True, env_extra=storage, entry=("models-menu.sh", "--storage"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("File inventory\n[" + manifest[:12] + "]", choices)
+        self.assertEqual(questions.count("Stop the service on machine-0?"), 2)
+        self.assertEqual([json.loads(line) for line in self.reviews.read_text().splitlines()],
+                         [["preview", "stop", spec], ["preview", "stop", spec], ["apply", "0" * 64, "stop", spec]])
+        scans = [["pulsar", "model", "files", "--json"], ["pulsar", "model", "budget", "--json"]]
+        self.assertEqual(actions, [["pulsar", "models", "files"], *scans, *scans])
 
     def test_a_catalog_stop_from_home_uses_only_the_reviewed_service(self):
         self.UI = (ROOT / "scripts/ui.sh").read_text() + self.UI
