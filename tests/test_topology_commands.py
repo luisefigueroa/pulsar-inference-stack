@@ -445,8 +445,8 @@ class TopologyCommands(unittest.TestCase):
         self.assertEqual(before, (f.path.read_bytes(), f.config.read_bytes()))
 
     def test_bare_entry_and_read_only_catalog_use_local_records_only(self):
-        for state in ("configured", "missing", "invalid"):
-            with self.subTest(state=state):
+        for state, rows in (("configured", 24), ("missing", 24), ("invalid", 24), ("missing", 10), ("invalid", 10)):
+            with self.subTest(state=state, rows=rows):
                 f = self.fixture = Fixture(Path(self.enterContext(tempfile.TemporaryDirectory())))
                 if state == "missing":
                     f.path.rename(f.root / "unused.json")
@@ -456,7 +456,7 @@ class TopologyCommands(unittest.TestCase):
                 # Only Gum and machine commands are test doubles.
                 self.use_gum(TOPOLOGY_GUM_HOME="esc" if state == "configured" else "1,esc",
                              TOPOLOGY_GUM_CHOICE="3,esc", PULSAR_COLD_ROOT=str(f.root), COLUMNS="120")
-                code, output = self.interactive([], "", "")
+                code, output = self.interactive([], "", "", rows=rows)
                 self.assertEqual(code, 0, output)
                 self.assertEqual(self.probes(), [])
                 self.assertFalse(self.gum_prompts("confirm"))
@@ -468,13 +468,19 @@ class TopologyCommands(unittest.TestCase):
                     self.assertEqual(headers, [home])
                     continue
                 listing = "Home › Browse catalog (read-only)"
+                if rows == 10:
+                    listing += " · ↑ to filters"
                 self.assertEqual(headers[:2], [home, listing])
                 self.assertEqual(headers[3:], [listing, home])
                 self.assertTrue(headers[2].startswith("Home › Browse catalog › "), headers)
                 self.assertTrue(headers[2].endswith(" (read-only)"), headers)
                 menus = self.menu_choices()
                 self.assertIn("Status labels", menus[listing])
-                self.assertEqual(menus[headers[2]], ["View recipe", "Published results", "Compare recipes…", "Back"])
+                if rows == 24:
+                    # Separate Back when there is room, without adding another choice.
+                    self.assertEqual(menus[headers[2]], ["View recipe", "Published results", "Compare recipes…\n", "Back"])
+                else:
+                    self.assertEqual(menus[headers[2]], ["View recipe", "Published results", "Compare recipes…", "Back"])
 
     def test_gum_root_entry_and_back_does_not_probe(self):
         f = self.fixture

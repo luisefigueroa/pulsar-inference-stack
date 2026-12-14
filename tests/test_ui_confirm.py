@@ -1216,6 +1216,55 @@ class BundledGumIntentHome(BundledGum):
                 self.assertEqual(sum("> View recipe" in view for view in screens), 1)
                 self.assertIn("> Models…", screens[-2])
 
+    def test_recipe_groups_keep_the_selected_spec_and_a_local_default(self):
+        script = (self.fixture() + 'export PULSAR_MENU_PARENT="Home › Models" PULSAR_CATALOG_BROWSE=1\n'
+                  'exec "$REPO_DIR/pulsar" models menu\n')
+        code, output = self.drive(script, b"\r", ready=b"esc back", columns=80, rows=24,
+                                  then=[(b"View recipe", b"\x1b"), (b"esc back", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        frames = ["\n".join(view) for view in views(output, 24, 80)]
+        catalog = next(frame for frame in frames if "Search by model name" in frame)
+        self.assertIn("Showing all catalog specs\nFile information from saved observations", catalog)
+        recipe = next(frame for frame in frames if "> View recipe" in frame)
+        self.assertIn("Selected spec [", recipe)
+        self.assertIn("esc back", recipe)
+        self.assertIn("Prepare without starting…\n\n> View recipe", recipe)
+        self.assertIn("Verify files…\n\n  Diagnose startup problems…", recipe)
+        self.assertIn("Advanced operations…\n\n  Back\n  Home", recipe)
+
+    def test_a_wrapped_recipe_title_keeps_the_spec_visible_before_and_after_moving(self):
+        from tests.test_catalog_menu import row
+
+        selected = row(model_id="org/" + "long-model-" * 5 + "release")
+        # Only the saved catalog read is a double. Draw the real frame and menu.
+        script = self.fixture() + r"""
+export PULSAR_MENU_PARENT="Home › Models › Browse catalog" PULSAR_CATALOG_BROWSE=1
+export PULSAR_CATALOG_OPEN_SPEC="$1" CATALOG_DOCUMENT="$2"
+python3() {
+  if [[ "$*" == "-m model_library.catalog show "* ]]; then
+    printf '%s\n' "$CATALOG_DOCUMENT"
+  else
+    command python3 "$@"
+  fi
+}
+export -f python3
+exec bash scripts/model-storage.sh menu
+"""
+        for columns, rows in ((44, 24), (44, 21), (80, 18)):
+            with self.subTest(columns=columns, rows=rows):
+                code, output = self.drive(script, b"\x1b[B", ready=b"View recipe", columns=columns, rows=rows,
+                                          args=(selected["spec_id"], json.dumps({"entries": [selected]})),
+                                          then=[(b"> Published results", b"\x03")])
+                self.assertEqual(code, 130, output)
+                screens = ["\n".join(view) for view in views(output, rows, columns)]
+                for choice in ("> View recipe", "> Published results"):
+                    screen = next(view for view in screens if choice in view)
+                    self.assertIn(f"Selected spec [{selected['spec_id'][:12]}]", screen)
+                    self.assertIn("esc back", screen)
+                    self.assertNotIn("Prepare without starting…\n\n", screen)
+                if rows == 24:
+                    self.assertIn("  Back\n  Home", screen)
+
     def test_a_short_or_narrow_recipe_keeps_the_spec_id_on_screen(self):
         for columns, rows in ((80, 12), (32, 24)):
             with self.subTest(columns=columns):

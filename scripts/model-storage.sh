@@ -1094,7 +1094,7 @@ load_recipe_view() {
 recipe_menu() {
   local spec="$1" read_only="${2:-0}" kind a b c index rc default group title="Choose one operation"
   local parent="${3:-}" path="" focus="" has_launch has_storage home_rows=0 columns above
-  local -a view_args=() keys=() guide=()
+  local -a view_args=() keys=() guide=() gaps=()
   local guided reference=0
   if [ "$read_only" = 1 ]; then view_args+=(--read-only); title="Catalog spec (read-only)"; fi
   if [ "$BROWSE_PAGE" = 1 ]; then
@@ -1177,8 +1177,21 @@ recipe_menu() {
       echo
       printf '%s\n' "${frame[@]}" | emit_frame
     fi
-    index=$(_UI_MENU_PATH="$path" _UI_CHOOSE_ABOVE="$above" PULSAR_CHOOSE_DEFAULT="$default" \
-      choose_index "$title" "${labels[@]}") \
+    # Reserve the frame before paging, even when the recipe title wraps.
+    # Optional gaps belong to the preceding choice, never a new cursor stop.
+    gaps=()
+    if [[ $BROWSE_PAGE = 1 && -n $rows ]] && ((columns >= 32)); then
+      above=${above:-$((${#frame[@]} + 3))}
+      for index in "${!keys[@]}"; do
+        case "${keys[$index]}" in
+          ready|verify_group|advanced_group) gaps+=("$index") ;;
+          compare) [ "$read_only" = 0 ] || gaps+=("$index") ;;
+        esac
+      done
+      for index in "${gaps[@]}"; do labels[index]+=$'\n'; done
+    fi
+    index=$(_UI_MENU_PATH="$path" _UI_CHOOSE_ABOVE="$above" _UI_OPTIONAL_GAPS="${#gaps[@]}" \
+      PULSAR_CHOOSE_DEFAULT="$default" choose_index "$title" "${labels[@]}") \
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
     if [[ $read_only = 0 && $index -lt ${#main[@]} ]]; then
       # An operation can change the suggested next step. A cancelled
@@ -1231,6 +1244,7 @@ browse() {
     "./pulsar models show SPEC" "one spec's saved details" "./pulsar models check SPEC" "refresh its saved file records"
   ui_keep_styles
   local read_only="${1:-0}" result index rc observed cards title="Select a catalog spec"
+  local rows columns above
   [ "$read_only" = 0 ] || title+=" (read-only)"
   local path="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Browse catalog}" location="" focus="" default
   if [ -n "$path" ]; then
@@ -1281,7 +1295,18 @@ browse() {
     done
     [ -z "$observed" ] || printf '\n%s\n' "$observed" | python3 -m scripts.terminal_format
     if [ "${#filters[@]}" -gt 0 ]; then
-      choose_recipe_index "$title" "$location" "${default:-0}" "$CARD_QUERY" "${labels[@]}" \
+      above=""
+      if [[ $BROWSE_PAGE = 1 && -z $observed && ${#ids[@]} -gt 0 ]] &&
+         rows=$(_ui_terminal_rows) && columns=$(_ui_terminal_columns) && ((rows >= 24 && columns >= 40)); then
+        if [[ -z $FILTER_MODEL && $FILTER_MACHINES = 0 ]]; then
+          printf 'Showing all catalog specs\n'
+        else
+          printf 'Showing matching catalog specs\n'
+        fi
+        printf 'File information from saved observations\n'
+        above=2
+      fi
+      _UI_CHOOSE_ABOVE="$above" choose_recipe_index "$title" "$location" "${default:-0}" "$CARD_QUERY" "${labels[@]}" \
         || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
       [ -n "$RECIPE_INDEX" ] || continue
       index=$RECIPE_INDEX
