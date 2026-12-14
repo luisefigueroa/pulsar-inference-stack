@@ -800,6 +800,41 @@ class PurgeEstimate(unittest.TestCase):
         self.assertIn(f"Removing serving copies for [{specs[0][:13]}] is blocked", blocker)
         self.assertIn(f"Stop {first['model_id']} [{specs[1][:13]}] first", blocker)
 
+    def test_home_overview_keeps_the_file_set_prefix_in_tables_and_narrow_layouts(self):
+        for shared in (12, 63):
+            entries = [self.entry(self.copy("1")) for _ in range(2)]
+            for entry, digit in zip(entries, "ab"):
+                entry["snapshot_manifest_id"] = "9" * shared + digit * (64 - shared)
+            document = Page.document(self.nodes(), entries)
+            for width in (32, 44, 80, 120):
+                with self.subTest(shared=shared, width=width):
+                    report = self.run_main(document, "render", "--management", "--menu", columns=width)
+                    self.assertTrue(all(len(line) <= width for line in report.splitlines()), report)
+                    if width == 120 and shared == 12:
+                        self.assertIn("Model snapshot", report)
+                    for entry in entries:
+                        prefix = entry["snapshot_manifest_id"][:shared + 1]
+                        self.assertIn(prefix, "".join(report.split()))
+
+    def test_home_recipe_prefixes_include_specs_from_other_file_sets(self):
+        specs = ["2" * 12 + digit * 52 for digit in "ef"]
+        entries = []
+        for spec, digit in zip(specs, "ab"):
+            entry = self.entry(self.copy("1", self.binding(spec)))
+            entry.update(snapshot_manifest_id=digit * 64, cleanup_spec_ids=[spec],
+                         catalog_specs=[{"spec_id": spec, "model_id": entry["model_id"], "snapshot": "target"}])
+            entries.append(entry)
+        entries[0]["locations"][0]["container_references"] = [self.service(specs[1])]
+        document = Page.document(self.nodes(), entries)
+        for entry, spec in zip(entries, specs):
+            args = ("--management", "--snapshot", entry["snapshot_manifest_id"])
+            recipe = self.run_main(document, "recipes", *args, columns=32)
+            self.assertEqual(recipe, f"{spec}\tSpec [{spec[:13]}] — target\t{spec[:13]}\n")
+            report = " ".join(self.run_main(document, "render", *args, columns=32).split())
+            self.assertIn(f"Removing serving copies for [{spec[:13]}]", report)
+            if entry is entries[0]:
+                self.assertIn(f"Stop fixture/Model [{specs[1][:13]}] first", report)
+
     def test_snapshot_page_and_choice_say_what_purge_would_free(self):
         entry = self.entry(self.copy("1", kind="home"), self.copy("2"))
         document = Page.document(self.nodes(), [entry])

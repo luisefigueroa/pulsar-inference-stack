@@ -333,14 +333,16 @@ def purge_line(entry: dict, spec_id: str, nodes: list[dict], catalog: dict[str, 
     CATALOG maps the catalog's spec IDs to model IDs, to name another spec's service; SNAPSHOTS are
     the inventory's snapshots, since Purge covers every snapshot the spec has copies of."""
     from .render import short_size
-    catalog = {value["spec_id"]: value.get("model_id") for value in entry["catalog_specs"]} | (catalog or {})
+    if catalog is None and management and snapshots:
+        catalog = _catalog_models(snapshots)
+    catalog = _catalog_models([entry]) | (catalog or {})
     hostnames = {node["node_id"]: node["hostname"] for node in nodes}
     def named(identities):
         return ", ".join(hostnames.get(node, node) for node in identities)
     estimate = purge_estimate(entry, spec_id, nodes, snapshots)
     members = _spec_snapshots(entry, spec_id, snapshots)
     operation = "Removing serving copies for" if management else "Purge via"
-    width = id_width(entry["cleanup_spec_ids"]) if management else 12
+    width = id_width(catalog) if management else 12
     prefix = spec_id[:width]
     subject = f"{operation} [{prefix}]"
     noun = "file set" if management else "snapshot"
@@ -454,6 +456,11 @@ def placement(entry: dict, node: dict, *, compact: bool = False, codes: bool = F
     return "; ".join(_words(item) for item in locations)
 
 
+def _catalog_models(entries: list[dict]) -> dict[str, str]:
+    """Include other file sets so every recipe prefix agrees with the blocking service hint."""
+    return {spec["spec_id"]: spec.get("model_id") for entry in entries for spec in entry["catalog_specs"]}
+
+
 def id_width(ids, minimum: int = 12) -> int:
     """Keep adjacent IDs distinct after sorting, even when the usual prefixes match."""
     keys = sorted(set(ids))
@@ -490,7 +497,7 @@ def _key(keys: list[str], codes: bool) -> str:
     return ("; " if codes else " · ").join(entries)
 
 
-def _table(entries: list[dict], nodes: list[dict], width: int) -> tuple[list[str], str]:
+def _table(entries: list[dict], nodes: list[dict], width: int, *, file_set_width: int = 0) -> tuple[list[str], str]:
     """The model-by-node table and its key: words when they fit, short codes when they do not,
     and ([], "") when even the codes leave the first column under 16 columns."""
     from .render import short_size
@@ -498,9 +505,15 @@ def _table(entries: list[dict], nodes: list[dict], width: int) -> tuple[list[str
         return [], ""
     labels = _labels(entries)
     headers = ["Model snapshot", "Size per copy", *[node["hostname"] for node in nodes]]
+    if file_set_width:
+        headers.insert(1, "File set")
     for codes in (False, True):
         cells = [[short_size(entry["payload_bytes"]), *[placement(entry, node, compact=True, codes=codes)
                                                          for node in nodes]] for entry in entries]
+        if file_set_width:
+            # Only the model column can shrink. A cut prefix could identify another file set.
+            for entry, row in zip(entries, cells):
+                row.insert(0, entry["snapshot_manifest_id"][:file_set_width])
         rows = [headers, *[[label, *row] for label, row in zip(labels, cells)]]
         widths = [max(len(row[column]) for row in rows) for column in range(len(headers))]
         room = width - sum(widths[1:]) - 2 * (len(widths) - 1)
@@ -611,12 +624,12 @@ def render(document: dict, *, writer=None, snapshot: str | None = None, menu: bo
             _budget(out, budget, nodes)
     entries = [entry for entry in document["snapshots"] if snapshot is None or entry["snapshot_manifest_id"] == snapshot]
     # Every catalog spec the inventory knows, to name another spec's service that mounts these files.
-    catalog = {value["spec_id"]: value.get("model_id") for entry in document["snapshots"]
-               for value in entry["catalog_specs"]}
+    catalog = _catalog_models(document["snapshots"])
     if not entries:
         out.blank()
         out.emit("No model files were found in Pulsar's folders or saved records.")
-    table, key = _table(entries, nodes, out.width) if snapshot is None else ([], "")
+    prefix = id_width(entry["snapshot_manifest_id"] for entry in entries) if management else 0
+    table, key = _table(entries, nodes, out.width, file_set_width=prefix) if snapshot is None else ([], "")
     if table:
         out.blank()
         for index, text in enumerate(table):
@@ -633,7 +646,8 @@ def render(document: dict, *, writer=None, snapshot: str | None = None, menu: bo
         exact = management and snapshot is not None
         out.emit(entry["model_id"] + " @ " + (revision if exact else revision[:12]), role="heading")
         manifest = entry["snapshot_manifest_id"]
-        out.field("File set" if management else "Snapshot", manifest if exact else manifest[:12], label_width=width)
+        out.field("File set" if management else "Snapshot", manifest if exact else manifest[:prefix or 12],
+                  label_width=width)
         out.field("Size per copy", short_size(entry["payload_bytes"]), label_width=width)
         for node in nodes:
             locations = [location for location in entry["locations"] if location["node_id"] == node["node_id"]]
@@ -761,7 +775,7 @@ def main(argv=None) -> int:
             else:
                 for entry in document["snapshots"]:
                     if entry["snapshot_manifest_id"] == args.snapshot:
-                        width = id_width(entry["cleanup_spec_ids"]) if args.management else 12
+                        width = id_width(_catalog_models(document["snapshots"])) if args.management else 12
                         for spec in sorted(entry["cleanup_spec_ids"]):
                             members = [value["snapshot"] for value in entry["catalog_specs"] if value["spec_id"] == spec]
                             prefix = spec[:width]
