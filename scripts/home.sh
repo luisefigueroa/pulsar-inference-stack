@@ -269,7 +269,7 @@ case "$action" in
   models) models_menu || rc=$? ;;
   storage) PULSAR_MENU_PARENT="Home › Storage" "$REPO_DIR/scripts/models-menu.sh" --storage || rc=$? ;;
   cluster) PULSAR_MENU_PARENT=Home "$REPO_DIR/scripts/cluster-menu.sh" || rc=$? ;;
-  forget) "$REPO_DIR/pulsar" topology forget || rc=$? ;;
+  forget) _PULSAR_MENU_FORGET=1 "$REPO_DIR/pulsar" topology forget || rc=$? ;;
   setup) PULSAR_MENU_PARENT="Home › $setup_step" "$REPO_DIR/pulsar" topology setup || rc=$? ;;
   browse) PULSAR_MENU_PARENT=Home catalog_menu --read-only || rc=$? ;;
   saved_cluster)

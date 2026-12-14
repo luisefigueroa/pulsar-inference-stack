@@ -220,6 +220,20 @@ def double_main():
     if not root.is_absolute() or not root.is_relative_to(Path('/tmp')):
         raise RuntimeError('fixture requires an absolute temporary root')
     tool, args = Path(sys.argv[0]).name, sys.argv[1:]
+    if (tool == 'python3' and len(args) >= 2 and args[0] == str(ROOT/'scripts/topology_manifest.py')
+            and os.environ.get('_PULSAR_MENU_FORGET') == '1'
+            and args[1] == os.environ.get('TOPOLOGY_INTERRUPT_FORGET_READ')):
+        return 130
+    if tool == 'python3' and os.environ.get('TOPOLOGY_EMPTY_FORGET_MACHINES'):
+        if args[:2] == [str(ROOT/'scripts/topology_manifest.py'), 'rows']:
+            return 0
+    if tool == 'python3' and os.environ.get('TOPOLOGY_WRONG_FORGET_REPLY'):
+        if args[:2] == [str(ROOT/'scripts/topology_forget.py'), 'apply']:
+            print(json.dumps({"result": "planned", "backup": "unrelated"}))
+            return 0
+    if tool == 'python3' and args[:2] == [str(ROOT/'scripts/topology_forget.py'), 'render']:
+        if '--menu' in args and os.environ.get('TOPOLOGY_EMPTY_FORGET_REVIEW'):
+            return 0
     if tool == 'python3' and args and args[0] == str(ROOT/'scripts/topology_ssh_trust.py'):
         # Keep the real trust checker, but its sys.executable local subprocess
         # must use a synthetic identity probe, never inspect this host's keys.
@@ -333,6 +347,13 @@ def double_main():
         counter = root / 'docker-count'
         count = int(counter.read_text()) + 1 if counter.exists() else 1
         counter.write_text(str(count))
+        if count == int(os.environ.get('TOPOLOGY_DOCKER_INTERRUPT_AT', '0')):
+            return 130
+        if count == int(os.environ.get('TOPOLOGY_PARTIAL_DOCKER_AT', '0')):
+            print('fixture-container')
+            return 1
+        if count > int(os.environ.get('TOPOLOGY_DOCKER_UNAVAILABLE_AFTER', '1000000')):
+            return 1
         active_after = int(os.environ.get('TOPOLOGY_ACTIVE_AFTER', '1000000'))
         if os.environ.get('TOPOLOGY_ACTIVE') == str(rank) or count > active_after:
             print('fixture-container')

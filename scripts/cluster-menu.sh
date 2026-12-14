@@ -112,7 +112,7 @@ while true; do
     machines) PULSAR_MENU_PARENT="$CLUSTER_PATH" _PULSAR_MANAGE_MACHINES=1 "$REPO_DIR/scripts/topology.sh" menu || rc=$? ;;
     doctor) page_output "Running diagnostics…" "$REPO_DIR/pulsar" doctor || rc=$? ;;
     settings) settings_menu || rc=$? ;;
-    forget) "$REPO_DIR/pulsar" topology forget || rc=$? ;;
+    forget) _PULSAR_MENU_FORGET=1 "$REPO_DIR/pulsar" topology forget || rc=$? ;;
     *) exit 0 ;;
   esac
   [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
