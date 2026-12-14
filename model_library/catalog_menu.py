@@ -187,28 +187,28 @@ def live_current(fact: dict) -> bool:
     return fact["age"] is not None and fact["age"] <= LIVE_FRESH_SECONDS
 
 
-def _service_words(fact: dict, *, hosts: bool) -> str:
+def _service_words(fact: dict, *, hosts: bool, unit: str = "node") -> str:
     state = SERVICE_STATES.get(fact["state"], fact["state"])
     if hosts:
-        where = ", ".join(fact["hosts"]) or "nodes not identified"
+        where = ", ".join(fact["hosts"]) or f"{unit}s not identified"
     else:
         count = len(fact["hosts"])
-        where = f"{count} node{'' if count == 1 else 's'}" if count else "nodes not identified"
+        where = node_count(count, unit=unit) if count else f"{unit}s not identified"
     return f"{state} on {where}" + (" (modified recipe)" if fact["modified"] else "")
 
 
-def live_label(fact: dict | None) -> str | None:
+def live_label(fact: dict | None, *, unit: str = "node") -> str | None:
     """A few words for a recipe label when a service was seen; None otherwise."""
     if fact is None or fact["kind"] not in ("service", "exists"):
         return None
     if fact["kind"] == "exists":
         return "service exists" if live_current(fact) else "service seen " + age_text(fact["age"])
     if live_current(fact):
-        return _service_words(fact, hosts=False)
+        return _service_words(fact, hosts=False, unit=unit)
     return f"last seen {SERVICE_STATES.get(fact['state'], fact['state'])} {age_text(fact['age'])}"
 
 
-def live_line(fact: dict | None, *, read_only: bool = False) -> str:
+def live_line(fact: dict | None, *, read_only: bool = False, unit: str = "node") -> str:
     """The recipe frame's Live service line: what was seen, by what, and when."""
     if fact is None:
         if read_only:
@@ -216,27 +216,30 @@ def live_line(fact: dict | None, *, read_only: bool = False) -> str:
         return "Live service: not observed in this menu session; Live status checks it."
     age, current = age_text(fact["age"]), live_current(fact)
     if fact["kind"] == "changed" and fact.get("stopped_on"):
-        return f"Live service: stopped on {fact['stopped_on']}; other nodes not observed since (Stop, {age})."
+        return f"Live service: stopped on {fact['stopped_on']}; other {unit}s not observed since (Stop, {age})."
     if fact["kind"] == "changed":
         return f"Live service: not observed since {LABELS[fact['action']]} ({age})."
     when = f"({SOURCES[fact['source']]}, {age})"
     if fact["kind"] == "service":
-        words = _service_words(fact, hosts=True)
+        words = _service_words(fact, hosts=True, unit=unit)
         return f"Live service: {words} {when}." if current else f"Live service: last seen {words} {when}."
     if fact["kind"] == "exists":
         return f"Live service: {'a service exists' if current else 'a service was found'} {when}."
     if fact["kind"] == "absent":
-        return f"Live service: {'not running' if current else 'was not running'} on any node {when}."
+        return f"Live service: {'not running' if current else 'was not running'} on any {unit} {when}."
     unobserved = ", ".join(fact["unobserved"])
     return (f"Live service: unknown; {unobserved} {'was' if len(fact['unobserved']) == 1 else 'were'} "
-            f"not observed {when}." if unobserved else f"Live service: unknown; a node could not be observed {when}.")
+            f"not observed {when}." if unobserved else f"Live service: unknown; a {unit} could not be observed {when}.")
 
 
-def live_value(fact: dict | None, *, read_only: bool = False) -> str:
+def live_value(fact: dict | None, *, read_only: bool = False, browse: bool = False) -> str:
     """The recipe frame's Running? field: live_line's words without its label."""
     if fact is None:
-        return "not checked here" if read_only else "not checked here; choose Live status"
-    return live_line(fact).removeprefix("Live service: ").rstrip(".")
+        if read_only:
+            return "not checked here"
+        route = "Advanced operations → Live status" if browse else "Live status"
+        return f"not checked here; choose {route}"
+    return live_line(fact, unit="machine" if browse else "node").removeprefix("Live service: ").rstrip(".")
 
 
 def start_unsupported(row: dict) -> str | None:
@@ -410,7 +413,7 @@ def operations(row: dict, archive_location: str) -> tuple[list[str], dict[str, s
 
 def suggestion(row: dict, offered: list[str], archive_location: str, after: str | None = None,
                names: NodeNames | None = None, *, now=None, live: dict | None = None,
-               files: dict[str, list[str]] | None = None) -> tuple[str, str] | None:
+               files: dict[str, list[str]] | None = None, browse: bool = False) -> tuple[str, str] | None:
     """One suggested next step from saved state; the first matching rule wins.
 
     ``after`` is the last relevant outcome in this menu session. A recorded
@@ -428,6 +431,7 @@ def suggestion(row: dict, offered: list[str], archive_location: str, after: str 
     """
     names = names or NodeNames()
     age = row.get("observation_age_seconds")
+    labels = BROWSE_LABELS if browse else LABELS
     # A Start or service interruption stands until a newer observation of the
     # service replaces it (live_fact keeps the newest).
     superseded = live is not None and live["kind"] != "changed"
@@ -446,32 +450,39 @@ def suggestion(row: dict, offered: list[str], archive_location: str, after: str 
     if after == "start" and not superseded:
         return "status", "started from this menu; live status observes the service"
     if live and live["kind"] in ("service", "exists") and "status" in offered:
-        seen = live_value(live)
+        seen = live_value(live, browse=browse)
         return "status", seen + ("; Live status shows its state" if live.get("source") == "status"
                                  else "; Live status checks it now")
     if after in ("acquire", "restore"):
         # Both verify the files before recording the home (a reused home is
         # checked as Check now would), so the next step is the next snapshot
         # without a home, then Prepare.
-        found = _next_home(row, offered, archive_location, now, files=files, names=names)
+        found = _next_home(row, offered, archive_location, now, files=files, names=names, browse=browse)
         if found and found[1]:
             name, action, detail = found[:3]
             if found[3:]:
                 return action, detail
+            if browse:
+                files_for = f" for {name}" if name is not None else ""
+                return action, f"no original files recorded{files_for}. {detail}"
             return action, (f"{name} has no home yet" if name is not None else "no home recorded yet") + f"; {detail}"
         if found is None and "prepare" in offered and not start_unsupported(row):
+            if browse:
+                return "prepare", "original files verified for every required file set"
             return "prepare", f"{LABELS[after].lower()} finished; every required snapshot has a verified home"
     if after == "prepare" and "start" in offered:
         # Prepare ends by verifying the prepared copy on every serving rank.
         if live and live["kind"] in ("unknown", "changed") and "status" in offered:
-            return "status", live_value(live) + "; check before starting"
+            return "status", live_value(live, browse=browse) + "; check before starting"
+        if browse:
+            return "start", "prepared on every serving machine just now. Start checks the requirements again"
         return "start", "prepared on every serving rank just now; start rechecks prerequisites"
     if after in MUTATIONS:
-        return "check", f"{LABELS[after].lower()} ran after the last check"
+        return "check", f"{labels[after].removesuffix('…').lower()} ran after the last check"
     # Check now reads homes from records only, so it cannot see a home the
     # session's Model files scan found with no record naming it; no saved or
     # current check is needed before Download looks for it.
-    found = _next_home(row, offered, archive_location, now, files=files, names=names)
+    found = _next_home(row, offered, archive_location, now, files=files, names=names, browse=browse)
     if found and found[3:]:
         return found[1], found[2]
     if row.get("checked_at") is None:
@@ -485,18 +496,22 @@ def suggestion(row: dict, offered: list[str], archive_location: str, after: str 
         return "check", "last check " + age_text(age)
     if local == "unknown":
         return "check", blocker or "file state was not established by the last check"
-    found = _next_home(row, offered, archive_location, now, files=files, names=names)
+    found = _next_home(row, offered, archive_location, now, files=files, names=names, browse=browse)
     if found:
         name, action, detail = found[:3]
         if action is None:
             return None
         if found[3:]:
             return action, detail
+        if browse:
+            files_for = f" for {name}" if name is not None else ""
+            return action, f"no original files recorded{files_for}. {detail}"
         return action, "no home recorded" + (f" for snapshot {name}" if name is not None else "") + f"; {detail}"
     if start_unsupported(row):
         return None
     if local in ("missing", "changed") and "prepare" in offered:
-        reason = "files changed since they were verified" if local == "changed" else "files not prepared on every serving node"
+        unit = "machine" if browse else "node"
+        reason = "files changed since they were verified" if local == "changed" else f"files not prepared on every serving {unit}"
         same = same_files_prepared(row)
         bind = f"; {SAME_FILES_REASON.format(spec=_other_specs(same, row))}" if same else ""
         return "prepare", f"{reason} (checked {age_text(age)}){bind}"
@@ -504,13 +519,14 @@ def suggestion(row: dict, offered: list[str], archive_location: str, after: str 
         return "check", blocker
     if local == "ready":
         if live and live["kind"] in ("unknown", "changed") and "status" in offered:
-            return "status", live_value(live) + "; check before starting"
+            return "status", live_value(live, browse=browse) + "; check before starting"
         return "start", f"files prepared as of the last check ({age_text(age)}); Start rechecks them"
     return None
 
 
 def _next_home(row: dict, offered: list[str], archive_location: str, now=None, *,
-               files: dict[str, list[str]] | None = None, names: NodeNames | None = None) -> tuple | None:
+               files: dict[str, list[str]] | None = None, names: NodeNames | None = None,
+               browse: bool = False) -> tuple | None:
     """The first required snapshot without a home, the operation that records one, and why,
     as (NAME, ACTION, DETAIL), or (NAME, ACTION, REASON, True) when REASON is the whole reason.
 
@@ -530,12 +546,13 @@ def _next_home(row: dict, offered: list[str], archive_location: str, now=None, *
     if holders and "acquire" in offered:
         found = FILES_FOUND.format(hosts=_node_list(holders, names or NodeNames()))
         if name is not None:
-            found = found.replace("files", f"files of snapshot {name}", 1)
+            label = f"files for {name}" if browse else f"files of snapshot {name}"
+            found = found.replace("files", label, 1)
         # The whole reason: no "no home recorded" before it.
         return name, "acquire", found + FILES_REASON, True
     if archive_location == "configured":
         kind, _, wording = archive_facts(row, now)[name]
-        detail = f"archive: {wording}"
+        detail = f"backup: {wording}" if browse else f"archive: {wording}"
         if kind in ("present", "verified") and "restore" in offered:
             return name, "restore", detail + "; Restore rechecks contents"
     else:
@@ -713,22 +730,26 @@ class Card(NamedTuple):
     gap: bool
 
 
-def card_parts(row: dict, live: dict | None = None, recipe_facts: RecipeFacts | None = None) -> list[str]:
+def card_parts(row: dict, live: dict | None = None, recipe_facts: RecipeFacts | None = None, *,
+               unit: str = "node") -> list[str]:
     """Every part of a spec's line after its prefix, in order: a critical
     warning, the recipe facts that tell recipes of one model apart (see
     distinguishing_facts), the node count unless a fact or the live words name
     it, the service seen in this session (see live_label), the saved state
     (see state_parts) and the spec's state."""
-    seen = live_label(live)
+    seen = live_label(live, unit=unit)
     critical = ["withdrawn"] if (row.get("review") or {}).get("status") == "withdrawn" else []
     if start_unsupported(row):
         critical.append("start unsupported")
     parts = critical + (list(recipe_facts.sets[0]) if recipe_facts else [])
     nodes = (row.get("geometry") or {}).get("nodes")
     if nodes is not None:
-        count = node_count(nodes)
+        count = node_count(nodes, unit=unit)
         # "running on 3 nodes" names the count; "partly running on 2 nodes" of a 3-node spec does not.
-        if count not in parts and not (seen and re.search(rf"(?<![0-9]){re.escape(count)}\b", seen)):
+        if seen and re.search(rf"(?<![0-9]){re.escape(count)}\b", seen):
+            if count in parts:
+                parts.remove(count)
+        elif count not in parts:
             parts.append(count)
     if seen:
         parts.append(seen)
@@ -789,7 +810,7 @@ def filter_cards(entries: list[dict], query: str | None, machines: int, *, servi
 
 def list_cards(entries: list[dict], width: int, *, leave_out: frozenset[str] | set[str] = frozenset(),
                live: dict | None = None, outcomes: dict[str, tuple] | None = None,
-               writer: TerminalWriter | None = None) -> list[Card]:
+               writer: TerminalWriter | None = None, browse: bool = False) -> list[Card]:
     """The catalog list: a card per spec of ENTRIES, in catalog order, except
     the spec IDs in LEAVE_OUT. Adjacent specs of one model share one heading,
     the model's name at column 2, so a withdrawn spec, sorted last, has a
@@ -803,7 +824,8 @@ def list_cards(entries: list[dict], width: int, *, leave_out: frozenset[str] | s
     from every entry, so a card reads the same whichever entries are left out.
     """
     width = max(MIN_WIDTH, min(MAX_WIDTH, width))
-    facts, short_names = distinguishing_facts(entries), short_model_names(entries)
+    unit = "machine" if browse else "node"
+    facts, short_names = distinguishing_facts(entries, unit=unit), short_model_names(entries)
     shown = [row for row in entries if row["spec_id"] not in leave_out]
     cards = []
     for index, row in enumerate(shown):
@@ -816,7 +838,7 @@ def list_cards(entries: list[dict], width: int, *, leave_out: frozenset[str] | s
                 name = writer.paint(name, ["choice"] * len(name))
             heading = " " * CARD_NAME_COLUMN + name
         service = live_fact(row, live, (outcomes or {}).get(spec))
-        lines = card_lines(spec, card_parts(row, service, facts.get(spec)), width)
+        lines = card_lines(spec, card_parts(row, service, facts.get(spec), unit=unit), width)
         gap = index == len(shown) - 1 or shown[index + 1].get("model_id") != row.get("model_id")
         cards.append(Card(heading, spec, lines, gap))
     return cards
@@ -829,8 +851,8 @@ def _fit_name(model: str, short: str | None, room: int) -> str:
     return cut_middle(short or model, room)
 
 
-def node_count(nodes: object) -> str:
-    return f"{nodes} node{'' if nodes == 1 else 's'}"
+def node_count(nodes: object, *, unit: str = "node") -> str:
+    return f"{nodes} {unit}{'' if nodes == 1 else 's'}"
 
 
 def short_count(value: object) -> str:
@@ -848,11 +870,12 @@ def short_count(value: object) -> str:
     return text
 
 
-def _recipe_facts(row: dict) -> list[tuple[object, str, str]]:
+def _recipe_facts(row: dict, *, unit: str = "node") -> list[tuple[object, str, str]]:
     """(recorded value, short words, exact words) for each fact that can tell
     recipes of one model apart, in the order a card names them."""
     nodes = (row.get("geometry") or {}).get("nodes")
-    facts: list[tuple[object, str, str]] = [(nodes, node_count(nodes), node_count(nodes))]
+    count = node_count(nodes, unit=unit)
+    facts: list[tuple[object, str, str]] = [(nodes, count, count)]
     arguments = row.get("engine_args")
     for flag, values in setting_values(arguments or []).items():
         label = SETTING_FLAGS[flag]
@@ -886,7 +909,7 @@ class RecipeFacts(NamedTuple):
         return " · ".join(self.sets[0])
 
 
-def distinguishing_facts(rows: list[dict]) -> dict[str, RecipeFacts]:
+def distinguishing_facts(rows: list[dict], *, unit: str = "node") -> dict[str, RecipeFacts]:
     """For recipes that share a model, the facts that tell each one apart, by spec ID.
 
     Facts are tried in order: node count, context (--max-model-len), max
@@ -904,7 +927,7 @@ def distinguishing_facts(rows: list[dict]) -> dict[str, RecipeFacts]:
     for group in groups.values():
         if len(group) < 2:
             continue
-        facts = [_recipe_facts(row) for row in group]
+        facts = [_recipe_facts(row, unit=unit) for row in group]
         ties = [list(range(len(group)))]
         named = []
         for position in range(len(facts[0])):
@@ -974,11 +997,11 @@ def setting_values(arguments: list[str]) -> dict[str, list[str]]:
     return values
 
 
-def explicit_settings(arguments: list[str]) -> str:
+def explicit_settings(arguments: list[str], *, browse: bool = False) -> str:
     """Summarize recorded values only; do not guess engine defaults or precedence."""
     parts = [f"{SETTING_FLAGS[flag]} {items[0] if len(items) == 1 else 'has repeated values; see details'}"
              for flag, items in setting_values(arguments).items() if items]
-    return "; ".join(parts) if parts else "see Show details"
+    return "; ".join(parts) if parts else ("see View recipe" if browse else "see Show details")
 
 
 # Frame fields share one label column; continuation lines hang under the value.
@@ -1015,15 +1038,16 @@ def header(row: dict, hidden: dict[str, str], suggested: tuple[str, str] | None,
         out.emit(f"{row['model_id']} [{row['spec_id'][:12]}]")
     for line in warning:
         out.emit(line)
-    field("Recipe", recipe_text(row["geometry"]))
-    field("Settings", explicit_settings(row.get("engine_args") or []))
+    unit = "machine" if browse else "node"
+    field("Recipe", recipe_text(row["geometry"], unit=unit))
+    field("Settings", explicit_settings(row.get("engine_args") or [], browse=browse))
     digest = str((row.get("image") or {}).get("digest") or "not recorded")
     image = digest if len(digest) <= 24 else digest[:24] + "…"
     field("Image", f"{image} (exact digest)" if digest != "not recorded" else digest)
     review = row.get("review") or {}
     if review.get("status") and review["status"] != "withdrawn":
         field("Review", f"{review['status']} · {review.get('reviewed_at') or 'date not recorded'} (advisory)")
-    files = files_text(row)
+    files = files_text(row, unit=unit)
     if found_on and not read_only:
         # Check now reads homes from records only, so it cannot find these;
         # Download's plan looks for them.
@@ -1038,9 +1062,9 @@ def header(row: dict, hidden: dict[str, str], suggested: tuple[str, str] | None,
         # Prepare saves no observation; keep the old check visible as such.
         files = f"prepared in this session ({age_text(after_age)}); saved check: {files}"
     field("Files", files)
-    field("Archive", archive_text(row, now))
-    field("Running?", live_value(live, read_only=read_only))
-    field("Lifecycle", lifecycle(row, live, mark=not read_only))
+    field("Backup" if browse else "Archive", archive_text(row, now))
+    field("Running?", live_value(live, read_only=read_only, browse=browse))
+    field("Lifecycle", lifecycle(row, live, mark=not read_only, browse=browse))
     results = published_line(published, now=now)
     if reference_results:
         results = "Selected spec only · reference for this modified recipe. " + results
@@ -1052,6 +1076,14 @@ def header(row: dict, hidden: dict[str, str], suggested: tuple[str, str] | None,
             by_reason.setdefault(hidden[action], []).append(actions[action])
     for reason, labels in by_reason.items():
         fix = hidden_fix(reason, hidden)
+        if browse and reason.startswith("no home is recorded"):
+            reason = reason.replace("no home is recorded for snapshot ", "no original files recorded for ", 1)
+            if reason == "no home is recorded":
+                reason = "no original files recorded"
+            route = "Download files or Restore files" if "restore" not in hidden else "Download files"
+            fix = f"Use Advanced operations → {route} to record the originals."
+        elif browse and reason in (_location_reason("disabled"), _location_reason("not-configured")):
+            fix = "Set an archive location in Home → Cluster → Settings."
         field("Not shown", f"{', '.join(labels)} ({reason})." + (f" {fix}" if fix else ""))
     body = buffer.getvalue().splitlines()
     if not suggested:
@@ -1280,7 +1312,7 @@ def node_label(row: dict, node_id: str, hostname: str, width: int, snapshot: str
     return hostname
 
 
-def lifecycle(row: dict, live: dict | None, *, mark: bool = True) -> str:
+def lifecycle(row: dict, live: dict | None, *, mark: bool = True, browse: bool = False) -> str:
     """Where the spec stands in Download → Prepare → Start, from saved records
     and this session's live facts only. Prepared files never mark Start done:
     only a current running observation does. The current step is bracketed
@@ -1303,14 +1335,18 @@ def lifecycle(row: dict, live: dict | None, *, mark: bool = True) -> str:
         # The menu leaves Start out for this spec; don't point at it.
         current, note = None, " (not offered here)"
     steps = []
-    for index, step in enumerate(("Download", "Prepare", "Start")):
+    sequence = ("Download files", "Prepare", "Start") if browse else ("Download", "Prepare", "Start")
+    if browse and current == "Download":
+        current = sequence[0]
+    for index, step in enumerate(sequence):
         if index < done:
             steps.append(f"{step} ✓")
         elif mark and step == current:
             steps.append(f"[{step}]")
         else:
             steps.append(step)
-    return " → ".join(steps) + note + " · Stop → Purge"
+    removal = "Remove serving copies" if browse else "Purge"
+    return " → ".join(steps) + note + f" · Stop → {removal}"
 
 
 def frame_line(text: object) -> str:
@@ -1337,7 +1373,7 @@ def view_lines(row: dict, archive_location: str, *, after: str | None = None,
                 offered.remove("remove")
                 hidden["remove"] = "no originals recorded for the selected file set"
     suggested = None if read_only else suggestion(row, offered, archive_location, after, names, now=now, live=live,
-                                                  files=files)
+                                                  files=files, browse=browse)
     holders = unrecorded_files(row, files) if "acquire" in offered else []
     found_on = _node_list(holders, names or NodeNames()) if holders else None
     # After a Prepare in this session the spec has bindings of its own; the
@@ -1716,6 +1752,11 @@ def render_image_plan(row: dict, response: dict, node_names: dict[int, str], *, 
     out.field("Spec", row["spec_id"])
     out.field("Image", plan["image"])
     out.field("Source", MODES[plan["mode"]])
+    if mode == "stream-from-controller" and any(
+            rank["topology_index"] == 0 and rank["state"] != "ok" for rank in ranks):
+        out.emit("This machine lacks the pinned image reference, so it cannot supply a copy. "
+                 "Review a pull from the registry separately.", "Blocked: ", "  ", prefix_role="fail")
+        return False
     # A pull records the pinned name over content already there; a copy stages it again.
     renamed = ("will add the pinned name; the content is already here" if plan["mode"] == "pull-exact-digest"
                else "will stage; it holds the same content under another name")
@@ -2250,13 +2291,13 @@ def load_live(path: str | None, rows: list[dict]) -> dict | None:
         return live_inventory(json.load(handle), rows)
 
 
-def inventory_line(live: dict) -> str:
+def inventory_line(live: dict, *, browse: bool = False) -> str:
     """The catalog list's note on the captured inventory: its age and blind spots."""
     line = f"Running services: service inventory {age_text(live['age'])}"
     if live["unobserved"]:
         line += "; not observed: " + ", ".join(live["unobserved"])
     elif live["incomplete"]:
-        line += "; a node could not be observed"
+        line += "; a machine could not be observed" if browse else "; a node could not be observed"
     return line + "."
 
 
@@ -2275,6 +2316,7 @@ def main(argv: list[str] | None = None) -> int:
     cards = sub.add_parser("cards", help="the catalog list, a card per spec grouped by model, as KIND<TAB>TEXT "
                            "lines; catalog JSON on stdin")
     add_filter_arguments(cards)
+    cards.add_argument("--browse", action="store_true")
     cards.add_argument("--compare-with", help="only other catalog specs supported by spec compare")
     live_help = "service inventory JSON this menu session captured"
     outcome_help = "SPEC:ACTION:STATUS:EPOCH for Live status, Start, Stop or verification in this session"
@@ -2318,6 +2360,7 @@ def main(argv: list[str] | None = None) -> int:
     image.add_argument("--plan-file", required=True)
     image.add_argument("--mode", required=True, choices=("pull-exact-digest", "stream-from-controller"))
     image.add_argument("--node-name", action="append", default=[])
+    image.add_argument("--node-id", action="append", default=[], help="confirmed node IDs in topology order")
     view = sub.add_parser("view", help="menu lines for one recipe; catalog JSON on stdin")
     view.add_argument("--spec-id", required=True)
     view.add_argument("--archive-location", required=True, choices=sorted(ARCHIVE_LOCATION))
@@ -2385,16 +2428,17 @@ def main(argv: list[str] | None = None) -> int:
             width = terminal_width()
             entries = json.load(sys.stdin).get("entries") or []
             if args.compare_with and any(entry["spec_id"] == args.compare_with and entry.get("historical") for entry in entries):
-                raise ValueError("spec comparison supports schemas 2 and 3; use Show details for this historical spec")
+                details = "View recipe" if args.browse else "Show details"
+                raise ValueError(f"spec comparison supports schemas 2 and 3; use {details} for this historical spec")
             live = load_live(args.live, entries)
             outcomes = service_outcomes(args.service_outcome, names=NodeNames.saved())
             if live:
-                print(f"observed\t{clean(inventory_line(live))}")
+                print(f"observed\t{clean(inventory_line(live, browse=args.browse))}")
             leave_out = ({entry["spec_id"] for entry in entries if entry.get("historical")} | {args.compare_with}
                          if args.compare_with else set())
             leave_out.update(filter_cards(entries, args.search, args.machines))
             for card in list_cards(entries, width, leave_out=leave_out, live=live, outcomes=outcomes,
-                                   writer=TerminalWriter(width=width)):
+                                   writer=TerminalWriter(width=width), browse=args.browse):
                 if card.heading is not None:
                     print(f"heading\t{card.heading}")
                 print(f"spec\t{card.spec_id}\t{card.lines[0]}")
@@ -2464,19 +2508,25 @@ def main(argv: list[str] | None = None) -> int:
                 label = node_label(row, node_id, names(node_id), width, args.snapshot, seen, found)
                 print(f"node\t{node_id}\t{clean(label)}")
             return 0
-        names = NodeNames.saved()
         if args.command == "image-plan":
             with open(args.plan_file, encoding="utf-8") as handle:
                 response = json.load(handle)
             node_names = {}
             for value in args.node_name:
                 index, separator, name = value.partition("=")
-                if not separator or not index.isdigit() or not name:
+                if not separator or not index.isdigit() or not name or int(index) in node_names:
                     raise ValueError("node names must use INDEX=NAME")
                 node_names[int(index)] = name
+            if args.node_id:
+                ids = args.node_id
+                if not all(ids) or len(set(ids)) != len(ids) or set(node_names) != set(range(len(ids))):
+                    raise ValueError("image preview needs one name per confirmed machine")
+                names = NodeNames({node_id: node_names[i] for i, node_id in enumerate(ids)})
+                node_names = {i: names(node_id) for i, node_id in enumerate(ids)}
             if not isinstance(response, dict):
                 raise ValueError("image preview must be a public result envelope")
             return 0 if render_image_plan(row, response, node_names, mode=args.mode, repo=args.repo_root) else 1
+        names = NodeNames.saved()
         if args.command == "view":
             published = published_results(args.repo_root, row["spec_id"])
             fact = live_fact(row, load_live(args.live, [row]),
@@ -2488,6 +2538,8 @@ def main(argv: list[str] | None = None) -> int:
                                       after_age=after_age, files=found_files(args.files),
                                       inventory_manifest=args.inventory_manifest,
                                       reference_results=args.reference_results)))
+            # The shell can now distinguish a complete report from a partial read.
+            print(f"complete\t{row['spec_id']}")
             return 0
         if args.command == "scope":
             plan = None

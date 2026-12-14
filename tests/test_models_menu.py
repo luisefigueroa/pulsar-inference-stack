@@ -630,6 +630,103 @@ class LocalModels(Menu):
         self.assertEqual(self.commands(), SCAN + [
             f"{SPEC} 1 Home › Models › Models on this cluster › org/model @ cccccccc · files 11111111"] + SCAN)
 
+    def shared_catalog(self):
+        for scan in (1, 2):
+            shared = ready_model(pinned=scan == 2)
+            shared["catalog_specs"].append({"spec_id": OTHER, "snapshot": "target", "model_id": "org/model"})
+            self.fixture("files", envelope(files([shared])), nth=scan)
+        self.entries(recipe(spec=OTHER, snapshot_revision="c" * 40), recipe(snapshot_revision="c" * 40))
+        # Run both menus over the same saved catalog. Only the catalog reads and commands are doubles.
+        scripts = self.root / "scripts"
+        for name in ("model-storage.sh", "storage_overview.py"):
+            (scripts / name).write_bytes((ROOT / "scripts" / name).read_bytes())
+        (scripts / "lib.sh").touch()
+        pulsar = self.root / "pulsar"
+        pulsar.write_text(pulsar.read_text().replace("case ",
+            'if [ "$*" = "models menu" ]; then\n'
+            '  PULSAR_CATALOG_READ=pulsar exec bash scripts/model-storage.sh menu\nfi\ncase ', 1))
+        python = self.root / "bin/python3"
+        python.write_text(python.read_text().replace("case ",
+            'if [[ $3 = show && $5 = --json ]]; then exec cat "$CATALOG_FILE"; fi\ncase ', 1))
+
+    def test_reading_results_returns_to_the_same_shared_recipe_without_scanning(self):
+        self.shared_catalog()
+        result = self.walk(["enter", "Open in catalog…", "1", "Published results", "Back",
+                            "enter", "View recipe", "esc", "Back", "Back", "Back"])
+        self.assertIn(f"catalog results {OTHER}", result.stdout)
+        self.assertIn(f"catalog show {OTHER}", result.stdout)
+        self.assertEqual([line for line in self.default_log.read_text().splitlines()
+                          if line.startswith("Select a recipe\t")][1:], ["Select a recipe\t1"] * 2)
+        self.assertEqual(self.commands(), SCAN)
+
+    def test_shared_recipe_operation_refreshes_the_model_instead_of_reopening_the_picker(self):
+        self.shared_catalog()
+        self.walk(["enter", "Open in catalog…", "1", "Advanced operations…", "Launch options…",
+                   "Check serving image", "Continue", "Back", "Back", "Back"], PULSAR_MENU_SESSION=str(self.root))
+        self.assertEqual(self.commands(), SCAN + [f"image check {OTHER}"] + SCAN)
+        self.assertEqual([menu[0] for menu in self.menus()[-3:]],
+                         ["Selected recipe", "Manage model", "Models on this cluster"])
+        self.assertIn("Remove protection…", self.menus()[-2])
+
+    def test_removed_shared_recipe_reloads_only_the_local_catalog(self):
+        self.shared_catalog()
+        updated = json.loads(self.catalog.read_text())
+        updated["entries"] = [row for row in updated["entries"] if row["spec_id"] != OTHER]
+        replacement = self.root / "remaining.json"
+        replacement.write_text(json.dumps(updated))
+        wrapper = self.root / "bin/python3"
+        first, body = wrapper.read_text().split("\n", 1)
+        wrapper.write_text(first + "\n" + r'''
+if [[ $2 = model_library.catalog && $3 = show ]]; then
+    cp -- "$REMAINING" "$CATALOG_FILE"
+    exit 2
+fi
+''' + body)
+        self.walk(["enter", "Open in catalog…", "1", "Continue", "Back", "Back"], REMAINING=str(replacement))
+        self.assertEqual(self.commands(), SCAN)
+        self.assertEqual(self.menus()[-2], ["Manage model", "Files and locations", "Back"])
+        self.assertEqual(self.menus()[-1][-2:], ["Refresh model information", "Back"])
+
+    def test_unavailable_shared_recipe_does_not_reopen_the_old_picker(self):
+        self.shared_catalog()
+        wrapper = self.root / "bin/python3"
+        first, body = wrapper.read_text().split("\n", 1)
+        wrapper.write_text(first + "\n" + r'''
+if [[ $3 = "$FAIL_READ" && ( $2 = model_library.catalog_menu || $2 = model_library.catalog ) &&
+      ( $AFTER_CHECK = 0 || -e $FIXTURES/other.count ) ]]; then
+    if [ "$3" = view ]; then printf 'recipe\t3\torg/model\nheader\tPartial recipe\noption\tmain\tstart\tStart…\n'
+    elif [ "$READ_RC" = 0 ]; then printf '{"entries":'
+    else cat "$CATALOG_FILE"; fi
+    exit "$READ_RC"
+fi
+''' + body)
+        for read in ("show", "view"):
+            for after in (0, 1):
+                for rc in (0, 2, 130):
+                    with self.subTest(read=read, after=after, rc=rc):
+                        self.again()
+                        answers = ["enter", "Open in catalog…", "1"]
+                        commands = SCAN.copy()
+                        if after:
+                            answers += ["Advanced operations…", "Launch options…", "Check serving image", "Continue"]
+                            commands += [f"image check {OTHER}"]
+                        if rc != 130:
+                            answers += ["Continue", "Back", "Back"]
+                            if after:
+                                commands += SCAN
+                        result = self.walk(answers, rc=130 if rc == 130 else 0, FAIL_READ=read,
+                                           AFTER_CHECK=str(after), READ_RC=str(rc), PULSAR_MENU_SESSION=str(self.root),
+                                           PULSAR_MODEL_LIBRARY_DIR=str(self.root / f"library-{read}-{after}-{rc}"))
+                        titles = [menu[0] for menu in self.menus()]
+                        self.assertEqual(titles.count("Select a recipe"), 1)
+                        self.assertEqual(titles.count("Selected recipe"), after)
+                        self.assertEqual(self.commands(), commands)
+                        if rc != 130:
+                            self.assertIn("could not read the selected recipe", result.stderr)
+                            self.assertEqual(titles[-2:], ["Manage model", "Models on this cluster"])
+                            action = "Remove protection…" if after else "Protect serving copies…"
+                            self.assertIn(action, self.menus()[-2])
+
     def test_protection_refreshes_the_same_model_even_when_the_list_reorders(self):
         extra = entry(OTHER_FILES, "other/model", [home("n1")])
         self.fixture("files", envelope(files([extra, ready_model(pinned=True)])), nth=2)

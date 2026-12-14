@@ -144,7 +144,7 @@ check_running_services() {
   LIVE_REFRESHED=0
   catalog_work || return 0
   captured="$CATALOG_WORK/inventory.next.json"
-  spin "Checking running services on every node…" "$REPO_DIR/pulsar" inventory --json >"$captured" || rc=$?
+  spin "Checking running services on every machine…" "$REPO_DIR/pulsar" inventory --json >"$captured" || rc=$?
   [ "$rc" -ne 130 ] || { rm -f -- "$captured"; return 130; }
   if [ "$rc" -eq 0 ] && printf '%s' "$catalog_json" | catalog_menu cards --live "$captured" >/dev/null; then
     mv -f -- "$captured" "$CATALOG_WORK/inventory.json"
@@ -622,7 +622,9 @@ stage_catalog_image() {
     *) return 1 ;;
   esac
   require_cluster_nodes "$RECIPE_NODES" >/dev/null || return 0
-  for index in "${!CLUSTER_NODE_IDS[@]}"; do names+=(--node-name "$index=$(human_node_name "$index")"); done
+  for index in "${!CLUSTER_NODE_IDS[@]}"; do
+    names+=(--node-id "${CLUSTER_NODE_IDS[$index]}" --node-name "$index=$(human_node_name "$index")")
+  done
   plan=$(mktemp) || return 1
   if spin "Planning serving image staging…" "$REPO_DIR/pulsar" image stage "$spec" "$@" \
       "${mode[@]}" --plan --json >"$plan"; then
@@ -987,24 +989,35 @@ read_cards() {
   done
 }
 
+# The Home recipe frame can scroll even a one-line report off the screen.
+# Standalone commands keep the usual pager threshold.
+recipe_report() {
+  if [ "$BROWSE_PAGE" = 1 ]; then
+    _UI_PAGER_LINES=0 page_output "" "$@"
+  else
+    page_output "" "$@"
+  fi
+}
+
 # Compare two existing catalog specs through the canonical public comparator.
 compare_catalog_spec() {
   local spec="$1" result rows index rc caption="Compare catalog specs" details="Show details"
   if [ "$BROWSE_PAGE" = 1 ]; then caption="Compare recipes"; details="View recipe"; fi
-  local -a ids=() labels=()
+  local -a ids=() labels=() options=()
+  [ "$BROWSE_PAGE" = 0 ] || options+=(--browse)
   result=$(catalog list --json) || { [ "$?" != 130 ] || return 130; return 0; }
-  rows=$(printf '%s' "$result" | catalog_menu cards --compare-with "$spec") || { [ "$?" != 130 ] || return 130; return 0; }
+  rows=$(printf '%s' "$result" | catalog_menu cards --compare-with "$spec" "${options[@]}") || { [ "$?" != 130 ] || return 130; return 0; }
   read_cards <<<"$rows"
   ids=("${CARD_IDS[@]}") labels=("${CARD_OPTIONS[@]}")
   if [ "${#ids[@]}" -eq 0 ]; then
-    printf 'No other catalog spec supports comparison. %s remains available.\n' "$details"
+    recipe_report printf 'No other catalog spec supports comparison. %s remains available.\n' "$details" || return $?
     return 0
   fi
   index=$(_UI_MENU_PATH="${2:+$2 › $caption}" _UI_KEEP_PARENT=1 \
     choose_index "Compare the selected spec with another catalog spec" "${labels[@]}" "Back") \
     || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
   [ "$index" -lt "${#ids[@]}" ] || return 0
-  page_output "" bash -c 'printf "Selected spec: %s\nCompared with: %s\n\n" "$1" "$2"; shift 2; exec "$@"' _ \
+  recipe_report bash -c 'printf "Selected spec: %s\nCompared with: %s\n\n" "$1" "$2"; shift 2; exec "$@"' _ \
     "$spec" "${ids[$index]}" "$REPO_DIR/pulsar" spec compare --before "$REPO_DIR/releases/$spec.json" \
     --after "$REPO_DIR/releases/${ids[$index]}.json" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
 }
@@ -1057,6 +1070,25 @@ recipe_group() {
   done
 }
 
+# Both menus use the recipe header and action list as one report. Never
+# offer actions from a failed read or a report cut short before its last row.
+load_recipe_view() {
+  local spec="$1" rc=0
+  shift
+  ROW_JSON=$(catalog show "$spec" --json) || rc=$?
+  if [ "$rc" = 0 ]; then
+    live_args
+    VIEW=$(printf '%s' "$ROW_JSON" | catalog_menu view --spec-id "$spec" \
+      --repo-root "$REPO_DIR" --archive-location "$(archive_location)" "$@" "${LIVE_ARGS[@]}" \
+      ${LAST_RESULT[$spec]:+--after "${LAST_RESULT[$spec]}"} ${LAST_AT[$spec]:+--after-at "${LAST_AT[$spec]}"}) || rc=$?
+  fi
+  [ "$rc" != 130 ] || return 130
+  if [[ $rc = 0 && $VIEW = recipe$'\t'*$'\nheader\t'*$'\ncomplete\t'"$spec" ]]; then return 0; fi
+  printf 'Pulsar could not read the selected recipe.\n' >&2
+  if [ "$BROWSE_PAGE" = 1 ]; then wait_continue "Recipe unavailable" || return $?; fi
+  return 1
+}
+
 # recipe_menu SPEC [READ_ONLY [PARENT]] — loops over one selected spec until Back.
 recipe_menu() {
   local spec="$1" read_only="${2:-0}" kind a b c index rc default group title="Choose one operation"
@@ -1064,16 +1096,16 @@ recipe_menu() {
   local -a view_args=() keys=() guide=()
   local guided reference=0
   if [ "$read_only" = 1 ]; then view_args+=(--read-only); title="Catalog spec (read-only)"; fi
-  if [ "$BROWSE_PAGE" = 1 ]; then view_args+=(--browse); title="Selected recipe"; fi
+  if [ "$BROWSE_PAGE" = 1 ]; then
+    view_args+=(--browse)
+    title="Selected recipe"
+    [ "$read_only" = 0 ] || title+=" (read-only)"
+  fi
   local -a header=() next=() frame=() main=() main_labels=()
   local -a labels=()
   local rows
   while true; do
-    ROW_JSON=$(catalog show "$spec" --json) || return 0
-    live_args
-    VIEW=$(printf '%s' "$ROW_JSON" | catalog_menu view --spec-id "$spec" \
-      --repo-root "$REPO_DIR" --archive-location "$(archive_location)" "${view_args[@]}" "${LIVE_ARGS[@]}" \
-      ${LAST_RESULT[$spec]:+--after "${LAST_RESULT[$spec]}"} ${LAST_AT[$spec]:+--after-at "${LAST_AT[$spec]}"}) || return 0
+    load_recipe_view "$spec" "${view_args[@]}" || return $?
     header=(); next=(); main=(); main_labels=(); has_launch=0 has_storage=0 default="" guided=0
     while IFS=$'\t' read -r kind a b c; do
       case "$kind" in
@@ -1093,7 +1125,11 @@ recipe_menu() {
           for index in "${!main[@]}"; do [ "${main[$index]}" != "$a" ] || default="$index"; done ;;
       esac
     done <<<"$VIEW"
-    if [ "$BROWSE_PAGE" = 1 ]; then
+    if [[ $BROWSE_PAGE = 1 && $read_only = 1 ]]; then
+      labels=("View recipe" "Published results" "Compare recipes…" "Back")
+      keys=(details results compare back)
+      default=0
+    elif [ "$BROWSE_PAGE" = 1 ]; then
       labels=() keys=()
       if [ "$guided" = 1 ]; then
         labels+=("Serve model…" "Prepare without starting…"); keys+=(serve ready)
@@ -1143,7 +1179,7 @@ recipe_menu() {
     index=$(_UI_MENU_PATH="$path" _UI_CHOOSE_ABOVE="$above" PULSAR_CHOOSE_DEFAULT="$default" \
       choose_index "$title" "${labels[@]}") \
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
-    if [ "$index" -lt "${#main[@]}" ]; then
+    if [[ $read_only = 0 && $index -lt ${#main[@]} ]]; then
       # An operation can change the suggested next step. A cancelled
       # choice returns to the operation which opened it.
       rc=0 focus=""
@@ -1171,15 +1207,15 @@ recipe_menu() {
         [[ $rc != 90 && $rc != 130 ]] || return "$rc"
         [ "$rc" = 1 ] || focus="" ;;
       details)
-        page_output "" python3 -m model_library.catalog show "$spec" || { rc=$?; [ "$rc" -ne 130 ] || return 130; } ;;
+        recipe_report python3 -m model_library.catalog show "$spec" || { rc=$?; [ "$rc" -ne 130 ] || return 130; } ;;
       results)
         if [ "$reference" = 1 ]; then
-          page_output "" bash -c '
+          recipe_report bash -c '
             printf "Modified recipe. Published results are for the selected catalog spec only.\n\n" \
               | python3 -m scripts.terminal_format --text || exit $?
             exec python3 -m model_library.catalog results "$1"' _ "$spec" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
         else
-          page_output "" python3 -m model_library.catalog results "$spec" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
+          recipe_report python3 -m model_library.catalog results "$spec" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
         fi ;;
       compare) compare_catalog_spec "$spec" "$path" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; } ;;
       *) return 0 ;;
@@ -1210,6 +1246,7 @@ browse() {
     live_args
     if [[ -n $path && ( $read_only = 1 || $BROWSE_PAGE = 1 ) ]]; then
       filters=("--search=$FILTER_MODEL" --machines "$FILTER_MACHINES")
+      [ "$BROWSE_PAGE" = 0 ] || filters+=(--browse)
     fi
     cards=$(printf '%s' "$result" | catalog_menu cards "${LIVE_ARGS[@]}" "${filters[@]}") || return $?
     read_cards <<<"$cards"
@@ -1221,8 +1258,11 @@ browse() {
     # Before setup the catalog stays saved records only: nothing probes nodes.
     keys=("${ids[@]}")
     if [ "$BROWSE_PAGE" = 1 ]; then
-      labels+=("Check running services" "Check model files on machines" "Status labels" "Back")
-      keys+=(services files)
+      if [ "$read_only" = 0 ]; then
+        labels+=("Check running services" "Check model files on machines")
+        keys+=(services files)
+      fi
+      labels+=("Status labels" "Back")
     else
       if [ "$read_only" = 0 ]; then
         labels+=("Check running services (service inventory)" "Model files and disk space (checks nodes now)")
@@ -1274,14 +1314,7 @@ reclaim_menu() {
   local -a header=() actions=() action_labels=() selected=()
   if [ "$BROWSE_PAGE" = 1 ]; then selected=(--browse --inventory-manifest "$3"); fi
   while true; do
-    ROW_JSON=$(catalog show "$spec" --json) || return 0
-    live_args
-    VIEW=$(printf '%s' "$ROW_JSON" | catalog_menu view --spec-id "$spec" "${selected[@]}" \
-      --repo-root "$REPO_DIR" --archive-location "$(archive_location)" "${LIVE_ARGS[@]}" \
-      ${LAST_RESULT[$spec]:+--after "${LAST_RESULT[$spec]}"} ${LAST_AT[$spec]:+--after-at "${LAST_AT[$spec]}"}) || {
-        if [ "$BROWSE_PAGE" = 1 ]; then wait_continue "File inventory" || return $?; fi
-        return 0
-      }
+    load_recipe_view "$spec" "${selected[@]}" || return $?
     header=(); actions=(); action_labels=()
     for action in stop unpin purge remove; do
       while IFS=$'\t' read -r kind a b c; do
@@ -1341,8 +1374,7 @@ files_snapshot_menu() {
   [ "${#specs[@]}" -gt 0 ] || return 0
   # Standalone file management has always refreshed after the recipe.
   if [ "${#specs[@]}" -eq 1 ]; then
-    reclaim_menu "${specs[0]}" "$path" "$snapshot" "${prefixes[0]}" \
-      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
+    reclaim_menu "${specs[0]}" "$path" "$snapshot" "${prefixes[0]}" || return $?
     [ -n "$path" ] || FILES_REFRESH=1
     return 0
   fi
@@ -1354,8 +1386,7 @@ files_snapshot_menu() {
       choose_index "$selector" "${labels[@]}" "Back") \
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
     [ "$index" -lt "${#specs[@]}" ] || return 0
-    reclaim_menu "${specs[$index]}" "$path" "$snapshot" "${prefixes[$index]}" \
-      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; }
+    reclaim_menu "${specs[$index]}" "$path" "$snapshot" "${prefixes[$index]}" || return $?
     [ -n "$path" ] || FILES_REFRESH=1
     [ "$FILES_REFRESH" -eq 0 ] || return 0
     start=$index
@@ -1374,7 +1405,7 @@ free_disk_space() {
   catalog_work || return 0
   while true; do
     rc=0
-    spin "Checking model files on every node…" "$REPO_DIR/pulsar" model files --json \
+    spin "Checking model files on every machine…" "$REPO_DIR/pulsar" model files --json \
       >"$CATALOG_WORK/files.json" || rc=$?
     [ "$rc" -ne 130 ] || return 130
     if [ "$rc" -ne 0 ]; then
@@ -1423,11 +1454,11 @@ free_disk_space() {
   done
 }
 
-# The inventory menu's "Open in catalog" opens one recipe with the service
-# inventory it captured; Back returns to the inventory menu.
+# Open one recipe for a service or local model. The caller owns the return screen.
 open_recipe() {
   local spec="$PULSAR_CATALOG_OPEN_SPEC" inventory="${PULSAR_CATALOG_INVENTORY:-}"
-  unset PULSAR_CATALOG_OPEN_SPEC PULSAR_CATALOG_INVENTORY
+  local picker="${_PULSAR_CATALOG_PICKER:-0}" rc=0
+  unset PULSAR_CATALOG_OPEN_SPEC PULSAR_CATALOG_INVENTORY _PULSAR_CATALOG_PICKER
   # shellcheck source=ui.sh
   . "$REPO_DIR/scripts/ui.sh"
   require_gum "the catalog menu" "./pulsar models show SPEC" "one spec's saved details"
@@ -1435,10 +1466,12 @@ open_recipe() {
   if [ -n "$inventory" ] && [ -s "$inventory" ] && catalog_work; then
     cp -- "$inventory" "$CATALOG_WORK/inventory.json" && LIVE_FILE="$CATALOG_WORK/inventory.json"
   fi
-  recipe_menu "$spec" 0 "${PULSAR_MENU_PARENT:-}" || return $?
-  # Only a service caller passed both the captured inventory and Browse.
-  # Returning from local inspection alone must not trigger a new probe.
-  if [[ $BROWSE_PAGE = 1 && -n $inventory && $CATALOG_RAN = 1 ]]; then return 4; fi
+  recipe_menu "$spec" 0 "${PULSAR_MENU_PARENT:-}" || rc=$?
+  [[ $rc = 0 || $rc = 1 ]] || return "$rc"
+  # A failed local read invalidates the recipe picker, not the service
+  # inventory. A command that ran still requires a fresh capture.
+  if [[ $rc = 1 && $CATALOG_RAN = 0 && -z $inventory ]]; then return 1; fi
+  if [[ $BROWSE_PAGE = 1 && $CATALOG_RAN = 1 && ( -n $inventory || $picker = 1 ) ]]; then return 4; fi
   return 0
 }
 
@@ -1460,7 +1493,13 @@ case "$command" in
       [ "$arg" != --json ] || { echo "error: the catalog menu is interactive; use ./pulsar models list --json" >&2; exit 2; }
     done
     read_only=0
-    if [ "${1:-}" = --read-only ]; then read_only=1; BROWSE_PAGE=0; shift; fi
+    if [ "${1:-}" = --read-only ]; then
+      read_only=1
+      # Home shares the catalog's browsing labels before setup. The
+      # read-only flag still determines every available action.
+      [ -z "${PULSAR_MENU_PARENT:-}" ] || BROWSE_PAGE=1
+      shift
+    fi
     [ $# -eq 0 ] || { echo "error: use ./pulsar models menu [--read-only], or ./pulsar models list --json" >&2; exit 2; }
     if [ -n "${PULSAR_CATALOG_OPEN_SPEC:-}" ] && [ "$read_only" = 0 ]; then open_recipe; else browse "$read_only"; fi ;;
   files)

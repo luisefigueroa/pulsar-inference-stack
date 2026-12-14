@@ -275,11 +275,12 @@ def _verified(age):
     return f"verified {age_text(age)}" if age is not None else "verified (age unknown)"
 
 
-def files_text(row):
+def files_text(row, *, unit="node"):
     """The saved preparation state of the complete recipe with the check's age."""
     if not row.get("checked_at"):
         return NOT_CHECKED
-    return f"{FILE_STATES[row['local_state']]} ({_checked(row.get('observation_age_seconds'))})"
+    state = FILE_STATES[row["local_state"]].replace("serving node", f"serving {unit}")
+    return f"{state} ({_checked(row.get('observation_age_seconds'))})"
 
 
 def archive_fact(state, check_age, record, record_age, *, checked=True):
@@ -349,9 +350,9 @@ def archive_text(row, now=None):
     return "; ".join(f"{name} {text}" for name, (_, _, text) in facts.items())
 
 
-def recipe_text(geometry):
+def recipe_text(geometry, *, unit="node"):
     nodes = geometry["nodes"]
-    text = f"{nodes} node{'' if nodes == 1 else 's'} · tensor parallel {geometry['tp']}"
+    text = f"{nodes} {unit}{'' if nodes == 1 else 's'} · tensor parallel {geometry['tp']}"
     if geometry.get("pp", 1) != 1:
         text += f" · pipeline parallel {geometry['pp']}"
     return text

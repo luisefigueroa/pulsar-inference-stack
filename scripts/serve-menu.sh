@@ -569,7 +569,17 @@ details_menu() {
     rc=0
     case "$choice" in
       0) page_output "" "$REPO_DIR/pulsar" models show "$SPEC" || rc=$? ;;
-      1) page_output "" "$REPO_DIR/pulsar" models results "$SPEC" || rc=$? ;;
+      1)
+        # A service may have changed since the catalog opened. Keep the
+        # scope of these measurements in the report, even without inventory.
+        if [ -n "$SERVE_PATH" ]; then
+          page_output "" bash -c '
+            printf "Published results apply to the selected catalog spec. For a modified recipe, use them for reference only.\n\n" \
+              | python3 -m scripts.terminal_format --text || exit $?
+            exec "$@"' _ "$REPO_DIR/pulsar" models results "$SPEC" || rc=$?
+        else
+          page_output "" "$REPO_DIR/pulsar" models results "$SPEC" || rc=$?
+        fi ;;
       2) compare_menu "$path" || rc=$? ;;
       *) return 0 ;;
     esac

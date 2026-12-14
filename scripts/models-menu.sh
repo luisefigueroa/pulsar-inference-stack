@@ -117,6 +117,15 @@ resolve() {
 FILES="$WORK/files.json" BUDGET="$WORK/budget.json" CATALOG="$WORK/catalog.json" FILES_AT=0 FILES_ERROR=""
 REFRESH=()
 READ=(--files "$FILES" --budget "$BUDGET" --catalog "$CATALOG")
+read_local_catalog() {
+  FILES_ERROR=""
+  "$REPO_DIR/pulsar" models list --json >"$CATALOG" || {
+    [ "$?" != 130 ] || return 130
+    FILES_ERROR="the catalog could not be read; the reason is above"
+    return 0
+  }
+}
+
 capture() {
   local rc=0 after=0
   local -a refresh=("${REFRESH[@]}")
@@ -135,11 +144,8 @@ capture() {
       *) FILES_ERROR=$(<"$WORK/files.err"); FILES_ERROR=${FILES_ERROR:-the storage check failed}; return 0 ;;
     esac
   fi
-  "$REPO_DIR/pulsar" models list --json >"$CATALOG" || {
-    [ "$?" != 130 ] || return 130
-    FILES_ERROR="the catalog could not be read; the reason is above"
-    return 0
-  }
+  read_local_catalog || return $?
+  [ -z "$FILES_ERROR" ] || return 0
   spin "Checking model files on every node…" bash -c '"$@" 2>"$0"' "$WORK/files.err" \
     "$REPO_DIR/pulsar" model files --json >"$FILES" || rc=$?
   [ "$rc" -ne 130 ] || return 130
@@ -831,6 +837,11 @@ show_model_files() {
   if [[ $rc != 0 || -n ${PAGE_OUTPUT_IN_PLACE:-} ]]; then wait_continue "$2" || return $?; fi
 }
 
+open_model_recipe() {
+  PULSAR_MENU_PARENT="$1" PULSAR_CATALOG_BROWSE=1 PULSAR_CATALOG_OPEN_SPEC="$2" \
+    _PULSAR_CATALOG_PICKER="${3:-0}" "$REPO_DIR/pulsar" models menu
+}
+
 # Choose among recipes or ways to free space without changing the selected files.
 # TARGET is a complete plan key, a manifest, or a catalog spec ID. Labels never select it.
 model_operation() {
@@ -845,16 +856,29 @@ model_operation() {
   if (( ${#targets[@]} > 1 )) || [ "$action" = free ]; then
     if [ "$action" = free ]; then title="Free up space"; else title="Select a recipe"; fi
     path="$path › $title"
-    choice=$(_UI_MENU_PATH="$path" choose_index "$title" "${options[@]}" "Back") \
-      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
-    (( choice < ${#targets[@]} )) || return 0
+    local start="${PULSAR_CHOOSE_DEFAULT:-}"
+    while true; do
+      choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$start" choose_index "$title" "${options[@]}" "Back") \
+        || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+      (( choice < ${#targets[@]} )) || return 0
+      [ "$action" = catalog ] || break
+      # Inspection keeps this exact list. After an operation, rebuild the model instead.
+      open_model_recipe "$path" "${targets[$choice]}" 1 || rc=$?
+      case "$rc" in
+        0) start=$choice ;;
+        1) read_local_catalog; return $? ;;
+        90|130) return "$rc" ;;
+        "$CHANGED") capture after-catalog; return $? ;;
+        *) FILES_AT=0; return 0 ;;
+      esac
+    done
   fi
   target=${targets[$choice]}
   case "$action" in
     info) show_model_files "$selected" "$title" || return $? ;;
     catalog)
-      PULSAR_MENU_PARENT="$path" PULSAR_CATALOG_BROWSE=1 PULSAR_CATALOG_OPEN_SPEC="$target" \
-        "$REPO_DIR/pulsar" models menu || rc=$?
+      open_model_recipe "$path" "$target" || rc=$?
+      if [ "$rc" = 1 ]; then read_local_catalog; return $?; fi
       # The catalog can run storage commands. Rejoin a shared capture on return.
       FILES_AT=0 ;;
     serve|ready)

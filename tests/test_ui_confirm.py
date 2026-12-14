@@ -1229,6 +1229,48 @@ class BundledGumIntentHome(BundledGum):
                 self.assertIn("> View recipe", screen)
                 self.assertNotIn("╭", screen)
 
+    def test_short_catalog_reports_wait_for_dismissal_before_redrawing_the_recipe(self):
+        import shutil
+        from release_spec import serving
+        from release_spec.tests.test_serving_guard import FIXTURES
+
+        # Keep both reports below the normal eight-line pager threshold.
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "scripts").mkdir()
+        (root / "releases").mkdir()
+        for name in ("pulsar", "scripts/model-storage.sh", "scripts/ui.sh", "scripts/document_cli.py"):
+            shutil.copy2(ROOT / name, root / name)
+        (root / "scripts/lib.sh").write_text(":\n")
+        shutil.copytree(ROOT / "model_library", root / "model_library", ignore=shutil.ignore_patterns("__pycache__"))
+        base = json.loads((FIXTURES / "spec.json").read_text())
+        other = serving.apply_overrides(base, {"container": {"memory_limit_bytes": 1073741824}})
+        for spec in (base, other):
+            (root / "releases" / f"{spec['spec_id']}.json").write_text(json.dumps(spec))
+        first, second = sorted((base["spec_id"], other["spec_id"]))
+        script = ('export PYTHONPATH="$REPO_DIR" PULSAR_MENU_PARENT=Home PULSAR_COLD_ROOT=\n'
+                  'export PULSAR_MODEL_LIBRARY_DIR="$1/state" CLUSTER_TOPOLOGY_FILE="$1/no-topology"\n'
+                  'cd "$1" && exec bash scripts/model-storage.sh menu --read-only\n')
+        for rows, choice, action in ((24, 2, b"Compare recipes"), (12, 1, b"Published results")):
+            with self.subTest(rows=rows):
+                stages = [(b"> View recipe", b"\x1b[B" * choice + b"\r")]
+                if choice == 2:
+                    stages.append((b"esc back", b"\r"))
+                stages += [(b"navigate", b"q"), (b"> " + action, b"\x1b[B" * (3 - choice) + b"\r"),
+                           (b"esc back", b"\x1b")]
+                code, output = self.drive(script, b"\r", ready=b"esc back", rows=rows, args=(root,), then=stages)
+                self.assertEqual(code, 0, output)
+                report, returned = output.split("\x1b[?1049h", 1)[1].split("\x1b[?1049l", 1)
+                if choice == 2:
+                    # The pager wraps the last three characters of each full ID at 80 columns.
+                    text = "".join(line.strip(" │") for line in report.splitlines())
+                    self.assertIn(f"Selected spec: {first}", text)
+                    self.assertIn(f"Compared with: {second}", text)
+                    self.assertIn("recipe.container.memory_limit_bytes", report)
+                else:
+                    self.assertIn("None supplied.", report)
+                self.assertIn(f"Selected spec [{first[:12]}]", returned)
+                self.assertIn("Browse catalog (read-only)", returned)
+
     def test_a_narrow_comparison_keeps_the_model_and_returns_to_its_recipe(self):
         script = self.fixture() + 'exec "$REPO_DIR/scripts/home.sh"\n'
         code, output = self.drive(script, b"\x1b[B" * 2 + b"\r", ready=b"esc exit", columns=32, rows=32, then=[
