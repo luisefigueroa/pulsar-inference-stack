@@ -2617,6 +2617,15 @@ class BlockedChoices(unittest.TestCase):
             ("stop", "cd" * 32, "org/other", "Stop org/other (cdcdcdcdcdcd)"),
             ("inventory", "", "", "Open Live service inventory")])
 
+    def test_blocked_cleanup_distinguishes_recipes_with_matching_short_ids(self):
+        specs = ["a" * 63 + digit for digit in "12"]
+        entries = [checked(spec_id=spec, model_id="org/same") for spec in specs]
+        plan = {"eligible": False, "blocker_details": [container_detail(spec) for spec in specs]}
+        choices = menu.blocked_choices(plan, entries, browse=True)
+        self.assertEqual(choices[:-1], [("stop", spec, "org/same", f"Stop conflicting service… org/same ({spec})")
+                                        for spec in specs])
+        self.assertEqual(choices[-1], ("inventory", "", "", "Detailed inventory…"))
+
     def test_a_spec_outside_the_catalog_gets_only_the_inventory(self):
         plan = {"eligible": False, "blocker_details": [container_detail("ef" * 32)]}
         self.assertEqual(menu.blocked_choices(plan, [checked()]), [("inventory", "", "", "Open Live service inventory")])
@@ -2778,6 +2787,26 @@ class ServicesInTheWay(unittest.TestCase):
         self.assertEqual(menu.stop_other_label(unknown, 78), "Stop nvidia/Nemotron-Super-VL on spark-1")
         self.assertEqual(menu.stop_other_label({**unknown, "mib": 2048}, 78),
                          "Stop nvidia/Nemotron-Super-VL on spark-1 (2.0 GiB)")
+
+    def test_start_recovery_distinguishes_matching_names_hosts_and_short_ids(self):
+        specs = ["a" * 63 + digit for digit in "12"]
+        model = "org/" + "very-long-" * 6 + "same-model"
+        records = [{"blocker": "port_in_use", "detail": "port 8000"}]
+        stops = [{"conf": spec, "name": model, "hosts": ["fixture-machine"]} for spec in specs]
+        for width in (118, 78, 42, 30):
+            with self.subTest(width=width):
+                lines = menu.start_choice_lines(records, checked(), "configured", stops=stops, width=width, browse=True)
+                rows = [line.split("\t") for line in lines if line.startswith("stop-other\t")]
+                self.assertEqual([row[1:3] for row in rows], [[spec, model] for spec in specs])
+                for row, spec in zip(rows, specs):
+                    self.assertIn(f"[{spec}]", row[3])
+                    self.assertIn("same-model", row[3])
+
+    def test_start_recovery_describes_memory_per_machine_from_home(self):
+        stop = {"conf": OTHER, "name": "org/example", "hosts": ["east", "west"], "mib": 2048}
+        rows = menu.start_choice_lines([{"blocker": "port_in_use"}], checked(), "configured", stops=[stop],
+                                      width=78, browse=True)
+        self.assertIn(f"stop-other\t{OTHER}\torg/example\tStop org/example on east, west (2.0 GiB per machine)", rows)
 
     def test_choice_lines_put_start_again_first_and_stops_before_the_inventory(self):
         records = [{"blocker": "image_missing"}, {"blocker": "port_in_use", "detail": "port 8000"}]

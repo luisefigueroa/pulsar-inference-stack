@@ -44,6 +44,12 @@ review_candidates() {
   local detected choice rc candidate i joined
   local path="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Review discovered machines}" focus="" start=""
   local -a labels actions added kept
+  local add="Add a machine by hostname or IP" remove="Remove an added address"
+  local review="Continue to membership review" help="Machine still missing? SSH help"
+  if [ "${_PULSAR_MANAGE_MACHINES:-0}" = 1 ]; then
+    add="Look for a machine by address…" remove="Remove an added address…"
+    review="Review membership" help="SSH help"
+  fi
   while true; do
     # Detect names this review's choices instead of the CLI's next steps.
     # Inside guided setup, discovery also leaves its document for step 3.
@@ -65,22 +71,20 @@ review_candidates() {
           printf '\nAdded: %s\n' "${joined%, }"
         fi
       } | python3 "$REPO_DIR/scripts/terminal_format.py"
-      labels=("Add a machine by hostname or IP")
-      [ "${_PULSAR_MANAGE_MACHINES:-0}" != 1 ] || labels=("Add a hostname or IP address…")
+      labels=("$add")
       actions=(add)
       if [ "${#added[@]}" -gt 0 ]; then
-        if [ "${_PULSAR_MANAGE_MACHINES:-0}" = 1 ]; then
-          labels+=("Remove an added address…")
-        else
-          labels+=("Remove an added address")
-        fi
+        labels+=("$remove")
         actions+=(remove)
       fi
-      labels+=("Retry discovery" "Machine still missing? SSH help" "Back")
+      labels+=("Retry discovery" "$help" "Back")
       actions+=(retry help back)
       if [ "$detected" = 1 ]; then
-        labels=("Continue to membership review" "${labels[@]}")
+        labels=("$review" "${labels[@]}")
         actions=(continue "${actions[@]}")
+      elif [ "${_PULSAR_MANAGE_MACHINES:-0}" = 1 ]; then
+        # A failed retry must not leave Retry discovery selected.
+        focus=back
       fi
       [ -z "$focus" ] || start=$(menu_position "$focus" "${actions[@]}")
       choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$start" \
@@ -120,7 +124,7 @@ Check its management hostname or IP and normal key-based SSH access with: ssh -o
 
 If OpenSSH presents a new host key, compare its fingerprint with an independently trusted source, such as the machine's console or its administrator, before accepting it. A changed key needs the same independent verification; do not bypass the warning.
 
-Then return here and choose Retry discovery. Pulsar's later Enroll SSH trust confirmation separately records and verifies the confirmed machines' identities; it does not establish initial OpenSSH trust.
+Then return here and choose Retry discovery. Pulsar asks separately before it records SSH identities. This confirmation does not establish initial OpenSSH trust.
 SSHHELP
           ;;
         back) return 1 ;;

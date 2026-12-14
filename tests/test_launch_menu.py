@@ -71,9 +71,10 @@ class LaunchMenu(unittest.TestCase):
         fixture = catalog_tests.Catalog()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
-        spec, result, actions, _, questions = fixture.browse(
+        spec, result, actions, choices, questions = fixture.browse(
             ["<enter>", "Advanced operations…", "Launch options…", "Stage serving image", "fixture-host",
-             "Pull exact digest from registry", "Back", "Back", "Back", "Back"], confirms=["<enter>"])
+             "Pull from registry", "Back", "Back", "Back", "Back"], confirms=["<enter>"])
+        self.assertIn("Stage serving image\nPull from registry\nCopy from this machine\nBack\n", choices)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Pull from the registry to fixture-host?", questions)
         self.assertIn("@sha256:", questions)

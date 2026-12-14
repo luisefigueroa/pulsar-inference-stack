@@ -421,12 +421,13 @@ completed_storage() {
 # plan_page TITLE TARGET: the plan, Cancel first, until Cancel or a run.
 plan_page() {
   local title="$1" target="$2" PLAN_CHOICE action label rc cancelled=0 rows
-  local -a extra=() actions=() labels=()
+  local -a extra=() actions=() labels=() origin=()
+  [[ $MODELS_PATH != "Home › "* ]] || origin=(--from-home)
   while true; do
     build_plan "$target" "${extra[@]}" \
       || { rc=$?; [ "$rc" -ne 130 ] || return 130; wait_continue "Plan not made" || return $?; return "$cancelled"; }
     actions=() labels=()
-    rows=$(models choices-of --plan "$PLAN") || {
+    rows=$(models choices-of --plan "$PLAN" "${origin[@]}") || {
       [ "$?" != 130 ] || return 130
       rows=""
     }

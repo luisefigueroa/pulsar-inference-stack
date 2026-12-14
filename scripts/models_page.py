@@ -3005,12 +3005,35 @@ def decision(plan: dict, *, width: int | None = None) -> str:
     return output.getvalue().replace(KEEP, " ")
 
 
-def plan_choices(plan: dict) -> list[tuple[str, str]]:
-    """Cancel first (D1), then Go ahead only when something runs and nothing blocks."""
+PLAN_ACTIONS = {
+    "purge": "Remove serving copies", "clear": "Clear unfinished copies",
+    "cluster": "Remove model from cluster", "files": "Remove files without a recipe",
+    "move": "Move model files", "move-files": "Move model files",
+    "keep": "Protect serving copies", "unkeep": "Remove protection",
+    "backup": "Create backup", "backup-files": "Create backup",
+    "check": "Verify backup", "check-files": "Verify backup",
+    "find": "Register existing files", "restore": "Restore model files",
+}
+
+
+def plan_choices(plan: dict, *, home: bool = False) -> list[tuple[str, str]]:
+    """Cancel first. Only the go action can approve the displayed steps."""
     found = [("cancel", "Cancel")]
-    if plan["steps"] and not plan["blocked"]:
-        found.append(("go", "Go ahead"))
-    return found + [choice for choice in plan.get("choices") or [] if not plan["blocked"]]
+    if plan["blocked"]:
+        return found
+    if plan["steps"]:
+        label = "Go ahead"
+        if home:
+            label = PLAN_ACTIONS[plan["intent"]]
+            if plan.get("archive_first") and any(step["kind"] == "archive" for step in plan["steps"]):
+                label = "Back up, then remove model files"
+        found.append(("go", label))
+    for action, label in plan.get("choices") or []:
+        if home and action == "archive-first":
+            # This choice only rebuilds the plan. A separate decision follows.
+            label = "Back up first, then remove…"
+        found.append((action, label))
+    return found
 
 
 def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ran: list[str] = (),
@@ -3146,6 +3169,8 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--plan", required=True)
         if name == "render":
             command.add_argument("--brief", action="store_true")
+        elif name == "choices-of":
+            command.add_argument("--from-home", action="store_true")
     command_ = sub.add_parser("command")
     command_.add_argument("--plan", required=True)
     command_.add_argument("--step", type=int, required=True)
@@ -3260,7 +3285,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{index}\t{step['kind']}\t{int(bool(step.get('preview')))}\t"
                       f"{clean(step['sentence'].replace(KEEP, ' '))}")
         elif args.command == "choices-of":
-            for action, label in plan_choices(plan):
+            for action, label in plan_choices(plan, home=args.from_home):
                 print(f"{action}\t{label}")
         elif args.command == "command":
             step = plan["steps"][args.step]

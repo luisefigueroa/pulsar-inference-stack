@@ -512,8 +512,8 @@ class Entry(Harness):
         (self.root / "service-inventory.json").write_text(json.dumps({**OTHER_RUNNING, "generated_at": utc(NOW)}))
         before = self.changes.read_bytes()
         log = self.reviewed_stops()
-        result = self.run_menu(["Stop the running service, save the change, then continue", "Go ahead", "no",
-                                "Continue"], PULSAR_MENU_PARENT="Home")
+        result = self.run_menu(["Stop the running service, save the change, then continue",
+                                "Stop services and save membership", "no", "Continue"], PULSAR_MENU_PARENT="Home")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.changes.read_bytes(), before)
         self.assertEqual(self.ran(), [])
@@ -546,8 +546,8 @@ class Entry(Harness):
         (self.root / "service-inventory.json").write_text(json.dumps({**OTHER_RUNNING, "generated_at": utc(NOW)}))
         before = self.changes.read_bytes()
         log = self.reviewed_stops(apply=(3,))
-        result = self.run_menu(["Stop the running service, save the change, then continue", "Go ahead", "yes",
-                                "Continue"], PULSAR_MENU_PARENT="Home")
+        result = self.run_menu(["Stop the running service, save the change, then continue",
+                                "Stop services and save membership", "yes", "Continue"], PULSAR_MENU_PARENT="Home")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.changes.read_bytes(), before)
         self.assertEqual(self.ran(), [])
