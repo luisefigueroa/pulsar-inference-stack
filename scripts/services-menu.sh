@@ -63,17 +63,31 @@ STARTED_CONTAINERS=""
 [ -z "$SERVICES_PATH" ] || HOME_ARGS=(--from-home)
 
 COMMAND=()
+COMMAND_SHOWN=""
 resolve() {
   COMMAND=("$@")
   [ "${COMMAND[0]:-}" != ./pulsar ] || COMMAND[0]="$REPO_DIR/pulsar"
 }
 
-if ! CATALOG=$("$REPO_DIR/pulsar" models list --json); then
+CATALOG=$("$REPO_DIR/pulsar" models list --json) || {
+  [ "$?" != 130 ] || exit 130
   printf '\n✗ The catalog could not be read, so services cannot be named; the reason is above.\n'
   wait_continue "Catalog error" || exit $?
   exit 0
-fi
+}
 view() { page "$@" --inventory "$INVENTORY" <<<"$CATALOG"; }
+
+# Capture the status as well as the rows. A failed reader can print a
+# complete-looking selection before it stops.
+service_command() {
+  local rows
+  rows=$(view command --conf "$1" --action "$2") || return $?
+  [ -n "$rows" ] || return 1
+  COMMAND_SHOWN=$(view command --conf "$1" --action "$2" --shown) || return $?
+  [ -n "$COMMAND_SHOWN" ] || return 1
+  mapfile -t COMMAND <<<"$rows"
+  resolve "${COMMAND[@]}"
+}
 
 # ---------------------------------------------------------------------------
 # One service inventory
@@ -94,6 +108,7 @@ capture_inventory() {
     mv -f -- "$INVENTORY.next" "$INVENTORY"
     INVENTORY_AT=$now INVENTORY_ERROR=""
   else
+    [ "$?" != 130 ] || return 130
     rm -f -- "$INVENTORY.next" "$INVENTORY"
     INVENTORY_AT=0 INVENTORY_ERROR="the service inventory exited $rc without a readable result"
     if [[ -n $SERVICES_PATH && $rc != 0 ]]; then INVENTORY_ERROR="the service inventory exited $rc"; fi
@@ -113,26 +128,31 @@ status_args() {
 # check_now CONF KEY: ./pulsar status, its output shown, its result kept for the card.
 check_now() {
   local conf="$1" rc=0
-  mapfile -t COMMAND < <(view command --conf "$conf" --action check)
-  resolve "${COMMAND[@]}"
+  service_command "$conf" check || return $?
   rm -f -- "$STATUS_FILE"
   page_output "Checking the service now…" env PULSAR_SERVICE_RESULT_FILE="$STATUS_FILE" "${COMMAND[@]}" || rc=$?
   [ "$rc" -ne 130 ] || return 130
   STATUS_KEY=$2 STATUS_RC=$rc STATUS_AT=$(date +%s)
-  same_as "$(view command --conf "$conf" --action check --shown)"
+  same_as "$COMMAND_SHOWN"
 }
 
 # connect CONF KEY: the Connect card from this page's last check of it, checking first when there is none.
 connect() {
-  local conf="$1" card=""
+  local conf="$1" card="" age
   if [ "$STATUS_KEY" != "$2" ] || [ "$STATUS_RC" != 0 ]; then check_now "$conf" "$2" || return $?; fi
-  [ "$STATUS_RC" != 0 ] || card=$(python3 "$REPO_DIR/scripts/connect_card.py" --result "$STATUS_FILE" 2>/dev/null) || card=""
+  if [ "$STATUS_RC" = 0 ]; then
+    card=$(python3 "$REPO_DIR/scripts/connect_card.py" --result "$STATUS_FILE" 2>/dev/null) || {
+      [ "$?" != 130 ] || return 130
+      card=""
+    }
+  fi
   if [ -n "$card" ]; then
     printf '%s\n' "$card"
-    printf '\nFrom Check it now, %s.\n' "$(python3 -c 'import sys; from model_library.catalog import age_text; print(age_text(int(sys.argv[1])))' \
-      $(( $(date +%s) - STATUS_AT )))" | text
+    age=$(python3 -c 'import sys; from model_library.catalog import age_text; print(age_text(int(sys.argv[1])))' \
+      $(( $(date +%s) - STATUS_AT ))) || return $?
+    printf '\nFrom Check it now, %s.\n' "$age" | text || return $?
   else
-    printf '\n✗ Check it now did not find its API, so there is no first request to show; the reason is above.\n' | text
+    printf '\n✗ Check it now did not find its API, so there is no first request to show; the reason is above.\n' | text || return $?
   fi
   wait_continue "How to connect" || return $?
 }
@@ -165,14 +185,13 @@ logs() {
     selected_service_logs "$INVENTORY" "$conf" "$STARTED_CONTAINERS" || rc=$?
     [ "$rc" = 0 ] || forget
   else
-    mapfile -t COMMAND < <(view command --conf "$conf" --action logs)
-    resolve "${COMMAND[@]}"
+    service_command "$conf" logs || return $?
     page_output "Reading its logs…" "${COMMAND[@]}" || rc=$?
   fi
   [ "$rc" -ne 130 ] || return 130
   # The public command can also read a replacement under the same spec.
   if [ -z "$SERVICES_PATH" ]; then
-    same_as "$(view command --conf "$conf" --action logs --shown)"
+    same_as "$COMMAND_SHOWN" || return $?
   fi
   # A failed read is held on screen until Continue.
   [ "$rc" -eq 0 ] || wait_continue "Logs" || return $?
@@ -246,21 +265,19 @@ stop_one() {
     return $?
   fi
   capture_inventory || return $?
-  if ! question=$(view question --conf "$conf" 2>/dev/null); then
+  question=$(view question --conf "$conf" 2>/dev/null) || {
+    [ "$?" != 130 ] || return 130
     printf '\nStop is not offered for it now; the card says why.\n' | text
     return 0
-  fi
+  }
   confirm "$question" no || { rc=$?; echo 'Nothing was stopped.'; [ "$rc" -ne 130 ] || return 130; return 0; }
-  mapfile -t COMMAND < <(view command --conf "$conf" --action stop)
-  local shown
-  name=$(view command --conf "$conf" --action model) || name="the service"
-  shown=$(view command --conf "$conf" --action stop --shown)
-  resolve "${COMMAND[@]}"
+  service_command "$conf" stop || return $?
+  name=$(view command --conf "$conf" --action model) || return $?
   "${COMMAND[@]}" || rc=$?
   forget
-  [ "$rc" -ne 130 ] || { page outcome --action stop --rc 130 --name "$name" --shown "$shown"; return 130; }
+  [ "$rc" -ne 130 ] || { page outcome --action stop --rc 130 --name "$name" --shown "$COMMAND_SHOWN"; return 130; }
   echo
-  page outcome --action stop --rc "$rc" --name "$name" --shown "$shown"
+  page outcome --action stop --rc "$rc" --name "$name" --shown "$COMMAND_SHOWN" || return $?
   wait_continue "Stop" || return $?
   return "$CHANGED"
 }
@@ -270,16 +287,17 @@ stop_every() {
   local question rc=0
   if [ -n "$SERVICES_PATH" ]; then stop_from_home stop-all; return $?; fi
   capture_inventory || return $?
-  if ! question=$(view question --all 2>/dev/null); then
+  question=$(view question --all 2>/dev/null) || {
+    [ "$?" != 130 ] || return 130
     printf '\nNo Pulsar service was seen just now; nothing was stopped.\n' | text
     return 0
-  fi
+  }
   confirm "$question" no || { rc=$?; echo 'Nothing was stopped.'; [ "$rc" -ne 130 ] || return 130; return 0; }
   "$REPO_DIR/pulsar" stop --all --yes || rc=$?
   forget
   [ "$rc" -ne 130 ] || return 130
   echo
-  page outcome --action stop-all --rc "$rc" --shown "./pulsar stop --all --yes"
+  page outcome --action stop-all --rc "$rc" --shown "./pulsar stop --all --yes" || return $?
   wait_continue "Stop every service" || return $?
   return "$CHANGED"
 }
@@ -293,13 +311,13 @@ stop_every() {
 service_page() {
   local conf="$1" selected="${2:-}" observed key choice rc action label model path="" focus="" start=0
   local -a actions=() labels=() status=()
-  local report="$WORK/service.txt" rows summary above
+  local report="$WORK/service.txt" rows summary above choices
   while true; do
     # Reading the catalog can outlast the cache. Only an operation invalidates the return to this card.
     if [[ $focus != catalog || $INVENTORY_AT = 0 ]]; then capture_inventory || return $?; fi
     check_started_launch || return $?
     [ -z "$INVENTORY_ERROR" ] || return "$CHANGED"
-    observed=$(view services "${HOME_ARGS[@]}" | awk -F'\t' -v conf="$conf" 'index($0, conf "\t") == 1 {print $2}') || return 1
+    observed=$(view services "${HOME_ARGS[@]}" | awk -F'\t' -v conf="$conf" 'index($0, conf "\t") == 1 {print $2}') || return $?
     if [ -z "$observed" ]; then
       printf '\nThat service was not seen just now.\n' | text
       return "$CHANGED"
@@ -319,8 +337,9 @@ service_page() {
     COLUMNS_SEEN=$(_ui_terminal_columns) || COLUMNS_SEEN=""
     view screen "${HOME_ARGS[@]}" --conf "$conf" "${status[@]}" >"$report" || return $?
     actions=() labels=()
-    while IFS=$'\t' read -r action label; do actions+=("$action"); labels+=("$label"); done \
-      < <(view choices "${HOME_ARGS[@]}" --conf "$conf" "${status[@]}")
+    choices=$(view choices "${HOME_ARGS[@]}" --conf "$conf" "${status[@]}") || return $?
+    [ -n "$choices" ] || return 1
+    while IFS=$'\t' read -r action label; do actions+=("$action"); labels+=("$label"); done <<<"$choices"
     echo
     above="" start=0
     if [[ -n $path ]] && rows=$(_ui_terminal_rows) && (( $(wc -l <"$report") + ${#labels[@]} + 6 > rows )); then
@@ -391,21 +410,24 @@ choose_service_row() {
 
 # list_page: restore only the same launch or action after a refresh.
 list_page() {
-  local choice rc action label conf key body start=0
+  local choice rc action label conf key body start=0 records choices
   local -a confs=() keys=() options=() actions=()
   while true; do
     capture_inventory || return $?
     [ -z "$INVENTORY_ERROR" ] || return "$CHANGED"
     confs=() keys=() options=() actions=()
+    records=$(view names "${HOME_ARGS[@]}") || return $?
     while IFS=$'\t' read -r conf key body; do
+      [ -n "$conf" ] || continue
       if [ -z "$SERVICES_PATH" ]; then body=$key; key=$conf; fi
       confs+=("$conf"); keys+=("$key"); options+=("${body//$'\x1f'/$'\n'}")
-    done < <(view names "${HOME_ARGS[@]}")
+    done <<<"$records"
     [[ -n $SERVICES_PATH || ${#confs[@]} -gt 1 ]] || return "$CHANGED"
-    while IFS=$'\t' read -r action label; do actions+=("$action"); options+=("$label"); done \
-      < <(view choices "${HOME_ARGS[@]}")
+    choices=$(view choices "${HOME_ARGS[@]}") || return $?
+    [ -n "$choices" ] || return 1
+    while IFS=$'\t' read -r action label; do actions+=("$action"); options+=("$label"); done <<<"$choices"
     echo
-    view screen "${HOME_ARGS[@]}"
+    view screen "${HOME_ARGS[@]}" || return $?
     [ -z "$LIST_FOCUS" ] || start=$(menu_position --or-back "$LIST_FOCUS" "${keys[@]}" "${actions[@]}")
     choose_service_row "$start" "${#options[@]}" "${keys[@]}" "${actions[@]}" "${options[@]}" \
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
@@ -431,11 +453,13 @@ list_page() {
 
 # none_page: nothing seen running, said only as far as every node answered.
 none_page() {
-  local choice rc action label
+  local choice rc action label choices
   local -a actions=() labels=()
   echo
-  view screen
-  while IFS=$'\t' read -r action label; do actions+=("$action"); labels+=("$label"); done < <(view choices)
+  view screen || return $?
+  choices=$(view choices) || return $?
+  [ -n "$choices" ] || return 1
+  while IFS=$'\t' read -r action label; do actions+=("$action"); labels+=("$label"); done <<<"$choices"
   choice=$(_UI_MENU_PATH="$SERVICES_PATH" choose_index "Running services" "${labels[@]}") \
     || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
   case "${actions[$choice]}" in
@@ -504,7 +528,9 @@ while true; do
   if [ -n "$SERVICES_PATH" ]; then
     list_page || rc=$?
   else
-    mapfile -t found < <(view services | cut -f1)
+    records=$(view services | cut -f1) || exit $?
+    found=()
+    if [ -n "$records" ]; then mapfile -t found <<<"$records"; fi
     case "${#found[@]}" in
       0) none_page || rc=$? ;;
       1) service_page "${found[0]}" || rc=$? ;;

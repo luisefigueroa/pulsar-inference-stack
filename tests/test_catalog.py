@@ -1076,6 +1076,21 @@ raise SystemExit(rc)
         self.assertEqual(actions, [["pulsar", "model", "files", "--json"], ["pulsar", "model", "budget", "--json"]])
         self.assertEqual(questions, "")
 
+    def test_interrupted_file_choices_never_offer_cleanup(self):
+        self.UI += """
+file_inventory() {
+    python3 -m model_library.file_inventory "$@" || return $?
+    if [[ $1 = recipes ]]; then return 130; fi
+}
+"""
+        _, result, actions, choices, questions = self.browse(
+            ["Check model files on machines", "#0"], env_extra=self.file_inventory(extra_specs=1))
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertNotIn("Select associated spec", choices)
+        self.assertNotIn("Free disk space from this spec", choices)
+        self.assertEqual(questions, "")
+        self.assertEqual(actions, [["pulsar", "model", "files", "--json"], ["pulsar", "model", "budget", "--json"]])
+
     def test_file_inventory_exposes_refresh_and_shared_cleanup_in_plain_words(self):
         from tests.test_cluster_menu import FORBIDDEN
         spec = self.add_spec()

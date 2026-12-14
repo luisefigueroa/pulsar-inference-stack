@@ -406,6 +406,27 @@ class LocalModels(Menu):
         self.assertEqual(self.ran(), [])
         return result
 
+    def test_interrupted_model_list_does_not_offer_refresh(self):
+        self.walk([], rc=130, FAIL_READ="local", FAIL_READ_RC="130", FAIL_OUTPUT="partial", **self.fail_plan_read())
+        self.assertEqual(self.menus(), [])
+        self.assertEqual(self.commands(), SCAN)
+
+    def test_interrupted_model_selection_does_not_reopen_the_list(self):
+        self.walk(["0"], rc=130, FAIL_READ="selected-model", FAIL_READ_RC="130",
+                  FAIL_OUTPUT="partial", **self.fail_plan_read())
+        self.assertEqual([row[0] for row in self.menus()], ["Models on this cluster"])
+        self.assertEqual(self.commands(), SCAN)
+
+    def test_interrupted_backup_result_keeps_the_backup_and_exits(self):
+        self.fixture("archive-plan", envelope({"kind": "pulsar-archive-plan", "snapshot_manifest_id": MODEL,
+                                               "home": home("n0"), "archive_root": str(self.archive)}))
+        receipt = dict(archived(), root=str(self.archive))
+        self.fixture("files", envelope(files([ready_model(archive=receipt)])), nth=2)
+        self.walk(["0", "Create backup…", "Create backup"], rc=130, FAIL_READ="completed", FAIL_READ_RC="130",
+                  FAIL_OUTPUT="partial", **self.with_archive(), **self.fail_plan_read())
+        self.assertEqual(self.ran(), [f"model archive create {SPEC} --yes"])
+        self.assertEqual([row[0] for row in self.menus()], ["Models on this cluster", "Manage model", "Create backup"])
+
     def test_verification_reopens_on_cancel_after_restoring_the_location(self):
         self.verify_after_setup(self.archive)
         self.assertEqual(self.menus()[-3][:2], ["Verify backup", "Cancel"])
@@ -677,6 +698,13 @@ class SharedStorageMenu(Menu):
 
 
 class FreeUpSpace(Menu):
+    def test_interrupted_screen_cannot_open_the_file_choices(self):
+        result = self.run_menu(["Free up space…"], FAIL_READ="screen", FAIL_READ_RC="130",
+                               FAIL_OUTPUT="partial", **self.fail_plan_read())
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual([row[0] for row in self.menus()], ["Models and disk space"])
+        self.assertEqual(self.commands(), SCAN)
+
     def test_removing_from_serving_nodes_is_a_purge_plan_that_starts_on_cancel_then_looks_again(self):
         result = self.run_menu(["Free up space…", "Remove org/model from spark-2 and spark-3: frees 424 GiB",
                                 "Go ahead", "Continue", "Back", "Back"])
@@ -881,6 +909,16 @@ class FreeUpSpace(Menu):
                       self.text(result))
         # Unpinning is the operator's own choice and plan; nothing is purged with it.
         self.assertEqual(self.ran(), [f"model unpin {SPEC} --yes"])
+
+    def test_failed_move_choices_cannot_select_a_recipe_or_open_a_plan(self):
+        self.entries(recipe(OTHER, nodes=1), recipe(nodes=1))
+        self.fixture("files", envelope(files([entry(MODEL, "org/model", [home("n0")], specs=[OTHER, SPEC])])))
+        result = self.run_menu([MOVE, "Move org/model from spark-1", "spark-3 (1.80 TiB free after its reserve)",
+                                "Back", "Back", "Back"], FAIL_READ="move-recipes", FAIL_OUTPUT="partial",
+                               **self.fail_plan_read())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Which recipe should move the files?", [page[0] for page in self.menus()])
+        self.assertEqual(self.commands(), SCAN)
 
     def test_a_shared_move_asks_for_the_recipe_and_preserves_the_destination_on_back(self):
         self.entries(recipe(OTHER, nodes=1), recipe(nodes=1))
@@ -1188,11 +1226,11 @@ class Intents(Menu):
 
 
 class LookForFiles(Menu):
-    def register(self, *answers):
+    def register(self, *answers, **extra):
         from tests.test_serve_menu import UI_DOUBLE
         ui = self.root / "scripts/ui.sh"
         ui.write_text((ROOT / "scripts/ui.sh").read_text() + UI_DOUBLE)
-        return self.run_menu(answers, "--register", PULSAR_MENU_PARENT="Home › Models")
+        return self.run_menu(answers, "--register", PULSAR_MENU_PARENT="Home › Models", **extra)
 
     def shared_original(self):
         self.entries(*(recipe(spec, home_node=None, snapshot_revision="c" * 40) for spec in (SPEC, OTHER)))
@@ -1221,6 +1259,14 @@ class LookForFiles(Menu):
         self.assertEqual(self.commands(), SCAN + [preview, preview, f"model acquire {OTHER} --node spark-1 --yes"] + SCAN)
         self.assertIn("No download, copy, replacement or deletion is allowed.", self.text(result))
         self.assert_plain_choices()
+
+    def test_interrupted_registration_result_does_not_open_another_model(self):
+        self.shared_original()
+        result = self.register("1", "Register existing files", "Review registered files…", FAIL_READ="registered-files",
+                               FAIL_READ_RC="130", FAIL_OUTPUT="partial", **self.fail_plan_read())
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(self.ran(), [f"model acquire {OTHER} --node spark-1 --yes"])
+        self.assertEqual(self.menus()[-1][0], "Registration complete")
 
     def test_failed_file_scan_after_registration_cannot_select_a_model(self):
         self.shared_original()
@@ -1426,6 +1472,12 @@ class DownloadWithoutARecipe(Menu):
         ui = self.root / "scripts/ui.sh"
         ui.write_text((ROOT / "scripts/ui.sh").read_text() + UI_DOUBLE)
         return self.run_menu(answers, "--download", PULSAR_MENU_PARENT="Home › Models", **extra)
+
+    def test_interrupted_destination_list_cannot_open_a_download_form(self):
+        result = self.form(FAIL_READ="nodes", FAIL_READ_RC="130", FAIL_OUTPUT="partial", **self.fail_plan_read())
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(self.menus(), [])
+        self.assertEqual(self.commands(), SCAN)
 
     def test_download_uses_the_selected_id_for_aliases_and_duplicate_hostnames(self):
         self.fixture("acquire-plan", acquire_plan())

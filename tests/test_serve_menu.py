@@ -327,8 +327,13 @@ class Harness(unittest.TestCase):
         wrapper = self.root / "bin/python3"
         first, body = wrapper.read_text().split("\n", 1)
         wrapper.write_text(first + "\n" + r'''
-if [[ $1 = -m && ( $2 = scripts.serve_plan || $2 = scripts.models_page || $2 = scripts.start_reasons ) ]]; then
+if [[ $1 = -m && ( $2 = scripts.serve_plan || $2 = scripts.models_page || $2 = scripts.start_reasons ||
+                    $2 = scripts.services_page || $2 = scripts.download_page || $2 = scripts.terminal_format ) ]]; then
     if [[ ( $FAIL_READ = recovery && $3 = outcome && " $* " = *" --choices "* ) ||
+          ( $FAIL_READ = service-shown && $3 = command && " $* " = *" --shown "* ) ||
+          ( $FAIL_READ = service-name && $3 = command && " $* " = *" --action model "* ) ||
+          ( $FAIL_READ = selected-model && $3 = local && " $* " = *" --selected "* ) ||
+          ( $FAIL_READ = registered-files && $3 = registration && " $* " = *" --plan "* ) ||
           ( $FAIL_READ = save-flags && $3 = entry && $4 = --save-flags ) ||
           ( $3 = "$FAIL_READ" && " $* " != *" --preview "* ) ]]; then
         if [[ $FAIL_AFTER_PREPARE != 1 || -e $FIXTURES/prepare.count ]]; then
