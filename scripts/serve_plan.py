@@ -2253,6 +2253,7 @@ def main(argv: list[str] | None = None) -> int:
     inspect.add_argument("--plan", required=True)
     inspect.add_argument("--inventory")
     inspect.add_argument("--catalog")
+    inspect.add_argument("--started-ids", help="container IDs from this attempt in launch order")
     inspect.add_argument("--require", help="check a recovery choice against fresh service evidence")
     result = sub.add_parser("outcome")
     result.add_argument("--recovery", help="captured service evidence after an unsuccessful start")
@@ -2537,7 +2538,8 @@ def main(argv: list[str] | None = None) -> int:
             except ValueError:
                 inspection = unavailable(plan)
             else:
-                inspection = refresh(plan, load_json(args.inventory), load_json(args.catalog))
+                inspection = refresh(plan, load_json(args.inventory), load_json(args.catalog),
+                                     started_ids=args.started_ids)
             if args.require:
                 if args.require not in inspection["eligible"]:
                     raise ValueError("the machines, recipe or service state changed. Check Running services again")

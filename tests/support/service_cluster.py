@@ -394,7 +394,13 @@ START_ENV = r'''
 . "$SERVICE_STACK/scripts/lib.sh"
 library_hot_info_for_profile() {
   local -a ids=()
-  if [ -n "${SERVING_NODE_IDS[*]:-}" ]; then ids=("${SERVING_NODE_IDS[@]}"); else ids=("${CLUSTER_NODE_IDS[@]:0:$NODES}"); fi
+  if [ "$NODES" = 1 ] && [ -n "${SINGLE_NODE_ID:-}" ]; then
+    ids=("$SINGLE_NODE_ID")
+  elif [ -n "${SERVING_NODE_IDS[*]:-}" ]; then
+    ids=("${SERVING_NODE_IDS[@]}")
+  else
+    ids=("${CLUSTER_NODE_IDS[@]:0:$NODES}")
+  fi
   printf '%s\n' "prepared ${ids[*]}" >>"$SERVICE_FIXTURE/checks.log"
   python3 "$SERVICE_FIXTURE/prepared.py" "$CONF_PATH" "$CLUSTER_TOPOLOGY_ID" "${ids[@]}"
 }

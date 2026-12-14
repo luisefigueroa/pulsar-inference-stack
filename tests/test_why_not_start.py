@@ -245,6 +245,31 @@ class WhyNotStart(Harness):
                                  expected + [("review", "Review serving plan…"), ("again", "Check again"),
                                              ("back", "Back")])
 
+    def test_failed_start_passes_only_observed_containers_to_logs_and_drops_them_after_a_recheck(self):
+        from scripts.container_runtime import service_identifier
+        topology = json.loads(self.topology.read_text())
+        ids = [node["node_id"] for node in topology["nodes"]]
+        hosts = [node["hostname"] for node in topology["nodes"]]
+        membership = {"id": topology["topology_id"], "members": list(zip(ids, hosts))}
+        plan = self.root / "plan.json"
+        plan.write_text(json.dumps(dict(spec_id=SPEC, review=True, membership=membership, serving=ids, hosts=hosts)))
+        report = self.root / "attempt.json"
+        document = start_blocked("container_exited")
+        document["error"]["details"][0]["stage"] = "launch"
+        containers = ["2" * 64, "3" * 64]
+        document["logs"] = dict(spec=SPEC, ids=containers, service=service_identifier(SPEC, membership["id"], ids))
+        report.write_text(json.dumps(document))
+        pulsar = self.root / "pulsar"
+        pulsar.write_text(pulsar.read_text().replace(
+            "key=logs ;;", 'key=logs; echo "$_PULSAR_LOG_CONTAINERS" > "$TMPDIR/log-ids" ;;'))
+        self.blocked("port_in_use")
+        result = self.run_menu(["View logs", "Check again", "enter"], "--selected-spec", SPEC, "--from-attempt",
+                               str(plan), "", str(report), "1", PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertEqual((self.root / "log-ids").read_text().strip(), ",".join(containers))
+        self.assertNotIn("View logs", self.menus()[-1])
+        self.assertEqual(self.commands(), [f"logs {SPEC}", f"start {SPEC} --dry-run --json"])
+
     def test_conflicting_services_are_inspected_by_full_spec_and_never_replaced(self):
         dry_run = f"start {SPEC} --dry-run --json"
         for code in ("service_exists", "service_recorded_elsewhere", "start_in_progress"):
@@ -554,6 +579,30 @@ class Screen(unittest.TestCase):
             doc = {"ok": False, "error": {"details": details, "checks": checks}}
             self.assertNotIn("Nothing blocks it", start_reasons.screen(doc, 1, "Startup checks"))
             self.assertEqual(start_reasons.choices(doc, 1)[0], ("diagnostics", "Run diagnostics"))
+
+    def test_log_shortcut_rejects_a_conflicting_service_or_confirmed_removal(self):
+        service = "a" * 64
+        failure = dict(blocker="health_timeout", stage="launch", service_id=service)
+        self.assertTrue(start_reasons.permits_logs([failure], service))
+        self.assertTrue(start_reasons.permits_logs([dict(failure, service_id=None)], service))
+        self.assertFalse(start_reasons.permits_logs([dict(failure, stage="check")], service))
+        for change in (dict(service_id="b" * 64), dict(cleanup="removed"), dict(blocker="service_stopped")):
+            with self.subTest(change=change):
+                self.assertFalse(start_reasons.permits_logs([failure, dict(failure, **change)], service))
+
+    def test_failed_container_log_shortcut_needs_observed_containers_and_no_confirmed_removal(self):
+        for code in ("container_exited", "health_timeout", "start_interrupted", "smoke_test_failed"):
+            doc = start_blocked(code)
+            details = doc["error"]["details"]
+            details[0]["stage"] = "launch"
+            self.assertEqual(start_reasons.choices(doc, 1, home=True)[0], ("inspect", "Inspect this service"))
+            details[0]["cleanup"] = "unconfirmed"
+            self.assertEqual(start_reasons.choices(doc, 1, home=True, logs=True)[0], ("logs", "View logs"))
+            self.assertIn("Removal could not be confirmed", " ".join(
+                start_reasons.screen(doc, 1, "Failed", home=True, logs=True).split()))
+            details[0]["cleanup"] = "removed"
+            self.assertEqual(start_reasons.choices(doc, 1, home=True, logs=True),
+                             [("diagnostics", "Run diagnostics"), ("again", "Check again"), ("back", "Back")])
 
     def test_only_a_complete_dry_run_can_report_all_checks_passed(self):
         for count in (1, 2):

@@ -81,6 +81,98 @@ class PreviousService(Scenario):
         with self.assertRaisesRegex(ValueError, "Start has changed"):
             recovery.before_stop(plan, placement[:-1] + ["api,worker"], envelope(launch), 0)
 
+    def test_a_timeout_on_the_selected_machine_keeps_the_actual_container_for_diagnosis(self):
+        from scripts.start_reasons import failed_logs, failed_start
+        c = self.cluster
+        spec, _ = c.spec(1)
+        selected = c.node_id(2)
+        plan = {"spec_id": spec["spec_id"], "model_id": "org/new", "membership": self.membership,
+                "serving": [selected], "stopped": []}
+        checks, blockers, launch, report, ids = (c.root / name for name in
+                                                ("checks", "refusals", "plan", "inventory", "started-ids"))
+        c.write()
+        result = c.start(spec["spec_id"], "--node", selected, SERVICE_HEALTHY="none",
+                         PULSAR_START_BLOCKERS_FILE=str(blockers), PULSAR_START_CHECKS_FILE=str(checks),
+                         PULSAR_LAUNCH_PLAN_OUT=str(launch), _PULSAR_START_IDS_OUT=str(ids),
+                         _PULSAR_SERVE_TOPOLOGY=c.topology_id)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        records = failed_start(str(checks), str(blockers))["error"]["details"]
+        self.assertEqual([(item["blocker"], item["stage"]) for item in records], [("health_timeout", "launch")])
+        c.containers = c.remaining()
+        self.assertEqual([item["node"] for item in c.containers], [selected])
+        report.write_text(json.dumps(recovery.inspection(plan, inventory(c), [])))
+        self.assertEqual(failed_logs(str(report), str(launch), str(ids))["ids"], [c.containers[0]["id"]])
+
+    def test_failed_launch_logs_require_the_same_plan_order_and_container_ids(self):
+        from scripts.start_reasons import failed_logs
+        spec, launch, containers = self.service(2, [2, 1])
+        plan = {"spec_id": spec["spec_id"], "model_id": "org/new", "membership": self.membership,
+                "serving": self.nodes[2:0:-1], "stopped": []}
+        current = inventory(self.cluster)
+        evidence = recovery.inspection(plan, current, [])
+        expected = [item["id"] for item in containers]
+        self.assertEqual(evidence["logs"], {"plan_id": launch["plan_id"], "containers": dict(zip(("0", "1"), expected))})
+        report, record = self.cluster.root / "report.json", self.cluster.root / "launch.json"
+        report.write_text(json.dumps(evidence))
+        record.write_text(json.dumps(launch))
+        receipt = self.cluster.root / "started.ids"
+        self.assertIsNone(failed_logs(report, record, receipt))
+        receipt.write_text("\n".join(expected) + "\n")
+        self.assertEqual(failed_logs(report, record, receipt),
+                         {"spec": spec["spec_id"], "service": launch["service_id"], "ids": expected})
+        for ids in ([expected[1], expected[0]], ["c" * 64, expected[1]], [], expected[:1]):
+            with self.subTest(ids=ids):
+                receipt.write_text("\n".join(ids))
+                self.assertIsNone(failed_logs(report, record, receipt))
+        receipt.write_text("\n".join(expected))
+        report.write_text(json.dumps({"logs": {**evidence["logs"], "containers": {"1": expected[1]}}}))
+        self.assertEqual(failed_logs(report, record, receipt)["ids"], expected[1:])
+        report.write_text(json.dumps(evidence))
+        record.write_text(json.dumps({**launch, "plan_id": "d" * 64}))
+        self.assertIsNone(failed_logs(report, record, receipt))
+        record.write_text(json.dumps(launch))
+        reversed_plan = {**plan, "serving": plan["serving"][::-1]}
+        self.assertIsNone(recovery.inspection(reversed_plan, current, [])["logs"])
+        current["services"][0]["ranks"][0]["labels"][container_runtime.PLAN_LABEL] = "e" * 64
+        self.assertIsNone(recovery.inspection(plan, current, [])["logs"])
+        evidence["logs"]["plan_id"] = "e" * 64
+        report.write_text(json.dumps(evidence))
+        self.assertIsNone(failed_logs(report, record, receipt))
+
+    def test_replacement_keeps_logs_only_for_original_roles_on_their_reviewed_machines(self):
+        from scripts.start_reasons import failed_logs
+
+        spec, launch, containers = self.service(2, [2, 1])
+        plan = {"spec_id": spec["spec_id"], "model_id": "org/new", "membership": self.membership,
+                "serving": self.nodes[2:0:-1], "stopped": []}
+        ids = [item["id"] for item in containers]
+        report, record, receipt = (self.cluster.root / name for name in ("report", "launch", "started"))
+        record.write_text(json.dumps(launch))
+        for replaced in ((), (0,), (1,), (0, 1)):
+            with self.subTest(replaced=replaced):
+                receipt.write_text("\n".join(ids))
+                current = inventory(self.cluster)
+                for index in replaced:
+                    rank = next(r for r in current["services"][0]["ranks"] if r["rank"] == str(index))
+                    rows = current["nodes"][rank["node"]]["containers"]
+                    container = next(row for row in rows if row["id"] == rank["container_id"])
+                    rank["container_id"] = container["id"] = ("d" if index == 0 else "e") * 64
+                result = recovery.refresh(plan, current, {}, started_ids=receipt)
+                self.assertEqual(result["eligible"], [])
+                report.write_text(json.dumps(result))
+                logs = failed_logs(report, record, receipt)
+                kept = [cid for index, cid in enumerate(ids) if index not in replaced]
+                if kept:
+                    self.assertEqual(logs["ids"], kept)
+                    receipt.write_text("\n".join(reversed(ids)))
+                    self.assertIsNone(failed_logs(report, record, receipt))
+                else:
+                    self.assertIsNone(logs)
+        for invalid in ([], ids[:1], [ids[0], ids[0]], ["invalid", ids[1]]):
+            receipt.write_text("\n".join(invalid))
+            result = recovery.refresh(plan, inventory(self.cluster), {}, started_ids=receipt)
+            self.assertIsNone(result["logs"])
+
     def previous(self, *, record=True):
         spec, _, _ = self.service(2, [2, 1], record=record)
         old, requested = spec["spec_id"], "d" * 64
