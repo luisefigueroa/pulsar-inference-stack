@@ -47,7 +47,7 @@ REFERENCE = [
                    "Home offers **Serve a model…**, **Running services…**, **Models…**, **Storage…**, **Cluster…** "
                    "and **Help and troubleshooting…**. **Models… → Browse catalog…** reads saved records. "
                    "**Models on this cluster…** and **Storage…** can check files and disk space. "
-                   "Help then includes **Advanced: single operations…**. "
+                   "Choose **Help and troubleshooting… → Diagnose startup problems…** to check a recipe. "
                    "Home rereads saved observations and updates their ages on each visit without contacting "
                    "machines. Follow the menu names beside a warning to inspect it. Archives are optional."),
         ("pulsar topology setup", "First-use setup in five steps: this machine, finding the machines, each "
@@ -268,17 +268,15 @@ def emit_labels(writer: TerminalWriter, rows: list[tuple[str, str]]) -> None:
 def emit_workflow(writer: TerminalWriter) -> None:
     writer.emit("How serving works", role="heading")
     writer.emit("Choose **Set up this cluster…** first. If membership is already saved and identities are missing, "
-                "choose **Complete SSH setup…**. Then choose **Serve a model…** and a model: Pulsar shows a plan "
-                "of the steps below that it still needs, with the *serving image* and a Stop of whatever is in "
-                "the way between Prepare and Start, and the cursor on **Cancel**. One **Go ahead** runs them in "
-                "order; each step checks first, and Pulsar stops and asks again if one would do more than the "
-                "plan says. **Running services…** shows what runs and how to connect to it, and restarts, switches "
-                "or stops it, after a plan that starts on Cancel or a question that starts on No. **Cluster…** checks the nodes and "
-                "saves a change to the cluster. If Pulsar lost its records, **Models… → Register existing "
-                "model files…** checks each file before recording it. "
-                "**Help and troubleshooting… → Why will a model not start?** runs "
-                "Start's checks without starting and offers each fix. **Help and troubleshooting… → Advanced: "
-                "single operations…** runs each step on its own.", markup=True)
+                "choose **Complete SSH setup…**. Then choose **Serve a model…** and a recipe. "
+                "Review the required steps and the selected machines. Pulsar checks each step before it runs. "
+                "It asks separately before it stops a service. **Prepare without starting…** leaves services alone. "
+                "Use **Running services…** to inspect a service, connect to it, restart, switch or stop it. "
+                "Use **Cluster… → Manage machines…** to review membership and SSH identities. "
+                "If Pulsar lost its records, **Models… → Register existing model files…** checks the files before recording them. "
+                "**Help and troubleshooting… → Diagnose startup problems…** checks startup without starting the service. "
+                "For individual steps, open **Models… → Browse catalog…**, choose a recipe and select "
+                "**Advanced operations…**.", markup=True)
     writer.blank()
     for number, (step, sentence) in enumerate(workflow(), 1):
         writer.emit(f"{number}. {step}", initial_indent="  ", role="heading")

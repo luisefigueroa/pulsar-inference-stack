@@ -518,15 +518,13 @@ class Vocabulary(Harness):
 
 
 # Every menu in scripts/, by its script and the title its menu or plan call is
-# given as written. ADVANCED: a menu kept unchanged under Help and
-# troubleshooting… → Advanced: single operations… (D11), where operation names
-# stay. Every other menu names the tests that check its labels against FORBIDDEN.
+# given as written. Check Home routes against FORBIDDEN. Mark the remaining
+# standalone and advanced operations explicitly.
 ADVANCED = "advanced"
 MENUS = {
     ("home.sh", '"Pulsar Inference Stack"'): ["tests.test_home_menu.Vocabulary"],
     ("home.sh", '"Home › Models"'): ["tests.test_home_menu.Vocabulary"],
     ("home.sh", '"Help and troubleshooting"'): ["tests.test_home_menu.Vocabulary"],
-    ("home.sh", '"Advanced: single operations"'): ADVANCED,
     ("cluster-menu.sh", '"Cluster"'): ["tests.test_cluster_menu.Vocabulary"],
     ("cluster-menu.sh", '"Settings"'): ["tests.test_cluster_menu.EveryMenu"],
     ("cluster-overview.sh", '"Cluster check"'): ["tests.test_cluster_overview"],

@@ -49,14 +49,16 @@ its own question. If you saved membership but did not record SSH identities,
 choose **Complete SSH setup…** to reuse that membership.
 After setup, Home shows saved cluster, service and storage information with
 the age of each observation. Choose **Serve a model…** to review a plan or
-**Running services…** to inspect services. **Cluster…** includes **Check the
-cluster now**. **Help and troubleshooting…** includes **Advanced: single operations…**.
+**Running services…** to inspect services. Use **Cluster… → Check cluster health** to check machines.
+**Help and troubleshooting… → Diagnose startup problems…** checks a recipe
+without starting a service.
 
 **Models… → Browse catalog…** lets you read the catalog without checking
 machines. **Models… → Models on this cluster…** checks files and disk space.
 It lists managed downloads and prepared copies, including downloads without
 a recipe. If Pulsar lost its records, choose **Models… → Register existing
-model files…**. Pulsar verifies the files before recording them.
+model files…**. Pulsar verifies the files before recording them. To run a
+single operation, select a recipe in the catalog and open **Advanced operations…**.
 
 **Storage…** shows disk usage and file management together. Use the arrow
 keys and Enter to open **File inventory…**, **Free up space…**, **Move model

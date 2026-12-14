@@ -406,36 +406,35 @@ class TopologyCommands(unittest.TestCase):
     def test_gum_root_entry_and_back_does_not_probe(self):
         f = self.fixture
         f.env.pop('NO_COLOR', None)
-        # Cluster… and Back; then Help and troubleshooting… → Advanced (after Why will a
-        # model not start?, which setup adds first) → Cluster
-        # topology, Back three times to the home menu, then Exit.
-        # An unexpected return to an unrecognised menu must fail the
-        # route assertion instead of selecting its sixth item forever.
-        self.use_gum(TOPOLOGY_GUM_HOME='4,5,6', TOPOLOGY_GUM_CLUSTER='5', TOPOLOGY_GUM_HELP='6,7',
-                     TOPOLOGY_GUM_ADVANCED='3,5', TOPOLOGY_GUM_CHOICE='5,esc', PULSAR_COLD_ROOT=str(f.root))
-        result, output = self.interactive(['gum'], '', '')
-        self.assertEqual(result, 0, output)
-        help_menu = 'Home › Help and troubleshooting'
-        advanced = f'{help_menu} › Advanced'
-        self.assertEqual(self.gum_prompts('choose'),
-                         ['Pulsar Inference Stack', 'Home › Cluster', 'Pulsar Inference Stack', help_menu,
-                          advanced, '… › Advanced › Cluster topology', advanced, help_menu, 'Pulsar Inference Stack'])
-        # The Cluster menu's frame comes from saved membership; opening it probes nothing.
-        self.assertIn('fixture-rank-0, fixture-rank-1', output)
-        self.assertEqual(self.probes(), [])
+        # Inspect the machine menu, return through Cluster and visit Help.
+        for width in ("48", "96"):
+            with self.subTest(width=width):
+                (f.root/'calls.jsonl').unlink(missing_ok=True)
+                self.use_gum(TOPOLOGY_GUM_HOME='4,5,6', TOPOLOGY_GUM_CLUSTER='2,5', TOPOLOGY_GUM_HELP='6',
+                             TOPOLOGY_GUM_CHOICE='8,esc', PULSAR_COLD_ROOT=str(f.root), COLUMNS=width)
+                result, output = self.interactive(['gum'], '', '')
+                self.assertEqual(result, 0, output)
+                self.assertEqual(self.gum_prompts('choose'),
+                                 ['Pulsar Inference Stack', 'Home › Cluster', 'Home › Cluster › Manage machines',
+                                  'Home › Cluster', 'Pulsar Inference Stack', 'Home › Help and troubleshooting',
+                                  'Pulsar Inference Stack'])
+                # Opening Cluster reads saved membership without contacting machines.
+                if width == "48":
+                    self.assertIn('fixture-rank-0,\r\n           fixture-rank-1', output)
+                else:
+                    self.assertIn('fixture-rank-0, fixture-rank-1', output)
+                self.assertEqual(self.probes(), [])
 
     def test_home_from_change_membership_skips_the_parents_and_probes_nothing(self):
         f = self.fixture
         before = f.path.read_bytes()
-        self.use_gum(TOPOLOGY_GUM_HOME='5,6', TOPOLOGY_GUM_HELP='6,7', TOPOLOGY_GUM_ADVANCED='3,5',
-                     TOPOLOGY_GUM_CHOICE='4,5', TOPOLOGY_GUM_CHANGE='4', COLUMNS='128')
-        result, output = self.interactive(['gum'], '', '')
-        self.assertEqual(result, 0, output)
-        help_menu = 'Home › Help and troubleshooting'
-        advanced = f'{help_menu} › Advanced'
-        topology = f'{advanced} › Cluster topology'
-        self.assertEqual(self.gum_prompts('choose'), ['Pulsar Inference Stack', help_menu, advanced, topology,
-                                                      f'{topology} › Change membership', 'Pulsar Inference Stack'])
+        # A caller can still embed the topology command. Check its Home return separately.
+        self.use_gum(PULSAR_MENU_PARENT='Home › Cluster', TOPOLOGY_GUM_CHOICE='4,5',
+                     TOPOLOGY_GUM_CHANGE='4', COLUMNS='128')
+        result, output = self.interactive(['topology', 'menu'], '', '')
+        self.assertEqual(result, 90, output)
+        topology = 'Home › Cluster › Cluster topology'
+        self.assertEqual(self.gum_prompts('choose'), [topology, f'{topology} › Change membership'])
         self.assertEqual(self.probes(), [])
         self.assertEqual(self.gum_prompts('confirm'), [])
         self.assertEqual(f.path.read_bytes(), before)

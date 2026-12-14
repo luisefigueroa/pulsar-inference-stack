@@ -493,7 +493,7 @@ class Entry(Harness):
                 self.answers = self.root / (args[0] if args else "serve")
                 start = len(self.commands())
                 result = self.run_menu(["Check cluster health"], *args,
-                                       PULSAR_MENU_PARENT="Home › Help and troubleshooting › Why will a model not start?")
+                                       PULSAR_MENU_PARENT="Home › Help and troubleshooting › Diagnose startup problems")
                 self.assertEqual(result.returncode, 90, result.stderr)
                 self.assertEqual(self.commands()[start:], ["inventory --json", "cluster check"])
                 self.assertEqual(self.changes.read_bytes(), before)
