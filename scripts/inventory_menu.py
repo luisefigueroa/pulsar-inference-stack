@@ -17,6 +17,7 @@ from scripts.service_status import StatusError, check_inventory
 from scripts.terminal_format import TerminalWriter
 from model_library.catalog import age_seconds, age_text
 from model_library.catalog_menu import OUTSIDE_CATALOG, SERVICE_STATES, STOP_KEEPS, stop_question
+from model_library.node_names import machine_label
 from model_library.render import short_size
 
 
@@ -73,8 +74,17 @@ MANAGED_LABEL = "io.pulsar.gb10.managed"
 SPEC_ID = re.compile(r"[0-9a-f]{64}")
 
 
+def observed_name(inventory, node, fallback=None):
+    """Name a machine in a service review even when another has the same hostname."""
+    hosts = {item["node_id"]: clean(item["hostname"]) for item in inventory["nodes"].values()
+             if isinstance(item, dict) and item.get("node_id") and item.get("hostname")}
+    node_id = node.get("node_id")
+    host = clean(node.get("hostname") or fallback or node_id or "unknown node")
+    return machine_label(clean(node_id), host, hosts) if node_id else host
+
+
 def unobserved_hosts(inventory):
-    return [clean(node.get("hostname") or name) for name, node in inventory["nodes"].items()
+    return [observed_name(inventory, node, name) for name, node in inventory["nodes"].items()
             if isinstance(node, dict) and node.get("confirmed") and node.get("probe_status") != "ok"]
 
 
@@ -94,8 +104,8 @@ def stop_all_question(inventory, published):
             continue
         spec_id = service.get("conf") or service.get("spec_id")
         model = (published.get(spec_id) or {}).get("model_id") or service.get("served_name") or "service"
-        hosts = list(dict.fromkeys(clean((inventory["nodes"].get(rank.get("node")) or {}).get("hostname")
-                                         or rank.get("node") or "unknown node") for rank in ranks))
+        hosts = list(dict.fromkeys(observed_name(inventory, inventory["nodes"].get(rank.get("node")) or {},
+                                                 rank.get("node")) for rank in ranks))
         names.append(f"{clean(model)}{f' [{spec_id[:12]}]' if spec_id else ''} on {', '.join(hosts)}")
     if not names:
         return None
@@ -133,8 +143,7 @@ def project(inventory, catalog):
         nodes = [inventory["nodes"].get(rank.get("node"), {}) for rank in ranks]
         if any(not isinstance(node, dict) for node in nodes):
             raise ValueError("inventory service has invalid node information")
-        where = list(dict.fromkeys(clean(node.get("hostname") or node.get("node_id") or "unknown node")
-                                   for node in nodes))
+        where = list(dict.fromkeys(observed_name(inventory, node) for node in nodes))
         node_id = None
         if spec["nodes"] == 1 and len(nodes) == 1:
             value = nodes[0].get("node_id")
@@ -185,8 +194,7 @@ def project_others(inventory, catalog):
         nodes = [inventory["nodes"].get(rank.get("node"), {}) for rank in ranks]
         if any(not isinstance(node, dict) for node in nodes):
             raise ValueError("inventory service has invalid node information")
-        where = list(dict.fromkeys(clean(node.get("hostname") or node.get("node_id") or "unknown node")
-                                   for node in nodes))
+        where = list(dict.fromkeys(observed_name(inventory, node) for node in nodes))
         expected = service.get("expected_nodes")
         reason = None
         if service.get("safe_to_stop") is not True:
@@ -256,7 +264,7 @@ def gpu_process_parts(inventory):
     for key, mib in by_node.items():
         if not mib:
             continue
-        host = clean((inventory["nodes"].get(key) or {}).get("hostname") or key or "unknown node")
+        host = observed_name(inventory, inventory["nodes"].get(key) or {}, key)
         hosts.append((host, mib * 1024 ** 2))
     return len(processes), hosts
 

@@ -136,7 +136,7 @@ def service_outcomes(values: list[str], *, now=None, names: NodeNames | None = N
         spec, action, status, at, node = (value.split(":", 4) + ["", "", "", ""])[:5]
         if action not in ("start", "stop", "status", "verify") or not at.isdigit() or not status:
             raise ValueError("service outcomes must use SPEC:ACTION:STATUS:EPOCH[:NODE]")
-        host = ((names.hostnames or {}).get(node) or node) if node else None
+        host = names(node) if node and node in (names.hostnames or {}) else node or None
         outcomes[spec] = (action, status, max(0, current - int(at)), host)
     return outcomes
 
@@ -557,7 +557,7 @@ def suggested_command(row: dict, archive_location: str, names: NodeNames | None 
     """The suggested next step (see suggestion) as the command that runs it.
 
     One-node recipes name the node their saved records place them on, by
-    hostname when the saved topology knows it. A download or restore that no
+    hostname when it identifies the machine. A download or restore that no
     saved record places leaves --node out, so it goes to the command's default
     destination: the deployment overlay's placement, or this node. Returns
     None when nothing is suggested, as for a guarded spec.
@@ -569,7 +569,7 @@ def suggested_command(row: dict, archive_location: str, names: NodeNames | None 
         return None
     action, spec = suggested[0], row["spec_id"][:12]
     node = recorded_node(row) if row["geometry"]["nodes"] == 1 else None
-    placement = ["--node", (names.hostnames or {}).get(node) or node] if node else []
+    placement = ["--node", names.selector(node)] if node else []
     if action in ("acquire", "restore"):
         snapshot = []
         if isinstance(row.get("snapshots"), dict):
@@ -1554,7 +1554,7 @@ def services_in_the_way(inventory: dict, row: dict, node_ids: list[str], catalog
     (all_exited), which hold no port and no GPU memory; every other note
     does. CATALOG rows hold spec_id, model_id and nodes; nothing here probes.
     """
-    from scripts.inventory_menu import SPEC_ID, project, project_others, read_only_line
+    from scripts.inventory_menu import SPEC_ID, observed_name, project, project_others, read_only_line
     services = project(inventory, catalog)
     others = project_others(inventory, catalog)
     nodes = inventory["nodes"]
@@ -1562,7 +1562,7 @@ def services_in_the_way(inventory: dict, row: dict, node_ids: list[str], catalog
 
     def host(key: object) -> str:
         node = nodes.get(key) if isinstance(key, str) else None
-        return clean((node or {}).get("hostname") or (node or {}).get("node_id") or key or "unknown node")
+        return observed_name(inventory, node or {}, (node or {}).get("node_id") or key)
 
     stops: list[dict] = []
     notes: list[str] = []
@@ -2437,8 +2437,9 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action not in NODE_UNSELECTED and recorded_node(row) in ids:
                 print(f"default\t{recorded_node(row)}")
             width = terminal_width() - 2
-            for node_id, hostname in nodes:
-                label = node_label(row, node_id, hostname, width, args.snapshot, seen, found)
+            names = NodeNames(dict(nodes))
+            for node_id in ids:
+                label = node_label(row, node_id, names(node_id), width, args.snapshot, seen, found)
                 print(f"node\t{node_id}\t{clean(label)}")
             return 0
         names = NodeNames.saved()

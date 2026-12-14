@@ -72,7 +72,7 @@ from model_library.catalog_menu import (ARCHIVE_LOCATION, _plan_actions, _plan_d
                                         copy_route_sentences, members, plan_blocked, plan_effect, plan_summary)
 from model_library import menu_review  # noqa: E402
 from model_library.file_inventory import id_width  # noqa: E402
-from model_library.node_names import NodeNames  # noqa: E402
+from model_library.node_names import NodeNames, machine_label  # noqa: E402
 from model_library.render import can_still_copy, short_size  # noqa: E402
 from scripts import archive_restore  # noqa: E402
 from scripts.serve_plan import _facts, _list, envelope_result, load_json, shown  # noqa: E402
@@ -240,11 +240,22 @@ class Cluster:
 
     # -- names ----------------------------------------------------------------
 
-    def host(self, node_id: str | None) -> str:
+    def hostname(self, node_id: str | None) -> str:
         for node in self.nodes:
             if node.get("node_id") == node_id and node.get("hostname"):
                 return clean(node["hostname"])
-        return self.names(node_id) if node_id else "an unknown node"
+        if not node_id:
+            return "an unknown node"
+        return (self.names.hostnames or {}).get(node_id) or self.names(node_id)
+
+    def host(self, node_id: str | None) -> str:
+        host = self.hostname(node_id)
+        if not node_id:
+            return host
+        hosts = dict(self.names.hostnames or {})
+        hosts.update({node["node_id"]: clean(node["hostname"]) for node in self.nodes
+                      if node.get("node_id") and node.get("hostname")})
+        return machine_label(node_id, host, hosts)
 
     def current_machine(self, node_id: str) -> bool:
         """A cached scan can predate a rename, a reassigned name or a membership change."""
@@ -2264,7 +2275,7 @@ def _move_plan(cluster: Cluster, plan: dict, rest: str) -> None:
     source, size = home["node_id"], _size(entry.get("payload_bytes"))
     plan["title"] = f"Move the files of {name} to {cluster.host(node)}"
     args = _snapshot_args(row, snapshot)
-    command = ["./pulsar", "model", "move", spec, *args, "--node", cluster.host(node)]
+    command = ["./pulsar", "model", "move", spec, *args, "--node", cluster.names.selector(node)]
     _move_step(cluster, plan, name, _what(row, snapshot), source, node, size, [*command, "--yes"],
                [*command, "--plan", "--json"], {"spec": spec, "snapshot": snapshot, "manifest": manifest})
     others = sorted({item["spec_id"] for item in entry.get("catalog_specs") or [] if item.get("spec_id")} - {spec})
@@ -2326,7 +2337,7 @@ def _files_move_plan(cluster: Cluster, plan: dict, rest: str) -> None:
     plan["title"] = f"Move the files of {item['name']} to {cluster.host(node)}"
     if item["stays"]:
         plan["blocked"].append(f"Its home cannot move: {item['stays']}.")
-    command, preview = _files_command(["move"], item, "--node", cluster.host(node))
+    command, preview = _files_command(["move"], item, "--node", cluster.names.selector(node))
     _move_step(cluster, plan, item["name"], "the files", source, node, size, command, preview,
                {"manifest": item["id"]})
 
@@ -2401,10 +2412,12 @@ def _restore_plan(cluster: Cluster, plan: dict, target: str) -> None:
         roles = " and ".join(role or "target" for role in item["roles"])
         what = f"{clean(roles)} · {clean(item['model_id'])}"
         role = item["roles"][0]
-        command = ["./pulsar", "model", "restore", spec, *_snapshot_args(row, role), "--node", host]
+        command = ["./pulsar", "model", "restore", spec, *_snapshot_args(row, role),
+                   "--node", cluster.names.selector(node)]
         size = item["total_bytes"]
         facts = {"spec": spec, "snapshot": role, "manifest": item["snapshot_manifest_id"], "node": node,
-                 "hostname": host, "size": size, "count": item["file_count"], "remaining": remaining,
+                 "hostname": cluster.hostname(node), "size": size, "count": item["file_count"],
+                 "remaining": remaining,
                  "archive_root": cluster.archive_root, "changes": f"restores original files on {host}"}
         plan["steps"].append(_step(
             "restore", f"Restore {what} to {host} ({_size(size)}).",
@@ -2502,7 +2515,7 @@ def confirmed_files(cluster: Cluster, step: dict) -> dict | None:
     if (not cluster.current_machine(node) or len(locations) != 1 or locations[0].get("node_id") != node
             or not locations[0].get("hub_path")):
         return None
-    if step["kind"] == "restore" and facts.get("hostname") != cluster.host(node):
+    if step["kind"] == "restore" and facts.get("hostname") != cluster.hostname(node):
         return None
     if step["kind"] == "archive":
         if (not cluster.archive_root or facts.get("archive_root") != cluster.archive_root
@@ -2630,7 +2643,8 @@ def _find_plan(cluster: Cluster, plan: dict, selected: str) -> None:
         row = cluster.catalog[item["spec"]]
         host = cluster.host(item["node"])
         args = _snapshot_args(row, item["snapshot"])
-        command = ["./pulsar", "model", "acquire", item["spec"], *args, "--node", host]
+        command = ["./pulsar", "model", "acquire", item["spec"], *args,
+                   "--node", cluster.names.selector(item["node"])]
         # Download's own preview hashes every file of a folder no record names: it runs at the step's turn.
         plan["steps"].append(_step(
             "register", f"Record the files of {item['name']} found on {host} ({_size(item['size'])}) as its home, "
@@ -2648,7 +2662,7 @@ def _find_plan(cluster: Cluster, plan: dict, selected: str) -> None:
         name = cluster.name(spec)
         where = cluster.hosts(item["nodes"])
         copies = "the copy" if len(item["nodes"]) == 1 else "the copies"
-        placement = ["--node", cluster.host(item["nodes"][0])] if item["one_node"] else []
+        placement = ["--node", cluster.names.selector(item["nodes"][0])] if item["one_node"] else []
         command = ["./pulsar", "model", "prepare", spec, *placement, "--adopt-unrecorded"]
         # Prepare has no preview before the model's home is recorded: an estimate until the steps before it ran.
         later = item["projected"]

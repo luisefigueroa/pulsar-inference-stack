@@ -700,6 +700,20 @@ class OneService(Page):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.ran()[:2], [f"stop {SPEC}", f"start {SPEC} --node spark-2"])
 
+    def test_restart_checks_the_actual_machine_ids_before_accepting_default_placement(self):
+        names = NodeNames({"n0": "same", "n1": "spark-2", "n2": "same"}, ["n0", "n1", "n2"])
+        topology = json.loads(self.topology.read_text())
+        topology["nodes"][0]["hostname"] = topology["nodes"][2]["hostname"] = "same"
+        for count, keys, allowed in ((3, ("head", "w1", "w2"), True),
+                                     (2, ("w2", "w1"), False),
+                                     (2, ("head",), False)):
+            with self.subTest(count=count, keys=keys):
+                state = checked(home=HOME, local_state="ready", geometry={"nodes": count, "tp": count, "pp": 1})
+                live = inventory(service(SPEC, keys=keys))
+                live["nodes"]["head"]["hostname"] = live["nodes"]["w2"]["hostname"] = "same"
+                page = services_page.Page(live, [state], names=names, topology=topology)
+                self.assertEqual("restart" in dict(page.choices(SPEC)), allowed)
+
     def test_restart_is_not_offered_where_start_would_use_other_nodes_or_another_recipe(self):
         for document, reason in (
                 # Start runs a recipe on the nodes it names when they are cabled as it needs;

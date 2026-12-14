@@ -539,12 +539,24 @@ download() {
   python3 -m scripts.download_page "$verb" --repo-root "$REPO_DIR" ${COLUMNS_SEEN:+--width "$COLUMNS_SEEN"} "$@"
 }
 
+# Keep labels separate from command arguments. A hostname can be a role
+# such as head, or belong to more than one machine.
+download_destinations() {
+  local node selector label rows
+  rows=$(download nodes --files "$FILES") || return $?
+  hosts=() ids=() selectors=()
+  while IFS=$'\t' read -r node selector label; do
+    [[ -n $node && -n $selector && -n $label ]] || continue
+    ids+=("$node"); selectors+=("$selector"); hosts+=("$label")
+  done <<<"$rows"
+}
+
 # download_page: the model, the commit and the node, then the command's own
 # preview with the cursor on Cancel, then the command. Returns CHANGED after a
 # run, 130 on Ctrl-C, else 0.
 download_page() {
   local title="Download a model" model ref host choice rc=0
-  local -a hosts=()
+  local -a hosts=() ids=() selectors=()
   model=$(prompt_input "Which model on Hugging Face?" "ORG/NAME") || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
   if ! [[ "$model" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
     printf '\n✗ That is not a model name. Write it as on Hugging Face: the organization, a slash, the model.\n' | text
@@ -557,7 +569,7 @@ download_page() {
     wait_continue "$title" || return $?
     return 0
   fi
-  mapfile -t hosts < <(download nodes --files "$FILES")
+  download_destinations || return $?
   if [ "${#hosts[@]}" -eq 0 ]; then
     printf '\n✗ No node answered the check, so there is nowhere to download to. Look again first.\n' | text
     wait_continue "$title" || return $?
@@ -568,15 +580,16 @@ download_page() {
     || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
   [ "$choice" -lt "${#hosts[@]}" ] || return 0
   host=${hosts[$choice]}
-  review_download "$model" "$ref" "$host"
+  review_download "$model" "$ref" "$host" "${ids[$choice]}" "${selectors[$choice]}"
 }
 
 # Keep fields in this call only. Each visit to step four takes a fresh preview.
 download_form() {
   local MODELS_PATH="$MODELS_PATH › Download a model without a recipe"
   local model="" ref="" host="" model_text="" ref_text="" value step=1 choice rc start=0
-  local -a hosts=()
-  mapfile -t hosts < <(download nodes --files "$FILES")
+  local node destination
+  local -a hosts=() ids=() selectors=()
+  download_destinations || return $?
   if (( ${#hosts[@]} == 0 )); then
     printf '\nNo machine answered. Refresh model information before downloading.\n' | text
     wait_continue "Download a model" || return $?
@@ -612,16 +625,16 @@ download_form() {
           || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; step=2; continue; }
         if (( choice == ${#hosts[@]} )); then return 0; fi
         if (( choice > ${#hosts[@]} )); then step=2; continue; fi
-        host=${hosts[$choice]} step=4 ;;
+        host=${hosts[$choice]} node=${ids[$choice]} destination=${selectors[$choice]} step=4 ;;
       4)
-        review_download "$model" "$ref" "$host" form || rc=$?
+        review_download "$model" "$ref" "$host" "$node" "$destination" form || rc=$?
         case "$rc" in
           "$BACK_TO_DESTINATION") step=3 ;;
           "$REVIEW_DOWNLOAD")
             # The branch or tag may have moved. Keep the commit that ran.
             IFS=$'\x1f' read -r _ ref _ <"$WORK/download.facts"
             ref_text=$ref
-            mapfile -t hosts < <(download nodes --files "$FILES") ;;
+            download_destinations || return $? ;;
           *) return "$rc" ;;
         esac ;;
     esac
@@ -629,15 +642,16 @@ download_form() {
 }
 
 review_download() {
-  local model="$1" ref="$2" host="$3" mode="${4:-}" title="Download a model" rc=0 interrupted
+  local model="$1" ref="$2" host="$3" selected="$4" destination="$5" mode="${6:-}"
+  local title="Download a model" rc=0 interrupted
   local action commit manifest save label screen PLAN_CHOICE review node expected back=0
   local -a selector=() ran=() manifest_args=() plan_args=() choices=()
-  selector=(model acquire --model-id "$model" --model-commit "$ref" --node "$host")
+  selector=(model acquire --model-id "$model" --model-commit "$ref" --node "$destination")
   rc=0
   spin "Checking what the download would do…" bash -c '"$@" 2>"$0" </dev/null' "$WORK/download.err" \
     "$REPO_DIR/pulsar" "${selector[@]}" --plan --json >"$WORK/download-preview.json" || rc=$?
   [ "$rc" -ne 130 ] || return 130
-  plan_args=(--model "$model" --ref "$ref" --host "$host" --files "$FILES"
+  plan_args=(--model "$model" --ref "$ref" --host "$host" --node-id "$selected" --files "$FILES"
              --preview "$WORK/download-preview.json" --preview-rc "$rc")
   if [ "$mode" = form ]; then
     title="Step 4 of 4 · Review download"
@@ -668,10 +682,10 @@ review_download() {
   # kept and are gone since would otherwise become a download nobody approved.
   rc=0
   spin "Checking that the plan still holds…" bash -c '"$@" 2>"$0" </dev/null' "$WORK/download.err" \
-    "$REPO_DIR/pulsar" model acquire --model-id "$model" --model-commit "$commit" --node "$host" --plan --json \
+    "$REPO_DIR/pulsar" model acquire --model-id "$model" --model-commit "$commit" --node "$destination" --plan --json \
     >"$WORK/download-check.json" || rc=$?
   [ "$rc" -ne 130 ] || return 130
-  if download plan --model "$model" --ref "$commit" --host "$host" --files "$FILES" \
+  if download plan --model "$model" --ref "$commit" --host "$host" --node-id "$selected" --files "$FILES" \
       --preview "$WORK/download-check.json" --preview-rc "$rc" --review "$WORK/download.facts" >/dev/null; then
     rc=0
   else
@@ -689,7 +703,7 @@ review_download() {
     return 0
   fi
   # The run names the exact commit the preview printed, never the branch or tag.
-  ran=(./pulsar model acquire --model-id "$model" --model-commit "$commit" --node "$host")
+  ran=(./pulsar model acquire --model-id "$model" --model-commit "$commit" --node "$destination")
   manifest_args=(--manifest "$manifest")
   if [ "$save" = 1 ]; then
     mkdir -p -- "$(dirname "$manifest")"

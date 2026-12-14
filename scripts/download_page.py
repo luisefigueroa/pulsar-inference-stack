@@ -5,13 +5,13 @@ nodes it can go to, its plan from the command's own preview, and its outcome.
     python3 -m scripts.download_page nodes --files FILE
     python3 -m scripts.download_page locate --model ORG/NAME --commit COMMIT --host HOST --manifest FILE --files SCAN
         --node-id ID --expected-manifest ID
-    python3 -m scripts.download_page plan --model ORG/NAME --ref REF --host HOST
+    python3 -m scripts.download_page plan --model ORG/NAME --ref REF --host HOST --node-id ID
             --files SCAN --preview FILE [--preview-rc N] (--out FACTS | --review FACTS) [--brief]
     python3 -m scripts.download_page outcome --model ORG/NAME --commit COMMIT --host HOST
             --action download|reuse --rc N [--manifest FILE] [--kept] COMMAND...
 
 The plan is what `./pulsar model acquire --model-id ORG/NAME --model-commit REF
---node HOST --plan --json` answered: this module contacts nothing and decides
+--node SELECTOR --plan --json` answered: this module contacts nothing and decides
 nothing about the files. The command refuses a second copy before it downloads
 (a home on another node, or an archive that holds the files), and its refusal
 is shown as it is. The menu takes the preview again directly before the run,
@@ -91,13 +91,27 @@ def saved_manifest(path: Path, model: str, commit: str) -> tuple[str, str]:
     return "other", ""
 
 
-def nodes(files: dict | None) -> list[str]:
-    """The hostnames of the nodes that answered the page's scan, in its order."""
+def nodes(files: dict | None, saved: NodeNames | None = None) -> list[tuple[str, str, str]]:
+    """Stable ID, command selector and label for each machine that answered the scan."""
+    machines = [item for item in (files or {}).get("nodes") or []
+                if isinstance(item, dict) and item.get("error") != OUTSIDE_MEMBERSHIP
+                and isinstance(item.get("node_id"), str) and item["node_id"]
+                and isinstance(item.get("hostname"), str) and item["hostname"]]
+    # An unresponsive machine still participates in hostname resolution.
+    hostnames = {item["node_id"]: item["hostname"] for item in machines}
+    if len(hostnames) != len(machines):
+        return []
+    saved = saved or NodeNames()
+    names = NodeNames({**(saved.hostnames or {}), **hostnames}, aliases=saved.aliases)
     found = []
-    for node in (files or {}).get("nodes") or []:
-        if (isinstance(node, dict) and node.get("hostname")
-                and node.get("error") != OUTSIDE_MEMBERSHIP and not _unread(node)):
-            found.append(clean(node["hostname"]))
+    for item in machines:
+        node = item["node_id"]
+        if _unread(item) or clean(node) != node or not clean(item["hostname"]):
+            continue
+        selector = names.selector(node)
+        host = clean(item["hostname"])
+        label = host if selector == host else f"{host} [{node}]"
+        found.append((node, selector, label))
     return found
 
 
@@ -307,6 +321,7 @@ def main(argv: list[str] | None = None) -> int:
     locate.add_argument("--expected-manifest", required=True)
     locate.add_argument("--recover", action="store_true")
     planner.add_argument("--form", action="store_true")
+    planner.add_argument("--node-id", required=True)
     result.add_argument("--form", action="store_true")
     planner.add_argument("--ref", required=True)
     planner.add_argument("--preview", required=True)
@@ -329,8 +344,8 @@ def main(argv: list[str] | None = None) -> int:
     width = max(MIN_WIDTH, min(MAX_WIDTH, args.width or terminal_width()))
     if args.command == "nodes":
         from scripts.models_page import files_document
-        for hostname in nodes(files_document(args.files)):
-            print(hostname)
+        for destination in nodes(files_document(args.files), NodeNames.saved(args.repo_root)):
+            print(*destination, sep="\t")
         return 0
     if not MODEL.fullmatch(args.model):
         print("error: the model must be ORG/NAME", file=sys.stderr)
@@ -338,9 +353,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in ("plan", "locate"):
         from scripts.models_page import files_document
         scan = files_document(args.files) or {}
-        selected = [item["node_id"] for item in scan.get("nodes") or [] if isinstance(item, dict)
-                    and item.get("node_id") and item.get("error") != OUTSIDE_MEMBERSHIP
-                    and clean(item.get("hostname")) == args.host and not _unread(item)]
+        saved = NodeNames.saved(args.repo_root)
+        selected = [node for node, _, label in nodes(scan, saved) if node == args.node_id and label == args.host]
     if args.command == "locate":
         from scripts.models_page import model_key
         state, manifest = saved_manifest(Path(args.manifest), args.model, args.commit)
@@ -348,7 +362,7 @@ def main(argv: list[str] | None = None) -> int:
                 or (args.expected_manifest and manifest and manifest != args.expected_manifest)):
             return 1
         if args.recover and not can_review(scan, args.model, args.commit, args.node_id,
-                                           args.expected_manifest or manifest, NodeNames.saved(args.repo_root)):
+                                           args.expected_manifest or manifest, saved):
             return 1
         found = [entry for entry in scan.get("snapshots") or [] if isinstance(entry, dict)
                  and entry.get("snapshot_manifest_id") == manifest and entry.get("model_id") == args.model

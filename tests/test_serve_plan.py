@@ -282,6 +282,40 @@ class Compose(unittest.TestCase):
                                                                      ("n2", "reuse")))})
         self.assertEqual(ready["steps"], [])
 
+    def test_remote_alias_uses_the_selected_id_in_previews_and_serving_steps(self):
+        state = checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home={**HOME, "node_id": "n1"}, local_state="missing")
+        names = NodeNames({**NAMES.hostnames, "n1": "head"}, NAMES.order)
+        requests = serve.preview_requests(state, everything(state), names=names, node="n1",
+                                          sources=[], files_scanned=True, source=None)
+        self.assertEqual([key for key, _ in requests], ["prepare", "image", "start"])
+        plan = serve.compose(state, everything(state), names=names, node="n1", inventory=inventory(),
+                             previews={"image": envelope(image_plan((1, "missing")))})
+        self.assertEqual(plan["serving"], ["n1"])
+        self.assertEqual(plan["hosts"], ["head"])
+        self.assertIn("start", [step["kind"] for step in plan["steps"]])
+        for command in [*(cmd for _, cmd in requests), *(step["command"] for step in plan["steps"])]:
+            self.assertEqual(command[command.index("--node") + 1], "n1", command)
+
+    def test_pair_commands_preserve_order_when_machine_names_collide(self):
+        names = NodeNames({"n0": "same", "n1": "same", "n2": "spark-3"}, NAMES.order)
+        two = {"geometry": {"nodes": 2}}
+        self.assertEqual(serve.placement_args(two, names, ["n2", "n1"], "n2,n1"),
+                         ["--placement-nodes", "spark-3,n1"])
+        self.assertEqual(serve.placement_args(two, names, ["n1", "n0"], "n1,n0"),
+                         ["--placement-nodes", "n1,n0"])
+
+    def test_repeated_machine_names_show_ids_in_the_choice_and_review(self):
+        names = NodeNames({"n0": "same", "n1": "same", "n2": "spark-3"}, NAMES.order)
+        state = checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home=HOME, local_state="ready")
+        choices = serve.node_lines(state, names.order, names, width=44)
+        for node in ("n0", "n1"):
+            with self.subTest(node=node):
+                host = f"same [{node}]"
+                self.assertTrue(any(line.startswith(f"node\t{node}\t{host}") for line in choices), choices)
+                plan = serve.compose(state, everything(state), names=names, node=node, inventory=inventory())
+                self.assertEqual(plan["hosts"], [host])
+                self.assertIn(host, plan["title"])
+
     def test_a_one_node_recipe_runs_on_the_node_chosen_for_it(self):
         state = checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home={**HOME, "node_id": "n1"}, local_state="missing")
         plan = self.plan(state, node="n1",
@@ -569,6 +603,23 @@ class Compose(unittest.TestCase):
         self.assertEqual(serve.preview_requests(state, everything(state), names=NAMES, node=None, sources=[],
                                                 files_scanned=True, source=None, restart=True), [])
         self.assert_no_unapproved_authority(plan)
+
+    def test_restart_matches_each_role_by_machine_id_when_hostnames_repeat(self):
+        names = NodeNames({"n0": "same", "n1": "same", "n2": "spark-3"}, NAMES.order)
+        for count, requested, keys, allowed in (
+                (1, "n1", ["head"], False),
+                (1, "n1", ["w1"], True),
+                (2, "n0,n1", ["head", "w1"], True),
+                (2, "n0,n1", ["w1", "head"], False),
+                (2, "n0,n1", ["head"], False),
+                (2, "n0,n0", ["head", "head"], False)):
+            with self.subTest(requested=requested, observed=keys):
+                state = checked(home=HOME, local_state="ready", geometry={"nodes": count, "tp": count, "pp": 1})
+                live = inventory((SPEC, "running", keys))
+                live["nodes"]["head"]["hostname"] = live["nodes"]["w1"]["hostname"] = "same"
+                plan = serve.compose(state, everything(state), names=names, node=requested, inventory=live, restart=True)
+                self.assertEqual(not plan["blocked"], allowed, plan["blocked"])
+                self.assertEqual(("go", "Go ahead") in serve.choices(plan), allowed)
 
     def test_restart_refuses_other_nodes_a_modified_recipe_or_nothing_running(self):
         state = checked(home=HOME, local_state="ready")
