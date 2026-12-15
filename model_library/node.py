@@ -331,21 +331,9 @@ def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path)
         from .source import verify_download
         result = verify_download(Path(request['path']), request['source'], expected_manifest=request.get('manifest'))
         return {'manifest': result}
-    if op == 'source-prepare':
-        from .source import prepare_download
-        return prepare_download(request['stage'], request['source'])
-    if op == 'source-clean':
-        from .source import clean_download_metadata
-        clean_download_metadata(request['stage'], request['source'])
-        return {'cleaned': True}
-    if op == 'begin-source':
-        require_serving_filesystem(home_root)
-        from .source import validate_source
-        source = validate_source(request['source'])
-        stage = begin_staging(home_root/'pulsar-homes')
-        path = stage/'snapshots'/source['snapshot_revision']
-        ensure_directory(path)
-        return {'stage': str(stage), 'path': str(path)}
+    if op in ('begin-source', 'acquisition-record', 'acquisition-transfer', 'acquisition-publish'):
+        from .acquisition import operate
+        return operate(request, home_root, node_store)
     manifest = verify_manifest(request['manifest'])
     if op == 'inspect-flare-copy':
         from .flare_access import review

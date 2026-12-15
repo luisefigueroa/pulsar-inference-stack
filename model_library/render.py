@@ -508,6 +508,27 @@ def render(document: Any, *, operation: str, archive_action: str = '',
     out = writer or TerminalWriter()
     names = names or NodeNames()
     kind = str(document.get('kind') or '')
+    if kind in ("pulsar-acquisition-recovery-plan", "pulsar-acquisition-discarded"):
+        discarded = kind == "pulsar-acquisition-discarded"
+        out.emit("Unfinished download discarded" if discarded else "Unfinished download review")
+        _identity(out, document)
+        out.field("Node", names(document["selected_node"]))
+        out.emit("Acquisition ID")
+        out.emit(document["acquisition_id"])
+        if not discarded:
+            out.emit("Permanently delete this stage and its private download cache."
+                     if document["action"] == "discard" else
+                     "Keep verified files. Replace invalid files and fetch missing files.")
+            for label, key in (("Verified files", "verified_files"), ("Missing files", "missing_files"),
+                               ("Invalid files", "invalid_files")):
+                out.field(label, document[key])
+            for label, key in (("Verified", "verified_bytes"), ("Download", "download_bytes"),
+                               ("Available", "available_bytes"), ("Reserve", "reserve_bytes")):
+                out.field(label, bytes_text(document[key]))
+            _blockers(out, document, names)
+            out.emit("Review token")
+            print(document["review_token"], file=out.stream)
+        return
     if operation == 'files':
         from .file_inventory import render as render_files
         render_files(document, writer=out)

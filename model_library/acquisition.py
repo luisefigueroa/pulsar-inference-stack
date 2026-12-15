@@ -1,0 +1,364 @@
+"""Node-owned, file-level recovery for exact Hub downloads."""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import uuid
+
+from . import source
+from .filesystem import require_serving_filesystem
+from .integrity import StorageError, atomic_json, directory, file_at, metadata, read_json, verify_manifest
+from .local import _protect_nested_storage, begin_staging, finish_staging, home_record, location
+from .planning import storage_reserve
+from .state import ensure_directory
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def paths(root, key):
+    if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{32}", key):
+        raise StorageError("invalid acquisition ID")
+    return root / "pulsar-homes" / (".pending-" + key), root / ".pulsar-acquisitions" / (key + ".json")
+
+
+def identity(path):
+    with directory(path) as fd:
+        return metadata(os.fstat(fd))[:2]
+
+
+def snapshot(stage, inventory):
+    return stage / "snapshots" / inventory["snapshot_revision"]
+
+
+def save(path, record, phase, *, new=False, manifest_id=None):
+    record.update(phase=phase, generation=uuid.uuid4().hex, verified_manifest_id=manifest_id)
+    atomic_json(path, {"record": record, "digest": digest(record)}, replace=not new)
+
+
+def begin(request, root):
+    inventory = source.validate_source(request["source"])
+    if request.get("manifest") is not None:
+        source.compare_inventory_to_manifest(inventory, request["manifest"])
+    folder = ensure_directory(root / ".pulsar-acquisitions")
+    with directory(folder) as parent:
+        info = os.fstat(parent)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise StorageError("acquisition records require a private, owned directory")
+    stage = begin_staging(root / "pulsar-homes")
+    key = stage.name.removeprefix(".pending-")
+    _, path = paths(root, key)
+    target = ensure_directory(snapshot(stage, inventory))
+    record = dict(schema_version=1, kind="pulsar-acquisition", acquisition_id=key,
+                  node_id=request["node_id"], stage=str(stage), stage_identity=identity(stage),
+                  snapshot_identity=identity(target), source=inventory, manifest=request.get("manifest"))
+    save(path, record, "created", new=True)
+    return {"stage": str(stage), "path": str(target), "acquisition_id": key}
+
+
+def load(stage, path, node_id):
+    source._stage(stage)
+    with directory(path.parent) as parent:
+        folder = os.fstat(parent)
+        if folder.st_uid != os.geteuid() or stat.S_IMODE(folder.st_mode) != 0o700:
+            raise StorageError("acquisition records directory is not private")
+        info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            raise StorageError("acquisition record is not a private file")
+        value = read_json(path)
+        if metadata(os.stat(path.name, dir_fd=parent, follow_symlinks=False)) != metadata(info):
+            raise StorageError("acquisition record changed")
+    fields = {"schema_version", "kind", "acquisition_id", "node_id", "stage", "stage_identity",
+              "snapshot_identity", "source", "manifest", "phase", "generation", "verified_manifest_id"}
+    if (not isinstance(value, dict) or set(value) != {"record", "digest"}
+            or not isinstance(value["record"], dict) or set(value["record"]) != fields
+            or value["digest"] != digest(value["record"])):
+        raise StorageError("invalid acquisition record")
+    record = value["record"]
+    inventory = source.validate_source(record["source"])
+    if record["manifest"] is not None:
+        source.compare_inventory_to_manifest(inventory, record["manifest"])
+    if (type(record["schema_version"]) is not int or record["schema_version"] != 1
+            or record["kind"] != "pulsar-acquisition"
+            or not re.fullmatch("[0-9a-f]{32}", record["generation"])
+            or (record["phase"] == "publishing" and not re.fullmatch("[0-9a-f]{64}", record["verified_manifest_id"]))
+            or (record["phase"] != "publishing" and record["verified_manifest_id"] is not None)
+            or record["phase"] not in ("created", "downloading", "verifying", "publishing")
+            or record["node_id"] != node_id or record["acquisition_id"] != path.stem
+            or record["stage"] != str(stage) or record["stage_identity"] != identity(stage)
+            or record["snapshot_identity"] != identity(snapshot(stage, inventory))):
+        raise StorageError("acquisition record does not match the node or staging directories")
+    return record
+
+
+def summary(stage, node_id):
+    """An unrecorded stage remains visible but is never an action target."""
+    try:
+        expected, path = paths(stage.parents[1], stage.name.removeprefix(".pending-"))
+        if expected == stage:
+            record = load(stage, path, node_id)
+            return dict(acquisition_id=path.stem, phase=record["phase"],
+                        model_id=record["source"]["model_id"],
+                        snapshot_revision=record["source"]["snapshot_revision"])
+    except (OSError, ValueError, KeyError, TypeError, StorageError):
+        return None
+
+
+def tree(stage, record):
+    """Bind the review to every entry, including private downloader scratch."""
+    _protect_nested_storage(stage)
+    base = snapshot(stage, record["source"]).relative_to(stage)
+    files = {base / row["path"] for row in record["source"]["files"]}
+    folders = {ancestor for name in files for ancestor in name.parents}
+    folders.update((base / ".cache", Path(".download-cache")))
+    scratch = [base / ".cache/huggingface", *(Path(".download-cache") / name
+               for name in ("hub", "xet", "assets", "tmp"))]
+    if record["phase"] == "publishing" and (stage / "manifest.json").exists():
+        manifest = verify_manifest(read_json(stage / "manifest.json"))
+        if manifest["manifest_id"] != record["verified_manifest_id"]:
+            raise StorageError("unexpected staging manifest")
+        files.add(Path("manifest.json"))
+    entries = {}
+
+    def visit(relative):
+        with directory(stage / relative) as parent:
+            entries[str(relative)] = metadata(os.fstat(parent))
+            for name in sorted(os.listdir(parent)):
+                item = relative / name
+                info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                if info.st_uid != os.geteuid():
+                    raise StorageError("another user owns an acquisition entry")
+                cache = any(prefix in item.parents for prefix in scratch)
+                if stat.S_ISDIR(info.st_mode) and (cache or item in folders or item in scratch):
+                    visit(item)
+                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and (cache or item in files):
+                    entries[str(item)] = metadata(info)
+                else:
+                    raise StorageError("unexpected or linked entry in acquisition staging")
+    visit(Path("."))
+    if entries["."][:2] != record["stage_identity"] or entries.get(str(base), [])[:2] != record["snapshot_identity"]:
+        raise StorageError("staging directory was replaced")
+    return entries
+
+
+def check_writers(fd, entries):
+    """Probe only the reviewed files. A Linux read lease excludes open writers."""
+    for name, info in entries.items():
+        if stat.S_ISREG(info[2]):
+            with file_at(fd, name) as handle:
+                if metadata(os.fstat(handle)) != info:
+                    raise StorageError("a reviewed file changed")
+                try:
+                    fcntl.fcntl(handle, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+                    fcntl.fcntl(handle, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+                except BlockingIOError as exc:
+                    raise StorageError("an acquisition file has an active writer") from exc
+                except OSError as exc:
+                    raise StorageError("cannot exclude active writers on this filesystem") from exc
+
+
+def review(request, stage, fd, record, entries):
+    inventory = record["source"]
+    base = snapshot(stage, inventory).relative_to(stage)
+    expected = {row["path"]: row["sha256"] for row in (record["manifest"] or {}).get("files", [])}
+    missing, invalid = [], []
+    total = verified = 0
+    for row in inventory["files"]:
+        name = row["path"]
+        relative = str(base / name)
+        total += row["size"]
+        if relative not in entries:
+            missing.append(name)
+            continue
+        with file_at(fd, relative) as handle:
+            if entries[relative][3] == row["size"]:
+                sha, git = source.file_digests(handle, row["size"])
+                if (sha == row.get("sha256", sha) == expected.get(name, sha)
+                        and git == row.get("git_oid", git)):
+                    verified += row["size"]
+                    continue
+            invalid.append(name)
+    if tree(stage, record) != entries:
+        raise StorageError("staging changed while checking retained files")
+    check_writers(fd, entries)
+    action = request["action"]
+    remaining = total - verified if action == "recover" else 0
+    usage = shutil.disk_usage(stage)
+    reserve = storage_reserve(usage.total, request.get("reserve"))
+    blockers = []
+    if action == "recover":
+        if remaining + reserve > usage.free:
+            blockers.append("insufficient space for the remaining files and storage reserve")
+        if any(name.startswith("-") or any(char in name for char in "*?[") for name in missing + invalid):
+            blockers.append("hf cannot select these paths literally")
+    result = dict(kind="pulsar-acquisition-recovery-plan", action=action,
+                  acquisition_id=record["acquisition_id"], selected_node=record["node_id"],
+                  model_id=inventory["model_id"], snapshot_revision=inventory["snapshot_revision"],
+                  total_files=len(inventory["files"]), total_bytes=total, verified_bytes=verified,
+                  verified_files=len(inventory["files"]) - len(missing) - len(invalid),
+                  missing_files=len(missing), invalid_files=len(invalid), download_bytes=remaining,
+                  available_bytes=usage.free, reserve_bytes=reserve, blockers=blockers,
+                  review_token=digest([action, record, entries, missing, invalid, reserve]))
+    return result, missing, invalid
+
+
+def remove_entries(stage, entries, selected):
+    """Remove only reviewed entries. A new child prevents directory removal."""
+    for name in sorted(selected, key=lambda key: len(Path(key).parts), reverse=True):
+        path = stage / name
+        with directory(path.parent) as parent:
+            info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode) and metadata(info)[:3] == entries[name][:3]:
+                os.rmdir(path.name, dir_fd=parent)
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and metadata(info) == entries[name]:
+                os.unlink(path.name, dir_fd=parent)
+            else:
+                raise StorageError("a reviewed entry changed before removal")
+
+
+def run_downloader(fd, stage, inventory, names):
+    target = snapshot(stage, inventory)
+    prepared = (source.prepare_download(stage, inventory) if names is None
+                else source.download_paths(stage, target))
+    cache = Path(prepared["cache_root"])
+    env = dict(os.environ, HF_HUB_OFFLINE="0", PYTHONDONTWRITEBYTECODE="1",
+               HF_HUB_CACHE=str(cache / "hub"), HF_XET_CACHE=str(cache / "xet"),
+               HF_ASSETS_CACHE=str(cache / "assets"), TMPDIR=str(cache / "tmp"))
+    cli = shutil.which("hf") or str(Path.home() / ".hf-cli/venv/bin/hf")
+    batches = [[]]
+    size = 0
+    for name in names or ():
+        size += len(name) + 1
+        if size > 65536:
+            batches.append([])
+            size = len(name) + 1
+        batches[-1].append(name)
+    for batch in batches:
+        args = [cli, "download", inventory["model_id"], *batch,
+                "--revision", inventory["snapshot_revision"], "--local-dir", str(target), "--quiet"]
+        # If the transport dies first, the child retains the lock until it exits.
+        result = subprocess.run(args, env=env, stdin=subprocess.DEVNULL, stdout=2, pass_fds=(fd,))
+        if result.returncode:
+            raise StorageError("hf download failed; inspect the unfinished acquisition with model files")
+
+
+def operate(request, root, store):
+    from .node import destination_recorded
+    require_serving_filesystem(root)
+    op = request["operation"]
+    if op == "begin-source":
+        return begin(request, root)
+    stage, path = paths(root, request["acquisition_id"])
+    with directory(stage) as fd:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise StorageError("acquisition already has an active writer or review") from exc
+        record = load(stage, path, request["node_id"])
+        if metadata(os.fstat(fd))[:2] != record["stage_identity"] or destination_recorded(store, stage):
+            raise StorageError("staging changed or overlaps a prepared copy")
+        inventory = record["source"]
+        if op == "acquisition-record":
+            return {"manifest": record["manifest"], "model_id": inventory["model_id"],
+                    "snapshot_revision": inventory["snapshot_revision"]}
+        entries = tree(stage, record)
+        if op == "acquisition-publish":
+            manifest = verify_manifest(request["manifest"])
+            if (record["phase"] != "publishing" or request["generation"] != record["generation"]
+                    or manifest["manifest_id"] != record["verified_manifest_id"]):
+                raise StorageError("verified acquisition changed before publication")
+            destination = location(root, manifest)
+            stamp = finish_staging(stage, destination, manifest)
+            path.unlink()
+            return {"home": home_record(manifest, record["node_id"], destination, stamp)}
+        action = request["action"]
+        if action != "discard" and inventory != source.validate_source(request["source"]):
+            raise StorageError("upstream inventory differs from the recorded acquisition")
+        names = None
+        if action == "fresh":
+            if record["phase"] != "created":
+                raise StorageError("use an explicit recovery operation for this acquisition")
+        elif action in ("recover", "discard"):
+            plan, missing, invalid = review(request, stage, fd, record, entries)
+            if request.get("plan") is True:
+                return plan
+            if request.get("review_token") != plan["review_token"] or request.get("confirmed") is not True:
+                raise StorageError("acquisition review changed or confirmation missing; preview again")
+            if plan["blockers"]:
+                raise StorageError(", ".join(plan["blockers"]))
+            if load(stage, path, request["node_id"]) != record or tree(stage, record) != entries:
+                raise StorageError("acquisition changed after review")
+            if action == "discard":
+                remove_entries(stage, entries, entries)
+                path.unlink()
+                return dict(kind="pulsar-acquisition-discarded", acquisition_id=path.stem,
+                            selected_node=record["node_id"], model_id=inventory["model_id"],
+                            snapshot_revision=inventory["snapshot_revision"])
+            names = sorted(missing + invalid)
+            target = snapshot(stage, inventory).relative_to(stage)
+            remove = [str(target / name) for name in invalid]
+            if "manifest.json" in entries:
+                remove.append("manifest.json")
+            # Stale local-dir metadata must not suppress a required download.
+            for name in entries:
+                parts = Path(name).parts
+                if parts[:1] == (".download-cache",) or parts[2:4] == (".cache", "huggingface"):
+                    remove.append(name)
+            remove_entries(stage, entries, remove)
+        else:
+            raise StorageError("unknown acquisition action")
+        save(path, record, "downloading")
+        if names is None or names:
+            run_downloader(fd, stage, inventory, names)
+        if action == "fresh":
+            print("[acquire 3/4] verifying SHA-256 of every downloaded file", file=sys.stderr, flush=True)
+        save(path, record, "verifying")
+        tree(stage, record)
+        source.clean_download_metadata(stage, inventory)
+        manifest = source.verify_download(snapshot(stage, inventory), inventory, record["manifest"])
+        save(path, record, "publishing", manifest_id=manifest["manifest_id"])
+        return {"manifest": manifest, "generation": record["generation"]}
+
+
+def select(document, node_id, key, action):
+    """Only accept an observed private stage in a configured home namespace."""
+    matches = [(node, item) for node in document["nodes"] for item in node["unidentified"]
+               if node["node_id"] == node_id and item.get("kind") == "incomplete"
+               and item.get("acquisition", {}).get("acquisition_id") == key]
+    if len(matches) != 1:
+        raise StorageError("no unique recorded acquisition on the selected node; inspect model files")
+    node, item = matches[0]
+    if (document.get("issues") or node["records"] != "observed" or node.get("issues") or node.get("container_error")
+            or item.get("container_references") != [] or item.get("preparation_spec_id")):
+        raise StorageError("cannot exclude use of this stage by a container or prepared copy")
+    stage = Path(item["path"])
+    if not stage.is_absolute() or ".." in stage.parts or len(stage.parents) < 2 or stage != paths(stage.parents[1], key)[0]:
+        raise StorageError("invalid staging path")
+    info = item["acquisition"]
+    for row in document["snapshots"]:
+        for location in row["locations"]:
+            hub = Path(location["hub_path"])
+            if location["node_id"] == node_id and (hub == stage or hub in stage.parents or stage in hub.parents):
+                raise StorageError("another managed location references the acquisition")
+            if action == "recover" and location["kind"] == "home" and location["state"] == "unknown":
+                raise StorageError("an existing home could not be checked")
+            if (action == "recover" and location["kind"] == "home" and location["state"] != "missing"
+                    and (row["model_id"], row["model_commit"]) == (info["model_id"], info["snapshot_revision"])):
+                raise StorageError("a matching home already exists or cannot be checked")
+    if action == "recover":
+        for member in document["nodes"]:
+            if (member["status"] != "observed" or member.get("issues")
+                    or any(scope["kind"] == "home" and scope["status"] not in ("observed", "not-found")
+                           for scope in member["scopes"])):
+                raise StorageError("cannot inspect all managed homes")
+    return str(stage.parents[1])

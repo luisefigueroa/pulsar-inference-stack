@@ -7,6 +7,8 @@ nodes it can go to, its plan from the command's own preview, and its outcome.
         --node-id ID --expected-manifest ID
     python3 -m scripts.download_page plan --model ORG/NAME --ref REF --host HOST --node-id ID
             --files SCAN --preview FILE [--preview-rc N] (--out FACTS | --review FACTS) [--brief]
+    python3 -m scripts.download_page recovery --selected KEY --action recover|discard
+            --files SCAN --preview FILE --preview-rc N (--out FACTS | --review FACTS) [--brief]
     python3 -m scripts.download_page outcome --model ORG/NAME --commit COMMIT --host HOST
             --action download|reuse --rc N [--manifest FILE] [--kept] COMMAND...
 
@@ -35,6 +37,7 @@ same model and commit; any other file there stops the plan.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import io
 import json
@@ -42,6 +45,7 @@ from pathlib import Path
 import re
 import shlex
 import sys
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -267,8 +271,8 @@ def outcome(*, model: str, commit: str, host: str, action: str, rc: int, manifes
     return output.getvalue().replace(KEEP, " ")
 
 
-def can_review(scan: dict, model: str, commit: str, node: str, manifest: str, names: NodeNames) -> bool:
-    """Only rebuild a preview for the original destination after a fresh, complete file scan."""
+def complete_scan(scan: dict, names: NodeNames) -> bool:
+    """Every current machine answered under its saved name and reported all home locations."""
     machines = scan.get("nodes")
     entries = scan.get("snapshots")
     if not isinstance(machines, list) or not isinstance(entries, list) or scan.get("issues"):
@@ -286,11 +290,14 @@ def can_review(scan: dict, model: str, commit: str, node: str, manifest: str, na
         homes = [s for s in item.get("scopes") or [] if isinstance(s, dict) and s.get("kind") == "home"]
         if not homes or any(s.get("status") not in ("observed", "not-found") for s in homes):
             return False
-    if node not in seen or len(seen) != len(names.order) or seen != set(names.order):
+    return len(seen) == len(names.order) and seen == set(names.order) and all(isinstance(e, dict) for e in entries)
+
+
+def can_review(scan: dict, model: str, commit: str, node: str, manifest: str, names: NodeNames) -> bool:
+    """Only rebuild a preview for the original destination after a fresh, complete file scan."""
+    if not complete_scan(scan, names) or node not in names.order:
         return False
-    for entry in entries:
-        if not isinstance(entry, dict):
-            return False
+    for entry in scan["snapshots"]:
         if entry.get("model_id") != model or entry.get("model_commit") != commit:
             continue
         if manifest and entry.get("snapshot_manifest_id") != manifest:
@@ -304,10 +311,125 @@ def can_review(scan: dict, model: str, commit: str, node: str, manifest: str, na
     return True
 
 
+class UnfinishedDownload(NamedTuple):
+    acquisition_id: str
+    model: str
+    commit: str
+    node: str
+    host: str
+
+    @property
+    def key(self) -> str:
+        return f"download:{self.acquisition_id}:{self.model}:{self.commit}:{self.node}"
+
+
+def unfinished_downloads(scan: dict, names: NodeNames) -> list[UnfinishedDownload]:
+    """Only a recorded download on its original machine can open recovery. Never use a path."""
+    if not complete_scan(scan, names):
+        return []
+    labels = {node: host for node, _, host in nodes(scan, names)}
+    found = []
+    for machine in scan["nodes"]:
+        if machine.get("error") == OUTSIDE_MEMBERSHIP or machine.get("node_id") not in labels:
+            continue
+        node = machine["node_id"]
+        for item in machine.get("unidentified") or []:
+            if not isinstance(item, dict) or item.get("kind") != "incomplete" or item.get("preparation_spec_id"):
+                continue
+            record = item.get("acquisition")
+            if not isinstance(record, dict):
+                continue
+            identity, model, commit = (record.get(key) for key in ("acquisition_id", "model_id", "snapshot_revision"))
+            if (isinstance(identity, str) and re.fullmatch("[0-9a-f]{32}", identity)
+                    and isinstance(model, str) and MODEL.fullmatch(model)
+                    and isinstance(commit, str) and COMMIT.fullmatch(commit)
+                    and isinstance(record.get("phase"), str) and record["phase"]):
+                found.append(UnfinishedDownload(identity, model, commit, node, labels[node]))
+    counts = Counter((row.node, row.acquisition_id) for row in found)
+    return [row for row in found if counts[row.node, row.acquisition_id] == 1]
+
+
+def recovery_plan(args, width: int) -> int:
+    """Validate the preview against the selected scan row. The CLI rechecks the token under lock."""
+    from scripts.models_page import files_document
+    scan = files_document(args.files) or {}
+    selected = next((row for row in unfinished_downloads(scan, NodeNames.saved(args.repo_root))
+                     if row.key == args.selected), None)
+    preview = load_json(args.preview)
+    plan, error = envelope_result(preview)
+    out = TerminalWriter(width=width)
+
+    def blocked(reason):
+        out.emit(clean(reason), "✗ ", "  ", prefix_role="fail")
+        return 1
+
+    if not selected:
+        return blocked("The unfinished download could not be confirmed. Refresh model information.")
+    if (args.preview_rc or not plan or preview.get("ok") is not True or "error" in preview
+            or type(preview.get("schema_version")) is not int or preview["schema_version"] != 1):
+        return blocked((error or {}).get("message") or "The download check failed. Refresh model information.")
+    expected = {"kind": "pulsar-acquisition-recovery-plan", "action": args.action,
+                "selected_node": selected.node, "acquisition_id": selected.acquisition_id,
+                "model_id": selected.model, "snapshot_revision": selected.commit}
+    if any(plan.get(key) != value for key, value in expected.items()):
+        return blocked("The plan does not match the selected download and action. Refresh model information.")
+    blockers = plan.get("blockers")
+    if isinstance(blockers, list) and blockers:
+        return blocked(" ".join(clean(item) for item in blockers))
+    counters = ("verified_files", "missing_files", "invalid_files", "total_files",
+                "verified_bytes", "download_bytes", "total_bytes", "available_bytes", "reserve_bytes")
+    token = plan.get("review_token")
+    discard = args.action == "discard"
+    if (blockers != [] or not isinstance(token, str) or not re.fullmatch("[0-9a-f]{64}", token)
+            or any(type(plan.get(key)) is not int or plan[key] < 0 for key in counters)
+            or sum(plan[key] for key in counters[:3]) != plan["total_files"]
+            or plan["verified_bytes"] > plan["total_bytes"]
+            or plan["download_bytes"] != (0 if discard else plan["total_bytes"] - plan["verified_bytes"])):
+        return blocked("The download check returned an invalid plan. Refresh model information.")
+    manifest = manifest_id = ""
+    if not discard:
+        path = manifest_path(args.repo_root, selected.model, selected.commit)
+        state, manifest_id = saved_manifest(path, selected.model, selected.commit)
+        if state == "other":
+            return blocked(f"A different file exists at {path}. Pulsar will not replace it.")
+        manifest = str(path)
+    facts = "\x1f".join((token, manifest, manifest_id, selected.host)) + "\n"
+    if args.out:
+        Path(args.out).write_text(facts, encoding="utf-8")
+    elif Path(args.review).read_text(encoding="utf-8") != facts:
+        return blocked("The download or manifest changed. Review it again.")
+
+    verb = "Discard" if discard else "Resume"
+    out.emit(f"{verb} {selected.model} on {selected.host}", role="heading")
+    out.emit(f"Commit {selected.commit}")
+    if discard:
+        out.emit("Permanently delete only this unfinished download, including its verified files. "
+                 "A later download must fetch those files again.")
+    else:
+        out.emit(f"Download {short_size(plan['download_bytes'])} from Hugging Face." if plan["download_bytes"]
+                 else "No download needed.")
+        out.emit("Keep verified files. Check all files before registration.")
+        out.emit("Keep the existing manifest." if manifest_id else "Save a new manifest.")
+    if not args.brief:
+        out.emit(f"Download ID {selected.acquisition_id}")
+        out.field("Files", f"{plan['total_files']:,} ({short_size(plan['total_bytes'])})")
+        out.field("Verified", f"{plan['verified_files']:,} ({short_size(plan['verified_bytes'])})")
+        out.field("Missing", f"{plan['missing_files']:,}")
+        out.field("Invalid", f"{plan['invalid_files']:,}")
+        if not discard:
+            out.field("Available", short_size(plan["available_bytes"]))
+            out.field("Reserve", short_size(plan["reserve_bytes"]))
+            out.field("Manifest", manifest)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("nodes").add_argument("--files", required=True)
+    recovery = sub.add_parser("recovery")
+    recovery.add_argument("--selected", required=True)
+    recovery.add_argument("--action", choices=("recover", "discard"), required=True)
     for name in ("plan", "outcome", "locate"):
         command = sub.add_parser(name)
         command.add_argument("--model", required=True)
@@ -324,13 +446,14 @@ def main(argv: list[str] | None = None) -> int:
     planner.add_argument("--node-id", required=True)
     result.add_argument("--form", action="store_true")
     planner.add_argument("--ref", required=True)
-    planner.add_argument("--preview", required=True)
-    planner.add_argument("--preview-rc", type=int, default=0)
-    planner.add_argument("--files", required=True)
-    planner.add_argument("--brief", action="store_true")
-    review = planner.add_mutually_exclusive_group(required=True)
-    review.add_argument("--out")
-    review.add_argument("--review")
+    for command in (planner, recovery):
+        command.add_argument("--preview", required=True)
+        command.add_argument("--preview-rc", type=int, default=0)
+        command.add_argument("--files", required=True)
+        command.add_argument("--brief", action="store_true")
+        review = command.add_mutually_exclusive_group(required=True)
+        review.add_argument("--out")
+        review.add_argument("--review")
     result.add_argument("--commit", required=True)
     result.add_argument("--action", choices=("download", "reuse"), required=True)
     result.add_argument("--rc", type=int, required=True)
@@ -342,6 +465,8 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--width", type=int)
     args = parser.parse_args(argv)
     width = max(MIN_WIDTH, min(MAX_WIDTH, args.width or terminal_width()))
+    if args.command == "recovery":
+        return recovery_plan(args, width)
     if args.command == "nodes":
         from scripts.models_page import files_document
         for destination in nodes(files_document(args.files), NodeNames.saved(args.repo_root)):
@@ -372,7 +497,11 @@ def main(argv: list[str] | None = None) -> int:
                 for loc in found[0].get("locations") or [] if isinstance(loc, dict)):
             print(model_key(found[0]))
         elif args.recover:
-            print("review")
+            pending = [row for row in unfinished_downloads(scan, saved)
+                       if (row.model, row.commit, row.node) == (args.model, args.commit, args.node_id)]
+            if len(pending) > 1:
+                return 1
+            print(pending[0].key if pending else "review")
         else:
             return 1
         return 0

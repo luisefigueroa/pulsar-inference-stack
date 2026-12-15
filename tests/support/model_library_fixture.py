@@ -303,12 +303,18 @@ def tool(kind, argv):
         for name in ("HF_HUB_CACHE", "HF_XET_CACHE", "HF_ASSETS_CACHE", "TMPDIR"):
             if not contained(os.environ[name]).is_relative_to(stage):
                 raise RuntimeError("download cache escaped owned stage")
-        event("download", destination=str(destination))
-        for name, row in cfg["files"].items():
+        requested = argv[2:argv.index("--revision")]
+        event("download", destination=str(destination), requested=requested)
+        bookkeeping = contained(destination / ".cache/huggingface/download")
+        bookkeeping.mkdir(parents=True, exist_ok=True)
+        contained(bookkeeping / "fixture").write_text("metadata")
+        for count, name in enumerate(requested or cfg["files"], start=1):
+            row = cfg["files"][name]
             path = contained(destination / name); path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(base64.b64decode(row["data"]))
-        bookkeeping = contained(destination / ".cache/huggingface/download")
-        bookkeeping.mkdir(parents=True); (bookkeeping / "fixture").write_text("metadata")
+            if count == cfg.get("download_fail_after"):
+                print("fixture interrupted download", file=sys.stderr)
+                return 1
         return 0
     if kind == "ip":
         if argv[:3] != ["-j", "route", "get"]: return 2

@@ -141,6 +141,10 @@ def inspect_files(request: dict, home_root: Path, view_root: Path) -> dict:
                             if files:
                                 # Which of the spec's snapshots it copies: Move home refuses for that one only.
                                 item["preparation_snapshot_manifest_id"] = files
+                        elif kind == "home":
+                            from .acquisition import summary
+                            if info := summary(path, node_id):
+                                item["acquisition"] = info
                         result["unidentified"].append(item)
                     else:
                         candidates[str(path)] = kind

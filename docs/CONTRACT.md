@@ -835,6 +835,26 @@ independently requests full hashes. Every required snapshot and rank must
 verify before a prepared set is ready. See [inspection behavior](OPERATIONS.md#inspect-a-running-service)
 and [file verification](OPERATIONS.md#verify-model-files).
 
+### Acquisition recovery
+
+Check `contract --json` for `result.acquisition_recovery.schema_version` equal to 1.
+In `model files --json`, an identified incomplete acquisition adds `acquisition` to `result.nodes[].unidentified[]`.
+It gives the 32-character lowercase hexadecimal `acquisition_id`, `model_id`, `snapshot_revision` and `phase`.
+Use the same node's `node_id`. Never infer an ID from a directory name.
+
+Use `model acquire --recover ID --node NODE --plan --json` or replace `--recover` with `--discard-acquisition`.
+The result kind is `pulsar-acquisition-recovery-plan`.
+Check `action` (`recover` or `discard`), `acquisition_id`, `selected_node`, `model_id` and `snapshot_revision`.
+The counts `verified_files`, `missing_files` and `invalid_files` add to `total_files`.
+Resume reports `download_bytes` as `total_bytes` minus `verified_bytes`. Discard reports zero download bytes.
+Check `available_bytes`, `reserve_bytes` and `blockers`. An error or a nonempty blocker list prevents execution.
+
+Replace `--plan` with `--review-token TOKEN --yes` after review.
+The 64-character hexadecimal `review_token` binds the action and observed stage. The node checks capacity again.
+Resume returns `pulsar-acquisition-result` with `manifest` and `home`. Only resume accepts `--manifest-out FILE`.
+Discard returns `pulsar-acquisition-discarded` with the acquisition, node, model and revision identifiers.
+After a lost receipt, [inspect the files again](OPERATIONS.md#recover-an-interrupted-download).
+
 ### Output forms
 
 Each operation prints its result in one output form, which
@@ -1210,6 +1230,7 @@ before relying on a command or format.
 | Field | Meaning |
 | --- | --- |
 | `schema_version`, `kind` | This document's format, schema 2, and `pulsar-stack-integration-contract`. Added fields keep schema version 2; removing or changing a field needs a new one. |
+| `acquisition_recovery` | Optional [acquisition recovery](#acquisition-recovery) version, actions, plan kind and result kinds. |
 | `cli_contract_versions` | The CLI contracts this Stack serves: `[1]`. CLI contract 2 is reserved for breaking envelope or command changes, including removing `deprecated_commands`; it would be announced as `[1, 2]` for a transition period. |
 | `draft_schema_versions`, `spec_schema_versions`, `historical_spec_schema_versions` | Draft and spec schemas this Stack reads. Historical specs are readable but cannot start. |
 | `engine_previews` | Experimental operations by engine. Flare lists its version, draft, preview, plan, node report and live check formats. `image_stage` identifies the [Flare staging selector](#stage-a-flare-image). Preview documents cannot launch. |

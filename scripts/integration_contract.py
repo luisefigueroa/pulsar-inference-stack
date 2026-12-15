@@ -59,6 +59,11 @@ def contract() -> dict:
         'schema_version': 2,
         'kind': 'pulsar-stack-integration-contract',
         'cli_contract_versions': [1],
+        'acquisition_recovery': {
+            'schema_version': 1, 'actions': ['recover', 'discard'],
+            'plan_kind': 'pulsar-acquisition-recovery-plan',
+            'result_kinds': ['pulsar-acquisition-result', 'pulsar-acquisition-discarded'],
+        },
         'draft_schema_versions': [1, 2],
         'spec_schema_versions': list(SUPPORTED_SPEC_SCHEMAS),
         'historical_spec_schema_versions': [1],
