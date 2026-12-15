@@ -40,7 +40,8 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.record.stat().st_mode & 0o777, 0o600)
         plan = self.call()
         self.assertEqual((plan["verified_files"], plan["download_bytes"]), (2, 0))
-        self.assertEqual(self.call(), plan | {"available_bytes": self.call()["available_bytes"]})
+        with patch("model_library.acquisition.shutil.disk_usage", return_value=type("Disk", (), dict(total=50, free=20))):
+            self.assertEqual(self.call(), plan | {"available_bytes": 20})
         self.assertEqual(self.record.read_bytes(), before)
         self.assertFalse((self.root / "views").exists())
         for field, value in (("model_id", "other/model"), ("snapshot_revision", "c" * 40)):
@@ -194,3 +195,69 @@ class Recovery(unittest.TestCase):
             stage = node.run(dict(self.scope, operation="begin-source", source=changed))
             plan = self.call(acquisition_id=stage["acquisition_id"], source=changed)
             self.assertIn("literally", plan["blockers"][0])
+
+    def test_cleanup_credits_only_allocated_replacements_and_rechecks_actual_space(self):
+        weight = self.target / "weights.bin"
+        weight.write_bytes(b"bad")
+        scratch = self.stage / ".download-cache/tmp/chunk"
+        scratch.parent.mkdir(parents=True)
+        scratch.write_bytes(b"x" * 20)
+        sparse = self.target / ".cache/huggingface/partial"
+        sparse.parent.mkdir(parents=True)
+        with sparse.open("wb") as handle:
+            handle.truncate(1024 * 1024)
+        expected = sum(min(p.stat().st_size, p.stat().st_blocks * 512) for p in (weight, scratch, sparse))
+        disk = type("Disk", (), dict(total=100, free=10))
+        with patch("model_library.acquisition.shutil.disk_usage", return_value=disk), \
+                patch.object(acquisition, "run_downloader", side_effect=AssertionError):
+            plan = self.call(reserve="10")
+            self.assertEqual(plan["reclaimable_bytes"], expected)
+            self.assertEqual(plan["blockers"], [])
+            with self.assertRaisesRegex(StorageError, "after cleanup"):
+                self.apply(plan, reserve="10")
+            self.assertEqual((self.target / "config.json").read_bytes(), self.data["config.json"])
+            self.assertIn("insufficient", self.call(reserve="10")["blockers"][0])
+
+    def test_interrupted_discard_can_only_continue_discard_after_fresh_review(self):
+        plan = self.call(action="discard")
+        original = acquisition.remove_entries
+        foreign = self.root / "foreign"
+        foreign.mkdir()
+
+        def interrupt(stage, entries, selected):
+            original(stage, entries, set(selected) - {".", "snapshots"})
+            raise StorageError("lost reply")
+        with patch.object(acquisition, "remove_entries", side_effect=interrupt):
+            with self.assertRaisesRegex(StorageError, "lost reply"):
+                self.apply(plan)
+        self.assertFalse(self.target.exists())
+        self.assertEqual(acquisition.summary(self.stage, "node-1")["phase"], "discarding")
+        with self.assertRaisesRegex(StorageError, "review changed"):
+            self.apply(plan)
+        self.assertIn("discard already started", self.call()["blockers"][0])
+        foreign.rename(self.target)
+        self.assertIsNone(acquisition.summary(self.stage, "node-1"))
+        self.target.rename(foreign)
+        self.apply(self.call(action="discard"))
+        self.assertFalse(self.stage.exists())
+        self.assertFalse(self.record.exists())
+
+    def test_departed_node_only_blocks_relevant_unresolved_home(self):
+        from model_library.file_inventory import OUTSIDE_MEMBERSHIP
+        info = acquisition.summary(self.stage, "node-1")
+        item = dict(kind="incomplete", path=str(self.stage), acquisition=info, container_references=[])
+        live = dict(node_id="node-1", status="observed", records="observed", scopes=[], unidentified=[item])
+        departed = dict(node_id="former", status="unknown", error=OUTSIDE_MEMBERSHIP, unidentified=[])
+        saved = dict(node_id="former", kind="prepared", state="unknown", hub_path=str(self.root / "other"))
+        row = dict(model_id="other/model", model_commit="d" * 40, locations=[saved])
+        doc = dict(nodes=[live, departed], snapshots=[row])
+        for kind in ("prepared", "home"):
+            saved["kind"] = kind
+            self.assertEqual(acquisition.select(doc, "node-1", self.key, "recover"), str(self.root))
+        row.update(model_id=info["model_id"], model_commit=info["snapshot_revision"])
+        with self.assertRaisesRegex(StorageError, "home"):
+            acquisition.select(doc, "node-1", self.key, "recover")
+        doc["snapshots"] = []
+        departed["error"] = "unreachable"
+        with self.assertRaisesRegex(StorageError, "managed homes"):
+            acquisition.select(doc, "node-1", self.key, "recover")

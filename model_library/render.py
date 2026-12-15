@@ -525,6 +525,8 @@ def render(document: Any, *, operation: str, archive_action: str = '',
             for label, key in (("Verified", "verified_bytes"), ("Download", "download_bytes"),
                                ("Available", "available_bytes"), ("Reserve", "reserve_bytes")):
                 out.field(label, bytes_text(document[key]))
+            if document.get("reclaimable_bytes"):
+                out.field("Cleanup estimate", bytes_text(document["reclaimable_bytes"]))
             _blockers(out, document, names)
             out.emit("Review token")
             print(document["review_token"], file=out.stream)

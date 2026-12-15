@@ -9,7 +9,6 @@ from pathlib import Path
 import re
 import shutil
 import stat
-import subprocess
 import sys
 import uuid
 
@@ -65,6 +64,16 @@ def begin(request, root):
     return {"stage": str(stage), "path": str(target), "acquisition_id": key}
 
 
+def snapshot_matches(stage, record):
+    try:
+        return identity(snapshot(stage, record["source"])) == record["snapshot_identity"]
+    except StorageError as exc:
+        # Only a previously confirmed discard may already have removed its snapshot.
+        if record["phase"] == "discarding" and isinstance(exc.__cause__, FileNotFoundError):
+            return True
+        raise
+
+
 def load(stage, path, node_id):
     source._stage(stage)
     with directory(path.parent) as parent:
@@ -92,11 +101,11 @@ def load(stage, path, node_id):
             or record["kind"] != "pulsar-acquisition"
             or not re.fullmatch("[0-9a-f]{32}", record["generation"])
             or (record["phase"] == "publishing" and not re.fullmatch("[0-9a-f]{64}", record["verified_manifest_id"]))
-            or (record["phase"] != "publishing" and record["verified_manifest_id"] is not None)
-            or record["phase"] not in ("created", "downloading", "verifying", "publishing")
+            or (record["phase"] not in ("publishing", "discarding") and record["verified_manifest_id"] is not None)
+            or record["phase"] not in ("created", "downloading", "verifying", "publishing", "discarding")
             or record["node_id"] != node_id or record["acquisition_id"] != path.stem
             or record["stage"] != str(stage) or record["stage_identity"] != identity(stage)
-            or record["snapshot_identity"] != identity(snapshot(stage, inventory))):
+            or not snapshot_matches(stage, record)):
         raise StorageError("acquisition record does not match the node or staging directories")
     return record
 
@@ -123,7 +132,7 @@ def tree(stage, record):
     folders.update((base / ".cache", Path(".download-cache")))
     scratch = [base / ".cache/huggingface", *(Path(".download-cache") / name
                for name in ("hub", "xet", "assets", "tmp"))]
-    if record["phase"] == "publishing" and (stage / "manifest.json").exists():
+    if record["verified_manifest_id"] and (stage / "manifest.json").exists():
         manifest = verify_manifest(read_json(stage / "manifest.json"))
         if manifest["manifest_id"] != record["verified_manifest_id"]:
             raise StorageError("unexpected staging manifest")
@@ -146,7 +155,9 @@ def tree(stage, record):
                 else:
                     raise StorageError("unexpected or linked entry in acquisition staging")
     visit(Path("."))
-    if entries["."][:2] != record["stage_identity"] or entries.get(str(base), [])[:2] != record["snapshot_identity"]:
+    absent = record["phase"] == "discarding" and str(base) not in entries
+    if (entries["."][:2] != record["stage_identity"]
+            or (not absent and entries.get(str(base), [])[:2] != record["snapshot_identity"])):
         raise StorageError("staging directory was replaced")
     return entries
 
@@ -165,6 +176,30 @@ def check_writers(fd, entries):
                     raise StorageError("an acquisition file has an active writer") from exc
                 except OSError as exc:
                     raise StorageError("cannot exclude active writers on this filesystem") from exc
+
+
+def replacements(base, entries, invalid):
+    """Use exactly the same paths for the space estimate and confirmed removal."""
+    remove = {str(base / name) for name in invalid}
+    if "manifest.json" in entries:
+        remove.add("manifest.json")
+    for name in entries:
+        path = Path(name)
+        if path.is_relative_to(".download-cache") or path.is_relative_to(base / ".cache/huggingface"):
+            remove.add(name)
+    return remove
+
+
+def allocated(fd, entries, remove):
+    total = 0
+    for name in remove:
+        if stat.S_ISREG(entries[name][2]):
+            with file_at(fd, name) as handle:
+                info = os.fstat(handle)
+                if metadata(info) != entries[name]:
+                    raise StorageError("file changed while estimating recoverable space")
+                total += min(info.st_size, info.st_blocks * 512)
+    return total
 
 
 def review(request, stage, fd, record, entries):
@@ -194,10 +229,14 @@ def review(request, stage, fd, record, entries):
     action = request["action"]
     remaining = total - verified if action == "recover" else 0
     usage = shutil.disk_usage(stage)
+    remove = replacements(base, entries, invalid) if action == "recover" else set()
+    reclaim = allocated(fd, entries, remove)
     reserve = storage_reserve(usage.total, request.get("reserve"))
     blockers = []
     if action == "recover":
-        if remaining + reserve > usage.free:
+        if record["phase"] == "discarding":
+            blockers.append("discard already started; review discard again")
+        if remaining + reserve > usage.free + reclaim:
             blockers.append("insufficient space for the remaining files and storage reserve")
         if any(name.startswith("-") or any(char in name for char in "*?[") for name in missing + invalid):
             blockers.append("hf cannot select these paths literally")
@@ -207,9 +246,9 @@ def review(request, stage, fd, record, entries):
                   total_files=len(inventory["files"]), total_bytes=total, verified_bytes=verified,
                   verified_files=len(inventory["files"]) - len(missing) - len(invalid),
                   missing_files=len(missing), invalid_files=len(invalid), download_bytes=remaining,
-                  available_bytes=usage.free, reserve_bytes=reserve, blockers=blockers,
-                  review_token=digest([action, record, entries, missing, invalid, reserve]))
-    return result, missing, invalid
+                  available_bytes=usage.free, reserve_bytes=reserve, reclaimable_bytes=reclaim, blockers=blockers,
+                  review_token=digest([action, record, entries, missing, invalid, reserve, reclaim]))
+    return result, sorted(missing + invalid), remove
 
 
 def remove_entries(stage, entries, selected):
@@ -230,26 +269,11 @@ def run_downloader(fd, stage, inventory, names):
     target = snapshot(stage, inventory)
     prepared = (source.prepare_download(stage, inventory) if names is None
                 else source.download_paths(stage, target))
-    cache = Path(prepared["cache_root"])
-    env = dict(os.environ, HF_HUB_OFFLINE="0", PYTHONDONTWRITEBYTECODE="1",
-               HF_HUB_CACHE=str(cache / "hub"), HF_XET_CACHE=str(cache / "xet"),
-               HF_ASSETS_CACHE=str(cache / "assets"), TMPDIR=str(cache / "tmp"))
-    cli = shutil.which("hf") or str(Path.home() / ".hf-cli/venv/bin/hf")
-    batches = [[]]
-    size = 0
-    for name in names or ():
-        size += len(name) + 1
-        if size > 65536:
-            batches.append([])
-            size = len(name) + 1
-        batches[-1].append(name)
-    for batch in batches:
-        args = [cli, "download", inventory["model_id"], *batch,
-                "--revision", inventory["snapshot_revision"], "--local-dir", str(target), "--quiet"]
-        # If the transport dies first, the child retains the lock until it exits.
-        result = subprocess.run(args, env=env, stdin=subprocess.DEVNULL, stdout=2, pass_fds=(fd,))
-        if result.returncode:
-            raise StorageError("hf download failed; inspect the unfinished acquisition with model files")
+    from .verification_process import run_download_adapter
+    args = [inventory["model_id"], inventory["snapshot_revision"], prepared["snapshot_path"],
+            prepared["cache_root"], "all" if names is None else "selected"]
+    if run_download_adapter(fd, args, b"".join(os.fsencode(name) + b"\0" for name in names or ())):
+        raise StorageError("hf download failed; inspect the unfinished acquisition with model files")
 
 
 def operate(request, root, store):
@@ -289,7 +313,7 @@ def operate(request, root, store):
             if record["phase"] != "created":
                 raise StorageError("use an explicit recovery operation for this acquisition")
         elif action in ("recover", "discard"):
-            plan, missing, invalid = review(request, stage, fd, record, entries)
+            plan, names, remove = review(request, stage, fd, record, entries)
             if request.get("plan") is True:
                 return plan
             if request.get("review_token") != plan["review_token"] or request.get("confirmed") is not True:
@@ -299,22 +323,16 @@ def operate(request, root, store):
             if load(stage, path, request["node_id"]) != record or tree(stage, record) != entries:
                 raise StorageError("acquisition changed after review")
             if action == "discard":
+                save(path, record, "discarding", manifest_id=record["verified_manifest_id"])
                 remove_entries(stage, entries, entries)
                 path.unlink()
                 return dict(kind="pulsar-acquisition-discarded", acquisition_id=path.stem,
                             selected_node=record["node_id"], model_id=inventory["model_id"],
                             snapshot_revision=inventory["snapshot_revision"])
-            names = sorted(missing + invalid)
-            target = snapshot(stage, inventory).relative_to(stage)
-            remove = [str(target / name) for name in invalid]
-            if "manifest.json" in entries:
-                remove.append("manifest.json")
-            # Stale local-dir metadata must not suppress a required download.
-            for name in entries:
-                parts = Path(name).parts
-                if parts[:1] == (".download-cache",) or parts[2:4] == (".cache", "huggingface"):
-                    remove.append(name)
             remove_entries(stage, entries, remove)
+            # Open descriptors and shared extents can delay actual reclamation.
+            if shutil.disk_usage(stage).free < plan["download_bytes"] + plan["reserve_bytes"]:
+                raise StorageError("insufficient free space after cleanup; preview again")
         else:
             raise StorageError("unknown acquisition action")
         save(path, record, "downloading")
@@ -332,8 +350,10 @@ def operate(request, root, store):
 
 def select(document, node_id, key, action):
     """Only accept an observed private stage in a configured home namespace."""
+    from .file_inventory import OUTSIDE_MEMBERSHIP
+    departed = {node["node_id"] for node in document["nodes"] if node.get("error") == OUTSIDE_MEMBERSHIP}
     matches = [(node, item) for node in document["nodes"] for item in node["unidentified"]
-               if node["node_id"] == node_id and item.get("kind") == "incomplete"
+               if node_id not in departed and node["node_id"] == node_id and item.get("kind") == "incomplete"
                and item.get("acquisition", {}).get("acquisition_id") == key]
     if len(matches) != 1:
         raise StorageError("no unique recorded acquisition on the selected node; inspect model files")
@@ -350,13 +370,18 @@ def select(document, node_id, key, action):
             hub = Path(location["hub_path"])
             if location["node_id"] == node_id and (hub == stage or hub in stage.parents or stage in hub.parents):
                 raise StorageError("another managed location references the acquisition")
+            same = (row["model_id"], row["model_commit"]) == (info["model_id"], info["snapshot_revision"])
+            if location["node_id"] in departed and not same and row["model_commit"]:
+                continue
             if action == "recover" and location["kind"] == "home" and location["state"] == "unknown":
                 raise StorageError("an existing home could not be checked")
             if (action == "recover" and location["kind"] == "home" and location["state"] != "missing"
-                    and (row["model_id"], row["model_commit"]) == (info["model_id"], info["snapshot_revision"])):
+                    and same):
                 raise StorageError("a matching home already exists or cannot be checked")
     if action == "recover":
         for member in document["nodes"]:
+            if member["node_id"] in departed:
+                continue
             if (member["status"] != "observed" or member.get("issues")
                     or any(scope["kind"] == "home" and scope["status"] not in ("observed", "not-found")
                            for scope in member["scopes"])):

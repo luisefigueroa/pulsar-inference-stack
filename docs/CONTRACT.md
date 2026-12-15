@@ -847,7 +847,9 @@ The result kind is `pulsar-acquisition-recovery-plan`.
 Check `action` (`recover` or `discard`), `acquisition_id`, `selected_node`, `model_id` and `snapshot_revision`.
 The counts `verified_files`, `missing_files` and `invalid_files` add to `total_files`.
 Resume reports `download_bytes` as `total_bytes` minus `verified_bytes`. Discard reports zero download bytes.
-Check `available_bytes`, `reserve_bytes` and `blockers`. An error or a nonempty blocker list prevents execution.
+Check `available_bytes`, `reserve_bytes` and `blockers`.
+The resume estimate `reclaimable_bytes` credits allocated storage in reviewed invalid files and temporary download data.
+The node checks actual free space again after cleanup. An error or a nonempty blocker list prevents execution.
 
 Replace `--plan` with `--review-token TOKEN --yes` after review.
 The 64-character hexadecimal `review_token` binds the action and observed stage. The node checks capacity again.

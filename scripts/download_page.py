@@ -380,6 +380,9 @@ def recovery_plan(args, width: int) -> int:
                 "verified_bytes", "download_bytes", "total_bytes", "available_bytes", "reserve_bytes")
     token = plan.get("review_token")
     discard = args.action == "discard"
+    reclaim = plan.get("reclaimable_bytes", 0)
+    if type(reclaim) is not int or reclaim < 0:
+        return blocked("The cleanup estimate changed. Review the unfinished download again.")
     if (blockers != [] or not isinstance(token, str) or not re.fullmatch("[0-9a-f]{64}", token)
             or any(type(plan.get(key)) is not int or plan[key] < 0 for key in counters)
             or sum(plan[key] for key in counters[:3]) != plan["total_files"]
@@ -418,6 +421,8 @@ def recovery_plan(args, width: int) -> int:
         out.field("Invalid", f"{plan['invalid_files']:,}")
         if not discard:
             out.field("Available", short_size(plan["available_bytes"]))
+            if reclaim:
+                out.field("Cleanup estimate", short_size(reclaim))
             out.field("Reserve", short_size(plan["reserve_bytes"]))
             out.field("Manifest", manifest)
     return 0

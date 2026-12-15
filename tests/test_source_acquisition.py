@@ -163,8 +163,13 @@ class SourceAcquisition(unittest.TestCase):
         binary = self.root / "bin"; binary.mkdir()
         fake = binary / "hf"
         fake.write_text("#!/usr/bin/env python3\n" + r'''
-import json,os,pathlib,sys
+import fcntl,json,os,pathlib,sys
 a=sys.argv; out=pathlib.Path(a[a.index('--local-dir')+1]); stage=out.parent.parent
+# Also check the inherited descriptor on this side of the Bash adapter.
+assert any(os.path.samefile(fd, stage) for fd in pathlib.Path('/proc/self/fd').iterdir() if fd.exists())
+try: fcntl.flock(os.open(stage,os.O_RDONLY), fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError: pass
+else: raise AssertionError('stage lock lost')
 assert a[1:3]==['download','example/synthetic']
 assert a[a.index('--revision')+1]=='a'*40
 assert '--cache-dir' not in a, 'hf rejects --local-dir together with --cache-dir'
@@ -177,10 +182,12 @@ meta=out/'.cache/huggingface/download';meta.mkdir(parents=True)
 (meta/'info').write_text('transient')
 ''')
         fake.chmod(0o700)
+        import fcntl
         from model_library.acquisition import run_downloader
         from model_library.integrity import directory
         with patch.dict(os.environ, PATH=str(binary) + os.pathsep + os.environ["PATH"],
                         HF_HOME="unchanged-auth-location"), directory(self.stage) as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX)
             run_downloader(fd, self.stage, self.source, None)
         clean_download_metadata(self.stage, self.source)
         verify_download(self.snapshot, self.source)

@@ -930,13 +930,15 @@ From the command line, find the acquisition ID and node. Preview only the intend
 Wait for the previous writer to stop. Each preview reads the retained files and checks their hashes.
 Resume also checks the pinned upstream inventory, other homes, archives, free space and storage reserve.
 A verified file stays in place. Pulsar downloads missing or invalid files in full.
-The byte estimate excludes temporary download storage. The downloader can need more space.
+The cleanup estimate credits allocated space from invalid files and old download data.
+Pulsar checks actual free space again after cleanup. The byte estimate excludes new temporary download storage. The downloader can need more space.
 A completed transfer still requires verification and registration.
 
 If the plan has no blockers and you accept it, replace `--plan` with `--review-token TOKEN --yes`.
 Use the token from that action. Resume accepts an optional new `--manifest-out FILE`.
 A changed review requires a new preview. An interrupted retry keeps the same ID.
 **Permanently discard files** deletes the recorded stage, its private download cache and its record.
+If discard stops partway, preview discard again with the same ID. Resume stays blocked after deletion starts.
 Discard does not contact the Hub. It cannot remove a published home.
 
 Pulsar refuses recovery for an unrecorded folder, an unexpected file, a link, a nested mount or a container reference.
