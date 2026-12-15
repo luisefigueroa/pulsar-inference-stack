@@ -47,7 +47,7 @@ SAVING_TOOLS = {"start", "observe", "status", "model.info", "model.check", "mode
 WRAPPER_JSON_HELP = {"spec.example", "spec.freeze", "spec.verify", "spec.show", "spec.compare",
                      "evidence.verify", "evidence.summary", "contribution.verify", "privacy.check",
                      "privacy.commits", "start", "memory.verify", "guarded.template", "guarded.validate"}
-EXCLUSIONS = {"evidence.measurement", "evidence.evaluate", "selftest", "resources", "stop",
+EXCLUSIONS = {"spec.preview", "spec.plan", "flare.check", "evidence.measurement", "evidence.evaluate", "selftest", "resources", "stop",
               "guarded.run", "guarded.stop", "guarded.reconcile"}
 
 

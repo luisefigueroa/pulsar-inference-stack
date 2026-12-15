@@ -35,6 +35,45 @@ class Cluster(unittest.TestCase):
 
 
 class InterruptedOwnership(Cluster):
+    def test_stop_all_never_proceeds_to_the_next_machine_after_interruption(self):
+        c = self.cluster
+        plans = [c.plan(*c.spec(1, variant=index), [index]) for index in (3, 0)]
+        for plan in plans:
+            c.run(plan)
+        for operation in ('ps', 'sweep', 'inspect', 'rm'):
+            with self.subTest(operation=operation):
+                result = c.pulsar('stop', '--all', '--yes', SERVICE_FAIL_NODE=c.node_id(3),
+                                  SERVICE_FAIL_AT=operation)
+                self.assertEqual(c.removed(), [])
+                self.assertTrue(all(c.recorded(plan) for plan in plans))
+                self.assertEqual(result.returncode, 130, result.stderr)
+
+    def test_interrupted_final_check_keeps_the_record_for_a_retry(self):
+        c = self.cluster
+        spec, manifest = c.spec(2)
+        plan = c.plan(spec, manifest, [2, 0])
+        c.run(plan)
+        result = c.pulsar('stop', spec['spec_id'], SERVICE_FAIL_NODE=c.node_id(0), SERVICE_FAIL_AT='absence')
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertFalse(c.remaining())
+        self.assertTrue(c.recorded(plan))
+        self.assertEqual(c.pulsar('stop', spec['spec_id']).returncode, 0)
+        self.assertFalse(c.recorded(plan))
+
+    def test_a_listed_id_that_cannot_be_inspected_is_not_absent(self):
+        c = self.cluster
+        spec, manifest = c.spec(2)
+        plan = c.plan(spec, manifest, [2, 0])
+        c.run(plan)
+        for node in (0, 2):
+            for status in (1, 130):
+                with self.subTest(node=node, status=status):
+                    result = c.pulsar('stop', spec['spec_id'], SERVICE_FAIL_NODE=c.node_id(node),
+                                      SERVICE_FAIL_AT='inspect', SERVICE_FAIL_STATUS=str(status))
+                    self.assertEqual(c.removed(), [])
+                    self.assertTrue(c.recorded(plan))
+                    self.assertEqual(result.returncode, status, result.stderr)
+
     def check_interruption(self, *, order, stop_all, fail_in='container_all_candidate_is_safe'):
         c = self.cluster
         spec, manifest = c.spec(len(order))

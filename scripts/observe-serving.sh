@@ -43,6 +43,7 @@ NAME=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["selected
 unset PULSAR_OVERRIDE_FILE PULSAR_EFFECTIVE_SPEC_ID
 export PULSAR_SPEC_FILE="$OBS/selected-spec.json"
 export PULSAR_OVERLAY_PATH="$OBS/overlay.json"
+SERVING_ENGINE=vllm
 load_conf "$NAME"
 require_spec_platform_admission "$NAME"
 recorded_node=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ranks"][0]["node_id"])' "$OBS/plan.json")
@@ -119,4 +120,12 @@ if before.get('Id') != after.get('Id') or before.get('State',{}).get('StartedAt'
 PY
   mv "$OBS/after-$rank.json" "$OBS/container-$rank.json"
 done
-python3 "$REPO_DIR/scripts/runtime_binding.py" observe --spec "$CONF_PATH" --plan "$OBS/plan.json" --observations "$OBS" --api-url "$API_URL" --served-name "$SERVED_NAME"
+python3 "$REPO_DIR/scripts/runtime_binding.py" observe --spec "$CONF_PATH" --plan "$OBS/plan.json" \
+  --observations "$OBS" --api-url "$API_URL" --served-name "$SERVED_NAME" >"$OBS/verified.json"
+if [ "$SERVING_ENGINE" = flare ] && [ "${PULSAR_STATUS_CHECK:-0}" = 1 ]; then
+  # Use the observed binding under the same lifecycle lock. Plain observe
+  # and inventory never read a site key or send authenticated requests.
+  python3 -m scripts.flare_api "$OBS/plan.json" "$OBS/verified.json" --status
+else
+  cat "$OBS/verified.json"
+fi

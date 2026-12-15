@@ -53,6 +53,7 @@ Options:
   --full                Force full SHA-256 verification instead of reuse
   --verification-jobs N  Prepared-copy workers (default 3; one per node)
   --adopt-unrecorded    Prepare: take over an unrecorded copy if every file hashes
+  --grant-flare-access  Prepare only. Let the Flare user read snapshots, including the serving home.
 
 Archive location is explicit PULSAR_COLD_ROOT. Configure an existing
 location with ./pulsar configure archive-root. No archive deletion exists.
@@ -66,6 +67,7 @@ SPEC_ID="" SPEC_FILE="${PULSAR_SPEC_FILE:-}" MANIFEST_FILE="" MODEL_ID="" REVISI
 SNAPSHOT="" SNAPSHOTS_JSON="" VIEW_SCHEMA=1
 NODE="" PLACEMENT_NODES="" YES=0 PLAN=0 JSON=0 FULL=0 MANIFEST_OUT="" ADOPT_UNRECORDED=0
 VERIFICATION_JOBS=3
+GRANT_FLARE_ACCESS=0
 PREPARE_VERIFICATION_DIR=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -87,6 +89,7 @@ while [ $# -gt 0 ]; do
     --json) JSON=1 ;;
     --full) FULL=1 ;;
     --adopt-unrecorded) ADOPT_UNRECORDED=1 ;;
+    --grant-flare-access) GRANT_FLARE_ACCESS=1 ;;
     --for-launch) ;;
     --discard-unpromoted) : ;; # Compatibility: --yes confirms every home removal.
     --backend) [ "${2:-}" = copy ] || usage_die "--backend accepts only copy (local-file preparation)"; shift ;;
@@ -101,6 +104,7 @@ done
 case "$OP" in help|-h|--help) usage; exit 0 ;; esac
 [ -z "$PLACEMENT_NODES" ] || case "$OP" in prepare|info|check) : ;; *) usage_die "--placement-nodes applies only to prepare, info and check" ;; esac
 [ "$ADOPT_UNRECORDED" = 0 ] || [ "$OP" = prepare ] || usage_die "--adopt-unrecorded applies only to prepare"
+[ "$GRANT_FLARE_ACCESS" = 0 ] || [ "$OP" = prepare ] || usage_die "--grant-flare-access applies only to prepare"
 [[ "$VERIFICATION_JOBS" =~ ^[1-9][0-9]*$ ]] || usage_die "--verification-jobs requires a positive integer"
 [ "$YES" -eq 0 ] || [ "$PLAN" -eq 0 ] || usage_die "--plan and --yes are separate operations"
 case "$OP" in acquire|prepare|info|check|move|restore|archive|pin|unpin|purge|remove|budget|files) ;; *) usage_die "unknown operation: $OP" ;; esac
@@ -147,6 +151,9 @@ if [ "$OP" != budget ] && [ "$OP" != files ]; then
   if [ "$OP" != acquire ] || [ -n "$SPEC_ID$SPEC_FILE$MANIFEST_FILE" ]; then
     resolve_selected || die "selected spec or manifest is invalid"
   fi
+fi
+if [ "$GRANT_FLARE_ACCESS" = 1 ] && [ "${SERVING_ENGINE:-}" != flare ]; then
+  usage_die "--grant-flare-access requires a Flare recipe"
 fi
 if [ -n "$SNAPSHOT" ]; then
   case "$OP:$ARCHIVE_ACTION" in acquire:|restore:|move:|remove:|archive:*) ;; *) usage_die "$OP always covers the complete recipe; omit --snapshot" ;; esac

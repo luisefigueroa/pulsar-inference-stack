@@ -83,7 +83,7 @@ verify_record() {
   fi
   select_record_manifest "$record" || return 2
   rank=$(model_physical_rank "$(json_fields "$record" node_id)") || return 255
-  result=$(model_node "$rank" "$(model_node_request verify for_runtime: true path "$(json_fields "$record" path)" stamp: "$(json_fields "$record" verification)" full: "$([ "$full" = 1 ] && echo true || echo false)")") || return $?
+  result=$(model_node "$rank" "$(model_node_request verify for_runtime: true path "$(json_fields "$record" path)" stamp: "$(json_fields "$record" verification)" full: "$([ "$full" = 1 ] && echo true || echo false)" "${@:3}")") || return $?
   refresh_verified_record "$1" "$record" "$result"
 }
 

@@ -69,7 +69,7 @@ for row in store.records('services'):
     # A record of an earlier saved cluster, one-node or multi-node, ordinary
     # or a guarded trial's, is cleared on its own path, never by the label sweep.
     nondefault=nondefault or plan['topology_id']!=topology
-    if nondefault or plan.get('guard_run_id'):
+    if nondefault or plan.get('guard_run_id') or plan['schema_version'] == 7:
         hosts=', '.join(rank.get('hostname') or rank['node_id'] for rank in plan['ranks'])
         # '-' marks a plan without a guarded run; tab-separated read would drop an empty field.
         print('\t'.join([plan['plan_id'], plan.get('guard_run_id') or '-', plan['selected_spec_id'], hosts,
@@ -89,12 +89,15 @@ no_node_selection() {
 }
 # This first read answers what must be refused before waiting on the lock;
 # the services stop drives come from a second read once the lock is held.
-recorded_trials=$(recorded_rows) || die "the saved service records cannot be read; nothing was stopped"
+recorded_trials=$(recorded_rows) || {
+  [ "$?" != 130 ] || exit 130
+  die "the saved service records cannot be read; nothing was stopped"
+}
 if [ -n "$recorded_trials" ]; then
   while IFS=$'\t' read -r trial_plan trial_run trial_spec trial_hosts trial_placement trial_cluster; do
     trial_ref=$(spec_reference "$trial_spec")
     if [ "$trial_run" = - ]; then
-      # An ordinary multi-node service recorded off the default node order:
+      # A Flare service or another service off the default node order:
       # stop --all stops it in cluster/stop-cluster.sh before its sweep. A
       # record of an earlier saved cluster is cleared or reported before
       # stop SPEC --node runs its label stop.
@@ -137,7 +140,10 @@ load_cluster_topology || die "confirmed topology is required for safe stop"
 # The records again, under the lock: one saved since the first read is stopped
 # on its recorded nodes too, never left to the label sweep.
 recorded_plans=""
-recorded_trials=$(recorded_rows) || die "the saved service records cannot be read; nothing was stopped"
+recorded_trials=$(recorded_rows) || {
+  [ "$?" != 130 ] || exit 130
+  die "the saved service records cannot be read; nothing was stopped"
+}
 while IFS=$'\t' read -r trial_plan trial_run trial_spec trial_hosts trial_placement trial_cluster; do
   [ -n "$trial_plan" ] || continue
   # A guarded trial on the default placement is stopped by its labels.
@@ -146,12 +152,16 @@ while IFS=$'\t' read -r trial_plan trial_run trial_spec trial_hosts trial_placem
   recorded_plans+="$trial_plan"$'\n'
 done <<<"$recorded_trials"
 # The exclusive lock proves no guarded controller is running; stop each such
-# trial, and each ordinary service recorded off the default node order, on its
+# trial, Flare service or service off the default node order on its
 # recorded bindings before the default-placement stop. Probe every confirmed
 # node first, as that stop does, so no failure follows a removal.
 if [ -n "$recorded_plans" ]; then
   for ((index = 0; index < CLUSTER_TOPOLOGY_COUNT; index++)); do
-    list_managed_container_ids_on_node "$index" >/dev/null || { stop_unobservable_error "$index" "$TARGET"; exit 1; }
+    list_managed_container_ids_on_node "$index" >/dev/null || {
+      [ "$?" != 130 ] || exit 130
+      stop_unobservable_error "$index" "$TARGET"
+      exit 1
+    }
   done
 fi
 earlier_left=0

@@ -40,12 +40,76 @@ prepare_copy_routes() {
   rm -f "$routes"
 }
 
+flare_view_request() {
+  local operation="$1" rank="$2" row="$3" allow="$4" observed=null
+  # A long copy can outlive the inventory that supplied the plan.
+  if [ "$allow" = true ]; then
+    observed=$(model_container_observation "$rank") || return 2
+  fi
+  local request
+  request=$(model_node_request "$operation" spec: "$SPEC_JSON" view: "$row" allow_grant: "$allow" observation: "$observed") || return 2
+  model_node "$rank" "$request"
+}
+
+# Review the complete set before granting anything. The node rechecks
+# ownership and the exact tree under lock.
+prepare_flare_access() {
+  local plan="$1" rows="$2" row rank slot node access result allow reviewed=0
+  local -a grants=()
+  while IFS= read -r row; do
+    slot=$(json_fields "$row" rank)
+    node=$(json_fields "$row" node_id)
+    rank=$(model_physical_rank "$node") || return 2
+    [ "$slot" = "$reviewed" ] && [ "$node" = "${SELECTED_IDS[$slot]:-}" ] || die "Flare preparation changed serving nodes."
+    access=$(printf '%s' "$plan" | python3 -c 'import json,sys; print(json.load(sys.stdin)["actions"][int(sys.argv[1])]["flare_access"])' "$slot")
+    allow=false
+    if [ "$access" = grant ] && [ "$GRANT_FLARE_ACCESS" = 1 ]; then allow=true; fi
+    result=$(flare_view_request review-flare-view "$rank" "$row" "$allow") \
+      || die "Cannot verify Flare access on $(human_node_name "$rank"). Review the snapshot and preview Prepare again."
+    case "$(json_fields "$result" needs_grant)" in
+      true) [ "$allow" = true ] || die "Flare access changed. Preview Prepare again."
+            grants+=("$row") ;;
+      false) ;;
+      *) die "Incomplete Flare access check on $(human_node_name "$rank")." ;;
+    esac
+    reviewed=$((reviewed+1))
+  done < <(printf '%s' "$rows" | python3 -c 'import json,sys; [print(json.dumps(v)) for v in json.load(sys.stdin)]')
+  [ "$reviewed" = "${#SELECTED_IDS[@]}" ] || die "Flare access review did not cover all serving nodes."
+  for row in "${grants[@]}"; do
+    node=$(json_fields "$row" node_id)
+    rank=$(model_physical_rank "$node") || return 2
+    result=$(flare_view_request grant-flare-view "$rank" "$row" true) \
+      || die "Flare access is incomplete on $(human_node_name "$rank"). Earlier grants may remain. Preview Prepare again."
+    refresh_verified_record "$row" "$row" "$result" >/dev/null || die "Cannot record the verified Flare copy."
+    if [ "$(json_fields "$row" is_home_view)" = true ]; then
+      refresh_verified_record "$HOME_JSON" "$HOME_JSON" "$result" >/dev/null || die "Cannot record the verified Flare home."
+    fi
+  done
+}
+
 prepare_snapshot() {
   [ -n "$SPEC_ID" ] && [ -n "$SPEC_JSON" ] || die "prepare requires a frozen spec"
   require_home
   selected_nodes
   local home_node home_rank observations existing transactions ranks_tmp budgets_tmp views_tmp previous row verified result plan rank slot node roots space budget available reserve used limit action stage source_rank source_path source_stamp candidates candidate reuse_view destination adopted_tmp
   local -a adopt=()
+  local -a flare_stage=()
+  local access_record access_report
+  if [ "${SERVING_ENGINE:-}" = flare ]; then
+    python3 -c '
+import sys
+from release_spec import serving
+from scripts.flare_preview import checked_ring
+try:
+    ring, _ = checked_ring(serving.load_json(sys.argv[1]))
+except (OSError, ValueError) as exc:
+    raise SystemExit(str(exc)) from exc
+if ring["topology_id"] != sys.argv[2] or [n["node_id"] for n in ring["nodes"]] != sys.argv[3:]:
+    raise SystemExit("The selected nodes differ from the saved ring or rank order.")
+' "$CLUSTER_TOPOLOGY_FILE" "$CLUSTER_TOPOLOGY_ID" "${SELECTED_IDS[@]}" \
+      || die "Flare preparation requires the saved four-node ring in its original order."
+    flare_stage=(flare_stage: true)
+  fi
   home_node=$(json_fields "$HOME_JSON" node_id)
   home_rank=$(model_physical_rank "$home_node")
   [ "$home_rank" -lt "$CLUSTER_TOPOLOGY_COUNT" ] || die "snapshot home is outside confirmed membership"
@@ -91,9 +155,19 @@ prepare_snapshot() {
     if [ "$row" = null ] && [ "$node" != "$home_node" ]; then
       adopt=()
       [ "$ADOPT_UNRECORDED" != 1 ] || adopt=(adopt: true)
-      destination=$(model_node "$rank" "$(model_node_request view-destination spec_id "$SPEC_ID" node_id "$node" rank: "$slot" topology_id "$CLUSTER_TOPOLOGY_ID" "${adopt[@]}")") || die "cannot plan the prepared copy on $(human_node_name "$rank"); inspect its destination and retained staging using the preceding error"
+      destination=$(model_node "$rank" "$(model_node_request view-destination spec_id "$SPEC_ID" node_id "$node" rank: "$slot" topology_id "$CLUSTER_TOPOLOGY_ID" "${adopt[@]}" "${flare_stage[@]}")") || die "cannot plan the prepared copy on $(human_node_name "$rank"); inspect its destination and retained staging using the preceding error"
     fi
-    printf '%s\n' "$(model_json node_id "$node" view_verified: "$verified" reuse_view: "$reuse_view" destination: "$destination")" >>"$ranks_tmp"
+    access_report=null
+    if [ "${SERVING_ENGINE:-}" = flare ]; then
+      access_record=null
+      if [ "$node" = "$home_node" ]; then access_record="$HOME_JSON"
+      elif [ "$verified" = true ]; then access_record="$result"; fi
+      if [ "$access_record" != null ]; then
+        access_report=$(model_node "$rank" "$(model_node_request inspect-flare-copy record: "$access_record")") \
+          || die "Cannot check Flare access on $(human_node_name "$rank")."
+      fi
+    fi
+    printf '%s\n' "$(model_json node_id "$node" view_verified: "$verified" reuse_view: "$reuse_view" destination: "$destination" flare_access: "$access_report")" >>"$ranks_tmp"
     roots=$(model_node "$rank" "$(model_node_request roots)") || die "node storage roots are unavailable"
     space=$(model_node "$rank" "$(model_node_request space path "$(json_fields "$roots" view_root)")") || die "node disk usage is unavailable"
     budget=$(printf '%s' "$space" | python3 -c 'import json,sys; from model_library.planning import storage_budget; print(json.dumps(storage_budget(json.load(sys.stdin),sys.argv[1],sys.argv[2],path=sys.argv[3])))' "${PULSAR_HOT_RESERVE_BYTES:-}" "${PULSAR_HOT_BUDGET_BYTES:-}" "$(json_fields "$roots" view_root)") || die "invalid disk budget"
@@ -101,7 +175,7 @@ prepare_snapshot() {
   done
   observations=$(printf '%s' "$observations" | python3 -c 'import json,sys; all=json.load(sys.stdin); selected=[json.loads(x) for x in open(sys.argv[1])]; print(json.dumps([{**next(o for o in all if o["node_id"]==v["node_id"]),**v} for v in selected]))' "$ranks_tmp")
   budget=$(python3 -c 'import json,sys; print(json.dumps({r["node_id"]:r["budget"] for r in map(json.loads,open(sys.argv[1]))}))' "$budgets_tmp")
-  plan=$(model_ctl "$(model_json operation plan-prepare snapshot "${PREPARE_SNAPSHOT:-target}" views: "$existing" spec: "$SPEC_JSON" home: "$HOME_JSON" node_ids: "$NODE_IDS_JSON" confirmed_node_ids: "$(all_node_ids)" topology_id "$CLUSTER_TOPOLOGY_ID" observations: "$observations" budgets: "$budget" adopt_unrecorded: "$([ "$ADOPT_UNRECORDED" = 1 ] && echo true || echo false)")") || die "could not build preparation plan"
+  plan=$(model_ctl "$(model_json operation plan-prepare snapshot "${PREPARE_SNAPSHOT:-target}" views: "$existing" spec: "$SPEC_JSON" home: "$HOME_JSON" node_ids: "$NODE_IDS_JSON" confirmed_node_ids: "$(all_node_ids)" topology_id "$CLUSTER_TOPOLOGY_ID" observations: "$observations" budgets: "$budget" adopt_unrecorded: "$([ "$ADOPT_UNRECORDED" = 1 ] && echo true || echo false)" grant_flare_access: "$([ "$GRANT_FLARE_ACCESS" = 1 ] && echo true || echo false)")") || die "could not build preparation plan"
   rm -f "$ranks_tmp" "$budgets_tmp"
   . "$REPO_DIR/scripts/model-transfer.sh"
   plan=$(prepare_copy_routes "$plan" "$home_rank") || die "could not check the copy routes"
@@ -184,10 +258,10 @@ with open(sys.argv[1],"w") as stream:
       row=$(model_ctl "$(model_json operation record-view view_schema: "$VIEW_SCHEMA" home: "$HOME_JSON" spec_id "$SPEC_ID" topology_id "$CLUSTER_TOPOLOGY_ID" rank: "$slot" is_home_view: true)") || die "home view could not be recorded"
       model_node "$rank" "$(model_node_request save-view view: "$row")" >/dev/null || die "home view node record failed"
     else
-      stage=$(model_node "$rank" "$(model_node_request begin-view spec_id "$SPEC_ID" node_id "$node" rank: "$slot" topology_id "$CLUSTER_TOPOLOGY_ID")") || die "prepared-copy staging failed"
+      stage=$(model_node "$rank" "$(model_node_request begin-view spec_id "$SPEC_ID" node_id "$node" rank: "$slot" topology_id "$CLUSTER_TOPOLOGY_ID" "${flare_stage[@]}")") || die "prepared-copy staging failed"
       model_transfer "$source_rank" "$source_path" "$rank" "$(json_fields "$stage" path)" "$MANIFEST_JSON" "$source_stamp" publication "$(json_fields "$stage" complete_files)" || \
         die "preparation is incomplete; no all-rank readiness was published. Staging on $(human_node_name "$rank"): $(json_fields "$stage" stage). Retry model prepare for this recipe."
-      result=$(model_node "$rank" "$(model_node_request publish-view stage "$(json_fields "$stage" stage)" spec_id "$SPEC_ID" node_id "$node" rank: "$slot" topology_id "$CLUSTER_TOPOLOGY_ID")") || die "prepared-copy publication failed"
+      result=$(model_node "$rank" "$(model_node_request publish-view stage "$(json_fields "$stage" stage)" spec_id "$SPEC_ID" node_id "$node" rank: "$slot" topology_id "$CLUSTER_TOPOLOGY_ID" "${flare_stage[@]}")") || die "prepared-copy publication failed"
       row=$(json_fields "$result" view)
     fi
     if [ "$rank" -eq 0 ]; then source_rank=0; source_path=$(json_fields "$row" path); source_stamp=$(json_fields "$row" verification); fi
@@ -196,12 +270,18 @@ with open(sys.argv[1],"w") as stream:
   done
   existing=$(python3 -c 'import json,sys; print(json.dumps(sorted([json.loads(x) for x in open(sys.argv[1])],key=lambda r:r["rank"])))' "$views_tmp")
   rm -f "$views_tmp" "$adopted_tmp"
+  local -a final_checks=()
+  if [ "${SERVING_ENGINE:-}" = flare ]; then
+    phase "$steps" "$steps" "checking Flare user access on every serving node"
+    prepare_flare_access "$plan" "$existing"
+    final_checks=(flare_access: true)
+  fi
   # All-rank barrier checks current identity/metadata, rehashing changed copies.
   phase "$steps" "$steps" "${scope}verifying every rank before recording readiness"
   local verified_tmp
   verified_tmp=$(mktemp)
   while IFS= read -r row; do
-    verified=$(verify_record "$row") || { rm -f "$verified_tmp"; die "final all-rank verification failed"; }
+    verified=$(verify_record "$row" "$FULL" "${final_checks[@]}") || { rm -f "$verified_tmp"; die "final all-rank verification failed"; }
     printf '%s\n' "$verified" >>"$verified_tmp"
   done < <(printf '%s' "$existing" | python3 -c 'import json,sys; [print(json.dumps(r)) for r in json.load(sys.stdin)]')
   existing=$(python3 -c 'import json,sys; print(json.dumps([json.loads(x) for x in open(sys.argv[1])]))' "$verified_tmp"); rm -f "$verified_tmp"

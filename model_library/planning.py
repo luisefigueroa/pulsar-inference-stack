@@ -32,6 +32,7 @@ eligible.
 """
 from __future__ import annotations
 
+from release_spec.flare_requirements import UID as FLARE_UID
 from .integrity import StorageError
 from .node import UNRECORDED_DESTINATION_FIX, UNRECORDED_MISMATCH_FIX
 from .state import checked_id, validate_home, validate_view, view_record_key, copy_references
@@ -40,13 +41,23 @@ from .state import checked_id, validate_home, validate_view, view_record_key, co
 from release_spec.serving import identity_fields, required_snapshots
 
 
+def storage_reserve(total: int, reserve=None) -> int:
+    """Disk reserve for a new copy, independent of the existing prepared file inventory."""
+    if type(total) is not int or total < 0:
+        raise StorageError('storage usage is not observable')
+    value = int(reserve) if reserve not in (None, '') else max(64 * 1024**3, total * 5 // 100)
+    if value < 0:
+        raise StorageError('storage reserve and copy budget must be nonnegative')
+    return value
+
+
 def storage_budget(space: dict, reserve=None, limit=None, *, path: str | None = None) -> dict:
     """Apply the existing prepared-copy allowance to an observed filesystem."""
     if any(type(space.get(key)) is not int or space[key] < 0 for key in ('available', 'used', 'total')):
         raise StorageError('storage usage is not observable')
-    reserve = int(reserve) if reserve not in (None, '') else max(64 * 1024**3, space['total'] * 5 // 100)
+    reserve = storage_reserve(space['total'], reserve)
     limit = int(limit) if limit not in (None, '') else max(0, space['available'] + space['used'] - reserve)
-    if reserve < 0 or limit < 0:
+    if limit < 0:
         raise StorageError('storage reserve and copy budget must be nonnegative')
     return {**space, 'reserve': reserve, 'limit': limit, **({'path': path} if path else {})}
 
@@ -246,9 +257,39 @@ def preparation_candidates(*, spec: dict, home: dict, node_id: str, views: list[
     return result
 
 
+def _flare_action(action, spec, record, views, observed, checked, destination, allow_grant):
+    """A storage action and a permission change are separate decisions."""
+    if action == 'copy':
+        needed = True
+    elif action == 'adopt':
+        needed = destination.get('needs_grant')
+    else:
+        access = observed.get('flare_access') or {}
+        if access.get('error'):
+            return 'blocked', access['error']
+        needed = access.get('needs_grant')
+    if needed is False:
+        return 'verify', None
+    if needed is not True:
+        return 'blocked', 'Could not check Flare snapshot permissions'
+    if record is None:
+        path = destination.get('path')
+        if not isinstance(path, str) or not path.startswith('/'):
+            return 'blocked', 'Could not check the Flare copy destination'
+        record = {'node_id': observed['node_id'], 'hub_path': path, 'path': path}
+    elif any(v['spec_id'] != spec['spec_id'] for v in copy_references(record, views)):
+        return 'blocked', 'Flare cannot change a snapshot shared by another recipe'
+    if container_references(record, checked):
+        return 'blocked', 'A container mounts the snapshot that needs Flare access'
+    if not allow_grant:
+        return 'grant', f'Flare user {FLARE_UID} needs read access. Preview again with --grant-flare-access.'
+    return 'grant', None
+
+
 def preparation_plan(*, spec: dict, home: dict, node_ids: list[str], topology_id: str,
                      observations: list[dict], views: list[dict], budgets: dict[str, dict], snapshot: str = "target",
-                     confirmed_node_ids: list[str] | None = None, adopt_unrecorded: bool = False) -> dict:
+                     confirmed_node_ids: list[str] | None = None, adopt_unrecorded: bool = False,
+                     grant_flare_access: bool = False) -> dict:
     from release_spec import verify_spec
     spec = verify_spec(spec)
     validate_home(home)
@@ -359,6 +400,15 @@ def preparation_plan(*, spec: dict, home: dict, node_ids: list[str], topology_id
                         **({'path': destination['path']} if action == 'adopt' else {}),
                         **({'previous': {'topology_id': old['topology_id'], 'rank': old['rank']}}
                            if action == 'rebind' else {})})
+        if spec['recipe'].get('engine', {}).get('name') == 'flare':
+            record = {**home, 'is_home_view': True} if node_id == home['node_id'] else old or candidate
+            access, problem = _flare_action(action, spec, record, views, obs, checked, destination,
+                                            grant_flare_access)
+            actions[-1]['flare_access'] = access
+            if problem:
+                blockers.append(f'{node_id}: {problem}')
+                details.append(detail('flare-access', blockers[-1],
+                                      'Review the Flare snapshot permissions on this node before preparing.', node_id))
     return {'kind': 'pulsar-preparation-plan', 'spec_id': spec['spec_id'],
             'snapshot_manifest_id': manifest['manifest_id'], 'topology_id': topology_id,
             'eligible': not blockers, 'blockers': blockers, 'blocker_details': details, 'actions': actions,

@@ -79,9 +79,13 @@ def target(inventory, conf, topology_id, order, store):
     return plan, ids
 
 
-def confirm(plan, result):
+def confirm(plan, result, containers=None):
     """Require the observation of the recorded recipe on every rank and snapshot."""
     check_observation(result, plan["selected_spec_id"])
+    if plan["schema_version"] == 7:
+        from scripts import flare_api
+        if not containers or not flare_api.confirm(plan, result, containers):
+            raise Unverified("The Flare observation differs from the selected launch, endpoint or containers.")
     spec = plan["spec"]
     multi = spec["schema_version"] == 3
     if (result.get("service_id") != plan["service_id"] or result["spec_id"] != plan["spec_id"]
@@ -126,11 +130,11 @@ def same_launch(current, expected):
         raise Unverified("The service changed. Refresh service information before you verify it again.")
 
 
-def confirm_observation(plan, observation):
+def confirm_observation(plan, observation, containers=None):
     if (observation.get("ok") is not True or type(observation.get("schema_version")) is not int
             or observation["schema_version"] != 1):
         raise Unverified("Verification returned no usable observation.")
-    confirm(plan, observation["result"])
+    confirm(plan, observation["result"], containers)
 
 
 def main():
@@ -161,7 +165,7 @@ def main():
             return 0
         plan, containers = json.loads(args.record.read_text())
         if args.action == "confirm":
-            confirm_observation(plan, document)
+            confirm_observation(plan, document, containers)
             return 0
         same_launch(identify(args.repo_root, args.conf, document), (plan, containers))
     except KeyboardInterrupt:

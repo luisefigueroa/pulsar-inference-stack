@@ -180,6 +180,19 @@ class Scope(Scenario):
         with self.assertRaises(review.Refusal):
             self.scope(records=[active, active])
 
+    def test_a_flare_name_or_engine_label_requires_an_active_flare_record(self):
+        rank = self.ranks[-1]
+        reason = "Flare requires its active launch record"
+        original = rank["container_name"]
+        rank["container_name"] = "flare-cluster-" + self.conf
+        with self.assertRaisesRegex(review.Refusal, reason):
+            self.scope(records=[])
+        rank["container_name"] = original
+        rank["labels"][PREFIX + "engine"] = "flare"
+        for records in ([], self.records):
+            with self.subTest(records=records), self.assertRaisesRegex(review.Refusal, reason):
+                self.scope(records=records)
+
     def test_a_modified_recipe_is_stoppable_but_cannot_be_reproduced_by_restart(self):
         effective = self.service["spec_id"] = "b" * 64
         for rank in self.ranks:

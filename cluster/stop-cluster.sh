@@ -24,20 +24,22 @@ if [ "$ARG" = --all ]; then
   log "removing stack-managed containers across $CLUSTER_TOPOLOGY_COUNT confirmed ranks"
 
   # Prove every Docker endpoint before the first mutation.
-  if ! list_managed_container_ids_local >/dev/null; then
+  list_managed_container_ids_local >/dev/null || {
+    [ "$?" != 130 ] || exit 130
     echo "error: stop --all did not run: Docker is unavailable on $(human_node_name 0) (rank 0), so no container was removed. Next: ./pulsar doctor, then rerun ./pulsar stop --all --yes" >&2
     exit 1
-  fi
+  }
 
   for ((rank = 1; rank < CLUSTER_TOPOLOGY_COUNT; rank++)); do
     host="${CLUSTER_NODE_SSH_HOSTS[$rank]}"
-    if ! list_managed_container_ids_remote "$host" >/dev/null; then
+    list_managed_container_ids_remote "$host" >/dev/null || {
+      [ "$?" != 130 ] || exit 130
       echo "error: stop --all did not run: $(human_node_name "$rank") (rank $rank) is unreachable or its Docker failed, so no container was removed. Next: ./pulsar topology check, then rerun ./pulsar stop --all --yes" >&2
       exit 1
-    fi
+    }
   done
 
-  # First each ordinary service recorded off the default node order, on the
+  # First each Flare service or service off the default node order, on the
   # nodes its record names and with the same proofs as stop SPEC. Guarded
   # trials of this saved cluster keep their own path: scripts/down.sh refuses
   # --all while one is recorded off the default order. Each record of an
@@ -45,19 +47,21 @@ if [ "$ARG" = --all ]; then
   # trial's, is cleared when none of its containers is on any node of this
   # cluster; a container still there is reported, the record is kept, and the
   # sweep below judges that container by its labels.
-  if ! recorded=$(python3 - "$PULSAR_MODEL_LIBRARY_DIR" "$CLUSTER_TOPOLOGY_ID" "${CLUSTER_NODE_IDS[@]}" <<'PY_RECORDED'
+  recorded=$(python3 - "$PULSAR_MODEL_LIBRARY_DIR" "$CLUSTER_TOPOLOGY_ID" "${CLUSTER_NODE_IDS[@]}" <<'PY_RECORDED'
 import sys
 from model_library.state import Store
 from scripts.service_state import off_default_order, recorded_bindings
 for item in recorded_bindings(Store(sys.argv[1])):
     earlier = item['topology_id'] != sys.argv[2]
-    if earlier or (not item['guarded'] and off_default_order(item['node_ids'], sys.argv[3:])):
+    if earlier or item['container_name'].startswith('flare-cluster-') or (
+            not item['guarded'] and off_default_order(item['node_ids'], sys.argv[3:])):
         print(item['selected_spec_id'], item['plan_id'], 'earlier' if earlier else 'current', sep='\t')
 PY_RECORDED
-  ); then
+  ) || {
+    [ "$?" != 130 ] || exit 130
     echo "error: stop --all did not run: the saved service records cannot be read, so no container was removed. Next: ./pulsar inventory" >&2
     exit 1
-  fi
+  }
   earlier_left=0
   while IFS=$'\t' read -r recorded_spec recorded_plan recorded_cluster; do
     [ -n "$recorded_plan" ] || continue

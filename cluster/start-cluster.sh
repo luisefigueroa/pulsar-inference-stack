@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# Start an exact N-node vLLM spec: remote headless ranks first,
-# then local rank 0 with the API. Every active rank is one GB10.
+# Start an exact multi-node spec. Flare starts rank 0 first for rendezvous.
+# vLLM starts its headless ranks first. Every active rank is one GB10.
 #
 #   cluster/start-cluster.sh SPEC_ID [--spec-decode|--no-spec-decode]
 #                            [--skip-preflight] [--skip-warmup] [--dry-run]
 #
-# Backend: vLLM native --nnodes/--node-rank with the mp executor over RoCE.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -106,7 +105,13 @@ trap 'cluster_interrupted 15' TERM
 trap 'cluster_interrupted 1' HUP
 
 acquire_model_library_lifecycle_lock shared
+SERVING_ENGINE=vllm
 load_conf "$MODEL_NAME"
+if [ "$SERVING_ENGINE" = flare ]; then
+  [[ "$REPLACE$SKIP_PREFLIGHT$SKIP_WARMUP" = 000 && "$SPEC_MODE" = auto &&
+     -z "$MEMORY_ESTIMATE_FILE$MEMORY_ESTIMATE_FROZEN$MEMORY_ESTIMATE_ID" ]] \
+    || usage_die "Flare requires all checks, fixed settings and a separate stop."
+fi
 if [ -n "$MEMORY_ESTIMATE_FILE$MEMORY_ESTIMATE_FROZEN$MEMORY_ESTIMATE_ID" ]; then
   select_memory_estimate "$MEMORY_ESTIMATE_FILE" "$MEMORY_ESTIMATE_FROZEN" "$MEMORY_ESTIMATE_ID"
 fi
@@ -176,7 +181,7 @@ runtime_model="$LIBRARY_VIEW_CONTAINER_MODEL_PATH"
 log "exact spec: ${MODEL_NAME:0:12} · $NODES nodes · topology ${CLUSTER_TOPOLOGY_ID:0:12}"
 log "model files: prepared copies · home=${WEIGHT_OWNER_ID:0:12} · identity=$LIBRARY_VIEW_IDENTITY_STATUS · revision=${LIBRARY_VIEW_REVISION:0:12}"
 log "recipe is fixed by the selected spec"
-if [ "$SKIP_PREFLIGHT" = 0 ]; then
+if [ "$SKIP_PREFLIGHT" = 0 ] && [ "$SERVING_ENGINE" != flare ]; then
   preflight_flags=()
   [ -z "$PLACEMENT_NODES" ] || preflight_flags+=(--placement-nodes "$PLACEMENT_NODES")
   [ "$REPLACE" != 1 ] || preflight_flags+=(--replace)
@@ -195,11 +200,15 @@ PLAN_FILE=$(mktemp "${TMPDIR:-/tmp}/pulsar-launch-plan.XXXXXX")
 # already remove what this launch started removes it now: no rank is left
 # running with nothing said.
 CLUSTER_ABORTED=0
+observation=""
 # shellcheck disable=SC2317 # run by the EXIT trap
 launch_exit() {
   local rc=$?
   rm -f "${PLAN_FILE:-}"
+  [ -z "$observation" ] || rm -f -- "$observation"
   if [ "$rc" -ne 0 ] && [ "$CLUSTER_INTERRUPTED" = 0 ] && [ "$CLUSTER_ABORTED" = 0 ]; then
+    # A failed Flare readiness check must also roll back an unexpected exit.
+    if [ "$SERVING_ENGINE" = flare ] && [ "$CLUSTER_PHASE" = verifying ]; then CLUSTER_PHASE=loading; fi
     case "$CLUSTER_PHASE" in
       launching|loading)
         cluster_abort "the launch stopped unexpectedly (exit $rc)"
@@ -262,7 +271,9 @@ if [ "$DRY_RUN" = 1 ]; then
     echo "  rank 0 · local · ${CLUSTER_NODE_HOSTNAMES[$(role_index 0)]}"
   fi
   echo "    $(shell_join_q_redacted "${HEAD_CMD[@]}")"
-  if [ -n "$_api_key" ]; then
+  if [ "$SERVING_ENGINE" = flare ]; then
+    log "Flare requires an API key file on rank 0."
+  elif [ -n "$_api_key" ]; then
     log "API key auth enabled on rank 0 (secret redacted)"
   else
     log "API open on rank 0 (no VLLM_API_KEY) — trusted lab network only"
@@ -386,9 +397,14 @@ for rank in $(seq 1 $((NODES - 1))) 0; do
   esac
 done
 if [ "$existing" = 1 ] && [ "$REPLACE" != 1 ]; then
-  where=$(printf '%s, ' "${existing_nodes[@]}"); where="${where%, }"
-  START_BLOCKER_SPEC="$MODEL_NAME" start_blocker service_exists --detail "container $CONTAINER on $where"
-  die "service $CONTAINER already exists on $where; inspect every rank, then pass --replace only with explicit replacement approval"
+  existing_hosts=$(printf '%s, ' "${existing_nodes[@]}"); existing_hosts="${existing_hosts%, }"
+  if [ "$SERVING_ENGINE" = flare ]; then
+    START_BLOCKER_SPEC="$MODEL_NAME" start_blocker service_exists --detail "container $CONTAINER on $existing_hosts" \
+      --note "Stop the recorded Flare service before restarting."
+    die "Flare cannot replace an existing service."
+  fi
+  START_BLOCKER_SPEC="$MODEL_NAME" start_blocker service_exists --detail "container $CONTAINER on $existing_hosts"
+  die "service $CONTAINER already exists on $existing_hosts; inspect every rank, then pass --replace only with explicit replacement approval"
 fi
 # refuse_recorded_elsewhere HOSTS — one service_recorded_elsewhere blocker per
 # line of HOSTS (another service of this spec), then the launch is refused.
@@ -431,10 +447,22 @@ if [ "$REPLACE" = 1 ]; then
   [ "$existing" != 1 ] || LAUNCH_AFTER_REPLACE=1
 fi
 
-require_launch_memory_check
+if [ "$SERVING_ENGINE" = flare ]; then
+  # Force full SHA-256 verification of every prepared copy under the library
+  # locks. Snapshot bytes divided by world size cannot estimate Flare's memory.
+  PULSAR_OBSERVE_FULL=1 resolve_library_hot_for_profile "$MODEL_NAME"
+else
+  require_launch_memory_check
+fi
 # Rebuild from immediately rechecked files.
 write_launch_plan_file "$PLAN_FILE" "$LAUNCH_ACTION"
 require_expected_plan
+if [ "$SERVING_ENGINE" = flare ]; then
+  if ! bash "$REPO_DIR/scripts/flare-preflight.sh" "$PLAN_FILE" launch; then
+    START_BLOCKER_SPEC="$MODEL_NAME" start_blocker preflight_failed --detail "Flare rank or package checks failed"
+    die "Flare preflight failed. No service started."
+  fi
+fi
 SERVICE_ID=$(launch_plan_service_id "$PLAN_FILE")
 for ((rank = 1; rank < NODES; rank++)); do
   build_docker_cmd "$rank"
@@ -443,7 +471,7 @@ done
 build_docker_cmd 0
 HEAD_CMD=("${_DOCKER_CMD[@]}")
 first_host=$(role_host 0)
-for cluster_port in "$PORT" "${MASTER_PORT:-29500}"; do
+for cluster_port in "$PORT" "${FLARE_RENDEZVOUS_PORT:-${MASTER_PORT:-29500}}"; do
   port_rc=0
   port_free "$cluster_port" ${first_host:+"$first_host"} || port_rc=$?
   if [ "$port_rc" = 1 ]; then
@@ -516,11 +544,13 @@ launch_role() {
   fi
   log "rank $role id=${TRACKED_CIDS[$role]:0:12}"
 }
-# The other ranks first; rank 0, which serves the API, last.
+# Flare peers retry while rank zero binds its rendezvous listener. Never probe
+# that port with an extra connection. It expects the Flare join protocol.
+if [ "$SERVING_ENGINE" = flare ]; then launch_role 0; fi
 for ((rank = 1; rank < NODES; rank++)); do
   launch_role "$rank"
 done
-launch_role 0
+if [ "$SERVING_ENGINE" != flare ]; then launch_role 0; fi
 if [ -n "${_PULSAR_START_IDS_OUT:-}" ]; then
   # TRACKED_CIDS is associative. Its iteration order is not the placement.
   ordered_ids=()
@@ -535,7 +565,7 @@ WAIT_LIMIT="${WAIT_ATTEMPTS:-$((START_HEALTH_WAIT_SECONDS / 10))}"
 # Health comes from the first node's own address: the loopback address only
 # when that node is this machine, so another service listening here on the
 # same port can never answer for it.
-if [ -n "$(role_host 0)" ]; then
+if [ "$SERVING_ENGINE" = flare ] || [ -n "$(role_host 0)" ]; then
   HEALTH_BASE="http://$(url_host "${CLUSTER_NODE_CONTROL_IPS[$(role_index 0)]}"):${PORT}"
 else
   HEALTH_BASE="http://127.0.0.1:${PORT}"
@@ -553,6 +583,24 @@ wait_for_start_health "$HEALTH_BASE" "$WAIT_LIMIT" "${WAIT_SECONDS:-10}" cluster
 case "$HEALTH_OUTCOME" in
   healthy)
     CLUSTER_PHASE=verifying
+    if [ "$SERVING_ENGINE" = flare ]; then
+      # Verify the four containers before using the key. A busy or failed
+      # observation cannot establish ownership.
+      # Stop can interrupt loading. Reacquire the shared lifecycle lock for
+      # the interval between observing these exact IDs and making the request.
+      acquire_model_library_lifecycle_lock shared
+      observation=$(mktemp "${TMPDIR:-/tmp}/pulsar-flare-observation.XXXXXXXX")
+      if ! PULSAR_STATUS_CHECK=0 "$REPO_DIR/scripts/observe-serving.sh" "$MODEL_NAME" --json >"$observation" ||
+          ! python3 -m scripts.flare_api "$PLAN_FILE" "$observation" \
+              "${TRACKED_CIDS[0]}" "${TRACKED_CIDS[1]}" "${TRACKED_CIDS[2]}" "${TRACKED_CIDS[3]}"; then
+        cluster_abort "Flare did not pass all-rank verification and API readiness"
+        cluster_failure flare_readiness_failed 0 --no-command \
+          --note "The tracked containers were removed."
+        exit 1
+      fi
+      log "Flare verified all ranks, API authentication, the model and a test completion."
+      exit 0
+    fi
     STARTUP_HEALTHY_NS=$(date +%s%N)
     STARTUP_HEALTHY_AT=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)
     STARTUP_ELAPSED=$(
@@ -586,6 +634,11 @@ case "$HEALTH_OUTCOME" in
     exit 0 ;;
   exited)
     rank=$HEALTH_RANK
+    if [ "$SERVING_ENGINE" = flare ]; then
+      cluster_abort "Flare rank $rank exited before readiness"
+      cluster_failure container_exited "$rank" --no-command --note "The tracked containers were removed."
+      exit 1
+    fi
     error_line "the rank $rank container on $(role_name "$rank") exited before the service became healthy; last logs:"
     # Read once, before the clean-up removes the container, deep enough to
     # reach the engine's error above the API server's own traceback; the
@@ -610,6 +663,11 @@ case "$HEALTH_OUTCOME" in
   *) die "health probe returned an unknown outcome" ;;
 esac
 
+if [ "$SERVING_ENGINE" = flare ]; then
+  cluster_abort "Flare timed out waiting for readiness"
+  cluster_failure health_timeout 0 --no-command --note "The tracked containers were removed."
+  exit 1
+fi
 error_line "timed out waiting for health. Rank 0 logs:"
 # Each rank's log is read once, before the clean-up removes its container.
 declare -a rank_logs=()

@@ -31,6 +31,8 @@ usage: pulsar start SPEC_ID [options]
 Model-file verification cannot be skipped. Overrides create a distinct effective
 spec without changing the selected catalog entry or inheriting its measurements.
 Explicit memory estimates are admission guidance; see docs/MEMORY_ESTIMATES.md.
+Flare requires prepared files, staged images and prior site configuration.
+It uses the saved four-node ring. See docs/CONTRACT.md for the Flare prototype.
 HELP
 }
 case "${1:-}" in -h|--help) up_usage; exit 0 ;; esac
@@ -127,7 +129,12 @@ trap 'start_interrupted 15' TERM
 trap 'start_interrupted 1' HUP
 
 acquire_model_library_lifecycle_lock shared
+SERVING_ENGINE=vllm
 load_conf "$NAME"
+if [ "$SERVING_ENGINE" = flare ]; then
+  [[ "$REPLACE$PULL_IMG$ACCEPT_MEM$SKIP_PF" = 0000 && -z "$MEMORY_ESTIMATE_FILE$MEMORY_ESTIMATE_ID" ]] \
+    || usage_die "Flare needs staged images and a separate stop. Its host and memory checks cannot be overridden."
+fi
 [ "$NODES" != 1 ] || [ -z "$PLACEMENT_NODES" ] || usage_die "--placement-nodes requires a multi-node spec; use --node"
 if [ -n "$MEMORY_ESTIMATE_FILE$MEMORY_ESTIMATE_ID" ]; then
   select_memory_estimate "$MEMORY_ESTIMATE_FILE" "" "$MEMORY_ESTIMATE_ID"
@@ -168,11 +175,14 @@ else
   # The API runs on the first node: its own address, the loopback address only
   # when it is this machine (saved position 0).
   FIRST_INDEX="${SERVING_NODE_INDEXES[0]}"
-  if [ "$FIRST_INDEX" != 0 ]; then
+  if [ "$FIRST_INDEX" != 0 ] || [ "$SERVING_ENGINE" = flare ]; then
     SERVICE_API_BASE="http://$(url_host "${CLUSTER_NODE_CONTROL_IPS[$FIRST_INDEX]}"):$PORT"
   fi
   OFF_DEFAULT_ORDER=0
   for ((slot=0;slot<NODES;slot++)); do [ "${SERVING_NODE_INDEXES[$slot]}" = "$slot" ] || OFF_DEFAULT_ORDER=1; done
+  if [ "$SERVING_ENGINE" = flare ] && [ "$OFF_DEFAULT_ORDER" = 1 ]; then
+    usage_die "Flare requires all four nodes in the saved ring order."
+  fi
   if [ "$REPLACE" = 1 ] && [ "$OFF_DEFAULT_ORDER" = 1 ]; then
     usage_die "--replace replaces a service on the default node order only. To start this spec on $PLACEMENT_NODES, stop its service first (./pulsar stop $(spec_reference "$NAME")), then start it without --replace"
   fi
@@ -384,6 +394,10 @@ text=re.sub(r"\x1b\[[0-9;]*[A-Za-z]","",sys.stdin.read())
 print(" ".join(re.sub(r"^(PASS|FAIL|INFO|WARN) +image +","",text).split()))')
 if [ "$img_rc" = 0 ]; then
   start_check pass image "${img_message:-pinned image verified on every serving rank}"
+elif [ "$SERVING_ENGINE" = flare ]; then
+  start_check fail image "the pinned Flare image must be present on every node"
+  blocked image_check_failed --detail "Check all four local references. Use image stage --flare-plan for a named export."
+  stop_if_blocked
 else
   if [ -z "$img_state" ]; then
     # No report: the check itself failed, which says nothing about the image.
@@ -466,7 +480,7 @@ check_start_ports() {
     port_rows=("${SINGLE_NODE_INDEX:-0}:$PORT")
   else
     head_index="${SERVING_NODE_INDEXES[0]:-0}"
-    port_rows=("$head_index:$PORT" "$head_index:${MASTER_PORT:-29500}")
+    port_rows=("$head_index:$PORT" "$head_index:${FLARE_RENDEZVOUS_PORT:-${MASTER_PORT:-29500}}")
   fi
   for row in "${port_rows[@]}"; do
     index="${row%%:*}" checked_port="${row#*:}" port_host="" port_rc=0
@@ -538,7 +552,9 @@ if [ "${#existing_hosts[@]}" -gt 0 ]; then
     start_check info service "$CONTAINER exists on $where; --replace removes it after the image recheck"
   else
     start_check fail service "container $CONTAINER exists on $where"
-    if [ "$NODES" -eq 1 ]; then
+    if [ "$SERVING_ENGINE" = flare ]; then
+      blocked service_exists --detail "container $CONTAINER on $where" --note "Stop the recorded Flare service before restarting."
+    elif [ "$NODES" -eq 1 ]; then
       blocked service_exists --node "${existing_hosts[0]}" --node-id "${existing_ids[0]}" --detail "container $CONTAINER"
     else
       blocked service_exists --detail "container $CONTAINER on $where"
@@ -596,10 +612,11 @@ memory_reason() {
   QUIET=1 "$REPO_DIR/scripts/check-memory.sh" "$NAME" "${PLACEMENT_ARGS[@]}" "${MEMORY_ARGS[@]}" --json 2>/dev/null \
     | python3 -c 'import json,sys; print(json.load(sys.stdin).get("reason","").strip().rstrip(";"))' 2>/dev/null || true
 }
+# Flare checks each rank's subtotal and system reserve in its host preflight.
 if [ "$REPLACING" = 1 ]; then
   echo "SKIP  memory    rechecked after the previous service is removed"
   start_check info memory "rechecked after the previous service is removed"
-else
+elif [ "$SERVING_ENGINE" != flare ]; then
   m_err=$(mktemp "${TMPDIR:-/tmp}/pulsar-memory.XXXXXX")
   set +e
   if [ "$VERBOSE" = 1 ]; then
@@ -667,7 +684,7 @@ if [ -n "$IMAGE_SYNC" ]; then
 fi
 
 # --- multi-node preflight ---
-if [ "$NODES" -gt 1 ]; then
+if [ "$NODES" -gt 1 ] && [ "$SERVING_ENGINE" != flare ]; then
   if [ "$SKIP_PF" != 1 ]; then
     if [ "$DRY" = 1 ]; then
       echo "PASS  preflight would run before launch"
@@ -726,7 +743,7 @@ launch_flags=()
 if [ "$REPLACE" = 1 ]; then
   launch_flags+=(--replace)
 fi
-if [ "$NODES" -gt 1 ]; then
+if [ "$NODES" -gt 1 ] && [ "$SERVING_ENGINE" != flare ]; then
   # up.sh already ran (or explicitly skipped) this preflight. Always suppress
   # start-cluster.sh's duplicate run while preserving the caller's decision.
   launch_flags+=(--skip-preflight)
@@ -743,6 +760,16 @@ fi
 LAUNCH_ACTION=start
 [ "$REPLACE" != 1 ] || LAUNCH_ACTION=replace
 write_launch_plan_file "$PLAN_FILE" "$([ "$DRY" = 1 ] && echo dry-run || echo "$LAUNCH_ACTION")"
+if [ "$SERVING_ENGINE" = flare ]; then
+  if ! flare_detail=$(bash "$REPO_DIR/scripts/flare-preflight.sh" "$PLAN_FILE" hosts 2>&1); then
+    start_check fail preflight "${flare_detail:-Flare host checks failed}"
+    blocked preflight_failed --detail "${flare_detail:-Flare host checks failed}"
+    stop_if_blocked
+  fi
+  start_check pass memory "each rank exceeds its Flare subtotal and system reserve. Dynamic allocations remain unknown."
+  start_check pass preflight "four Flare hosts, images, links and site files checked"
+  echo "PASS  Flare     host checks passed. Only a real start checks the signed core in each container."
+fi
 plan_schema=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["schema_version"])' "$PLAN_FILE")
 echo "PASS  plan      schema=$plan_schema ranks=$NODES; prerequisites checked separately"
 start_check pass plan "schema $plan_schema, $NODES rank(s)"
@@ -813,7 +840,7 @@ SERVICE_ID=$(launch_plan_service_id "$PLAN_FILE")
 # while a service loads; the containers' references protect their files.
 release_model_library_locks
 api_auth_args=()
-api_auth_curl_args api_auth_args
+if [ "$SERVING_ENGINE" != flare ]; then api_auth_curl_args api_auth_args; fi
 if [ "$NODES" -gt 1 ]; then
   log "starting exact $NODES-node cluster…"
   SERVICE_NODE="$(human_node_name "$FIRST_INDEX")" SERVICE_NODE_ID="${CLUSTER_NODE_IDS[$FIRST_INDEX]:-}"
@@ -889,42 +916,47 @@ else
 fi
 
 # --- smoke test: READY only after the model answers a request ---
-START_PHASE=testing
-log "healthy — sending a test completion"
-smoke_body=$(mktemp "${TMPDIR:-/tmp}/pulsar-smoke.XXXXXX")
-smoke_status=0
-smoke_http=$(curl -sS --max-time 120 -o "$smoke_body" -w '%{http_code}' "${api_auth_args[@]}" \
-  -H 'Content-Type: application/json' \
-  -d "{\"model\":\"${SERVED_NAME}\",\"prompt\":\"2+2=\",\"max_tokens\":4,\"temperature\":0}" \
-  "${SERVICE_API_BASE}/v1/completions" 2>"$smoke_body.err") || smoke_status=$?
-if [ "$smoke_status" != 0 ] || [ "${smoke_http:-000}" != 200 ]; then
-  if [ "$smoke_status" != 0 ]; then
-    smoke_detail="curl: $(tr '\n' ' ' <"$smoke_body.err" | sed 's/^curl: ([0-9]*) //; s/ *$//')"
-  else
-    smoke_detail="HTTP $smoke_http: $(head -c 200 "$smoke_body" | tr '\n' ' ')"
+if [ "$SERVING_ENGINE" != flare ]; then
+  START_PHASE=testing
+  log "healthy — sending a test completion"
+  smoke_body=$(mktemp "${TMPDIR:-/tmp}/pulsar-smoke.XXXXXX")
+  smoke_status=0
+  smoke_http=$(curl -sS --max-time 120 -o "$smoke_body" -w '%{http_code}' "${api_auth_args[@]}" \
+    -H 'Content-Type: application/json' \
+    -d "{\"model\":\"${SERVED_NAME}\",\"prompt\":\"2+2=\",\"max_tokens\":4,\"temperature\":0}" \
+    "${SERVICE_API_BASE}/v1/completions" 2>"$smoke_body.err") || smoke_status=$?
+  if [ "$smoke_status" != 0 ] || [ "${smoke_http:-000}" != 200 ]; then
+    if [ "$smoke_status" != 0 ]; then
+      smoke_detail="curl: $(tr '\n' ' ' <"$smoke_body.err" | sed 's/^curl: ([0-9]*) //; s/ *$//')"
+    else
+      smoke_detail="HTTP $smoke_http: $(head -c 200 "$smoke_body" | tr '\n' ' ')"
+    fi
+    error_line "the test completion failed ($smoke_detail); the service is still running; last logs:"
+    if [ "$NODES" -gt 1 ] && [ "$FIRST_INDEX" != 0 ]; then
+      "$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "${CLUSTER_NODE_SSH_HOSTS[$FIRST_INDEX]}" \
+        "$(shell_join_q docker logs --tail 80 "$CONTAINER")" >&2 || true
+    elif [ "$NODES" -gt 1 ]; then
+      "$PULSAR_DOCKER" logs --tail 80 "$CONTAINER" >&2 || true
+    else
+      service_logs 80
+    fi
+    rm -f "$smoke_body" "$smoke_body.err"
+    blocked smoke_test_failed --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID" \
+      --detail "$smoke_detail"
+    exit 1
   fi
-  error_line "the test completion failed ($smoke_detail); the service is still running; last logs:"
-  if [ "$NODES" -gt 1 ] && [ "$FIRST_INDEX" != 0 ]; then
-    "$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "${CLUSTER_NODE_SSH_HOSTS[$FIRST_INDEX]}" \
-      "$(shell_join_q docker logs --tail 80 "$CONTAINER")" >&2 || true
-  elif [ "$NODES" -gt 1 ]; then
-    "$PULSAR_DOCKER" logs --tail 80 "$CONTAINER" >&2 || true
-  else
-    service_logs 80
-  fi
+  START_PHASE=ready
+  head -c 400 "$smoke_body"; echo
   rm -f "$smoke_body" "$smoke_body.err"
-  blocked smoke_test_failed --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID" \
-    --detail "$smoke_detail"
-  exit 1
+else
+  START_PHASE=ready
 fi
-START_PHASE=ready
-head -c 400 "$smoke_body"; echo
-rm -f "$smoke_body" "$smoke_body.err"
 # The menu's Connect card reads this (scripts/connect_card.py).
 if [ -n "${PULSAR_SERVICE_RESULT_FILE:-}" ]; then
   python3 -c 'import json,sys; plan=json.load(open(sys.argv[1]))
 open(sys.argv[2],"w").write(json.dumps(dict(state="running",service_id=plan["service_id"],api_url=sys.argv[3],
-    served_name=plan.get("served_name"),api_auth=plan.get("api_auth"))))' \
+    served_name=plan.get("served_name"),api_auth=plan.get("api_auth"),
+    **({"engine":"flare"} if plan["schema_version"] == 7 else {}))))' \
     "$PLAN_FILE" "$PULSAR_SERVICE_RESULT_FILE" "$SERVICE_API_BASE" || true
 fi
 

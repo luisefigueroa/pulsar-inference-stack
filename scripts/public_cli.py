@@ -232,12 +232,14 @@ COMMAND_HELP = {
     'image': """\
 usage: pulsar image check SPEC [--node NODE] [--spec-file FILE] [--json]
        pulsar image stage SPEC [--node NODE] [--spec-file FILE] (--plan | --yes) [--pull | --export-tag repository:tag] [--json]
+       pulsar image stage --flare-plan ID [options] (--plan | --yes) [--json]
 
 Check or stage the spec's pinned image on its serving nodes; staging never starts or replaces a service.
 
   check SPEC        Verify the pinned image on every serving node; never pulls
   stage SPEC        Copy the pinned image from this node to serving nodes that lack it
   --plan            Preview the stage without changing any node
+  --flare-plan ID   Use the four-node Flare plan. See image stage --flare-plan --help
   --yes             Apply the stage that --plan previewed
   --pull            Pull the exact pinned digest from its registry instead of copying
   --export-tag repository:tag  Copy a full repository:tag verified against the pinned digest and image ID
@@ -306,6 +308,8 @@ Run this checkout's deterministic checks: unit tests, then syntax, catalog and p
 # Commands that act only through a subcommand: what the command does, then
 # each subcommand with a one-line description for --help.
 SUBCOMMANDS = {
+    'flare': ('Inspect the confirmed ring. Only a frozen Flare spec can start a service.', {
+        'check': 'Inspect four nodes. Add --check-site to check site file metadata'}),
     'memory': ('Validate explicit memory estimates for an exact spec.', {
         'verify': 'Validate an estimate of resident weights against the exact spec'}),
     'evidence': ('Construct and assess compact evidence, independently of catalog membership.', {
@@ -361,6 +365,9 @@ def require_complete_spec_id(command, args):
 def dispatch(command, args):
     if command in SUBCOMMANDS and (not args or args[0] not in SUBCOMMANDS[command][1]):
         raise subcommand_mistake(command, args[0] if args else None)
+    if command == 'flare':
+        from scripts.flare_live import collect
+        return collect(args[1:], execute)
     if command == 'image':
         if not args or args in (['--help'], ['-h']):
             return {'check': 'image check SPEC [--spec-file FILE] [--json]',
@@ -370,6 +377,9 @@ def dispatch(command, args):
             return execute('scripts/check-image.sh', [*args[1:], '--json'], json_result=True,
                            report=lambda document: document.get('kind') == 'pulsar-image-check')
         if args[0] == 'stage':
+            if args[1:2] == ['--flare-plan']:
+                from scripts.flare_stage import stage
+                return stage(args[1:], execute)
             return execute('scripts/sync-image.sh', [*args[1:], '--json'], json_result=True)
         raise UsageError('command', 'usage: pulsar image check|stage --help')
     if command == 'guarded':
@@ -434,7 +444,8 @@ def dispatch(command, args):
         return load(options.file,serving.load_spec(options.spec_file),expected_id=options.estimate_id)
     if command == 'observe':
         try:
-            result = execute('scripts/observe-serving.sh', args, json_result=True)
+            result = execute('scripts/observe-serving.sh', args, json_result=True,
+                             env={**os.environ, 'PULSAR_STATUS_CHECK': '0'})
         except ActionFailed as exc:
             # SSH's own status: a rank's node could not be reached, so nothing was established.
             if exc.returncode == 255:
@@ -637,8 +648,9 @@ def main(argv=None):
             # A person reading the run gets a summary; --json keeps result.json's JSON.
             os.environ['PULSAR_HUMAN_OUTPUT'] = '1'
             os.execvp('bash', ['bash', str(ROOT/'scripts'/script), *argv[2:]])
-        if argv[0] == 'image' and argv[1:2] in (['check'], ['stage']) and (
-                not json_output or any(a in ('--help', '-h') for a in argv[2:])):
+        if (argv[0] == 'image' and argv[1:2] in (['check'], ['stage'])
+                and argv[1:3] != ['stage', '--flare-plan']
+                and (not json_output or any(a in ('--help', '-h') for a in argv[2:]))):
             script = 'check-image.sh' if argv[1] == 'check' else 'sync-image.sh'
             os.chdir(ROOT)
             os.execvp('bash', ['bash', str(ROOT/'scripts'/script), *argv[2:]])
@@ -647,6 +659,9 @@ def main(argv=None):
             os.chdir(ROOT)
             os.execvp('bash',command)
         result=dispatch(argv[0],argv[1:])
+        if argv[:2] == ['flare', 'check'] and not json_output:
+            from scripts.flare_live import render
+            return render(result)
         if argv[:2] == ['guarded', 'reconcile'] and not json_output:
             from scripts.terminal_format import TerminalWriter
             out = TerminalWriter()

@@ -715,6 +715,13 @@ class ModelLibraryCLI(unittest.TestCase):
         self.assertGreater(len(f.events('transfer')),len(target_transfers))
         self.assertEqual(len(Store(f.state).views(spec_id=f.spec['spec_id'])),4)
 
+    def test_vllm_cannot_enable_flare_access(self):
+        f = self.fixture()
+        self.acquire_candidate(f)
+        self.failure(f.run('prepare', '--plan', '--grant-flare-access', spec=True), 'requires a Flare recipe')
+        self.assertEqual(f.events('transfer'), [])
+        self.assertFalse(any('flare' in event['operation'] for event in f.events('node-operation')))
+
     def test_prepare_resumes_after_one_file_arrives(self):
         f = self.fixture(2)
         self.acquire_candidate(f, nodes=2)
@@ -729,10 +736,12 @@ class ModelLibraryCLI(unittest.TestCase):
         transfer = f.events('transfer')[-1]
         self.assertIn('--inplace', transfer['options'])
         self.assertIn('--ignore-existing', transfer['options'])
+        self.assertFalse(any(option.startswith('--chmod=') for option in transfer['options']))
         del f.cfg['fail_after_delivering']
         f.save()
         plan = self.success(f.run('prepare', '--plan', spec=True))
         self.assertEqual(plan['actions'][1]['remaining_bytes'], len(b'synthetic weights'))
+        self.assertTrue(all('flare_access' not in action for action in plan['actions']))
         from model_library.render import preparation_estimate
         _, nodes = preparation_estimate([plan])
         self.assertEqual((nodes['node-1']['new_copy'], nodes['node-1']['existing']),

@@ -94,6 +94,9 @@ REFERENCE = [
         ("pulsar mcp", "Serve read-only tools to an agent harness over standard input and output; each tool "
                        "runs one of these commands and changes nothing."),
         ("pulsar spec example|freeze|verify|compare", "Author and inspect a complete JSON serving spec."),
+        ("pulsar spec preview", "Check a Flare draft offline and inspect the four rank templates."),
+        ("pulsar spec plan", "Plan four Flare ranks and check saved prerequisites offline."),
+        ("pulsar flare check", "Check Flare prerequisites on the four confirmed nodes without starting containers."),
         ("pulsar memory verify --file FILE --spec-file FILE",
          "Validate an explicit estimate of resident weights for the exact spec."),
         ("pulsar observe --service-id ID [--full] [--verification-jobs N] --json",

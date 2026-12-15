@@ -63,7 +63,7 @@ fi
 # Check every target with the same ownership test as a direct stop before
 # the first removal. A replacement must never inherit a previous approval.
 while IFS=$'\t' read -r step index id spec; do
-  [ "$step" = remove ] || continue
+  [[ $step = remove || $step = check ]] || continue
   recorded_node_still "$index" "${members[$index]}" "$topology" \
     && node_role=$(single_node_key_for_index "$index") \
     && meta=$(container_ownership_inspect_on_node "$index" "$id" </dev/null) \
@@ -80,8 +80,12 @@ done <<<"$result"
 storage_overview_changed service
 trap 'storage_overview_changed service' EXIT
 removed=0
-while IFS=$'\t' read -r step index id spec; do
+while IFS=$'\t' read -r step index id spec reviewed_ids; do
   case "$step" in
+    check) continue ;;
+    stop-flare)
+      stop_recorded_service "$spec" "$id" "" "$reviewed_ids" </dev/null || exit $?
+      removed=$((removed + index)) ;;
     remove)
       rc=0
       if recorded_node_still "$index" "${members[$index]}" "$topology"; then
@@ -97,8 +101,10 @@ while IFS=$'\t' read -r step index id spec; do
       removed=$((removed + 1))
       log "Removed container ${id:0:12} of service [${spec:0:12}] on $(human_node_name "$index")." ;;
     retire)
-      retired=$(retire_recorded_plan "$id") && [ "$retired" != other ] \
-        || die "Removed $removed container(s). Check the launch record of service [${spec:0:12}] before retrying." ;;
+      retired=$(retire_recorded_plan "$id") && [ "$retired" != other ] || {
+        [ "$?" != 130 ] || exit 130
+        die "Removed $removed container(s). Check the launch record of service [${spec:0:12}] before retrying."
+      } ;;
     *) die "Unexpected stop step. Inspect the services before retrying." ;;
   esac
 done <<<"$result"

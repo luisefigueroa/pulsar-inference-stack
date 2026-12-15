@@ -11,7 +11,8 @@ result is that observation, verified. Otherwise the service inventory decides:
 Each error exits with its code's status, with or without --json: service_absent
 1, service_state_unknown and invalid_stack_output 3.
 
-A running service's API gets one GET /health with a 3-second timeout. Nothing
+A running service's API gets one GET /health with a 3-second timeout.
+Flare also checks the model list and authentication under the observation lock. Nothing
 here changes a node. Errors are printed for people and, when
 PULSAR_STATUS_ERROR_FILE is set, written there for the --json envelope. When
 PULSAR_SERVICE_RESULT_FILE is set, the result is also written there; the menu's
@@ -87,6 +88,10 @@ def health(api_url: str | None, *, authenticate: bool) -> bool | None:
 
 def verified(observation: dict) -> dict:
     """The complete observation, with what status established about it."""
+    if "engine" in observation.get("effective_spec", {}).get("recipe", {}):
+        if type(observation.get("healthy")) is not bool or observation.get("api_auth") is not True:
+            raise StatusError("invalid_stack_output", "Flare status lacks its authenticated API check.")
+        return {**observation, "state": "running", "verified": True, "reason": None}
     return {**observation, "state": "running", "verified": True,
             "healthy": health(observation.get("api_url"), authenticate=True), "reason": None}
 
@@ -181,7 +186,11 @@ def from_inventory(spec_id: str, inventory: dict | None, observe_error: str) -> 
                           f"No service for spec {shown} exists on any node. Start it with ./pulsar start {shown}")
     service = services[0]
     state = service.get("state")
-    api_url = inventory_api_url(service, nodes) if state == "running" else None
+    flare = any(str(rank.get("container_name") or "").startswith("flare-cluster-")
+                or (rank.get("labels") or {}).get("io.pulsar.gb10.engine") == "flare"
+                for item in services for rank in item.get("ranks") or [])
+    # Inventory alone cannot prove the Flare endpoint. Do not send it any site credential.
+    api_url = inventory_api_url(service, nodes) if state == "running" and not flare else None
     reason = observe_error or "the complete observation was unavailable"
     if len(services) > 1:
         reason += f"; {len(services)} services match this spec"
@@ -230,6 +239,8 @@ def human(result: dict, nodes: str, writer: TerminalWriter | None = None) -> Non
     if state == "running":
         state_words = {True: "running and healthy", False: "running, but its API did not answer /health",
                        None: "running"}[result.get("healthy")]
+        if result.get("healthy") is False and "engine" in result.get("effective_spec", {}).get("recipe", {}):
+            state_words = "running, but the Flare health, authentication or model check failed"
     else:
         state_words = STATE_WORDS.get(state, str(state))
     verified = "recipe and files verified" if result.get("verified") else f"not verified ({result.get('reason')})"

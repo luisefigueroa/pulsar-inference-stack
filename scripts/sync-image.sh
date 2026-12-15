@@ -3,7 +3,11 @@
 # the exact digest only with --pull-if-stream-incomplete, which start passes when
 # --pull-image grants pulling.
 set -euo pipefail
-if [ "${1:-}" = --help ] || [ "${1:-}" = -h ]; then echo "Usage: pulsar image stage SPEC [--spec-file FILE] [--node NODE | --placement-nodes LIST] [--plan | --yes] [--pull | --pull-if-stream-incomplete | --export-tag repository:tag] [--json]"; exit 0; fi
+if [ "${1:-}" = --help ] || [ "${1:-}" = -h ]; then
+  echo "Usage: pulsar image stage SPEC [--spec-file FILE] [--node NODE | --placement-nodes LIST] [--plan | --yes] [--pull | --pull-if-stream-incomplete | --export-tag repository:tag] [--json]"
+  echo "For Flare, see pulsar image stage --flare-plan --help."
+  exit 0
+fi
 SCRIPT_NAME=sync-image
 PLACEMENT_NODES=""
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
@@ -39,29 +43,8 @@ load_conf "$NAME"
 [ "$NODES" != 1 ] || [ -z "$PLACEMENT_NODES" ] || usage_die "--placement-nodes requires a multi-node spec; use --node"
 export_image="$IMAGE"
 source_image_id=""
-verify_export_source() {
-  local tag="${1:-$EXPORT_TAG}" inspected
-  inspected=$("$PULSAR_DOCKER" image inspect "$IMAGE" "$tag") || {
-    error_line "export tag or pinned image is unavailable"
-    return 1
-  }
-  printf '%s' "$inspected" | python3 -c '
-import json,re,sys
-image,tag=sys.argv[1:]
-repository,digest=image.rsplit("@",1)
-if not tag.startswith(repository+":") or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}",tag[len(repository)+1:]):
- raise SystemExit("export tag must be an explicit tag in the pinned repository")
-rows=json.load(sys.stdin)
-if not isinstance(rows,list) or len(rows)!=2:raise SystemExit("export image observation incomplete")
-for row in rows:
- if row.get("Architecture")!="arm64" or row.get("Os")!="linux" or not row.get("Id"):
-  raise SystemExit("export requires exact ARM64 Linux images")
- if image not in row.get("RepoDigests",[]):
-  raise SystemExit("export tag does not resolve to the pinned digest")
-if rows[0]["Id"]!=rows[1]["Id"]:raise SystemExit("export tag image differs from pinned image")
-print(rows[0]["Id"])
-' "$IMAGE" "$tag"
-}
+# shellcheck source=scripts/image-export.sh
+. "$REPO_DIR/scripts/image-export.sh"
 matching_export_tag() {
   local candidate tags
   tags=$("$PULSAR_DOCKER" image inspect --format '{{range .RepoTags}}{{println .}}{{end}}' "$IMAGE" 2>/dev/null) || return 1
@@ -80,7 +63,7 @@ if [ -n "$EXPORT_TAG" ]; then
     if tag=$(matching_export_tag); then hint=" Use --export-tag $tag."; fi
     usage_die "--export-tag requires the full repository:tag in the pinned repository.$hint"
   fi
-  source_image_id=$(verify_export_source) || die "export tag identity check failed"
+  source_image_id=$(verify_export_source "$EXPORT_TAG") || die "export tag identity check failed"
   export_image="$EXPORT_TAG"
 fi
 placement=()
@@ -109,10 +92,7 @@ if [ -n "$EXPORT_TAG" ]; then
   mapfile -t destinations < <(printf '%s' "$report" | python3 -c 'import json,sys; [print(r["topology_index"]) for r in json.load(sys.stdin)["ranks"] if r["state"] in ("missing","other-name")]')
   for physical in "${destinations[@]}"; do
     [ "$physical" != 0 ] || die "export tag requires the controller pinned image"
-    ids=$(ssh_node "$physical" "$(shell_join_q docker image ls --all --quiet --no-trunc "$EXPORT_TAG")") || die "destination export tag observation failed"
-    while IFS= read -r id; do
-      [ -z "$id" ] || [ "$id" = "$source_image_id" ] || die "destination export tag belongs to another image"
-    done <<<"$ids"
+    check_export_destination "$physical" "$source_image_id"
   done
 fi
 # Preserve placement and spec-file selection when changing transfer mode.
@@ -202,9 +182,9 @@ if [ "$YES" != 1 ]; then
   verb=holds; [ "$renamed" -le 1 ] || verb=hold
   [ -z "$renamed_nodes" ] || found+="${found:+; }${renamed_nodes%, } $verb the pinned content only under another name"
   suggestion=$(python3 -c 'import shlex,sys; print(shlex.join(sys.argv[1:]))' "$NAME" ${suggested[@]+"${suggested[@]}"})
-  command="./pulsar image stage $suggestion --plan"
-  if [ "${#retry_mode[@]}" -gt 0 ]; then command=$(stage_name_command "${retry_mode[@]}" --plan); fi
-  die "$found; nothing was staged.$why Next: $command, then rerun it with --yes"
+  preview_command="./pulsar image stage $suggestion --plan"
+  if [ "${#retry_mode[@]}" -gt 0 ]; then preview_command=$(stage_name_command "${retry_mode[@]}" --plan); fi
+  die "$found; nothing was staged.$why Next: $preview_command, then rerun it with --yes"
 fi
 if [ "$PULL" = 0 ]; then
   # Docker save/load can omit registry references. A stream never falls back to
@@ -221,18 +201,7 @@ for physical in "${missing[@]}"; do
   if [ "$PULL" = 1 ]; then
     if [ "$physical" = 0 ]; then "$PULSAR_DOCKER" pull "$IMAGE" >&2; else ssh_node "$physical" "$(shell_join_q docker pull "$IMAGE")" >&2; fi
   else
-    [ "$physical" != 0 ] || die "local missing image requires explicit --pull"
-    if [ -n "$EXPORT_TAG" ]; then
-      [ "$(verify_export_source)" = "$source_image_id" ] || die "export source changed before transfer"
-      ids=$(ssh_node "$physical" "$(shell_join_q docker image ls --all --quiet --no-trunc "$EXPORT_TAG")") || die "destination export tag observation failed"
-      while IFS= read -r id; do
-        [ -z "$id" ] || [ "$id" = "$source_image_id" ] || die "destination export tag changed before transfer"
-      done <<<"$ids"
-    fi
-    "$PULSAR_DOCKER" save "$export_image" | PULSAR_SSH_NODE_STDIN=1 ssh_node "$physical" 'docker load' >&2
-    if [ -n "$EXPORT_TAG" ]; then
-      [ "$(verify_export_source)" = "$source_image_id" ] || die 'export source changed during transfer'
-    fi
+    stream_pinned_image "$physical" "$export_image" "$source_image_id"
   fi
 done
 # A reviewed transfer must establish the pinned reference on the same ranks.

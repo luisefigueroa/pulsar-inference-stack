@@ -1437,6 +1437,7 @@ START_CHOICES = {
     "memory_insufficient": ("inventory",), "port_in_use": ("inventory",),
     "service_exists": ("status", "stop"),
     "health_probe_failed": ("status", "logs", "stop"),
+    "flare_readiness_failed": ("status", "logs", "stop"),
     "smoke_test_failed": ("status", "logs", "stop"), "health_timeout": ("status", "logs", "stop"),
     "container_exited": ("status", "logs", "stop"),
     "start_incomplete": ("status", "logs", "stop"),

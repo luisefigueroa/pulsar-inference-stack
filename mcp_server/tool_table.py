@@ -298,6 +298,9 @@ VERIFICATION_RECORDS = "saved model-file verification records"
 
 # Each advertised CLI operation must have a tool or a documented exclusion.
 EXCLUDED_OPERATIONS = {
+    "spec.preview": "The experimental Flare preview is available only through the local CLI.",
+    "spec.plan": "Flare planning reads private node reports through the local CLI only.",
+    "flare.check": "Live Flare observations use confirmed SSH access through the local CLI only.",
     "evidence.measurement": "Writes a measurement to the file named by --out.",
     "evidence.evaluate": "Writes a run record to the file named by --out.",
     "selftest": "Runs a repository developer check, not an operator inspection.",

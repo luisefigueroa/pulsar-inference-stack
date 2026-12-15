@@ -16,7 +16,8 @@ from .identity import _canonical_container_env, _canonical_engine_args, _canonic
 from .immutable_io import ImmutableDescriptorDirectoryError, parse_strict_json, read_absolute_file
 from .manifest import verify_snapshot_manifest
 from .normalize import canonical_json_digest, normalize_container_env, normalize_engine_args
-from .schema import ReleaseSpecError, IMAGE_DIGEST_RE, STATES, require_commit, require_model_id, require_public_string
+from .schema import (ReleaseSpecError, IMAGE_DIGEST_RE, STATES, reject_engine_preview,
+                     require_commit, require_model_id, require_public_string)
 from .verify import _verify_review, verify_spec as verify_historical_spec
 
 SUPPORTED_SPEC_SCHEMAS = (2, 3)
@@ -127,19 +128,32 @@ def canonical_container(value: Any) -> dict:
     return c
 
 
-def canonical_recipe(value: Any) -> dict:
-    fields = RECIPE_FIELDS | ({"required_snapshots"} if isinstance(value, dict) and "required_snapshots" in value else set())
-    r = copy.deepcopy(closed(value, fields, "recipe"))
-    model = closed(r["model"], {"model_id", "model_commit", "snapshot_manifest"}, "recipe.model")
+def canonical_model(value: Any) -> dict:
+    """Bind the selected repository and commit to their full snapshot manifest."""
+    model = closed(value, {"model_id", "model_commit", "snapshot_manifest"}, "recipe.model")
     require_public_string(require_model_id(model["model_id"], path="recipe.model.model_id"),
                           path="recipe.model.model_id")
     require_commit(model["model_commit"], path="recipe.model.model_commit")
     manifest = verify_snapshot_manifest(model["snapshot_manifest"])
     if manifest["model_id"] != model["model_id"] or manifest["snapshot_revision"] != model["model_commit"]:
         invalid("recipe.model.snapshot_manifest", "does not identify the selected model commit")
-    model["snapshot_manifest"] = manifest
-    if not isinstance(r["image_digest"], str) or not IMAGE_DIGEST_RE.fullmatch(r["image_digest"]):
+    return {**model, "snapshot_manifest": manifest}
+
+
+def canonical_image_digest(value: Any) -> str:
+    if not isinstance(value, str) or not IMAGE_DIGEST_RE.fullmatch(value):
         invalid("recipe.image_digest", "expected sha256:<64 lowercase hex digits>")
+    return value
+
+
+def canonical_recipe(value: Any) -> dict:
+    if isinstance(value, dict) and "engine" in value:
+        from . import flare
+        return flare.canonical_recipe(value)
+    fields = RECIPE_FIELDS | ({"required_snapshots"} if isinstance(value, dict) and "required_snapshots" in value else set())
+    r = copy.deepcopy(closed(value, fields, "recipe"))
+    r["model"] = canonical_model(r["model"])
+    r["image_digest"] = canonical_image_digest(r["image_digest"])
     if not isinstance(r["engine_args"], list):
         invalid("recipe.engine_args", "expected a token array, not executable shell text")
     args = normalize_engine_args(r["engine_args"], path="recipe.engine_args")
@@ -291,6 +305,7 @@ def source_location(value: Any) -> dict:
 
 
 def verify_spec(document: Any) -> dict:
+    reject_engine_preview(document)
     if not isinstance(document, dict) or type(document.get("schema_version")) is not int or document.get("schema_version") not in SUPPORTED_SPEC_SCHEMAS:
         invalid("schema_version", "unsupported spec; supported specs use schema 2 or 3 (use historical show for old records)")
     closed(document, SPEC_FIELDS, "spec")
@@ -310,12 +325,17 @@ def verify_spec(document: Any) -> dict:
             "review": _verify_review(document["review"], path="review")}
 
 
-def load_json(path: str | Path) -> Any:
-    # Only reading is a file problem; malformed content is a document error.
+def load_bytes(path: str | Path) -> bytes:
+    """Read a stable input once, including when the caller needs its byte digest."""
     try:
-        raw = read_absolute_file(Path(path).absolute(), label="spec input")
+        return read_absolute_file(Path(path).absolute(), label="spec input")
     except ImmutableDescriptorDirectoryError as exc:
         raise InputFileError("input", str(exc)) from exc
+
+
+def load_json(path: str | Path) -> Any:
+    # Only reading is a file problem; malformed content is a document error.
+    raw = load_bytes(path)
     try:
         return parse_strict_json(raw, label="spec input")
     except ImmutableDescriptorDirectoryError as exc:
@@ -330,6 +350,7 @@ def load_spec(path: str | Path, *, historical: bool = False) -> dict:
 
 
 def freeze(draft: Any, manifest: Any) -> dict:
+    reject_engine_preview(draft)
     closed(draft, {"schema_version", "kind", "recipe", "source"}, "draft")
     version = draft["schema_version"]
     if type(version) is not int or version not in (1, 2) or draft["kind"] != DRAFT_KIND:
@@ -356,6 +377,8 @@ def freeze(draft: Any, manifest: Any) -> dict:
 
 def apply_overrides(selected: dict, overrides: Any) -> dict:
     selected = verify_spec(selected)
+    if "engine" in selected["recipe"]:
+        invalid("overrides", "Flare requires a newly frozen spec for recipe changes")
     if not isinstance(overrides, dict) or set(overrides) - {"engine_args", "container_env", "container"}:
         invalid("overrides", "only engine_args, container_env and container may be overridden")
     recipe = copy.deepcopy(selected["recipe"])
@@ -433,4 +456,5 @@ Storage manifests and records deliberately keep their original field names.
     r = spec["recipe"]
     return {"model_id": r["model"]["model_id"], "snapshot_revision": r["model"]["model_commit"],
             "snapshot_manifest": r["model"]["snapshot_manifest"], "image": {"digest": r["image_digest"]},
-            "geometry": r["geometry"], "engine_args": r["engine_args"], "container_env": r["container_env"]}
+            "geometry": r["geometry"], "engine_args": r.get("engine_args", []),
+            "container_env": r.get("container_env", [])}

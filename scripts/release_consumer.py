@@ -249,11 +249,13 @@ def spec_shell_values(
     ) else None
     if not isinstance(digest, str) or not digest.startswith("sha256:"):
         fail("spec identity.image.digest is missing")
-    repo = image_repo_from_reference(image_repo)
-    gpu_mem_util, engine_args = _gpu_mem_util_from_engine_args(
-        list(identity.get("engine_args") or [])
-    )
-    if nodes > 1 or tensor_parallel != 1 or pipeline_parallel != 1:
+    engine = spec.get("recipe", {}).get("engine")
+    repo = spec["source"]["image_repository"] if engine else image_repo_from_reference(image_repo)
+    if engine:
+        gpu_mem_util, engine_args = "", []
+    else:
+        gpu_mem_util, engine_args = _gpu_mem_util_from_engine_args(list(identity.get("engine_args") or []))
+    if not engine and (nodes > 1 or tensor_parallel != 1 or pipeline_parallel != 1):
         engine_args = [
             *engine_args,
             "--tensor-parallel-size",
@@ -277,7 +279,7 @@ def spec_shell_values(
     if nodes == 1:
         topology_class = "single"
         min_rails = "0"
-    elif ring_pattern(identity.get("container_env")):
+    elif engine or ring_pattern(identity.get("container_env")):
         topology_class = "roce-ring"
         min_rails = "2"
     else:
@@ -336,6 +338,11 @@ def spec_shell_values(
     }
     if not variables["MODEL"]:
         fail("spec identity.model_id is missing")
+    if engine:
+        from scripts.flare_preview import API_PORT, RENDEZVOUS_PORT
+        if (port != API_PORT or served_name != engine["core"]["model_id"] or placement_node):
+            fail("Flare requires its core model name, port 8000 and the saved ring order")
+        variables.update(SERVING_ENGINE="flare", FLARE_RENDEZVOUS_PORT=str(RENDEZVOUS_PORT))
     if isinstance(cache_root, str) and cache_root:
         variables["HF_CACHE"] = cache_root
     return variables
@@ -558,7 +565,8 @@ def overlay_for_spec(
         entry.update(overlay["specs"][spec_id])
     served = entry.get("served_name")
     if served is None:
-        served = identity_fields(spec)["model_id"]
+        engine = spec.get("recipe", {}).get("engine")
+        served = engine["core"]["model_id"] if engine else identity_fields(spec)["model_id"]
     return {
         "served_name": served,
         "port": entry["port"],
