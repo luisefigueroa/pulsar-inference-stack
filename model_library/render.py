@@ -7,6 +7,7 @@ import sys
 from typing import Any
 
 from scripts.terminal_format import TerminalWriter
+from release_spec.flare_requirements import UID as FLARE_UID
 from .node_names import NodeNames
 
 
@@ -448,6 +449,11 @@ def _plan(out: TerminalWriter, document: dict, operation: str, names: NodeNames,
                      'nothing is copied or deleted')
         out.field(f'Rank {item.get("rank", "?")}',
                   f'{names(item["node_id"]) if item.get("node_id") else "unknown node"}: {words}')
+        if item.get('flare_access') == 'grant':
+            out.field('Access', f'Let user {FLARE_UID} read files and list and enter directories.',
+                      indent=2, label_width=8)
+        elif item.get('flare_access') == 'verify':
+            out.field('Access', f'Verify existing Flare access for user {FLARE_UID}.', indent=2, label_width=8)
         for line in copy_route_lines({'passes_through': item.get('passes_through')}, names):
             out.field('Route', line, indent=2, label_width=8)
     views = document.get('views')

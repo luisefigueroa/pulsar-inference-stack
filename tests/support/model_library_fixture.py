@@ -314,6 +314,8 @@ def tool(kind, argv):
         if argv[:3] != ["-j", "route", "get"]: return 2
         if cfg.get("wrong_route"):
             print(json.dumps([{"dev": "mgmt0", "prefsrc": current["control_ip"]}]))
+        elif "routes" in cfg:
+            print(json.dumps([cfg["routes"][f"{rank()}:{argv[3]}"]]))
         else:
             print(json.dumps([{"dev": "fabric0", "prefsrc": current["fabric_ip"]}]))
         return 0
@@ -328,7 +330,8 @@ def tool(kind, argv):
                 if alias not in [node["alias"] for node in cfg["nodes"]]:
                     raise RuntimeError("transfer used an unconfirmed alias")
                 endpoints.append(contained(path))
-        event("transfer", source=str(endpoints[0]), destination=str(endpoints[1]), options=[arg for arg in argv if arg in ("--inplace", "--ignore-existing")])
+        event("transfer", source=str(endpoints[0]), destination=str(endpoints[1]),
+              options=[arg for arg in argv if arg in ("--inplace", "--ignore-existing") or arg.startswith("--chmod=")])
         if cfg.get("transfer_failure"): return 23
         for raw in listing.read_bytes().split(b"\0"):
             if not raw: continue

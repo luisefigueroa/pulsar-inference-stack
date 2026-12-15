@@ -207,6 +207,10 @@ def service_scope(service, inventory, machines, records, action, *, instance=Non
                  or (selected == conf and effective)), "the selected and effective recipes cannot be verified")
     if action == "restart":
         require(effective == conf, "ordinary Start cannot reproduce this service")
+    if any(c["name"].startswith("flare-cluster-") or c["labels"].get(PREFIX + "engine") == "flare"
+           for c in containers):
+        require(active and active[0]["container_name"].startswith("flare-cluster-"),
+                "Flare requires its active launch record")
     if partial:
         placement = partial_placement(service, ranks, inventory, machines, active[0] if active else None)
     if active:
@@ -360,11 +364,22 @@ def selections(review):
 
 
 def steps(review, approved):
-    """Return only exact IDs from a fresh, matching inventory. Workers go first."""
+    """Bind each engine's stop procedure to the reviewed container IDs."""
     matches = [option for option in selections(review) if fingerprint(option) == approved]
     require(len(matches) == 1, "the reviewed services or machines changed")
     review = matches[0]
     for target in review["services"]:
+        record = target["record"]
+        if record and record["container_name"].startswith("flare-cluster-"):
+            # Check every target before the first removal. The recorded stop
+            # then checks all ranks again, including any reviewed as absent.
+            ids = {}
+            for rank in target["containers"]:
+                print("check", rank["position"], rank["id"], target["conf"], sep="\t")
+                ids[rank["role"]] = rank["id"]
+            reviewed = ",".join(ids.get(str(i), "") for i in range(len(record["node_ids"])))
+            print("stop-flare", len(ids), record["plan_id"], target["conf"], reviewed, sep="\t")
+            continue
         for rank in reversed(target["containers"]):
             print("remove", rank["position"], rank["id"], target["conf"], sep="\t")
         if target["record"]:

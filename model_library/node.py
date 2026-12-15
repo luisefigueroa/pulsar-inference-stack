@@ -124,6 +124,9 @@ def staged_files(previous, view_identity, request, view_root, manifest, *, prepa
     if previous['path']!=str(payload(stage,manifest)):
         raise StorageError('incomplete preparation snapshot path differs')
     root = payload(stage, manifest)
+    if request.get('flare_stage'):
+        from .flare_access import check_stage
+        check_stage(root, manifest)
     expected = {item['path']: item for item in manifest['files']}
     directories = {str(parent) for name in expected for parent in Path(name).parents}
     complete = []
@@ -190,16 +193,36 @@ def run(request: dict) -> dict:
     if (view_root/'.pulsar-node').is_symlink():
         raise StorageError('node state must not be an internal symlink')
     node_store = Store(view_root/'.pulsar-node')
-    read_operations = {'view-records', 'view-destination'}
+    read_operations = {'view-records', 'view-destination', 'review-flare-view', 'inspect-flare-copy'}
     owned_operations = {*read_operations, 'refresh-view', 'save-view', 'pin-view',
                         'forget-view', 'remove-staging', 'begin-view', 'publish-view',
-                        'bind-view', 'remove-view', 'adopt-view'}
+                        'bind-view', 'remove-view', 'adopt-view', 'grant-flare-view'}
     # Serialize sharing and final deletion on the physical node, including calls
     # from different controllers. A read of absent state must stay read-only.
     lock = (node_store.lock(exclusive=op not in read_operations) if op in owned_operations
             and (op not in read_operations or node_store.root.exists()) else nullcontext())
     with lock:
         return run_node(request, node_store, home_root, view_root)
+
+
+def check_flare_destination(root: Path):
+    """Check a new copy before any rank transfers bytes. Recheck at staging."""
+    from .flare_access import require_grant_identity
+    require_grant_identity()
+    require_serving_filesystem(root)
+    parent = root
+    while True:
+        try:
+            flags = os.statvfs(parent).f_flag
+            break
+        except FileNotFoundError:
+            if parent == parent.parent:
+                raise StorageError('Cannot inspect the Flare destination filesystem') from None
+            parent = parent.parent
+    if flags & os.ST_RDONLY:
+        raise StorageError('The Flare destination filesystem is read-only')
+    if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK, effective_ids=True):
+        raise StorageError('Cannot create a prepared copy in the Flare destination directory')
 
 
 def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path) -> dict:
@@ -324,6 +347,21 @@ def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path)
         ensure_directory(path)
         return {'stage': str(stage), 'path': str(path)}
     manifest = verify_manifest(request['manifest'])
+    if op == 'inspect-flare-copy':
+        from .flare_access import review
+        record = request['record']
+        if record.get('kind') == 'pulsar-home':
+            validate_home(record)
+        else:
+            validate_view(record)
+        try:
+            needed = review(record, manifest, home_root, view_root)
+        except StorageError as exc:
+            return {'error': str(exc)}
+        return {'needs_grant': needed}
+    if op in ('review-flare-view', 'grant-flare-view'):
+        from .flare_access import prepare
+        return prepare(request, node_store, home_root, view_root, manifest)
     view_identity = {'schema_version':request.get('view_schema',1), 'spec_id':request.get('spec_id'),
                      'node_id':request.get('node_id'), 'snapshot_manifest_id':manifest['manifest_id']}
     if op == 'view-destination':
@@ -335,6 +373,8 @@ def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path)
         try:
             dest.lstat()
         except FileNotFoundError:
+            if request.get('flare_stage'):
+                check_flare_destination(view_root)
             result = {'path': str(dest), 'state': 'missing', 'recorded': destination_recorded(node_store, dest)}
             previous = node_store.get('transactions', view_record_key(view_identity))
             if previous and 'rank' in request:
@@ -346,6 +386,10 @@ def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path)
         result = {'path': str(dest), 'state': 'present', 'recorded': destination_recorded(node_store, dest)}
         if request.get('adopt') is True and not result['recorded']:
             reason = adoption_mismatch(dest, manifest)
+            if not reason and request.get('flare_stage'):
+                from .flare_access import access_needed, require_grant_identity
+                require_grant_identity()
+                result['needs_grant'] = access_needed(payload(dest, manifest), manifest)
             result['adoptable'] = reason is None
             if reason:
                 result['mismatch'] = reason
@@ -360,8 +404,12 @@ def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path)
                 'verification': verify_tree(payload(hub,manifest), manifest, full=True)}
     if op == 'verify':
         if request.get('for_runtime') is True: require_serving_filesystem(request['path'])
-        return {'verification': verify_tree(request['path'], manifest,
-                    stamp=request.get('stamp'), full=request.get('full', True))}
+        stamp = verify_tree(request['path'], manifest,
+                            stamp=request.get('stamp'), full=request.get('full', True))
+        if request.get('flare_access'):
+            from .flare_access import require_access
+            require_access(Path(request['path']), manifest, stamp=stamp)
+        return {'verification': stamp}
     if op == 'begin-home':
         require_serving_filesystem(home_root)
         dest = location(home_root,manifest)
@@ -376,7 +424,10 @@ def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path)
         checked = finish_staging(Path(request['stage']), destination, manifest)
         return {'home': home_record(manifest, request['node_id'], destination, checked)}
     if op == 'begin-view':
-        require_serving_filesystem(view_root)
+        if request.get('flare_stage'):
+            check_flare_destination(view_root)
+        else:
+            require_serving_filesystem(view_root)
         dest = view_destination(view_root,view_identity)
         if dest.exists() or dest.is_symlink():
             if destination_recorded(node_store, dest):
@@ -396,10 +447,16 @@ def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path)
                 'pinned':False,'kind':'pulsar-preparation-staging',
                 'hub_identity':[stage.stat().st_dev,stage.stat().st_ino]}
         node_store.put('transactions',view_record_key(view_identity),result)
+        if request.get('flare_stage'):
+            from .flare_access import check_stage
+            check_stage(payload(stage, manifest), manifest)
         return result
     if op == 'publish-view':
         require_serving_filesystem(view_root)
         dest=view_destination(view_root,view_identity)
+        if request.get('flare_stage'):
+            from .flare_access import check_stage
+            check_stage(payload(Path(request['stage']), manifest), manifest)
         checked=finish_staging(Path(request['stage']),dest,manifest,reuse_verification=True)
         from .local import prepared_record
         home=home_record(manifest,request['node_id'],dest,checked)

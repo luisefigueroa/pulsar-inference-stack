@@ -27,7 +27,8 @@ COMMANDS = [
     ("models", "--help"), ("model", "--help"), ("start", "--help"), ("stop", "--help"),
     ("status", "--help"), ("logs", "--help"), ("inventory", "--help"), ("doctor", "--help"), ("topology", "--help"),
     ("ssh-trust", "--help"), ("configure", "archive-root", "--help"), ("contract", "--help"), ("mcp", "--help"),
-    ("image", "--help"), ("guarded", "--help"),
+    ("image", "--help"), ("guarded", "--help"), ("flare", "--help"), ("flare", "check", "--help"),
+    ("image", "stage", "--flare-plan", "--help"),
     ("memory", "--help"), ("evidence", "--help"), ("privacy", "--help"), ("contribution", "--help"),
     ("observe", "--help"), ("policy", "--help"), ("selftest", "--help"),
 ]

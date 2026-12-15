@@ -10,6 +10,8 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from release_spec import flare, flare_requirements as requirements
+from release_spec.schema import FLARE_PLAN_KIND
 from release_spec.serving import SUPPORTED_SPEC_SCHEMAS
 from release_spec.contribution import APPROVED_POLICY_DIGEST
 from release_spec.baseline_policy import SUPPORTED_POLICY_DIGESTS
@@ -65,6 +67,32 @@ def contract() -> dict:
         'run_record_schema_versions': [3, 4],
         'memory_estimate_schema_versions': [1],
         'serving_guard_schema_versions': [1, 2],
+        'serving_engines': {'vllm': {'default': True, 'spec_schema_versions': [2, 3]},
+                            'flare': {'default': False, 'version': flare.VERSION, 'stage': 'prototype',
+                                      'spec_schema_versions': [2], 'launch_plan_schema_version': 7,
+                                      'freeze_options': ['--engine', '--draft', '--manifest', '--publisher', '--inspection'],
+                                      'geometry': dict(flare.GEOMETRY), 'placement': 'saved-ring',
+                                      'operations': ['spec.freeze', 'start', 'observe', 'inventory', 'status', 'logs', 'stop',
+                                                     'model.prepare', 'model.info', 'model.check'],
+                                      'snapshot_access': {'prepare_option': '--grant-flare-access', 'uid': requirements.UID,
+                                                          'files': requirements.FILE_ACCESS,
+                                                          'directories': requirements.DIRECTORY_ACCESS},
+                                      'prerequisites': {
+                                          'schema_version': 1, 'offline': 'spec.plan', 'host_inspection': 'flare.check',
+                                          'site_inspection': {'operation': 'flare.check', 'option': '--check-site',
+                                                              'schema_version': requirements.SITE_SCHEMA_VERSION,
+                                                              'metadata_only': True},
+                                          'preparation_preview': 'model.prepare', 'launch_preflight': 'start'},
+                                      'catalog_supported': False, 'replace_supported': False}},
+        'engine_previews': {'flare': {'version': flare.VERSION, 'schema_version': flare.SCHEMA_VERSION,
+                                      'draft_kind': flare.DRAFT_KIND, 'kind': flare.PREVIEW_KIND,
+                                      'plan_kind': FLARE_PLAN_KIND, 'plan_schema_version': flare.PLAN_SCHEMA_VERSION,
+                                      'node_report_kind': flare.NODE_REPORT_KIND,
+                                      'node_report_schema_version': flare.NODE_REPORT_SCHEMA_VERSION,
+                                      'check_kind': flare.CHECK_KIND, 'check_schema_version': flare.CHECK_SCHEMA_VERSION,
+                                      'image_stage': {'operation': 'image.stage', 'selector': '--flare-plan',
+                                                      'mode': 'named-export'},
+                                      'launch_supported': False}},
         # Only completed, tested operations are advertised during the rollout.
         'operations': ['contract', 'spec.example', 'spec.freeze', 'spec.verify', 'spec.show', 'spec.compare',
                        'policy.show', 'evidence.measurement', 'evidence.evaluate', 'evidence.verify',
@@ -74,7 +102,7 @@ def contract() -> dict:
                        'guarded.template', 'guarded.validate', 'guarded.run', 'guarded.stop', 'guarded.reconcile',
                        'image.check', 'image.stage', 'models.list', 'models.show', 'model.check', 'model.budget',
                        'model.files', 'inventory', 'doctor', 'topology.show', 'topology.check', 'topology.detect',
-                       'ssh-trust.check', 'configure.archive-root.show'],
+                       'ssh-trust.check', 'configure.archive-root.show', 'spec.preview', 'spec.plan', 'flare.check'],
         'baseline_policy_digest': APPROVED_POLICY_DIGEST,  # Legacy baseline-v1 field.
         'baseline_policies': dict(SUPPORTED_POLICY_DIGESTS),
         'catalog': {

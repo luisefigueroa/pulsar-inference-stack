@@ -31,6 +31,23 @@ DOCUMENT_FORM_OPERATIONS=['models.list','models.show','inventory','doctor','topo
 
 
 class IntegrationContract(unittest.TestCase):
+    def test_flare_prerequisite_discovery_and_snapshot_access(self):
+        from release_spec import flare_requirements as fixed
+        contract = integration_contract.contract()
+        engine = contract['serving_engines']['flare']
+        self.assertEqual(engine['snapshot_access'], {
+            'prepare_option': '--grant-flare-access', 'uid': fixed.UID, 'files': fixed.FILE_ACCESS,
+            'directories': fixed.DIRECTORY_ACCESS})
+        requirements = engine['prerequisites']
+        self.assertEqual(requirements, {
+            'schema_version': 1, 'offline': 'spec.plan', 'host_inspection': 'flare.check',
+            'site_inspection': {'operation': 'flare.check', 'option': '--check-site',
+                                'schema_version': 1, 'metadata_only': True},
+            'preparation_preview': 'model.prepare', 'launch_preflight': 'start'})
+        for key in ('offline', 'host_inspection', 'preparation_preview', 'launch_preflight'):
+            self.assertIn(requirements[key], contract['operations'])
+        self.assertFalse(engine['catalog_supported'])
+
     def test_contract_names_schema_only_catalog_and_public_commands(self):
         document=integration_contract.contract()
         self.assertEqual(document['kind'],'pulsar-stack-integration-contract')
@@ -42,6 +59,8 @@ class IntegrationContract(unittest.TestCase):
                          {'guarded.template', 'guarded.validate', 'guarded.run', 'guarded.stop', 'guarded.reconcile'})
         self.assertEqual({operation for operation in document['operations'] if operation.startswith('image.')},
                          {'image.check', 'image.stage'})
+        self.assertEqual(document['engine_previews']['flare']['image_stage'],
+                         {'operation': 'image.stage', 'selector': '--flare-plan', 'mode': 'named-export'})
         self.assertFalse(any(operation.startswith('diagnostic.') for operation in document['operations']))
         self.assertIn('spec.freeze',document['operations'])
         self.assertIn('logs',document['operations'])

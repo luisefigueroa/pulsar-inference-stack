@@ -190,6 +190,8 @@ def actual_plan(store, locator, containers):
         raise ValueError('serving ranks do not share a recorded launch plan')
     plan = store.get('service-plans', ids.pop())
     validate_plan(plan)
+    if locator.get("schema_version") == 7 and plan["plan_id"] != locator["plan_id"]:
+        raise ValueError("Flare containers differ from the active service record")
     if plan['service_id'] != locator['service_id'] or plan['ranks'] != locator['ranks']:
         raise ValueError('actual service location differs from the recorded selector')
     if len(containers) != len(plan['ranks']):
@@ -254,27 +256,33 @@ def off_default_order(node_ids, confirmed):
 
 
 def recorded_ownership(container, *, position, topology_id, node_ids, bindings):
-    """May this container be removed as part of an ordinary service recorded
-    off the default node order?
+    """May this container be removed under its active service record?
 
     CONTAINER has `name` and `labels`; POSITION is the saved rank of the node
     it was observed on; TOPOLOGY_ID and NODE_IDS (in saved rank order) are the
     saved cluster; BINDINGS are the active records (recorded_bindings).
 
-    Returns None when no such record names the container's launch plan: the
-    caller then judges it by saved position, as for every other container.
+    Flare always requires a matching record. Other ordinary services require
+    one off the default node order. None asks the caller to use saved position.
     Otherwise (True, '') when it is that service's own container, or
     (False, REASON). Guarded trials keep their own stop path and are None.
     """
     labels = container.get('labels') or {}
     plan_id = labels.get(PLAN_LABEL)
     record = next((item for item in bindings if plan_id and item['plan_id'] == plan_id), None)
-    if record is None or record['guarded'] or not off_default_order(record['node_ids'], node_ids):
+    name = str(container.get('name') or '').lstrip('/')
+    flare = name.startswith('flare-cluster-') or labels.get(PREFIX + 'engine') == 'flare'
+    if flare and (record is None or not record['container_name'].startswith('flare-cluster-')):
+        return False, "Flare requires the matching active service record"
+    recorded_flare = record and record['container_name'].startswith('flare-cluster-')
+    if record is None or record['guarded'] or not (recorded_flare or off_default_order(record['node_ids'], node_ids)):
         return None
     def refused(detail):
         return False, f'does not match its saved service record: {detail}'
     if labels.get(PREFIX + 'managed') != 'true':
         return refused("its managed label is not exactly 'true'")
+    if recorded_flare and (labels.get(PREFIX + 'engine') != 'flare' or labels.get(PREFIX + 'world-size') != '4'):
+        return refused("its Flare engine or world size differs")
     if record['topology_id'] != topology_id:
         return refused('the record was saved under another saved cluster')
     if labels.get(PREFIX + 'topology') != topology_id:

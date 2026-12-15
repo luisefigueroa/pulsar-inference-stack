@@ -140,6 +140,9 @@ model_transfer() (
   [[ "$source_rank" =~ ^[0-9]+$ ]] && [[ "$destination_rank" =~ ^[0-9]+$ ]] || die "physical ranks must be nonnegative integers"
   [ "$source_rank" != "$destination_rank" ] || die "same-node copies use the local storage copy operation"
   if [ "$source_rank" != 0 ] && [ "$destination_rank" != 0 ]; then
+    if [ "$destination_verification" = publication ] && [ "${SERVING_ENGINE:-}" = flare ]; then
+      die "Flare preparation requires a private transfer to or from rank 0."
+    fi
     model_transfer_relay "$source_rank" "$source_path" "$destination_rank" "$destination_path" "$manifest" "$source_stamp" "$destination_verification" "$complete"
     return
   fi
@@ -203,7 +206,14 @@ model_transfer() (
   # leaves a named partial for the retry to verify. Never overwrite an entry
   # that appeared after the check; publication must still hash the whole tree.
   local -a prepare_options=()
-  if [ "$destination_verification" = publication ]; then prepare_options=(--inplace --ignore-existing); fi
+  if [ "$destination_verification" = publication ]; then
+    prepare_options=(--inplace --ignore-existing)
+    # The group bits of an existing Flare grant represent an ACL mask.
+    # Without a private receive mode they become real group permissions.
+    if [ "${SERVING_ENGINE:-}" = flare ]; then
+      prepare_options+=('--chmod=Du=rwx,Dgo=,Fu=rw,Fgo=')
+    fi
+  fi
   for ((stream=0; stream<effective; stream++)); do
     if [ "$source_rank" = 0 ]; then
       setsid "${PULSAR_RSYNC:-rsync}" -rt "${prepare_options[@]}" --protect-args --from0 --files-from="$temp/stream-$stream.list" --timeout=120 -e "$shell" -- "$source_path/" "$alias:$destination_path/" &

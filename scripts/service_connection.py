@@ -26,11 +26,18 @@ def connection(root, conf, document):
             or node.get("control_ip") != str(plan["ranks"][0]["control_ip"])
             or address.is_multicast or address.is_unspecified or (not node["local"] and address.is_loopback)):
         raise Unverified("The API machine address is unavailable or conflicts with the recorded address.")
-    url = service_status.inventory_api_url(service, document["nodes"])
+    flare = plan["schema_version"] == 7
+    if flare:
+        # Flare binds the control address even when rank zero is local.
+        from scripts.flare_api import endpoint
+        url = endpoint(plan)
+    else:
+        url = service_status.inventory_api_url(service, document["nodes"])
     if (not url or type(plan.get("api_auth")) is not bool or not plan["served_name"].isprintable()
             or not plan["served_name"].strip()):
         raise Unverified("The launch record does not establish the endpoint, model name and API key requirement.")
     return {"api_url": url, "api_auth": plan["api_auth"], "served_name": plan["served_name"],
+            **({"engine": "flare"} if flare else {}),
             "plan_id": plan["plan_id"], "container_ids": containers}
 
 
@@ -43,7 +50,9 @@ def current(root, conf, selected, inventory):
 
 def check_health(root, conf, selected, inventory):
     endpoint = current(root, conf, selected, inventory)
-    healthy = service_status.health(endpoint["api_url"], authenticate=endpoint["api_auth"])
+    # Flare requires its own key for completions. Its health route is public.
+    authenticate = endpoint["api_auth"] and endpoint.get("engine") != "flare"
+    healthy = service_status.health(endpoint["api_url"], authenticate=authenticate)
     return {"endpoint": endpoint, "healthy": healthy}
 
 

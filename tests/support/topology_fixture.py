@@ -270,7 +270,8 @@ def double_main():
         # Keep the real trust checker, but its sys.executable local subprocess
         # must use a synthetic identity probe, never inspect this host's keys.
         args[args.index('--probe')+1] = str(root/'local-identity-probe.py')
-    if tool == 'python3' and (not args or args[0] != str(ROOT/'scripts/probe-node.py')):
+    flare_local = args[:2] == ['-I', '-B'] and len(args) == 4 and Path(args[2]).name == 'flare_node.py'
+    if tool == 'python3' and not flare_local and (not args or args[0] != str(ROOT/'scripts/probe-node.py')):
         os.execv(sys.executable, [sys.executable, *args])
     with (root/'calls.jsonl').open('a') as stream:
         stream.write(json.dumps([tool, args])+'\n')
@@ -355,11 +356,19 @@ def double_main():
         if str(rank) in os.environ.get('TOPOLOGY_UNREACHABLE', '').split(','):
             return 255
         command = args[-1]
+        if os.environ.get('TOPOLOGY_FLARE_EXPORT') and command.startswith('docker '):
+            return flare_docker_double(root, rank, shlex.split(command)[1:])
         if command.startswith('python3 '): action = 'python3'
         elif command.startswith('ping '): action = 'ping'
         elif command.startswith('docker ps '): action = 'docker'
         else: raise RuntimeError('unexpected remote operation')
     if action == 'python3':
+        if flare_local or tool == 'ssh' and args[-1].startswith('python3 -I -B - '):
+            if tool == 'ssh':
+                sys.stdin.read()
+            body = (root/f'flare-{rank}.json').read_text()
+            print(body)
+            return 1 if str(rank) == os.environ.get('TOPOLOGY_HOST_ERROR') else 0
         # A node that did not answer discovery but answers later queries.
         if (tool == 'ssh' and str(rank) in os.environ.get('TOPOLOGY_PROBE_UNREACHABLE', '').split(',')
                 and '--identity-only' not in args[-1]):
@@ -382,6 +391,8 @@ def double_main():
         words = args if tool == 'ping' else [word for word in shlex.split(args[-1])[1:] if not word.startswith(('>', '2>'))]
         return ping_double(root, rank, words)
     elif action == 'docker':
+        if os.environ.get('TOPOLOGY_FLARE_EXPORT'):
+            return flare_docker_double(root, rank, args)
         counter = root / 'docker-count'
         count = int(counter.read_text()) + 1 if counter.exists() else 1
         counter.write_text(str(count))
@@ -395,4 +406,34 @@ def double_main():
         active_after = int(os.environ.get('TOPOLOGY_ACTIVE_AFTER', '1000000'))
         if os.environ.get('TOPOLOGY_ACTIVE') == str(rank) or count > active_after:
             print('fixture-container')
+    return 0
+
+
+def flare_docker_double(root, rank, args):
+    """Allow only a named export between synthetic hosts, with exact readback."""
+    mode = os.environ['TOPOLOGY_FLARE_EXPORT']
+    tag = 'example/flare:verified'
+    source = json.loads((root/'flare-0.json').read_text())['image']
+    if rank == 0 and args == ['image', 'inspect', source['RepoDigests'][0], tag]:
+        tagged = dict(source)
+        if mode == 'drift' and (root/'loaded').exists():
+            tagged['Id'] = 'sha256:' + 'e'*64
+        print(json.dumps([source, tagged]))
+    elif rank and args == ['image', 'ls', '--all', '--quiet', '--no-trunc', tag]:
+        if mode == f'collision-{rank}':
+            print('sha256:' + 'f'*64)
+    elif rank == 0 and args == ['save', tag]:
+        print('verified export')
+    elif rank and args == ['load']:
+        if sys.stdin.read().strip() != 'verified export':
+            return 1
+        with (root/'loaded').open('a') as stream:
+            print(rank, file=stream)
+        if mode != 'lost-reference':
+            target = root/f'flare-{rank}.json'
+            host = json.loads(target.read_text())
+            host.update(image=source, image_status='inspected')
+            target.write_text(json.dumps(host))
+    else:
+        raise RuntimeError('unexpected image operation')
     return 0

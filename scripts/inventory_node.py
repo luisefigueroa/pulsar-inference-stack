@@ -9,7 +9,7 @@ import sys
 OWNED_LABELS = frozenset("io.pulsar.gb10." + name for name in (
     "managed", "conf", "rank", "world-size", "topology", "node-id", "weight-source",
     "weight-owner", "weight-config", "model-revision", "model-identity-status",
-    "launch-contract", "spec-decode", "spec-id", "selected-spec-id", "launch-plan",
+    "launch-contract", "spec-decode", "spec-id", "selected-spec-id", "launch-plan", "engine",
 ))
 
 

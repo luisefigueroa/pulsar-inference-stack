@@ -18,6 +18,11 @@ HISTORICAL_SPEC_SCHEMA_VERSION = 1
 HISTORICAL_SPEC_KIND = "pulsar-release-spec"
 SNAPSHOT_MANIFEST_SCHEMA_VERSION = 1
 SNAPSHOT_MANIFEST_KIND = "model-library-snapshot-manifest"
+ENGINE_PREVIEW_DRAFT_KIND = "pulsar-engine-preview-draft"
+ENGINE_PREVIEW_KIND = "pulsar-engine-preview"
+FLARE_PLAN_KIND = "pulsar-flare-plan"
+FLARE_CHECK_KIND = "pulsar-flare-check"
+FLARE_NODE_REPORT_KIND = "pulsar-flare-node-report"
 
 # Current spec states; schema-1 validation retains its historical values.
 STATES = frozenset({None, "candidate", "measured", "released"})
@@ -169,6 +174,15 @@ class ReleaseSpecError(ValueError):
 
 def fail(message: str) -> None:
     raise ReleaseSpecError(message)
+
+
+def reject_engine_preview(document: Any) -> None:
+    if isinstance(document, dict) and document.get("kind") in (FLARE_CHECK_KIND, FLARE_NODE_REPORT_KIND):
+        fail("A Flare observation cannot start a service or enter the catalog.")
+    if isinstance(document, dict) and document.get("kind") == FLARE_PLAN_KIND:
+        fail("A Flare plan is for offline checks only. Pulsar cannot start or publish it.")
+    if isinstance(document, dict) and document.get("kind") in (ENGINE_PREVIEW_DRAFT_KIND, ENGINE_PREVIEW_KIND):
+        fail("An offline preview cannot start a service. Use ./pulsar spec freeze --engine flare with the original draft.")
 
 
 def require_object(value: Any, keys: frozenset[str], *, path: str) -> dict[str, Any]:

@@ -60,6 +60,19 @@ if node in os.environ.get("SERVICE_DOCKER_DOWN", "").split(","):
 state = os.path.join(root, "containers.json")
 everything = json.load(open(state)) if os.path.exists(state) else []
 here = [c for c in everything if c["node"] == node]
+if node == os.environ.get("SERVICE_FAIL_NODE"):
+    # The sweep lists twice. Interrupt either the first check or the sweep.
+    operation = args[0]
+    if operation == "ps" and os.environ.get("SERVICE_FAIL_AT") == "sweep":
+        mark = os.path.join(root, "listed")
+        if os.path.exists(mark):
+            operation = "sweep"
+        else:
+            open(mark, "w").close()
+    if operation == "container" and not here:
+        operation = "absence"
+    if operation == os.environ.get("SERVICE_FAIL_AT"):
+        sys.exit(int(os.environ.get("SERVICE_FAIL_STATUS", "130")))
 def find(ref):
     for c in here:
         if c["id"] == ref or c["name"] == ref:
@@ -79,8 +92,19 @@ if args[:3] == ["ps", "-a", "--format"]:
         print(c["name"])
     sys.exit(0)
 IMAGE_ID = "sha256:" + "e" * 64
+flare = os.environ.get("SERVICE_FLARE")
+if flare and args[:2] == ["run", "--rm"]:
+    operation = args[args.index("/run/pulsar/flare.toml") + 1]
+    trace("diagnostic " + operation)
+    if operation not in ("inspect", "doctor") or any("api-key" in arg for arg in args):
+        sys.exit(97)
+    print(open(os.path.join(root, f"{operation}-{node}.json")).read())
+    sys.exit(0)
 if args[:2] == ["image", "inspect"]:
     trace("docker image inspect")
+    if flare:
+        print(open(os.path.join(root, "flare-image.json")).read())
+        sys.exit(0)
     if args[2:4] == ["--format", "{{json .}}"]:
         # The pinned image, as an observation reads it.
         print(json.dumps({"Id": IMAGE_ID, "RepoDigests": ["example/image@sha256:" + "d" * 64],
@@ -94,11 +118,17 @@ if args[:2] == ["ps", "-aq"]:
     sys.exit(0)
 if args[:4] == ["container", "ls", "-aq", "--no-trunc"]:
     filters = [args[i + 1] for i in range(4, len(args), 2)]
+    # Replace a reviewed container after the locked inventory but before stopping by ID.
+    if node == os.environ.get("SERVICE_CHANGE_AT_LOOKUP") and filters[0].startswith("name="):
+        here[0]["id"] = "b" * 64
+        json.dump(everything, open(state, "w"))
     swap = os.environ.get("SERVICE_SWAP_AFTER_PROBE")
     for c in here:
         ok = True
         for f in filters:
             key, _, value = f.partition("=")
+            if key == "id" and not c["id"].startswith(value):
+                ok = False
             if key == "name" and value != "^/" + c["name"] + "$":
                 ok = False
             if key == "label" and not labelled(c, value):
@@ -120,7 +150,8 @@ if args[:2] == ["inspect", "--format"]:
         # it: labels, environment, mounts and command read back from its run
         # command, and the host settings every multi-node example recipe asks for.
         argv, env, mounts, entrypoint, i = c["argv"], [], [], None, 1
-        image = next(index for index, word in enumerate(argv) if word.startswith("example/image@sha256:"))
+        image = next(index for index, word in enumerate(argv) if word.startswith(
+            "example/flare@sha256:" if flare else "example/image@sha256:"))
         while i < image:
             word, value = argv[i], argv[i + 1] if i + 1 < len(argv) else ""
             if word == "-e":
@@ -141,9 +172,21 @@ if args[:2] == ["inspect", "--format"]:
                 "DeviceRequests": [{"Driver": "", "Count": -1, "DeviceIDs": None, "Capabilities": [["gpu"]]}],
                 "Devices": [{"PathOnHost": "/dev/infiniband/uverbs0", "PathInContainer": "/dev/infiniband/uverbs0",
                              "CgroupPermissions": "rwm"}], "PortBindings": {}}
+        extra = {}
+        if flare:
+            cache, opts = argv[argv.index("--tmpfs") + 1].split(":")
+            options = [argv[k+1] for k, arg in enumerate(argv) if arg == "--security-opt"]
+            host.update(ReadonlyRootfs="--read-only" in argv, Tmpfs={cache: opts},
+                        CapDrop=[argv[argv.index("--cap-drop") + 1]],
+                        SecurityOpt=["seccomp={}" if sec.startswith("seccomp=") else sec for sec in options])
+            entrypoint = ["/usr/local/bin/flare"]
+            extra = dict(Image=argv[image], User=argv[argv.index("--user") + 1],
+                         StopSignal=argv[argv.index("--stop-signal") + 1], StopTimeout=int(argv[argv.index("--stop-timeout") + 1]))
+            if os.environ.get("SERVICE_FLARE_DRIFT") == node:
+                host.update(ReadonlyRootfs=False)
         print(json.dumps({"Id": c["id"], "Name": "/" + c["name"], "Image": IMAGE_ID, "Mounts": mounts,
                           "HostConfig": host,
-                          "Config": {"Labels": c["labels"], "Env": env, "Entrypoint": entrypoint,
+                          "Config": {**extra, "Labels": c["labels"], "Env": env, "Entrypoint": entrypoint,
                                      "Cmd": argv[image + 1:], "Healthcheck": {"Test": ["NONE"]}},
                           "State": {"Running": c["state"] == "running", "Status": c["state"],
                                     "StartedAt": "2026-01-01T00:00:00Z"}}))
@@ -190,6 +233,9 @@ if args[:1] == ["run"]:
                        "state": "exited" if exits else "running",
                        "image": "example/image@sha256:" + "d" * 64, "cmd": args[args.index("--model"):]
                        if "--model" in args else [], "argv": args})
+    if flare:
+        everything[-1].update(image=next(a for a in args if a.startswith("example/flare@sha256:")),
+                              cmd=args[args.index("--config"):])
     json.dump(everything, open(state, "w"))
     with open(os.path.join(root, "runs.jsonl"), "a") as stream:
         stream.write(json.dumps([node, args]) + "\n")
@@ -224,6 +270,18 @@ if args[:1] == ["top"]:
     for pid in pids:
         print(pid)
     sys.exit(0)
+if flare and args[:3] == ["stop", "--time", "60"]:
+    trace("docker stop by id")
+    c = find(args[3])
+    if len(args[3]) != 64 or node == os.environ.get("SERVICE_STOP_FAILS"):
+        sys.exit(1)
+    c["state"] = "exited"
+    json.dump(everything, open(state, "w"))
+    sys.exit(0)
+if flare and args[:1] == ["rm"] and len(args) == 2:
+    if find(args[1])["state"] != "exited":
+        sys.exit(1)
+    args = ["rm", "-f", args[1]]
 if args[:2] == ["rm", "-f"]:
     trace("docker rm " + ("by id" if len(args[2]) == 64 else "by name"))
     c = find(args[2])
@@ -394,6 +452,10 @@ START_ENV = r'''
 . "$SERVICE_STACK/scripts/lib.sh"
 library_hot_info_for_profile() {
   local -a ids=()
+  if [ -n "${SERVICE_FLARE:-}" ] && [ "${PULSAR_OBSERVE_FULL:-}" = 1 ]; then
+    printf 'verify all snapshot bytes\n' >>"$SERVICE_FIXTURE/trace.log"
+    [ -z "${SERVICE_FULL_VERIFY_FAILS:-}" ] || return 2
+  fi
   if [ "$NODES" = 1 ] && [ -n "${SINGLE_NODE_ID:-}" ]; then
     ids=("$SINGLE_NODE_ID")
   elif [ -n "${SERVING_NODE_IDS[*]:-}" ]; then

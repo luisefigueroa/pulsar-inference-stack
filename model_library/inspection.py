@@ -79,6 +79,8 @@ def plan(store, spec, node_ids, topology_id, *, full=False, cache=None, confirme
         for rank,row in enumerate(selected):
             record=home if row['is_home_view'] else row
             index = add_job(record, manifest)
+            if spec['recipe'].get('engine', {}).get('name') == 'flare':
+                jobs[index]['flare_access'] = True
             member['ranks'].append({'record':row,'job':index})
             if row['is_home_view']: member['home_job']=index
     return {'spec_id':spec['spec_id'],'spec_schema':spec['schema_version'],'topology_id':topology_id,
@@ -97,6 +99,8 @@ def write_jobs(value, directory):
         record=job['candidate']
         request={'operation':'verify','manifest':job['manifest'],'path':record['path'],
                  'stamp':record['verification'],'full':job['full'],'for_runtime':True}
+        if job.get('flare_access'):
+            request['flare_access'] = True
         for suffix,data in (('request',request),('record',job['record']),('candidate',record)):
             (root/f"{job['index']}.{suffix}.json").write_text(json.dumps(data))
         print(f"{job['index']}\t{job['node_slot']}")

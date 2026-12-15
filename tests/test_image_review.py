@@ -25,7 +25,7 @@ class ImageReview(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         directory = self.root / "scripts"
         directory.mkdir()
-        for name in ("sync-image.sh", "image_review.py"):
+        for name in ("sync-image.sh", "image-export.sh", "image_review.py"):
             shutil.copy(ROOT / "scripts" / name, directory)
         (directory / "lib.sh").write_text(r'''
 REPO_DIR=$PWD

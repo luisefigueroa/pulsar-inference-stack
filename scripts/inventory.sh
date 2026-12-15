@@ -347,7 +347,7 @@ def filter_labels(labels):
         MODEL_IDENTITY_STATUS_KEY,
         LAUNCH_CONTRACT_KEY,
         SPEC_DECODE_KEY,
-        SPEC_KEY, SELECTED_SPEC_KEY, PLAN_KEY,
+        SPEC_KEY, SELECTED_SPEC_KEY, PLAN_KEY, "io.pulsar.gb10.engine",
     ):
         if k in labels and labels[k] is not None:
             out[k] = str(labels[k])

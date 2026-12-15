@@ -55,7 +55,7 @@ trap 'rm -rf "$work"' EXIT
 # The complete observation reports its own usage mistakes with a private
 # status, so every other failure falls back to the service inventory.
 observe_rc=0
-PULSAR_USAGE_EXIT=64 "$ROOT/scripts/observe-serving.sh" "${observe_args[@]}" \
+PULSAR_USAGE_EXIT=64 PULSAR_STATUS_CHECK=1 "$ROOT/scripts/observe-serving.sh" "${observe_args[@]}" \
   >"$work/observation.json" 2>"$work/observe.err" || observe_rc=$?
 case "$observe_rc" in
   0)
