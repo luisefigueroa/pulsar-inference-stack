@@ -87,7 +87,7 @@ require_gum "Models and disk space…" \
   "./pulsar model acquire SPEC --node NODE --plan" "record model files found on the nodes: a home with no record; then --yes" \
   "./pulsar model acquire --model-id ORG/NAME --model-commit COMMIT --node NODE --plan" "download a model that has no recipe yet; then --manifest-out FILE --yes" \
   "./pulsar model acquire --recover ID --node NODE --plan" "review an unfinished download before resuming it" \
-  "./pulsar model acquire --discard-acquisition ID --node NODE --plan" "review deletion of an unfinished download" \
+  "./pulsar model acquire --discard-acquisition ID --node NODE --plan" "review cleanup of an unfinished download or its remaining record" \
   "./pulsar model remove --manifest FILE --plan" "remove files no recipe uses (also: model move, model archive create); then --yes" \
   "./pulsar model prepare SPEC --adopt-unrecorded --plan" "record model files found on the nodes: take over a copy no record names; then --yes"
 ui_keep_styles
@@ -820,20 +820,33 @@ download_recovery() {
 
 unfinished_download() {
   local key="$1" identity model commit node path choice action title label rc=0 PLAN_CHOICE
-  local token manifest expected screen host interrupted=0
-  local -a command=() check=()
-  IFS=: read -r _ identity model commit node <<<"$key"
-  path="$MODELS_PATH › $model @ ${commit:0:8} › Unfinished download"
-  choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT=2 choose_index "Download recovery" \
-    "Resume download…" "Discard unfinished download…" "Back") \
-    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
-  case "$choice" in
-    0) action=recover title="Resume download" label="Resume download"
-       command=(model acquire --recover "$identity" --node "$node") ;;
-    1) action=discard title="Discard unfinished download" label="Permanently discard files"
-       command=(model acquire --discard-acquisition "$identity" --node "$node") ;;
-    *) return 0 ;;
+  local token manifest expected screen host interrupted=0 selection="${1#download:}"
+  local -a command=() check=() choices=() actions=()
+  title="Discard unfinished download" label="Permanently discard files"
+  case "$selection" in
+    record_only:*)
+      selection=${selection#record_only:}
+      title="Finish cleanup" label="Remove acquisition record" ;;
+    discard:*)
+      selection=${selection#discard:}
+      title="Continue discard" ;;
+    *) choices+=("Resume download…"); actions+=(recover) ;;
   esac
+  IFS=: read -r identity model commit node <<<"$selection"
+  path="$MODELS_PATH › $model @ ${commit:0:8} › Unfinished download"
+  choices+=("$title…")
+  actions+=(discard)
+  choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="${#choices[@]}" choose_index "Download recovery" \
+    "${choices[@]}" "Back") \
+    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+  (( choice < ${#choices[@]} )) || return 0
+  action=${actions[$choice]}
+  if [[ $action = recover ]]; then
+    title="Resume download" label="Resume download"
+    command=(model acquire --recover "$identity" --node "$node")
+  else
+    command=(model acquire --discard-acquisition "$identity" --node "$node")
+  fi
   spin "Checking the unfinished download…" bash -c '"$@" 2>"$0" </dev/null' "$WORK/recovery.err" \
     "$REPO_DIR/pulsar" "${command[@]}" --plan --json >"$WORK/recovery.json" || rc=$?
   [ "$rc" -ne 130 ] || return 130

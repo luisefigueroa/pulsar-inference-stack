@@ -1,6 +1,7 @@
 """Node-owned, file-level recovery for exact Hub downloads."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -74,8 +75,8 @@ def snapshot_matches(stage, record):
         raise
 
 
-def load(stage, path, node_id):
-    source._stage(stage)
+def read_record(stage, path, node_id):
+    """Validate the private record independently of any remaining staged files."""
     with directory(path.parent) as parent:
         folder = os.fstat(parent)
         if folder.st_uid != os.geteuid() or stat.S_IMODE(folder.st_mode) != 0o700:
@@ -99,15 +100,35 @@ def load(stage, path, node_id):
         source.compare_inventory_to_manifest(inventory, record["manifest"])
     if (type(record["schema_version"]) is not int or record["schema_version"] != 1
             or record["kind"] != "pulsar-acquisition"
+            or not isinstance(record["generation"], str)
             or not re.fullmatch("[0-9a-f]{32}", record["generation"])
-            or (record["phase"] == "publishing" and not re.fullmatch("[0-9a-f]{64}", record["verified_manifest_id"]))
+            or any(not isinstance(pair, list) or len(pair) != 2
+                   or any(type(part) is not int or part < 0 for part in pair)
+                   for pair in (record["stage_identity"], record["snapshot_identity"]))
+            or (record["phase"] == "publishing" and record["verified_manifest_id"] is None)
+            or (record["verified_manifest_id"] is not None and
+                (not isinstance(record["verified_manifest_id"], str)
+                 or not re.fullmatch("[0-9a-f]{64}", record["verified_manifest_id"])))
             or (record["phase"] not in ("publishing", "discarding") and record["verified_manifest_id"] is not None)
             or record["phase"] not in ("created", "downloading", "verifying", "publishing", "discarding")
             or record["node_id"] != node_id or record["acquisition_id"] != path.stem
-            or record["stage"] != str(stage) or record["stage_identity"] != identity(stage)
-            or not snapshot_matches(stage, record)):
+            or record["stage"] != str(stage)):
+        raise StorageError("acquisition record does not match the node or staging directories")
+    return record, metadata(info)
+
+
+def load(stage, path, node_id):
+    source._stage(stage)
+    record, _ = read_record(stage, path, node_id)
+    if record["stage_identity"] != identity(stage) or not snapshot_matches(stage, record):
         raise StorageError("acquisition record does not match the node or staging directories")
     return record
+
+
+def _summary(record):
+    return dict(acquisition_id=record["acquisition_id"], phase=record["phase"],
+                model_id=record["source"]["model_id"],
+                snapshot_revision=record["source"]["snapshot_revision"])
 
 
 def summary(stage, node_id):
@@ -115,12 +136,55 @@ def summary(stage, node_id):
     try:
         expected, path = paths(stage.parents[1], stage.name.removeprefix(".pending-"))
         if expected == stage:
-            record = load(stage, path, node_id)
-            return dict(acquisition_id=path.stem, phase=record["phase"],
-                        model_id=record["source"]["model_id"],
-                        snapshot_revision=record["source"]["snapshot_revision"])
-    except (OSError, ValueError, KeyError, TypeError, StorageError):
+            return _summary(load(stage, path, node_id))
+    except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def absent_stage(stage):
+    """Only a missing leaf under an open, observed home namespace proves absence."""
+    with directory(stage.parent) as parent:
+        try:
+            os.stat(stage.name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return metadata(os.fstat(parent))[:2]
+    return None
+
+
+def remaining_records(root, node_id, observed):
+    """Report records whose stages were absent during discovery. Never follow links."""
+    try:
+        with directory(root / ".pulsar-acquisitions") as parent:
+            folder = os.fstat(parent)
+            if folder.st_uid != os.geteuid() or stat.S_IMODE(folder.st_mode) != 0o700:
+                raise StorageError("acquisition records directory is not private")
+            names = sorted(os.listdir(parent))
+    except StorageError as exc:
+        if isinstance(exc.__cause__, FileNotFoundError):
+            return []
+        raise
+    items = []
+    for name in names:
+        if not re.fullmatch(r"[0-9a-f]{32}\.json", name):
+            continue
+        stage, path = paths(root, name[:-5])
+        if stage.name in observed:
+            continue
+        item = dict(path=str(stage), kind="home")
+        try:
+            record, _ = read_record(stage, path, node_id)
+            namespace = absent_stage(stage)
+            if namespace is None or namespace[0] != record["stage_identity"][0]:
+                raise StorageError("stage or storage changed during discovery")
+            if record["phase"] == "discarding":
+                item.update(kind="incomplete", reason="staging folder absent after interrupted discard",
+                            acquisition=dict(_summary(record), cleanup_scope="record_only", stage_state="absent"))
+            else:
+                item["reason"] = f"staging folder absent during {record['phase']}. Keep the acquisition record."
+        except (OSError, ValueError, KeyError, TypeError):
+            item["reason"] = "acquisition record or staging folder state unknown"
+        items.append(item)
+    return items
 
 
 def tree(stage, record):
@@ -276,6 +340,72 @@ def run_downloader(fd, stage, inventory, names):
         raise StorageError("hf download failed; inspect the unfinished acquisition with model files")
 
 
+@contextmanager
+def finalization(path):
+    """Keep a lock across removal of the directory that holds the stage lock."""
+    with directory(path.parent) as parent:
+        try:
+            fcntl.flock(parent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise StorageError("acquisition cleanup already active. Preview again.") from exc
+        yield parent
+
+
+def _check_confirmation(request, plan):
+    if request.get("review_token") != plan["review_token"] or request.get("confirmed") is not True:
+        raise StorageError("acquisition review changed or confirmation missing. Preview again.")
+
+
+def _record_info(record):
+    return {"manifest": record["manifest"], "model_id": record["source"]["model_id"],
+            "snapshot_revision": record["source"]["snapshot_revision"]}
+
+
+def _finish_discard(parent, stage, path, store, record, stamp, namespace):
+    from .node import destination_recorded
+    if (destination_recorded(store, stage) or destination_recorded(store, path)
+            or identity(path.parent) != metadata(os.fstat(parent))[:2]
+            or read_record(stage, path, record["node_id"]) != (record, stamp)
+            or absent_stage(stage) != namespace
+            or metadata(os.stat(path.name, dir_fd=parent, follow_symlinks=False)) != stamp):
+        raise StorageError("acquisition changed before cleanup. Inspect model files again.")
+    os.unlink(path.name, dir_fd=parent)
+    return dict(kind="pulsar-acquisition-discarded", acquisition_id=path.stem,
+                selected_node=record["node_id"], model_id=record["source"]["model_id"],
+                snapshot_revision=record["source"]["snapshot_revision"])
+
+
+def cleanup_record(request, stage, path, store):
+    from .node import destination_recorded
+    if request["operation"] not in ("acquisition-record", "acquisition-transfer") or request.get("action") != "discard":
+        raise StorageError("staging folder absent. Only a reviewed discard can finish cleanup.")
+    with finalization(path) as parent:
+        record, stamp = read_record(stage, path, request["node_id"])
+        namespace = absent_stage(stage)
+        if record["phase"] != "discarding" or namespace is None or namespace[0] != record["stage_identity"][0]:
+            raise StorageError("cannot confirm interrupted discard on this storage")
+        if destination_recorded(store, stage) or destination_recorded(store, path):
+            raise StorageError("acquisition overlaps a prepared copy")
+        if request["operation"] == "acquisition-record":
+            return _record_info(record)
+        inventory = record["source"]
+        files = inventory["files"]
+        usage = shutil.disk_usage(stage.parent)
+        reserve = storage_reserve(usage.total, request.get("reserve"))
+        scope = dict(cleanup_scope="record_only", stage_state="absent")
+        token = digest(["discard", scope, record, stamp, namespace, metadata(os.fstat(parent))[:2], reserve])
+        plan = dict(kind="pulsar-acquisition-record-cleanup-plan", action="discard", **scope,
+                    acquisition_id=path.stem, selected_node=record["node_id"], model_id=inventory["model_id"],
+                    snapshot_revision=inventory["snapshot_revision"], total_files=len(files),
+                    total_bytes=sum(row["size"] for row in files), verified_bytes=0, verified_files=0,
+                    missing_files=len(files), invalid_files=0, download_bytes=0, reclaimable_bytes=0,
+                    available_bytes=usage.free, reserve_bytes=reserve, blockers=[], review_token=token)
+        if request.get("plan") is True:
+            return plan
+        _check_confirmation(request, plan)
+        return {**_finish_discard(parent, stage, path, store, record, stamp, namespace), **scope}
+
+
 def operate(request, root, store):
     from .node import destination_recorded
     require_serving_filesystem(root)
@@ -283,18 +413,22 @@ def operate(request, root, store):
     if op == "begin-source":
         return begin(request, root)
     stage, path = paths(root, request["acquisition_id"])
+    if absent_stage(stage) is not None:
+        return cleanup_record(request, stage, path, store)
     with directory(stage) as fd:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise StorageError("acquisition already has an active writer or review") from exc
         record = load(stage, path, request["node_id"])
-        if metadata(os.fstat(fd))[:2] != record["stage_identity"] or destination_recorded(store, stage):
+        if (metadata(os.fstat(fd))[:2] != record["stage_identity"] or destination_recorded(store, stage)
+                or destination_recorded(store, path)):
             raise StorageError("staging changed or overlaps a prepared copy")
         inventory = record["source"]
         if op == "acquisition-record":
-            return {"manifest": record["manifest"], "model_id": inventory["model_id"],
-                    "snapshot_revision": inventory["snapshot_revision"]}
+            if record["phase"] == "discarding" and request.get("action") == "recover":
+                raise StorageError("discard already started. Review discard again.")
+            return _record_info(record)
         entries = tree(stage, record)
         if op == "acquisition-publish":
             manifest = verify_manifest(request["manifest"])
@@ -316,19 +450,21 @@ def operate(request, root, store):
             plan, names, remove = review(request, stage, fd, record, entries)
             if request.get("plan") is True:
                 return plan
-            if request.get("review_token") != plan["review_token"] or request.get("confirmed") is not True:
-                raise StorageError("acquisition review changed or confirmation missing; preview again")
+            _check_confirmation(request, plan)
             if plan["blockers"]:
                 raise StorageError(", ".join(plan["blockers"]))
             if load(stage, path, request["node_id"]) != record or tree(stage, record) != entries:
                 raise StorageError("acquisition changed after review")
             if action == "discard":
                 save(path, record, "discarding", manifest_id=record["verified_manifest_id"])
-                remove_entries(stage, entries, entries)
-                path.unlink()
-                return dict(kind="pulsar-acquisition-discarded", acquisition_id=path.stem,
-                            selected_node=record["node_id"], model_id=inventory["model_id"],
-                            snapshot_revision=inventory["snapshot_revision"])
+                remove_entries(stage, entries, entries.keys() - {"."})
+                with finalization(path) as parent:
+                    current, stamp = read_record(stage, path, request["node_id"])
+                    if current != record:
+                        raise StorageError("acquisition changed before final discard")
+                    namespace = identity(stage.parent)
+                    remove_entries(stage, entries, {"."})
+                    return _finish_discard(parent, stage, path, store, record, stamp, namespace)
             remove_entries(stage, entries, remove)
             # Open descriptors and shared extents can delay actual reclamation.
             if shutil.disk_usage(stage).free < plan["download_bytes"] + plan["reserve_bytes"]:
@@ -348,8 +484,18 @@ def operate(request, root, store):
         return {"manifest": manifest, "generation": record["generation"]}
 
 
+def overlaps_acquisition(location, targets):
+    for entry in (location, *location.get("bindings", [])):
+        for field in ("hub_path", "path"):
+            if entry.get(field):
+                path = Path(entry[field])
+                if any(path.is_relative_to(target) or target.is_relative_to(path) for target in targets):
+                    return True
+    return False
+
+
 def select(document, node_id, key, action):
-    """Only accept an observed private stage in a configured home namespace."""
+    """Only accept one recorded acquisition in an observed home namespace."""
     from .file_inventory import OUTSIDE_MEMBERSHIP
     departed = {node["node_id"] for node in document["nodes"] if node.get("error") == OUTSIDE_MEMBERSHIP}
     matches = [(node, item) for node in document["nodes"] for item in node["unidentified"]
@@ -364,11 +510,24 @@ def select(document, node_id, key, action):
     stage = Path(item["path"])
     if not stage.is_absolute() or ".." in stage.parts or len(stage.parents) < 2 or stage != paths(stage.parents[1], key)[0]:
         raise StorageError("invalid staging path")
+    if any(other is not item and Path(other["path"]).name == stage.name for other in node["unidentified"]):
+        raise StorageError("ambiguous acquisition ID. Inspect model files again.")
     info = item["acquisition"]
+    if info["phase"] == "discarding" and action != "discard":
+        raise StorageError("discard already started. Review discard again.")
+    targets = [stage, paths(stage.parents[1], key)[1]]
+    if "cleanup_scope" in info or "stage_state" in info:
+        if (info.get("cleanup_scope") != "record_only" or info.get("stage_state") != "absent"
+                or info["phase"] != "discarding" or action != "discard"):
+            raise StorageError("invalid acquisition cleanup scope")
+        homes = [scope for scope in node["scopes"] if scope["kind"] == "home"]
+        if (node["status"] != "observed" or node.get("error")
+                or not any(scope["path"] == str(stage.parent) and scope["status"] == "observed" for scope in homes)
+                or any(scope["status"] not in ("observed", "not-found") for scope in homes)):
+            raise StorageError("cannot inspect managed home storage")
     for row in document["snapshots"]:
         for location in row["locations"]:
-            hub = Path(location["hub_path"])
-            if location["node_id"] == node_id and (hub == stage or hub in stage.parents or stage in hub.parents):
+            if location["node_id"] == node_id and overlaps_acquisition(location, targets):
                 raise StorageError("another managed location references the acquisition")
             same = (row["model_id"], row["model_commit"]) == (info["model_id"], info["snapshot_revision"])
             if location["node_id"] in departed and not same and row["model_commit"]:

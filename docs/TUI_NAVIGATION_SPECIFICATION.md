@@ -867,10 +867,20 @@ When several specs share files, ask which spec to use for operations that requir
 Return to the selected model after an operation while it still exists.
 
 A recorded unfinished download appears separately on its original machine.
-Offer **Resume download…**, **Discard unfinished download…** and **Back**. Start on **Back**.
+Offer **Resume download…**, **Discard unfinished download…** and **Back** until discard starts.
+If discard started and the staging directory still exists, offer **Continue discard…** and **Back**.
+If only the acquisition record remains, offer **Finish cleanup…** and **Back**.
+Start on **Back** in each case.
+
 Request a fresh plan for the selected action. Match the ID, machine, model, revision and action.
 Show the file counts, remaining transfer and deletion scope. Block a mismatched or incomplete plan.
 Default to **Cancel** before **Resume download** or **Permanently discard files**.
+
+For **Finish cleanup…**, the inventory and plan must both confirm that the staging directory is absent.
+Both must limit cleanup to the acquisition record.
+Explain that no model files will change. Offer **Cancel** and **Remove acquisition record**.
+Start on **Cancel**.
+Use the same review after **Check model files** on an interrupted download.
 After an attempt, refresh the inventory. Never retry automatically.
 
 ### 6.5 Download a model without a recipe

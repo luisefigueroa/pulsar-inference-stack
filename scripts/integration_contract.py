@@ -61,6 +61,8 @@ def contract() -> dict:
         'cli_contract_versions': [1],
         'acquisition_recovery': {
             'schema_version': 1, 'actions': ['recover', 'discard'],
+            'record_only_cleanup': True,
+            'record_only_plan_kind': 'pulsar-acquisition-record-cleanup-plan',
             'plan_kind': 'pulsar-acquisition-recovery-plan',
             'result_kinds': ['pulsar-acquisition-result', 'pulsar-acquisition-discarded'],
         },

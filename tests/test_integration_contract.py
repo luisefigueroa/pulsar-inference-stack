@@ -34,6 +34,8 @@ class IntegrationContract(unittest.TestCase):
     def test_file_level_acquisition_recovery(self):
         self.assertEqual(integration_contract.contract()["acquisition_recovery"], {
             "schema_version": 1, "actions": ["recover", "discard"],
+            "record_only_cleanup": True,
+            "record_only_plan_kind": "pulsar-acquisition-record-cleanup-plan",
             "plan_kind": "pulsar-acquisition-recovery-plan",
             "result_kinds": ["pulsar-acquisition-result", "pulsar-acquisition-discarded"]})
 

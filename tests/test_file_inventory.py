@@ -343,6 +343,26 @@ class Page(unittest.TestCase):
             render(document, writer=TerminalWriter(width=width, stream=output), **options)
         return output.getvalue()
 
+    def test_only_review_discard_when_cleanup_has_started(self):
+        info = dict(model_id="fixture/model", snapshot_revision="a" * 40, acquisition_id="b" * 32, phase="discarding")
+        item = dict(path="/fixture/pulsar-homes/.pending-" + info["acquisition_id"], kind="incomplete", acquisition=info)
+        document = self.document([self.node("1", unidentified=[item])], [])
+        for remaining in (False, True):
+            if remaining:
+                info.update(cleanup_scope="record_only", stage_state="absent")
+            for width in (32, 44, 100):
+                text = self.text(document, width)
+                flat = " ".join(text.split())
+                self.assertNotIn("--recover", flat)
+                self.assertIn("--discard-acquisition ID --node NODE --plan", flat)
+                self.assertIn(info["acquisition_id"], text)
+                self.assertEqual("Only the acquisition record remains." in flat, remaining)
+                if remaining:
+                    self.assertIn("Interrupted download cleanup", text)
+                    self.assertIn(info["model_id"], text)
+                    self.assertTrue(all(len(line) <= width or line == info["snapshot_revision"]
+                                        for line in text.splitlines()))
+
     def test_words_fill_the_cells_at_100_columns_and_the_key_explains_only_what_is_shown(self):
         text = self.text(self.shared_model(), 100)
         lines = text.splitlines()

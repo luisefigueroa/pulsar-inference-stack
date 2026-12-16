@@ -227,7 +227,7 @@ recover_acquisition() {
   rank=$(model_physical_rank "$NODE")
   NODE="${CLUSTER_NODE_IDS[$rank]}"
   root=$(review_acquisition_location) || die "cannot select an unused recorded download on this node"
-  local -a scope=(home_root "$root" node_id "$NODE" acquisition_id "$ACQUISITION_ID")
+  local -a scope=(home_root "$root" node_id "$NODE" acquisition_id "$ACQUISITION_ID" action "$RECOVERY_ACTION")
   record=$(model_node "$rank" "$(model_node_request acquisition-record "${scope[@]}")") || die "cannot verify acquisition ownership"
   MODEL_ID=$(json_fields "$record" model_id)
   REVISION=$(json_fields "$record" snapshot_revision)
@@ -237,7 +237,7 @@ recover_acquisition() {
     check_acquisition_absence
     source=$(source_inventory_on_rank "$rank" "$MODEL_ID" "$REVISION") || die "cannot recheck the recorded source commit"
   fi
-  result=$(model_node "$rank" "$(model_node_request acquisition-transfer "${scope[@]}" action "$RECOVERY_ACTION" \
+  result=$(model_node "$rank" "$(model_node_request acquisition-transfer "${scope[@]}" \
     plan: "$([ "$PLAN" = 1 ] && echo true || echo false)" confirmed: "$([ "$YES" = 1 ] && echo true || echo false)" \
     review_token "$REVIEW_TOKEN" reserve "${PULSAR_HOT_RESERVE_BYTES:-}" source: "$source")") ||
     die "acquisition $ACQUISITION_ID did not finish. Inspect model files and preview again"

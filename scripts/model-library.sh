@@ -46,7 +46,7 @@ Options:
   --manifest FILE       Retained source manifest for lab storage
   --model-id ORG/NAME --model-commit COMMIT   Acquire only, before any spec: download, verify and record the home
   --recover ID          Resume a recorded download on --node after checking retained files
-  --discard-acquisition ID   Delete only this unfinished download on --node
+  --discard-acquisition ID   Discard the unfinished download or finish its cleanup on --node
   --review-token TOKEN  Use the same action's --plan token with --yes
   --manifest-out FILE   Save the resulting verified source manifest
   --plan                Preview; do not change model files or records

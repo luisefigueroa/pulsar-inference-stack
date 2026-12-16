@@ -624,8 +624,13 @@ def local_menu(cluster: Cluster, selected: str | None, *, info: bool, width: int
         pending = unfinished_downloads(cluster.files, cluster.names)
         length = id_width([row.acquisition_id for row in pending], minimum=8)
         for row in pending:
-            title = f"{row.model} @ {row.commit[:8]} · download {row.acquisition_id[:length]}"
-            rows.append((row.key, f"{title}\x1f  Unfinished download on {row.host}\x1f  Resume or discard…"))
+            if row.mode == "record_only":
+                title = f"{row.acquisition_id[:length]} · {row.model} @ {row.commit[:8]}"
+                rows.append((row.key, f"{title}\x1f  Acquisition record on {row.host}\x1f  Finish cleanup…"))
+            else:
+                title = f"{row.model} @ {row.commit[:8]} · download {row.acquisition_id[:length]}"
+                action = "Continue discard…" if row.mode == "discard" else "Resume or discard…"
+                rows.append((row.key, f"{title}\x1f  Unfinished download on {row.host}\x1f  {action}"))
         if not rows and not cluster.unread:
             print("note\tNo model file sets were identified. Registration can check unregistered files.")
         for key, label in rows:
@@ -1007,8 +1012,11 @@ def unfinished_guidance(cluster: Cluster, node: dict) -> tuple[list[dict], str]:
     recorded = len(loose) - len(unknown)
     if not recorded:
         return loose, ""
+    discarding = any(isinstance(item.get("acquisition"), dict) and item["acquisition"].get("phase") == "discarding"
+                     for item in loose)
+    review = "review available actions" if discarding else "review whether to resume or discard"
     return unknown, (f"{_count(recorded, 'unfinished download')} on {cluster.host(node['node_id'])}. "
-                     "Choose Models… → Models on this cluster… to review whether to resume or discard.")
+                     f"Choose Models… → Models on this cluster… to {review}.")
 
 
 def free_options(cluster: Cluster) -> tuple[list[dict], list[tuple[str, tuple[str, str] | None]]]:

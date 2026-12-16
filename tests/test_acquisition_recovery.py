@@ -1,14 +1,18 @@
 """Recovery boundaries on local synthetic stages, without network or real model data."""
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import fcntl
 import json
+import os
 from pathlib import Path
 import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
-from model_library import acquisition, node, source
+from model_library import acquisition, file_inventory, node, source
 from model_library.integrity import StorageError, directory
+from model_library.state import Store
 from tests.test_source_acquisition import upstream
 
 
@@ -241,6 +245,402 @@ class Recovery(unittest.TestCase):
         self.apply(self.call(action="discard"))
         self.assertFalse(self.stage.exists())
         self.assertFalse(self.record.exists())
+
+    def files(self, containers=(), **kwargs):
+        files = node.run(dict(self.scope, operation="inventory-files", **kwargs))
+        saved = dict(homes=[], views=[], manifests={}, specs={}, archives={}, issues=[])
+        return file_inventory.combine(saved, [dict(node_id="node-1", hostname="node-1",
+                                                  files=files, containers=containers)])
+
+    def select(self, document, action="discard"):
+        return acquisition.select(document, "node-1", self.key, action)
+
+    def interrupt_discard(self):
+        plan = self.call(action="discard")
+        remove = acquisition.remove_entries
+
+        def interrupt(stage, entries, selected):
+            remove(stage, entries, selected)
+            if not stage.exists():
+                raise StorageError("interrupted after stage removal")
+
+        with patch.object(acquisition, "remove_entries", side_effect=interrupt):
+            with self.assertRaisesRegex(StorageError, "interrupted after stage removal"):
+                self.apply(plan)
+        self.assertFalse(self.stage.exists())
+        self.assertEqual(json.loads(self.record.read_bytes())["record"]["phase"], "discarding")
+        return plan
+
+    def test_interruption_before_or_after_saving_discard_intent(self):
+        plan = self.call(action="discard")
+        before = self.record.read_bytes()
+        with patch.object(acquisition, "save", side_effect=StorageError("before save")):
+            with self.assertRaisesRegex(StorageError, "before save"):
+                self.apply(plan)
+        self.assertEqual(self.record.read_bytes(), before)
+        self.assertEqual(self.call()["blockers"], [])
+        with patch.object(acquisition, "remove_entries", side_effect=StorageError("before deletion")):
+            with self.assertRaisesRegex(StorageError, "before deletion"):
+                self.apply(plan)
+        self.assertEqual(acquisition.summary(self.stage, "node-1")["phase"], "discarding")
+        self.assertIn("discard already started", self.call()["blockers"][0])
+        with self.assertRaises(StorageError):
+            self.apply(self.call())
+        with self.assertRaises(StorageError):
+            self.apply(plan)
+        for name, data in self.data.items():
+            self.assertEqual((self.target / name).read_bytes(), data)
+        self.apply(self.call(action="discard"))
+        self.assertFalse(self.record.exists())
+        self.assertFalse(self.stage.exists())
+
+    def test_review_and_finish_only_the_remaining_record(self):
+        old = self.interrupt_discard()
+        before = self.record.read_bytes()
+        document = self.files()
+        item, = document["nodes"][0]["unidentified"]
+        self.assertEqual((item["kind"], item["path"]), ("incomplete", str(self.stage)))
+        info = dict(acquisition_id=self.key, model_id=self.inventory["model_id"],
+                    snapshot_revision=self.inventory["snapshot_revision"], phase="discarding",
+                    cleanup_scope="record_only", stage_state="absent")
+        self.assertEqual(item["acquisition"], info)
+        self.assertEqual(self.select(document), str(self.root))
+        with self.assertRaises(StorageError):
+            self.select(document, "recover")
+        with self.assertRaises(StorageError):
+            self.call()
+        with self.assertRaises(StorageError):
+            self.apply(old)
+
+        sibling = node.run(dict(self.scope, operation="begin-source", source=self.inventory))
+        other_record = self.record.with_name(sibling["acquisition_id"] + ".json")
+        other_data = other_record.read_bytes()
+        with patch.object(acquisition, "remove_entries", side_effect=AssertionError), \
+                patch.object(acquisition, "run_downloader", side_effect=AssertionError):
+            plan = self.call(action="discard", source=None)
+            expected = dict(kind="pulsar-acquisition-record-cleanup-plan", action="discard", selected_node="node-1",
+                            acquisition_id=self.key, cleanup_scope="record_only", stage_state="absent",
+                            total_files=len(self.data), missing_files=len(self.data),
+                            total_bytes=sum(map(len, self.data.values())), verified_files=0, invalid_files=0,
+                            verified_bytes=0, download_bytes=0, reclaimable_bytes=0, blockers=[])
+            self.assertEqual({key: plan[key] for key in expected}, expected)
+            self.assertNotEqual(plan["review_token"], old["review_token"])
+            self.assertEqual(self.record.read_bytes(), before)
+            self.assertFalse(self.stage.exists())
+            receipt = self.apply(plan, source=None)
+        self.assertEqual(receipt["kind"], "pulsar-acquisition-discarded")
+        for key in ("acquisition_id", "cleanup_scope", "stage_state", "selected_node", "model_id", "snapshot_revision"):
+            self.assertEqual(receipt[key], plan[key])
+        self.assertFalse(self.record.exists())
+        self.assertFalse(self.stage.exists())
+        self.assertEqual(other_record.read_bytes(), other_data)
+        self.assertTrue(Path(sibling["path"]).is_dir())
+        remaining, = self.files()["nodes"][0]["unidentified"]
+        self.assertEqual(remaining["acquisition"]["acquisition_id"], sibling["acquisition_id"])
+        self.assertNotIn("cleanup_scope", remaining["acquisition"])
+
+    def test_failed_record_unlink_and_lost_success_receipt(self):
+        plan = self.call(action="discard")
+        unlink = os.unlink
+
+        def fail_record(name, **kwargs):
+            if name == self.record.name:
+                raise PermissionError("record unlink denied")
+            unlink(name, **kwargs)
+
+        with patch("os.unlink", side_effect=fail_record) as attempted:
+            with self.assertRaises(StorageError):
+                self.apply(plan)
+        self.assertIn(self.record.name, [call.args[0] for call in attempted.call_args_list])
+        self.assertFalse(self.stage.exists())
+        self.assertEqual(self.select(self.files()), str(self.root))
+        with self.assertRaises(StorageError):
+            self.apply(plan)
+        fresh = self.call(action="discard")
+        self.apply(fresh)  # Simulate a controller losing the response.
+        self.assertFalse(self.record.exists())
+        self.assertEqual(self.files()["nodes"][0]["unidentified"], [])
+        with self.assertRaises(StorageError):
+            self.apply(fresh)
+        with self.assertRaises(StorageError):
+            self.call(action="discard")
+
+    def test_record_cleanup_requires_its_own_token_and_explicit_confirmation(self):
+        recover = self.call()
+        discard = self.interrupt_discard()
+        plan = self.call(action="discard")
+        before = self.record.read_bytes()
+        for request in (dict(confirmed=True), dict(review_token=plan["review_token"]),
+                        dict(confirmed=True, review_token=recover["review_token"]),
+                        dict(confirmed=True, review_token=discard["review_token"])):
+            with self.subTest(request=request), self.assertRaises(StorageError):
+                self.call(action="discard", plan=False, **request)
+        for action in ("recover", "fresh"):
+            with self.subTest(action=action), self.assertRaises(StorageError):
+                self.call(action=action, plan=False, confirmed=True, review_token=plan["review_token"])
+        self.assertEqual(self.record.read_bytes(), before)
+
+    def assert_record_protected(self):
+        before = self.record.read_bytes()
+        with self.assertRaises(StorageError):
+            self.select(self.files())
+        with self.assertRaises(StorageError):
+            self.call(action="discard")
+        self.assertEqual(self.record.read_bytes(), before)
+
+    def test_invalid_or_misdirected_records_cannot_authorize_cleanup(self):
+        self.interrupt_discard()
+        original = json.loads(self.record.read_bytes())
+        self.record.write_text(json.dumps({**original, "digest": "f" * 64}))
+        self.assert_record_protected()
+        for change in (dict(schema_version=True), dict(node_id="another"), dict(acquisition_id="b" * 32),
+                       dict(stage=str(self.root / "elsewhere")), dict(stage=str(self.stage.parent / ".." / "other")),
+                       dict(stage_identity=[True, 2]), dict(snapshot_identity=[]), dict(generation=None), {}):
+            with self.subTest(change=change):
+                record = {**original["record"], **change}
+                if not change:
+                    del record["source"]
+                self.record.write_text(json.dumps(dict(record=record, digest=acquisition.digest(record))))
+                self.assert_record_protected()
+
+    def test_linked_or_nonprivate_records_cannot_authorize_cleanup(self):
+        self.interrupt_discard()
+        for path, mode in ((self.record, 0o644), (self.record.parent, 0o755)):
+            private = path.stat().st_mode & 0o777
+            path.chmod(mode)
+            self.assert_record_protected()
+            path.chmod(private)
+
+        real_stat = os.stat
+
+        def other_owner(name, *args, **kwargs):
+            info = real_stat(name, *args, **kwargs)
+            if name == self.record.name:
+                return os.stat_result((*info[:4], info.st_uid + 1, *info[5:]))
+            return info
+
+        with patch("os.stat", side_effect=other_owner):
+            self.assert_record_protected()
+        other = self.record.rename(self.root / "other")
+        for link in (self.record.hardlink_to, self.record.symlink_to):
+            link(other)
+            self.assert_record_protected()
+            self.record.unlink()
+
+    def test_missing_stage_without_discard_intent_is_reported_and_preserved(self):
+        record = json.loads(self.record.read_bytes())["record"]
+        manifest = source.verify_download(self.target, self.inventory)
+        self.stage.rename(self.root / "moved")
+        for phase in ("created", "downloading", "verifying", "publishing"):
+            with self.subTest(phase=phase):
+                acquisition.save(self.record, record, phase,
+                                 manifest_id=manifest["manifest_id"] if phase == "publishing" else None)
+                item, = self.files()["nodes"][0]["unidentified"]
+                self.assertEqual((item["kind"], item["path"]), ("home", str(self.stage)))
+                self.assertIn(phase, item["reason"])
+                self.assertIn("absent", item["reason"])
+                self.assertNotIn("acquisition", item)
+                self.assert_record_protected()
+                with self.assertRaises(StorageError):
+                    self.call()
+
+    def test_unknown_stage_or_unavailable_namespace_cannot_prove_absence(self):
+        self.interrupt_discard()
+        plan = self.call(action="discard")
+        real_stat = os.stat
+
+        def denied(name, *args, **kwargs):
+            if name == self.stage.name:
+                raise PermissionError("cannot inspect stage")
+            return real_stat(name, *args, **kwargs)
+
+        with patch("os.stat", side_effect=denied):
+            item, = self.files()["nodes"][0]["unidentified"]
+            self.assertIn("unknown", item["reason"])
+            self.assertNotIn("acquisition", item)
+            self.assert_record_protected()
+            with self.assertRaises(StorageError):
+                self.apply(plan)
+        self.stage.parent.rename(self.root / "unavailable")
+        self.assert_record_protected()
+        with self.assertRaises(StorageError):
+            self.apply(plan)
+
+    def test_changed_storage_device_is_not_an_absent_stage(self):
+        self.interrupt_discard()
+        record = json.loads(self.record.read_bytes())["record"]
+        record["stage_identity"][0] += 1
+        acquisition.save(self.record, record, "discarding")
+        item, = self.files()["nodes"][0]["unidentified"]
+        self.assertNotIn("acquisition", item)
+        self.assertIn("unknown", item["reason"])
+        self.assert_record_protected()
+
+    def test_replacement_after_review_protects_record_and_foreign_data(self):
+        foreign = self.root / "foreign"
+        foreign.mkdir()
+        self.interrupt_discard()
+        plan = self.call(action="discard")
+        payload = foreign / "payload"
+        payload.write_bytes(b"preserve")
+        self.stage.symlink_to(foreign)
+        self.assert_record_protected()
+        with self.assertRaises(StorageError):
+            self.apply(plan)
+        self.stage.unlink()
+        foreign.rename(self.stage)
+        self.assert_record_protected()
+        with self.assertRaises(StorageError):
+            self.apply(plan)
+        self.assertEqual((self.stage / "payload").read_bytes(), b"preserve")
+
+    def test_ambiguous_or_incomplete_home_inventory_refuses_record_cleanup(self):
+        self.interrupt_discard()
+        other = self.root / "another"
+        stage, path = acquisition.paths(other, self.key)
+        stage.parent.mkdir(parents=True)
+        path.parent.mkdir(mode=0o700)
+        record = json.loads(self.record.read_bytes())["record"]
+        acquisition.save(path, {**record, "stage": str(stage)}, "discarding", new=True)
+        document = self.files(home_roots=[str(other)])
+        self.assertEqual(len(document["nodes"][0]["unidentified"]), 2)
+        with self.assertRaises(StorageError):
+            self.select(document)
+        document = self.files()
+        scope, = [s for s in document["nodes"][0]["scopes"] if s["kind"] == "home"]
+        for status in ("partial", "unknown"):
+            scope["status"] = status
+            with self.subTest(status=status), self.assertRaises(StorageError):
+                self.select(document)
+        self.assertTrue(path.is_file())
+        self.assertTrue(self.record.is_file())
+
+        # An invalid record and a failed scan must not hide an ambiguous ID.
+        path.write_text("{}")
+        with self.assertRaises(StorageError):
+            self.select(self.files(home_roots=[str(other)]))
+        vanished = "c" * 64
+        (stage.parent / vanished).mkdir()
+        real_stat = os.stat
+
+        def missing(name, *args, **kwargs):
+            if name == vanished:
+                raise FileNotFoundError("child disappeared")
+            return real_stat(name, *args, **kwargs)
+
+        with patch("os.stat", side_effect=missing):
+            document = self.files(home_roots=[str(other)])
+        scope, = [s for s in document["nodes"][0]["scopes"] if s["path"] == str(stage.parent)]
+        self.assertEqual(scope["status"], "unknown")
+        with self.assertRaises(StorageError):
+            self.select(document)
+        self.assertTrue(self.record.is_file())
+
+    def test_original_discard_excludes_cleanup_until_it_releases_the_lock(self):
+        plan = self.call(action="discard")
+        remove = acquisition.remove_entries
+        attempts = []
+
+        def compete(stage, entries, selected):
+            remove(stage, entries, selected)
+            if not stage.exists():
+                with self.assertRaisesRegex(StorageError, "cleanup already active"):
+                    self.call(action="discard")
+                attempts.append(self.record.is_file())
+
+        with patch.object(acquisition, "remove_entries", side_effect=compete):
+            self.apply(plan)
+        self.assertEqual(attempts, [True])
+        self.assertFalse(self.record.exists())
+
+    def test_two_controllers_cannot_both_finish_the_same_record(self):
+        self.interrupt_discard()
+        plan = self.call(action="discard")
+        with directory(self.record.parent) as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with self.assertRaises(StorageError):
+                self.apply(plan)
+        self.assertTrue(self.record.exists())
+        ready = Barrier(2)
+
+        def finish():
+            ready.wait(timeout=5)
+            try:
+                return self.apply(plan)["kind"]
+            except StorageError:
+                return "refused"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = [pool.submit(finish) for _ in range(2)]
+            self.assertCountEqual([attempt.result() for attempt in attempts],
+                                  ["pulsar-acquisition-discarded", "refused"])
+        self.assertFalse(self.record.exists())
+
+    def test_record_review_expires_on_replacement_generation_or_content_change(self):
+        self.interrupt_discard()
+        for change in ("replacement", "generation", "content"):
+            with self.subTest(change=change):
+                plan = self.call(action="discard")
+                record = json.loads(self.record.read_bytes())["record"]
+                if change == "replacement":
+                    original = self.record.rename(self.root / "original")
+                    self.record.write_bytes(original.read_bytes())
+                    self.record.chmod(0o600)
+                else:
+                    if change == "generation":
+                        record["generation"] = "f" * 32
+                    else:
+                        record["source"]["model_id"] = "another/model"
+                    self.record.write_text(json.dumps(dict(record=record, digest=acquisition.digest(record))))
+                before = self.record.read_bytes()
+                self.assertNotEqual(self.call(action="discard")["review_token"], plan["review_token"])
+                with self.assertRaises(StorageError):
+                    self.apply(plan)
+                self.assertEqual(self.record.read_bytes(), before)
+
+    def test_record_cleanup_excludes_container_managed_location_and_preparation(self):
+        self.interrupt_discard()
+        plan = self.call(action="discard")
+        for containers in (None, [dict(mounts=[str(self.stage.parent)])], [dict(mounts=[str(self.record)])]):
+            with self.subTest(containers=containers), self.assertRaises(StorageError):
+                self.select(self.files(containers))
+        document = self.files()
+        location = dict(node_id="node-1", kind="prepared", state="missing")
+        document["snapshots"].append(dict(model_id="other/model", model_commit="c" * 40, locations=[location]))
+        for path in (self.target, self.record.parent):
+            location["hub_path"] = str(path)
+            with self.subTest(path=path), self.assertRaises(StorageError):
+                self.select(document)
+        store = Store(self.root / "views" / ".pulsar-node")
+        store.put("transactions", "b" * 64, dict(node_id="node-1", stage=str(self.stage), spec_id="c" * 64))
+        self.assert_record_protected()
+        with self.assertRaises(StorageError):
+            self.apply(plan)
+        self.assertTrue(self.record.exists())
+
+    def test_saved_and_observed_payload_conflicts_survive_inventory_join(self):
+        self.interrupt_discard()
+        hub = self.root / "elsewhere"
+        location = dict(node_id="node-1", kind="home", hub_path=str(hub), path=str(self.record),
+                        snapshot_manifest_id="e" * 64, verified_at="now", state="missing")
+        saved = dict(homes=[location], views=[], manifests={}, specs={}, archives={}, issues=[])
+        files = node.run(dict(self.scope, operation="inventory-files"))
+        files["locations"].append({**location, "path": str(hub / "payload")})
+        observation = dict(node_id="node-1", hostname="node-1", files=files, containers=[])
+        with self.assertRaises(StorageError):
+            self.select(file_inventory.combine(saved, [observation]))
+        saved["homes"] = []
+        document = file_inventory.combine(saved, [observation])
+        self.assertEqual(self.select(document), str(self.root))
+        observed = document["snapshots"][0]["locations"][0]
+        observed["path"] = str(self.record)
+        with self.assertRaises(StorageError):
+            self.select(document)
+        observed["path"] = str(hub / "payload")
+        observed["bindings"] = [dict(path=str(self.target))]
+        with self.assertRaises(StorageError):
+            self.select(document)
+        self.assertTrue(self.record.is_file())
 
     def test_departed_node_only_blocks_relevant_unresolved_home(self):
         from model_library.file_inventory import OUTSIDE_MEMBERSHIP

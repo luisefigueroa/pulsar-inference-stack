@@ -1986,6 +1986,117 @@ class UnfinishedDownloads(Menu):
         self.assertEqual(self.menus()[-1], ["Models on this cluster", "Refresh model information", "Back"])
         self.assertFalse(self.manifest.parent.exists())
 
+    def record_only(self):
+        self.scan["nodes"][1]["unidentified"][0]["path"] = f"/fixture/homes/.pending-{self.ID}"
+        self.record.update(phase="discarding", cleanup_scope="record_only", stage_state="absent")
+        self.fixture("files", envelope(self.scan))
+        self.preview.update(kind="pulsar-acquisition-record-cleanup-plan", action="discard",
+                            cleanup_scope="record_only", stage_state="absent",
+                            download_bytes=0, reclaimable_bytes=0, verified_bytes=0,
+                            verified_files=0, invalid_files=0, missing_files=3)
+        self.fixture("acquire-plan", envelope(self.preview))
+
+    def test_finish_cleanup_reviews_only_the_record_and_refreshes_the_list(self):
+        self.record_only()
+        self.fixture("files", envelope(files([])), nth=2)
+        text = self.walk("0", "Finish cleanup…", "Remove acquisition record", "Continue", "enter", ROWS="8")
+        self.assertIn("Acquisition record on spark-2", " ".join(self.menus()[0]))
+        self.assertEqual(self.menus()[1], ["Download recovery", "Finish cleanup…", "Back"])
+        self.assertEqual(self.menus()[2], ["Finish cleanup", "Cancel", "Remove acquisition record"])
+        for part in (NEW, COMMIT, "spark-2", self.ID, "The staging directory is absent.",
+                     "Remove only the acquisition record.", "No model files will change."):
+            self.assertIn(part, text)
+        for part in ("Resume", "Permanently", "discard files", "verified files"):
+            self.assertNotIn(part, text + self.choose_log.read_text())
+        self.assertEqual(self.commands(), SCAN + [self.DISCARD + " --plan --json",
+                         f"{self.DISCARD} --review-token {self.TOKEN} --yes"] + SCAN)
+        self.assertEqual(self.menus()[-1], ["Models on this cluster", "Refresh model information", "Back"])
+        self.assertFalse(self.manifest.parent.exists())
+
+    def test_cleanup_defaults_back_then_cancel_and_never_applies_on_interrupt(self):
+        self.record_only()
+        for answer in ("enter", "esc", "ctrl-c"):
+            for choices in ([], ["Finish cleanup…"]):
+                with self.subTest(answer=answer, choices=choices):
+                    self.walk("0", *choices, answer, "Back", rc=130 if answer == "ctrl-c" else 0)
+                    self.assertIn("Download recovery\t1", self.default_log.read_text())
+                    if choices:
+                        self.assertIn("Finish cleanup\t0", self.default_log.read_text())
+                    self.assertEqual(self.commands(), SCAN + ([self.DISCARD + " --plan --json"] if choices else []))
+                    self.assertFalse(self.manifest.parent.exists())
+
+    def test_cleanup_refuses_changed_scope_identity_or_file_state_before_confirmation(self):
+        self.record_only()
+        for change in ({"cleanup_scope": "stage"}, {"stage_state": "present"}, {"action": "recover"},
+                       {"selected_node": "n0"}, {"acquisition_id": "d" * 32}, {"model_id": "other/model"},
+                       {"snapshot_revision": "d" * 40}, {"download_bytes": 1}, {"reclaimable_bytes": 1},
+                       {"verified_bytes": 1}, {"verified_files": 1, "missing_files": 2},
+                       {"invalid_files": 1, "missing_files": 2}, {"review_token": ""}):
+            with self.subTest(change=change):
+                self.fixture("acquire-plan", envelope(dict(self.preview, **change)))
+                self.walk("0", "Finish cleanup…", "Continue", "Back")
+                self.assertNotIn("Remove acquisition record", self.choose_log.read_text())
+                self.assertEqual(self.commands(), SCAN + [self.DISCARD + " --plan --json"] + SCAN)
+
+    def test_record_and_file_discard_plans_cannot_substitute_for_each_other(self):
+        ordinary = dict(self.preview, action="discard", download_bytes=0)
+        self.record_only()
+        self.fixture("acquire-plan", envelope(ordinary))
+        self.walk("0", "Finish cleanup…", "Continue", "Back")
+        self.assertNotIn("Remove acquisition record", self.choose_log.read_text())
+        self.assertEqual(self.ran(), [])
+        del self.record["cleanup_scope"], self.record["stage_state"]
+        self.fixture("files", envelope(self.scan))
+        self.fixture("acquire-plan", envelope(self.preview))
+        self.walk("0", "Continue discard…", "Continue", "Back")
+        self.assertNotIn("Permanently discard files", self.choose_log.read_text())
+        self.assertEqual(self.ran(), [])
+
+    def test_unconfirmed_record_cleanup_has_no_action(self):
+        self.record_only()
+        for change in ({"phase": "downloading"}, {"stage_state": "unknown"}, {"cleanup_scope": "unknown"}):
+            with self.subTest(change=change):
+                self.scan["nodes"][1]["unidentified"][0]["acquisition"] = dict(self.record, **change)
+                self.fixture("files", envelope(self.scan))
+                self.walk("Back")
+                self.assertEqual(self.menus()[0], ["Models on this cluster", "Refresh model information", "Back"])
+                self.assertEqual(self.commands(), SCAN)
+
+    def test_interrupted_discard_with_files_never_offers_resume_and_keeps_file_confirmation(self):
+        self.record["phase"] = "discarding"
+        self.fixture("files", envelope(self.scan))
+        self.fixture("acquire-plan", envelope(dict(self.preview, action="discard", download_bytes=0)))
+        text = self.walk("0", "Continue discard…", "enter", "Back")
+        self.assertEqual(self.menus()[1], ["Download recovery", "Continue discard…", "Back"])
+        self.assertEqual(self.menus()[2], ["Continue discard", "Cancel", "Permanently discard files"])
+        self.assertNotIn("Resume", self.choose_log.read_text())
+        self.assertIn("Permanently delete only this unfinished download", text)
+        self.assertEqual(self.commands(), SCAN + [self.DISCARD + " --plan --json"])
+
+    def test_failed_cleanup_rechecks_the_inventory_once_and_never_replays(self):
+        self.record_only()
+        for rc in (1, 130):
+            with self.subTest(rc=rc):
+                self.fixture("acquire", rc=rc)
+                text = self.walk("0", "Finish cleanup…", "Remove acquisition record", "Continue", "Back")
+                self.assertIn("outcome is not confirmed", text)
+                self.assertIn("Finish cleanup…", " ".join(self.menus()[-1]))
+                self.assertEqual(self.commands(), SCAN + [self.DISCARD + " --plan --json",
+                                 f"{self.DISCARD} --review-token {self.TOKEN} --yes"] + SCAN)
+
+    def test_check_after_an_interrupted_download_offers_only_the_matching_record_cleanup(self):
+        self.record_only()
+        self.fixture("files", envelope(files([])), nth=1)
+        self.fixture("acquire-plan", acquire_plan(), nth=1)
+        self.fixture("acquire-plan", acquire_plan(), nth=2)
+        self.fixture("acquire", rc=130)
+        self.walk(NEW, "main", "spark-2", "Download 212 GiB to spark-2", "Check model files",
+                  "Finish cleanup…", "enter", flag="--download")
+        self.assertEqual(self.menus()[-2:], [["Download recovery", "Finish cleanup…", "Back"],
+                                             ["Finish cleanup", "Cancel", "Remove acquisition record"]])
+        self.assertEqual(len(self.ran()), 1)
+        self.assertEqual(self.commands()[-3:], SCAN + [self.DISCARD + " --plan --json"])
+
     def test_back_cancel_refresh_and_interrupt_never_apply(self):
         self.walk("0", "enter", "Refresh model information", "Back")
         self.assertEqual(self.commands(), SCAN + SCAN)
