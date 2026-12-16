@@ -25,6 +25,7 @@ SPEC_ID = re.compile(r"^[0-9a-f]{64}$")
 HEX = re.compile(r"^[0-9a-f]+$")
 FULL_ID_OPERATIONS = {"purge", "remove"}
 VALUE_OPTIONS = {
+    "--recover", "--discard-acquisition", "--review-token",
     "--snapshot", "--spec-file", "--manifest", "--model-id", "--model-commit",
     "--revision", "--node", "--placement-nodes", "--manifest-out", "--verification-jobs",
     "--override-file", "--memory-estimate-file", "--memory-estimate-id",

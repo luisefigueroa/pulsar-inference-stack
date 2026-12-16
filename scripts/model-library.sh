@@ -45,6 +45,9 @@ Options:
   --placement-nodes LIST  Ordered confirmed nodes for prepare/info/check
   --manifest FILE       Retained source manifest for lab storage
   --model-id ORG/NAME --model-commit COMMIT   Acquire only, before any spec: download, verify and record the home
+  --recover ID          Resume a recorded download on --node after checking retained files
+  --discard-acquisition ID   Delete only this unfinished download on --node
+  --review-token TOKEN  Use the same action's --plan token with --yes
   --manifest-out FILE   Save the resulting verified source manifest
   --plan                Preview; do not change model files or records
   --yes                 Confirm a model-byte or retention mutation
@@ -69,8 +72,22 @@ NODE="" PLACEMENT_NODES="" YES=0 PLAN=0 JSON=0 FULL=0 MANIFEST_OUT="" ADOPT_UNRE
 VERIFICATION_JOBS=3
 GRANT_FLARE_ACCESS=0
 PREPARE_VERIFICATION_DIR=""
+RECOVERY_ACTION="" ACQUISITION_ID="" REVIEW_TOKEN="" RECOVERY_OPTIONS=" " RECOVERY_CONFLICT=0
 while [ $# -gt 0 ]; do
   case "$1" in
+    --recover|--discard-acquisition|--review-token|--node|--manifest-out|--plan|--yes|--json)
+      if [[ "$RECOVERY_OPTIONS" == *" $1 "* ]]; then RECOVERY_CONFLICT=1; fi
+      RECOVERY_OPTIONS+="$1 " ;;
+    *) RECOVERY_CONFLICT=1 ;;
+  esac
+  case "$1" in
+    --recover|--discard-acquisition)
+      [ -z "$RECOVERY_ACTION" ] && [[ "${2:-}" =~ ^[0-9a-f]{32}$ ]] || usage_die "select one valid acquisition ID"
+      if [ "$1" = --recover ]; then RECOVERY_ACTION=recover; else RECOVERY_ACTION=discard; fi
+      ACQUISITION_ID="$2"; shift ;;
+    --review-token)
+      [[ "${2:-}" =~ ^[0-9a-f]{64}$ ]] || usage_die "supply the exact review token from --plan"
+      REVIEW_TOKEN="$2"; shift ;;
     --snapshot|--spec-file|--manifest|--model-id|--model-commit|--revision|--node|--placement-nodes|--manifest-out|--verification-jobs)
       [ $# -ge 2 ] || usage_die "$1 needs a value"
       case "$1" in
@@ -101,6 +118,16 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+if [ -n "$RECOVERY_ACTION$REVIEW_TOKEN" ]; then
+  [ "$OP" = acquire ] && [ -n "$ACQUISITION_ID" ] && [ -n "$NODE" ] && [ -z "$SPEC_FILE" ] &&
+    [ "$RECOVERY_CONFLICT" = 0 ] || usage_die "acquisition recovery requires one action, --node and no other source options"
+  if [ "$PLAN" = 1 ]; then
+    [ -z "$REVIEW_TOKEN$MANIFEST_OUT" ] || usage_die "preview without a review token or manifest output"
+  else
+    [ "$YES" = 1 ] && [ -n "$REVIEW_TOKEN" ] || usage_die "first use --plan, then confirm with --review-token TOKEN --yes"
+    [ "$RECOVERY_ACTION" = recover ] || [ -z "$MANIFEST_OUT" ] || usage_die "discard cannot export a manifest"
+  fi
+fi
 case "$OP" in help|-h|--help) usage; exit 0 ;; esac
 [ -z "$PLACEMENT_NODES" ] || case "$OP" in prepare|info|check) : ;; *) usage_die "--placement-nodes applies only to prepare, info and check" ;; esac
 [ "$ADOPT_UNRECORDED" = 0 ] || [ "$OP" = prepare ] || usage_die "--adopt-unrecorded applies only to prepare"
@@ -178,7 +205,7 @@ if [ "$PLAN" -eq 0 ] && [ "$OP" != files ]; then
   esac
 fi
 case "$OP" in
-  acquire) acquire_model ;;
+  acquire) if [ -n "$RECOVERY_ACTION" ]; then recover_acquisition; else acquire_model; fi ;;
   prepare) prepare_model ;;
   info) result=$(prepared_info) || exit $?; emit_result "$result" ;;
   check) check_rc=0; check_model || check_rc=$?; check_result "$check_rc" ;;

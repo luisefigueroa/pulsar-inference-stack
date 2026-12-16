@@ -619,7 +619,13 @@ def local_menu(cluster: Cluster, selected: str | None, *, info: bool, width: int
         print("note\tFile information " + (age_text(age) if age is not None else "of unknown age"))
         if cluster.unread:
             print(f"note\tFiles unknown on {cluster.hosts(cluster.unread)}. Refresh before changing files.")
+        from scripts.download_page import unfinished_downloads
         rows = local_models(cluster)
+        pending = unfinished_downloads(cluster.files, cluster.names)
+        length = id_width([row.acquisition_id for row in pending], minimum=8)
+        for row in pending:
+            title = f"{row.model} @ {row.commit[:8]} · download {row.acquisition_id[:length]}"
+            rows.append((row.key, f"{title}\x1f  Unfinished download on {row.host}\x1f  Resume or discard…"))
         if not rows and not cluster.unread:
             print("note\tNo model file sets were identified. Registration can check unregistered files.")
         for key, label in rows:
@@ -993,6 +999,18 @@ def _after_copy_removal(cluster: Cluster, spec: str, *, plan: bool) -> str:
     return f"Its home on {hosts}{detail} stays, so serving it again copies from there, with no download."
 
 
+def unfinished_guidance(cluster: Cluster, node: dict) -> tuple[list[dict], str]:
+    """Recovery belongs to Models. Registration and Free up space never change unfinished downloads."""
+    loose = [item for item in node.get("unidentified") or []
+             if item.get("kind") == "incomplete" and not item.get("preparation_spec_id")]
+    unknown = [item for item in loose if not item.get("acquisition")]
+    recorded = len(loose) - len(unknown)
+    if not recorded:
+        return loose, ""
+    return unknown, (f"{_count(recorded, 'unfinished download')} on {cluster.host(node['node_id'])}. "
+                     "Choose Models… → Models on this cluster… to review whether to resume or discard.")
+
+
 def free_options(cluster: Cluster) -> tuple[list[dict], list[tuple[str, tuple[str, str] | None]]]:
     """(what can go, largest gain first; what cannot, each with the choice that lifts it or None).
 
@@ -1056,8 +1074,9 @@ def free_options(cluster: Cluster) -> tuple[list[dict], list[tuple[str, tuple[st
     removable += cluster_options(cluster, facts, blocked)
     removable += move_options(cluster)
     for item in [node for node in cluster.nodes]:
-        loose = [entry for entry in item.get("unidentified") or []
-                 if entry.get("kind") == "incomplete" and not entry.get("preparation_spec_id")]
+        loose, guidance = unfinished_guidance(cluster, item)
+        if guidance:
+            blocked.append((guidance, None))
         if loose:
             blocked.append((f"{_count(len(loose), 'unfinished download or copy', 'unfinished downloads or copies')} on "
                             f"{cluster.host(item['node_id'])} {'has' if len(loose) == 1 else 'have'} no record "
@@ -1772,8 +1791,9 @@ def find_items(cluster: Cluster, selected: str = "") -> dict:
                 item["nodes"].append(node)
             item.setdefault("folders", []).append([entry["snapshot_manifest_id"], node, location["hub_path"]])
     for node in cluster.nodes:
-        loose = [item for item in node.get("unidentified") or []
-                 if item.get("kind") == "incomplete" and not item.get("preparation_spec_id")]
+        loose, guidance = unfinished_guidance(cluster, node)
+        if guidance:
+            cannot.append(guidance)
         if loose and node["node_id"] not in cluster.unread:
             # "Never finished" says it once; "unfinished" before it would say it twice.
             cannot.append(f"{_count(len(loose), 'download or copy', 'downloads or copies')} on "

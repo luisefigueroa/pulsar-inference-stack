@@ -866,6 +866,13 @@ Home › Models › Models on this cluster › Model A
 When several specs share files, ask which spec to use for operations that require one.
 Return to the selected model after an operation while it still exists.
 
+A recorded unfinished download appears separately on its original machine.
+Offer **Resume download…**, **Discard unfinished download…** and **Back**. Start on **Back**.
+Request a fresh plan for the selected action. Match the ID, machine, model, revision and action.
+Show the file counts, remaining transfer and deletion scope. Block a mismatched or incomplete plan.
+Default to **Cancel** before **Resume download** or **Permanently discard files**.
+After an attempt, refresh the inventory. Never retry automatically.
+
 ### 6.5 Download a model without a recipe
 
 Retain the ability to download a Hugging Face model without a catalog recipe.
@@ -896,6 +903,10 @@ exists, preserve eligible move, backup, verification, and removal operations.
 
 When the manifest is missing, explain how downloading the same revision to
 the same machine can reuse verified files.
+
+After interruption, offer **Check model files**.
+Route a unique recorded match to the same unfinished download choices in **Models on this cluster…**.
+Never offer recovery for an unrecorded folder.
 
 ### 6.6 Register existing model files
 
@@ -1860,7 +1871,8 @@ remains unmeasured.
 | Investigate a missing machine | Cluster | Health check and discovery provide recovery choices. |
 | Configure an archive location | Cluster or Storage | The same editor updates the effective configuration. |
 | Investigate startup failure | Help and troubleshooting | Diagnosis identifies a corrective action. |
-| Resume after an interrupted download | Models | File inspection establishes remaining work. |
+| Resume after an interrupted download | Models | Verify retained files and request only missing or invalid files. |
+| Discard an unfinished download | Models | An independent review protects unrelated files. |
 | Recover from a failed switch | Running services or failure screen | User can inspect and restore an eligible service. |
 
 ### Usability targets

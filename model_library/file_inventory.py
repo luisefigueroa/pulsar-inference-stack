@@ -612,7 +612,12 @@ def render(document: dict, *, writer=None, snapshot: str | None = None, menu: bo
             for item in node["unidentified"]:
                 if item["kind"] == "incomplete":
                     spec = item.get("preparation_spec_id")
-                    if spec and item.get("reason") == MISSING_STAGE:
+                    if info := item.get("acquisition"):
+                        line("Unfinished download", f"{info['model_id']} at {info['snapshot_revision']} "
+                             f"({info['phase']}) — {item['path']}")
+                        out.emit(info["acquisition_id"])
+                        line("Review", "Use model acquire --recover ID or --discard-acquisition ID with --node NODE --plan.")
+                    elif spec and item.get("reason") == MISSING_STAGE:
                         line("Unfinished copy", f"{item['path']} — staging directory absent. Purge on {spec} clears "
                              "its record and any matching files at the destination.")
                     else:

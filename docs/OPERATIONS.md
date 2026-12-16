@@ -296,6 +296,7 @@ choose **What the labels mean**. JSON output keeps its own values
 | Model files: none on this node | The folder does not exist on that node, so nothing is stored there yet. |
 | Model files: partly checked | Pulsar read the folder, but some items in it were not recognized; see the **Not recognized** lines. |
 | Model files: could not be checked | Pulsar could not read the folder; the reason follows the line. Fix the access, then choose **Refresh**. |
+| Model files: Unfinished download | A recorded acquisition with an ID. Review it before resuming or discarding its files. |
 | Model files: Unfinished copy | A download or preparation that has not finished: still running, or interrupted. Pulsar doesn't serve from it. When the line names a spec, the node recorded that preparation and Purge on that spec removes it; otherwise no Pulsar command removes it. |
 | Model files: Not recognized | An item in a Pulsar folder that is not a model snapshot Pulsar can identify; the reason follows its path. Pulsar changes nothing. |
 | Model files: view only | No catalog spec uses these files, so Pulsar has no cleanup for them. Nothing was changed. |
@@ -894,6 +895,7 @@ After a failure or interruption, choose **Check model files**.
 Pulsar checks the original machine and the saved manifest.
 If both match the registered files, choose **Manage downloaded model…**.
 If the scan is incomplete, refresh model information first.
+For an identified unfinished download, [review the recorded files](#recover-an-interrupted-download).
 Otherwise, **Review download again…** requests a new plan for the exact commit.
 The cursor starts on **Back** during recovery and **Cancel** on the new plan.
 
@@ -909,6 +911,40 @@ shows `reuse matching existing files` and `--yes` records the reuse without a
 download. The saved manifest file is the input for the spec's
 `snapshot_manifest`. A spec whose manifest differs from the verified files is
 refused rather than downloaded again.
+
+### Recover an interrupted download
+
+Use **Models… → Models on this cluster…** or **Check model files** after an interruption.
+Select the unfinished download on its original machine.
+Choose **Resume download…** or **Discard unfinished download…**. Each review starts on **Cancel**.
+Check the model, exact commit, node, file counts and remaining transfer before confirming.
+
+From the command line, find the acquisition ID and node. Preview only the intended action.
+
+```sh
+./pulsar model files
+./pulsar model acquire --recover ID --node NODE --plan
+./pulsar model acquire --discard-acquisition ID --node NODE --plan
+```
+
+Wait for the previous writer to stop. Each preview reads the retained files and checks their hashes.
+Resume also checks the pinned upstream inventory, other homes, archives, free space and storage reserve.
+A verified file stays in place. Pulsar downloads missing or invalid files in full.
+The cleanup estimate credits allocated space from invalid files and old download data.
+Pulsar checks actual free space again after cleanup. The byte estimate excludes new temporary download storage. The downloader can need more space.
+A completed transfer still requires verification and registration.
+
+If the plan has no blockers and you accept it, replace `--plan` with `--review-token TOKEN --yes`.
+Use the token from that action. Resume accepts an optional new `--manifest-out FILE`.
+A changed review requires a new preview. An interrupted retry keeps the same ID.
+**Permanently discard files** deletes the recorded stage, its private download cache and its record.
+If discard stops partway, preview discard again with the same ID. Resume stays blocked after deletion starts.
+Discard does not contact the Hub. It cannot remove a published home.
+
+Pulsar refuses recovery for an unrecorded folder, an unexpected file, a link, a nested mount or a container reference.
+It also refuses when the filesystem cannot check for writers with Linux file leases.
+Legacy stages remain untouched. If publication finished before registration failed, preview the original acquisition again.
+Check for `reuse` before confirming. This registers the existing home without another download.
 
 ### Prepare all serving nodes
 
@@ -1704,7 +1740,8 @@ saved records. It does not search the filesystem broadly, follow internal
 symlinks, register discovered files, or change model-library records; a home
 folder no record names is a reason to try **Download**, whose plan registers it
 (see [Restore after controller loss](#restore-after-controller-loss)). A download
-or preparation that has not finished (still running, or interrupted) appears as
+with a valid acquisition record appears as an [Unfinished download](#recover-an-interrupted-download).
+Other staging, including an unfinished preparation, appears as
 an **Unfinished copy** under its node, and an unidentified managed path as
 **Not recognized**; this page changes neither. When the node recorded an
 unfinished preparation, its line names the spec, and Purge on that spec removes
@@ -2297,6 +2334,7 @@ See the
 **Models on this cluster…** lists the files and machines from the last scan.
 It checks files and disk space when fresh observations are unavailable.
 **Refresh model information** requests another scan.
+A recorded [unfinished download](#recover-an-interrupted-download) has a separate entry for recovery.
 
 Choose a model revision. **Files and locations** shows the full revision,
 manifest and locations. When several recipes use the same files, select the
@@ -2372,6 +2410,8 @@ machines before you approve any change.
 
 | Choice | Effect | Command |
 | --- | --- | --- |
+| **Models on this cluster… → Resume download…** | Check retained files and review the remaining transfer. | `./pulsar model acquire --recover ID --node NODE --plan` |
+| **Models on this cluster… → Discard unfinished download…** | Review permanent removal of the selected stage. | `./pulsar model acquire --discard-acquisition ID --node NODE --plan` |
 | **Models… → Download a model without a recipe…** | Resolve the revision, review reusable files and save a manifest for the selected machine. | `./pulsar model acquire --model-id ORG/NAME --model-commit COMMIT --node NODE --manifest-out FILE --plan` |
 | **Models… → Browse catalog… → Prepare without starting…** | Review the original files, serving copies and image. Preparation never stops or starts a service. | `./pulsar model acquire`, `model restore`, `model prepare`, `image stage` as needed |
 | **Models on this cluster… → Protect serving copies…** or **Remove protection…** | Pin or unpin a recipe's copies. Its original files stay in place. | `./pulsar model pin SPEC --plan` or `./pulsar model unpin SPEC --plan` |

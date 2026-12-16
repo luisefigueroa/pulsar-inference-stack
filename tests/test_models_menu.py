@@ -1921,6 +1921,206 @@ def acquire_plan(action="download", search="searched", host="n1"):
     return envelope(document)
 
 
+class UnfinishedDownloads(Menu):
+    ID = "a" * 32
+    TOKEN = "b" * 64
+    RESUME = f"model acquire --recover {ID} --node n1"
+    DISCARD = f"model acquire --discard-acquisition {ID} --node n1"
+
+    def setUp(self):
+        super().setUp()
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text((ROOT / "scripts/ui.sh").read_text() + ui.read_text())
+        self.manifest = self.root / ".pulsar" / "manifests" / "org" / f"new-model@{COMMIT[:12]}.json"
+        self.scan = files([])
+        self.record = {"acquisition_id": self.ID, "model_id": NEW, "snapshot_revision": COMMIT, "phase": "downloading"}
+        self.scan["nodes"][1]["unidentified"] = [{"kind": "incomplete", "path": "/unused", "acquisition": self.record}]
+        self.fixture("files", envelope(self.scan))
+        self.preview = {"kind": "pulsar-acquisition-recovery-plan", "action": "recover", "selected_node": "n1",
+                        "acquisition_id": self.ID, "model_id": NEW, "snapshot_revision": COMMIT, "review_token": self.TOKEN,
+                        "verified_files": 1, "missing_files": 1, "invalid_files": 1, "total_files": 3,
+                        "verified_bytes": 100 * G, "download_bytes": 112 * G, "total_bytes": 212 * G,
+                        "available_bytes": 700 * G, "reserve_bytes": 50 * G, "blockers": []}
+        self.fixture("acquire-plan", envelope(self.preview))
+
+    def walk(self, *answers, flag="--local", rc=0, **extra):
+        self.again()
+        result = self.run_menu(answers, flag, PULSAR_MENU_PARENT="Home › Models", **extra)
+        self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
+        self.assert_plain_choices()
+        self.assertNotIn(self.TOKEN, result.stdout + result.stderr)
+        return self.text(result)
+
+    def test_resume_from_models_checks_the_exact_download_saves_its_manifest_and_refreshes(self):
+        from release_spec import build_snapshot_manifest
+        saved = build_snapshot_manifest(model_id=NEW, snapshot_revision=COMMIT, files=[
+            {"path": "weights.bin", "size": 3, "sha256": "b" * 64}])
+        self.fixture("files", envelope(files([entry(saved["manifest_id"], NEW, [home("n1")])])), nth=2)
+        self.fixture("saved", saved)
+        pulsar = self.root / "pulsar"
+        pulsar.write_text(pulsar.read_text().replace("key=acquire ;;",
+                          'key=acquire; cp "$FIXTURES/saved.json" "$MANIFEST" ;;'))
+        text = self.walk("0", "Resume download…", "Resume download", "Manage downloaded model…", "Back", "Back",
+                         MANIFEST=str(self.manifest), ROWS="8")
+        self.assertIn("Unfinished download on spark-2", " ".join(self.menus()[0]))
+        self.assertIn(f"Resume {NEW} on spark-2", text)
+        self.assertIn(f"Commit {COMMIT}", text)
+        self.assertIn("Verified 1 (100 GiB)", text)
+        self.assertIn("Missing 1 Invalid 1", text)
+        self.assertIn("Download 112 GiB", text)
+        self.assertIn("Available 700 GiB", text)
+        self.assertIn("Save a new manifest", text)
+        self.assertIn("Manage model", [menu[0] for menu in self.menus()])
+        self.assertEqual(self.commands(), SCAN + [self.RESUME + " --plan --json",
+                         f"{self.RESUME} --manifest-out {self.manifest} --review-token {self.TOKEN} --yes"] + SCAN)
+
+    def test_discard_requires_its_own_plan_and_confirmation_and_refreshes_the_list(self):
+        self.fixture("acquire-plan", envelope(dict(self.preview, action="discard", download_bytes=0)))
+        self.fixture("files", envelope(files([])), nth=2)
+        text = self.walk("0", "Discard unfinished download…", "Permanently discard files", "Continue", "enter")
+        self.assertIn(f"Discard {NEW} on spark-2", text)
+        self.assertIn("Permanently delete only this unfinished download", text)
+        self.assertEqual(self.menus()[2], ["Discard unfinished download", "Cancel", "Permanently discard files"])
+        self.assertEqual(self.commands(), SCAN + [self.DISCARD + " --plan --json",
+                         f"{self.DISCARD} --review-token {self.TOKEN} --yes"] + SCAN)
+        self.assertEqual(self.menus()[-1], ["Models on this cluster", "Refresh model information", "Back"])
+        self.assertFalse(self.manifest.parent.exists())
+
+    def test_back_cancel_refresh_and_interrupt_never_apply(self):
+        self.walk("0", "enter", "Refresh model information", "Back")
+        self.assertEqual(self.commands(), SCAN + SCAN)
+        self.assertIn("Download recovery\t2", self.default_log.read_text())
+        for action, choice, command in (("recover", "Resume download…", self.RESUME),
+                                        ("discard", "Discard unfinished download…", self.DISCARD)):
+            for answer in ("enter", "esc", "ctrl-c"):
+                with self.subTest(action=action, answer=answer):
+                    self.fixture("acquire-plan", envelope(dict(self.preview, action=action,
+                                 download_bytes=112 * G if action == "recover" else 0)))
+                    self.walk("0", choice, answer, "Back", rc=130 if answer == "ctrl-c" else 0)
+                    self.assertEqual(self.menus()[2][1], "Cancel")
+                    self.assertEqual(self.commands(), SCAN + [command + " --plan --json"])
+                    self.assertFalse(self.manifest.parent.exists())
+
+    def test_failed_or_changed_review_never_reaches_apply(self):
+        for change, rc in (({"action": "discard"}, 0), ({"acquisition_id": "d" * 32}, 0), ({"selected_node": "n0"}, 0),
+                           ({"snapshot_revision": "d" * 40}, 0), ({"model_id": "other/model"}, 0),
+                           ({"review_token": "invalid"}, 0), ({"missing_files": True}, 0),
+                           ({"blockers": ["Insufficient space"]}, 0), ({}, 1)):
+            with self.subTest(change=change, rc=rc):
+                self.fixture("acquire-plan", envelope(dict(self.preview, **change)), rc=rc)
+                text = self.walk("0", "Resume download…", "Continue", "Back")
+                if change.get("blockers"):
+                    self.assertIn("Insufficient space", text)
+                self.assertEqual(self.commands(), SCAN + [self.RESUME + " --plan --json"] + SCAN)
+                self.assertFalse(self.manifest.parent.exists())
+
+    def test_reassigned_machine_after_approval_never_reaches_apply(self):
+        changed = json.loads(self.topology.read_text())
+        changed["nodes"][1]["hostname"] = "other"
+        self.fixture("after-review", changed)
+        text = self.walk("0", "Resume download…", "Resume download", "Continue", "Back")
+        self.assertIn("Nothing ran", text)
+        self.assertEqual(self.commands(), SCAN + [self.RESUME + " --plan --json"] + SCAN)
+
+    def test_unrecorded_or_unconfirmed_files_have_no_recovery_action(self):
+        import copy
+        for change in ("no record", "duplicate", "unsafe", "incomplete", "wrong machine", "preparation"):
+            with self.subTest(change=change):
+                scan = copy.deepcopy(self.scan)
+                machine = scan["nodes"][1]
+                item = machine["unidentified"][0]
+                if change == "no record":
+                    del item["acquisition"]
+                elif change == "duplicate":
+                    machine["unidentified"].append(item)
+                elif change == "unsafe":
+                    item["acquisition"]["acquisition_id"] = "/some/path"
+                elif change == "incomplete":
+                    scan["nodes"][0]["scopes"][0]["status"] = "partial"
+                elif change == "wrong machine":
+                    machine["hostname"] = "other"
+                else:
+                    item["preparation_spec_id"] = SPEC
+                self.fixture("files", envelope(scan))
+                self.walk("Back")
+                self.assertEqual(self.menus()[0], ["Models on this cluster", "Refresh model information", "Back"])
+                self.assertEqual(self.commands(), SCAN)
+
+    def test_a_failed_inventory_with_a_readable_result_cannot_offer_recovery(self):
+        self.fixture("files", envelope(self.scan), rc=1)
+        text = self.walk("Back")
+        self.assertIn("The file check failed", text)
+        self.assertEqual(self.menus()[0], ["Models on this cluster", "Refresh model information", "Back"])
+        self.assertEqual(self.commands(), SCAN)
+
+    def test_discard_failure_rechecks_files_without_trying_another_download(self):
+        self.fixture("acquire-plan", envelope(dict(self.preview, action="discard", download_bytes=0)))
+        self.fixture("acquire", rc=1)
+        text = self.walk("0", "Discard unfinished download…", "Permanently discard files", "Continue", "Back")
+        self.assertIn("outcome is not confirmed", text)
+        self.assertEqual(self.commands(), SCAN + [self.DISCARD + " --plan --json",
+                         f"{self.DISCARD} --review-token {self.TOKEN} --yes"] + SCAN)
+        self.assertIn("Unfinished download on spark-2", " ".join(self.menus()[-1]))
+
+    def test_conflicting_manifest_blocks_resume_but_does_not_change_discard(self):
+        self.manifest.parent.mkdir(parents=True)
+        self.manifest.write_text("unrelated data")
+        text = self.walk("0", "Resume download…", "Continue", "Back")
+        self.assertIn("Pulsar will not replace it", text)
+        self.assertEqual(self.ran(), [])
+        self.fixture("acquire-plan", envelope(dict(self.preview, action="discard", download_bytes=0)))
+        self.walk("0", "Discard unfinished download…", "Cancel", "Back")
+        self.assertEqual(self.menus()[2][1], "Cancel")
+        self.assertEqual(self.manifest.read_text(), "unrelated data")
+        self.assertEqual(self.ran(), [])
+
+    def test_complete_files_need_no_transfer_and_recovery_is_readable_on_a_narrow_terminal(self):
+        from tests.test_ui_confirm import ANSI_TEXT
+        self.fixture("acquire-plan", envelope(dict(self.preview, verified_files=3, missing_files=0, invalid_files=0,
+                                                   verified_bytes=212 * G, download_bytes=0)))
+        outputs = []
+        for mode in ("never", "always"):
+            result = self.run_menu(["0", "Resume download…", "Cancel", "Back"], "--local",
+                                   PULSAR_COLOR=mode, COLUMNS="44")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("No download needed.", result.stdout)
+            self.assertIn(self.ID, result.stdout)
+            outputs.append(result.stdout)
+            self.assertEqual(self.ran(), [])
+            self.again()
+        self.assertNotIn("\x1b", outputs[0])
+        self.assertIn("\x1b", outputs[1])
+        self.assertEqual(outputs[0], ANSI_TEXT.sub("", outputs[1]))
+        self.assertTrue(all(len(line) <= 44 for line in outputs[0].splitlines()), outputs[0])
+
+    def test_interrupted_download_opens_only_its_own_record_after_checking_files(self):
+        self.fixture("files", envelope(files([])), nth=1)
+        self.fixture("acquire-plan", acquire_plan(), nth=1)
+        self.fixture("acquire-plan", acquire_plan(), nth=2)
+        self.fixture("acquire", rc=130)
+        self.walk(NEW, "main", "spark-2", "Download 212 GiB to spark-2", "Check model files",
+                  "Resume download…", "Cancel", flag="--download")
+        self.assertEqual(len(self.ran()), 1)
+        self.assertEqual(self.commands()[-3:], SCAN + [self.RESUME + " --plan --json"])
+        self.assertNotIn("Review download again…", self.choose_log.read_text())
+
+    def test_failed_resume_preserves_the_manifest_refreshes_and_never_replays(self):
+        from release_spec import build_snapshot_manifest
+        saved = build_snapshot_manifest(model_id=NEW, snapshot_revision=COMMIT, files=[
+            {"path": "weights.bin", "size": 3, "sha256": "b" * 64}])
+        self.manifest.parent.mkdir(parents=True)
+        self.manifest.write_text(json.dumps(saved))
+        for rc in (1, 130):
+            with self.subTest(rc=rc):
+                self.fixture("acquire", rc=rc)
+                text = self.walk("0", "Resume download…", "Resume download", "Continue", "Back")
+                self.assertIn("Keep the existing manifest", text)
+                self.assertIn("outcome is not confirmed", text)
+                self.assertEqual(self.commands(), SCAN + [self.RESUME + " --plan --json",
+                                 f"{self.RESUME} --review-token {self.TOKEN} --yes"] + SCAN)
+                self.assertEqual(self.manifest.read_text(), json.dumps(saved))
+
+
 class DownloadWithoutARecipe(Menu):
     """Download a model that has no recipe yet…: model acquire with a model and a commit, never a spec."""
     PLAN = f"model acquire --model-id {NEW} --model-commit main --node spark-2 --plan --json"

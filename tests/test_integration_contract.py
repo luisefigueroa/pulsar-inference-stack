@@ -31,6 +31,12 @@ DOCUMENT_FORM_OPERATIONS=['models.list','models.show','inventory','doctor','topo
 
 
 class IntegrationContract(unittest.TestCase):
+    def test_file_level_acquisition_recovery(self):
+        self.assertEqual(integration_contract.contract()["acquisition_recovery"], {
+            "schema_version": 1, "actions": ["recover", "discard"],
+            "plan_kind": "pulsar-acquisition-recovery-plan",
+            "result_kinds": ["pulsar-acquisition-result", "pulsar-acquisition-discarded"]})
+
     def test_flare_prerequisite_discovery_and_snapshot_access(self):
         from release_spec import flare_requirements as fixed
         contract = integration_contract.contract()

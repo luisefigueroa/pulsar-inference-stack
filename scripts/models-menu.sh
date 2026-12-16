@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Models on this cluster… groups files by exact manifest. Storage and the
 # standalone page below share the same plans and observations.
+# An unfinished download opens the same review from Models on this cluster
+# and from Check model files after an interrupted download. Both use only
+# the recorded download ID and its machine from the inventory.
 # The standalone page shows room on each node, each model on the
 # cluster with its size, where it is, and whether it is ready, kept and
 # archived; then what to do about them, each answered with a plan.
@@ -83,6 +86,8 @@ require_gum "Models and disk space…" \
   "./pulsar model prepare SPEC --plan" "get a model with a recipe ready to serve; then --yes" \
   "./pulsar model acquire SPEC --node NODE --plan" "record model files found on the nodes: a home with no record; then --yes" \
   "./pulsar model acquire --model-id ORG/NAME --model-commit COMMIT --node NODE --plan" "download a model that has no recipe yet; then --manifest-out FILE --yes" \
+  "./pulsar model acquire --recover ID --node NODE --plan" "review an unfinished download before resuming it" \
+  "./pulsar model acquire --discard-acquisition ID --node NODE --plan" "review deletion of an unfinished download" \
   "./pulsar model remove --manifest FILE --plan" "remove files no recipe uses (also: model move, model archive create); then --yes" \
   "./pulsar model prepare SPEC --adopt-unrecorded --plan" "record model files found on the nodes: take over a copy no record names; then --yes"
 ui_keep_styles
@@ -114,7 +119,7 @@ resolve() {
 # One files scan and one storage budget
 # ---------------------------------------------------------------------------
 
-FILES="$WORK/files.json" BUDGET="$WORK/budget.json" CATALOG="$WORK/catalog.json" FILES_AT=0 FILES_ERROR=""
+FILES="$WORK/files.json" BUDGET="$WORK/budget.json" CATALOG="$WORK/catalog.json" FILES_AT=0 FILES_ERROR="" FILES_RC=0
 REFRESH=()
 READ=(--files "$FILES" --budget "$BUDGET" --catalog "$CATALOG")
 read_local_catalog() {
@@ -136,7 +141,7 @@ capture() {
   if [[ -n ${PULSAR_MENU_SESSION:-} && ${1:-} != after-download ]]; then
     python3 -u "$REPO_DIR/scripts/storage_overview.py" manage "$WORK" "${refresh[@]}" 2>"$WORK/files.err" || rc=$?
     case "$rc" in
-      0) FILES_AT=$(date +%s) FILES_ERROR=""; return 0 ;;
+      0) FILES_AT=$(date +%s) FILES_ERROR="" FILES_RC=0; return 0 ;;
       10) # A direct result belongs to the direct overview for this visit.
           if [ "$after" = 1 ]; then PULSAR_MENU_SESSION=""; fi
           rc=0 ;;
@@ -149,6 +154,7 @@ capture() {
   spin "Checking model files on every node…" bash -c '"$@" 2>"$0"' "$WORK/files.err" \
     "$REPO_DIR/pulsar" model files --json >"$FILES" || rc=$?
   [ "$rc" -ne 130 ] || return 130
+  FILES_RC=$rc
   if [[ $after = 1 && $rc != 0 ]]; then
     FILES_ERROR="the file scan after ${1#after-} exited $rc"
     return 0
@@ -773,8 +779,8 @@ review_download() {
   return "$CHANGED"
 }
 
-# Never infer the result from the exit code. Inspection and a new preview
-# are separate choices. Neither can resume the download.
+# Never infer the result from the exit code. Inspection does not run a plan.
+# Only a matching recorded download can open the resume or discard review.
 download_recovery() {
   local model="$1" commit="$2" host="$3" manifest="$4" node="$5" expected="$6" choice selected="" rc label
   local path="$MODELS_PATH › $model on $host"
@@ -794,6 +800,10 @@ download_recovery() {
     wait_continue "Check model files" || return $?
     return 0
   fi
+  if [[ $selected = download:* ]]; then
+    unfinished_download "$selected"
+    return $?
+  fi
   if [ "$selected" = review ]; then
     printf '\nNo matching registered files and saved manifest were confirmed on %s. A new plan checks what can be reused at commit %s.\n' "$host" "$commit" | text
     label="Review download again…"
@@ -808,13 +818,81 @@ download_recovery() {
   selected_model "$selected"
 }
 
+unfinished_download() {
+  local key="$1" identity model commit node path choice action title label rc=0 PLAN_CHOICE
+  local token manifest expected screen host interrupted=0
+  local -a command=() check=()
+  IFS=: read -r _ identity model commit node <<<"$key"
+  path="$MODELS_PATH › $model @ ${commit:0:8} › Unfinished download"
+  choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT=2 choose_index "Download recovery" \
+    "Resume download…" "Discard unfinished download…" "Back") \
+    || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+  case "$choice" in
+    0) action=recover title="Resume download" label="Resume download"
+       command=(model acquire --recover "$identity" --node "$node") ;;
+    1) action=discard title="Discard unfinished download" label="Permanently discard files"
+       command=(model acquire --discard-acquisition "$identity" --node "$node") ;;
+    *) return 0 ;;
+  esac
+  spin "Checking the unfinished download…" bash -c '"$@" 2>"$0" </dev/null' "$WORK/recovery.err" \
+    "$REPO_DIR/pulsar" "${command[@]}" --plan --json >"$WORK/recovery.json" || rc=$?
+  [ "$rc" -ne 130 ] || return 130
+  check=(--files "$FILES" --selected "$key" --action "$action" --preview "$WORK/recovery.json" --preview-rc "$rc")
+  if screen=$(download recovery "${check[@]}" --out "$WORK/recovery.facts"); then
+    rc=0
+  else
+    rc=$?
+    [ "$rc" -ne 130 ] || return 130
+    printf '\n%s\n' "${screen:-The download plan could not be read. Refresh model information.}" | text
+    forget
+    wait_continue "$title"
+    return $?
+  fi
+  check+=(--review "$WORK/recovery.facts")
+  review_plan "$title" 2 "Cancel" "$label" python3 -m scripts.download_page recovery --repo-root "$REPO_DIR" \
+    "${check[@]}" || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+  [ "$PLAN_CHOICE" = 1 ] || return 0
+  # Recheck the local manifest and selection. The command rechecks the files
+  # and the reviewed action on the selected machine under its own lock.
+  download recovery "${check[@]}" >/dev/null || rc=$?
+  [ "$rc" -ne 130 ] || return 130
+  if [[ $rc != 0 ]] || ! IFS=$'\x1f' read -r token manifest expected host <"$WORK/recovery.facts" \
+      || ! [[ $token =~ ^[0-9a-f]{64}$ ]]; then
+    printf '\nThe review changed. Nothing ran. Refresh model information.\n' | text
+    forget
+    wait_continue "$title"
+    return $?
+  fi
+  if [[ $action = recover && -z $expected ]]; then
+    mkdir -p -- "$(dirname "$manifest")" || return 1
+    command+=(--manifest-out "$manifest")
+  fi
+  printf '\n→ %s. Ctrl-C requests interruption.\n' "$title" | text
+  trap 'interrupted=1' INT
+  "$REPO_DIR/pulsar" "${command[@]}" --review-token "$token" --yes || rc=$?
+  trap - INT
+  [ "$interrupted" = 0 ] || rc=130
+  forget
+  if (( rc != 0 )); then
+    printf '\nThe operation did not finish. Its outcome is not confirmed. Check model files before trying again.\n' | text
+  fi
+  capture after-download || return $?
+  if [ -n "$FILES_ERROR" ]; then
+    printf '\nThe new file state could not be confirmed. Refresh model information.\n' | text
+  elif [[ $action = recover && $rc = 0 ]]; then
+    download_result "$model" "$commit" "$host" "$manifest" "$node" "$expected" refreshed
+    return $?
+  fi
+  wait_continue "$title"
+}
+
 download_result() {
   local model="$1" commit="$2" host="$3" manifest="$4" node="$5" expected="$6" choice selected rc
   choice=$(_UI_MENU_PATH="$MODELS_PATH › $model on $host" \
     choose_index "Download complete" "Manage downloaded model…" "Back") \
     || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
   [ "$choice" = 0 ] || return 0
-  capture after-download || return $?
+  if [ "${7:-}" != refreshed ]; then capture after-download || return $?; fi
   if [ -z "$FILES_ERROR" ] && selected=$(download locate --files "$FILES" --model "$model" \
       --commit "$commit" --host "$host" --manifest "$manifest" --node-id "$node" \
       --expected-manifest "$expected"); then
@@ -955,7 +1033,12 @@ local_models() {
       while IFS=$'\t' read -r kind key label; do
         case "$kind" in
           note) printf '%s\n' "$key" | text ;;
-          model) models_found+=("$key"); labels+=("${label//$'\x1f'/$'\n'}") ;;
+          model)
+            if [[ $key = download:* && $FILES_RC != 0 ]]; then
+              printf '\nThe file check failed. Refresh model information to review unfinished downloads.\n' | text
+              continue
+            fi
+            models_found+=("$key"); labels+=("${label//$'\x1f'/$'\n'}") ;;
         esac
       done <<<"$menu"
     fi
@@ -971,6 +1054,7 @@ local_models() {
     case "$focus" in
       again) forget ;;
       back) return 0 ;;
+      download:*) unfinished_download "$focus" || return $? ;;
       *) selected_model "$focus" || return $? ;;
     esac
   done

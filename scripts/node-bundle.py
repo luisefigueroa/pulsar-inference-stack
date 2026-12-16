@@ -30,6 +30,9 @@ with zipfile.ZipFile(data,'w',compression=zipfile.ZIP_DEFLATED) as bundle:
     for package in ('release_spec','model_library'):
         for path in sorted((root/package).glob('*.py')):
             bundle.writestr(str(path.relative_to(root)),path.read_bytes())
+    if request.get("operation") == "acquisition-transfer":
+        adapter = "model_library/acquire-files.sh"
+        bundle.writestr(adapter, (root / adapter).read_bytes())
 encoded=base64.b64encode(data.getvalue()).decode('ascii')
 argument=base64.b64encode(json.dumps(request,separators=(',',':')).encode()).decode('ascii')
 # No code or shell fragments are taken from request fields. Temporary extraction
