@@ -178,6 +178,7 @@ class FlareRuntime(unittest.TestCase):
                         cmd = runtime.docker_argv(plan, i)
                         self.assertEqual(cmd[cmd.index(saved["image"]) + 1:], [*row["argv"][1:], "--offline"])
                         self.assertEqual(cmd[cmd.index("--user")+1], "10001:10001")
+                        self.assertEqual(cmd[cmd.index("--ipc")+1], "host")
                         self.assertEqual(cmd[cmd.index("--pull")+1], "never")
                         self.assertEqual(cmd[cmd.index("--rank")+1], str(i))
                         self.assertEqual(cmd.count("--api-key-file"), int(i == 0))
@@ -195,6 +196,9 @@ class FlareRuntime(unittest.TestCase):
                             self.assertIn("--json", diag)
                             self.assertIn(saved["image"], diag)
                             self.assertNotIn("api-key", " ".join(diag))
+                            # These diagnostics do not exercise the serving container's explicit host IPC request.
+                            options = diag[:diag.index(saved["image"])]
+                            self.assertNotIn("--ipc", [arg.partition("=")[0] for arg in options])
                             self.assertEqual(diag[diag.index("--network")+1], "none" if op == "inspect" else "host")
                             self.assertEqual("--trust-store" in diag, op == "inspect")
 
@@ -336,7 +340,12 @@ class FlareRuntime(unittest.TestCase):
             shared = {**host_config, "IpcMode": "host", "SecurityOpt": [*security, "label=disable"]}
             reported = {**sample, "HostConfig": shared, "ProcessLabel": "", "MountLabel": ""}
             self.assertEqual(flare_runtime.check_container(self.plan, 0, reported, image), [])
+            other_plan = copy.deepcopy(self.plan)
+            other_plan["spec"]["recipe"]["container"]["ipc_mode"] = "private"
+            with self.assertRaisesRegex(ValueError, "security options differ"):
+                flare_runtime.check_container(other_plan, 0, reported, image)
             for change in ({"IpcMode": "private"}, {"SecurityOpt": [*security, "label=disable", "label=disable"]},
+                           {"SecurityOpt": ["label=disable", *security]},
                            {"SecurityOpt": [*security, "label=type:other"]},
                            {"SecurityOpt": [*security, "apparmor=unconfined"]},
                            {"SecurityOpt": [security[1], "label=disable"]},
@@ -345,6 +354,8 @@ class FlareRuntime(unittest.TestCase):
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     flare_runtime.check_container(self.plan, 0, {**reported, "HostConfig": {**shared, **change}}, image)
             for field in ("ProcessLabel", "MountLabel"):
+                with self.subTest(missing=field), self.assertRaisesRegex(ValueError, "security options differ"):
+                    flare_runtime.check_container(self.plan, 0, {k: v for k, v in reported.items() if k != field}, image)
                 with self.subTest(field=field), self.assertRaises(ValueError):
                     flare_runtime.check_container(self.plan, 0, {**reported, field: "unexpected"}, image)
             for field, value in (("CapDrop", []), ("ReadonlyRootfs", False), ("GroupAdd", ["root"]),

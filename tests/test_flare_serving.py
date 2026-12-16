@@ -253,6 +253,86 @@ class FlareServing(unittest.TestCase):
         self.assertEqual(stops[0], (containers[0]["node"], ["stop", "--time", "60", containers[0]["id"]]))
         self.assertCountEqual(self.cluster.removed(), [(c["node"], c["id"]) for c in containers])
 
+    def host_ipc_labels(self, *ranks):
+        return {self.cluster.node_id(rank): "disable" for rank in ranks}
+
+    def assert_label_reports(self, labels):
+        expected = {f"node-{self.cluster.position_of(node)} docker reports label={label}"
+                    for node, label in labels.items()}
+        actual = {line.removesuffix(" over ssh") for line in self.cluster.trace() if "docker reports label=" in line}
+        self.assertEqual(actual, expected)
+
+    def test_host_ipc_label_on_every_rank_through_stop(self):
+        labels = self.host_ipc_labels(0, 1, 2, 3)
+        self.cluster.env["SERVICE_FLARE_LABELS"] = json.dumps(labels)
+        self.success(self.start("--json"))
+        self.assert_label_reports(labels)
+        containers = self.cluster.remaining()
+        self.assertEqual([c["node"] for c in containers], list(labels))
+        for c in containers:
+            options = c["argv"][:c["argv"].index(c["image"])]
+            self.assertNotIn("label=disable", [arg.removeprefix("--security-opt=") for arg in options])
+        for command in ("observe", "status"):
+            self.cluster.forget_calls()
+            result = self.observe(command)
+            self.assertEqual([r["container_id"] for r in result["ranks"]], [c["id"] for c in containers])
+            if command == "status":
+                self.assertTrue(result["verified"] and result["healthy"])
+            self.assert_label_reports(labels)
+        self.success(self.cluster.pulsar("stop", self.name, "--json"))
+        removals = [(node, args) for node, args in self.cluster.calls()["docker"] if args[0] == "rm"]
+        self.assertCountEqual(removals, [(c["node"], ["rm", c["id"]]) for c in containers])
+        self.assertCountEqual(self.cluster.removed(), [(c["node"], c["id"]) for c in containers])
+        self.assertFalse(self.cluster.remaining())
+        self.assertFalse(self.cluster.store.records("services"))
+
+    def test_mixed_daemons_and_failed_inspection_leave_the_same_service(self):
+        labels = self.host_ipc_labels(0, 2)
+        self.cluster.env["SERVICE_FLARE_LABELS"] = json.dumps(labels)
+        self.success(self.start("--json"))
+        self.assert_label_reports(labels)
+        before = self.cluster.remaining()
+        records = self.cluster.store.records("services")
+        self.cluster.forget_calls()
+        invalid = {**labels, self.cluster.node_id(3): "type:other"}
+        failed = self.cluster.pulsar("observe", self.name, "--json", SERVICE_FLARE_LABELS=json.dumps(invalid),
+                                     BASH_ENV=str(self.root / "start-env.sh"))
+        self.refused(failed)
+        self.assertEqual(json.loads(failed.stdout)["error"]["code"], "prerequisite_failed")
+        self.assertIn("rank 3: Flare security options differ", failed.stdout + failed.stderr)
+        status = self.observe("status", SERVICE_FLARE_LABELS=json.dumps(invalid))
+        self.assert_label_reports(invalid)
+        self.assertFalse(status["verified"])
+        self.assertIsNone(status["api_url"])
+        self.assertIsNone(status["healthy"])
+        self.assertFalse(any(line.startswith("api ") for line in self.cluster.trace()))
+        self.assertFalse(any(args[0] in ("run", "start", "restart", "stop", "rm", "kill")
+                             for _, args in self.cluster.calls()["docker"]))
+        self.assertEqual(self.cluster.remaining(), before)
+        self.assertEqual(self.cluster.store.records("services"), records)
+        recovered = self.observe("status")
+        self.assertTrue(recovered["verified"] and recovered["healthy"])
+        self.assertEqual([r["container_id"] for r in recovered["ranks"]], [c["id"] for c in before])
+
+    def test_unexpected_daemon_label_during_start_rolls_back_the_started_ids(self):
+        labels = self.host_ipc_labels(0, 1, 2)
+        labels[self.cluster.node_id(3)] = "type:other"
+        receipt = self.root / "started.ids"
+        result = self.start("--json", SERVICE_FLARE_LABELS=json.dumps(labels), _PULSAR_START_IDS_OUT=str(receipt))
+        self.refused(result)
+        self.assert_label_reports(labels)
+        record, = json.loads(result.stdout)["error"]["details"]
+        self.assertEqual((record["blocker"], record["cleanup"]), ("flare_readiness_failed", "removed"))
+        self.assertFalse(any(line.startswith("api ") for line in self.cluster.trace()))
+        ids = receipt.read_text().splitlines()
+        self.assertEqual(len(ids), 4)
+        started = [(self.cluster.node_id(rank), cid) for rank, cid in enumerate(ids)]
+        removals = [(node, args) for node, args in self.cluster.calls()["docker"] if args[0] == "rm"]
+        self.assertCountEqual(removals, [(node, ["rm", "-f", cid]) for node, cid in started])
+        self.assertCountEqual(self.cluster.removed(), started)
+        self.assertFalse(self.cluster.remaining())
+        self.assertFalse(self.cluster.store.records("services"))
+
     def test_menu_dry_run_checks_flare_ports_without_replacing_an_existing_service(self):
         c = self.cluster
         self.success(self.start())
