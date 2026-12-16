@@ -173,19 +173,29 @@ if args[:2] == ["inspect", "--format"]:
                 "Devices": [{"PathOnHost": "/dev/infiniband/uverbs0", "PathInContainer": "/dev/infiniband/uverbs0",
                              "CgroupPermissions": "rwm"}], "PortBindings": {}}
         extra = {}
+        security_labels = {}
         if flare:
             cache, opts = argv[argv.index("--tmpfs") + 1].split(":")
-            options = [argv[k+1] for k, arg in enumerate(argv) if arg == "--security-opt"]
-            host.update(ReadonlyRootfs="--read-only" in argv, Tmpfs={cache: opts},
+            options = [argv[k+1] if arg == "--security-opt" else arg.removeprefix("--security-opt=")
+                       for k, arg in enumerate(argv[:image]) if arg.partition("=")[0] == "--security-opt"]
+            host.update(IpcMode=argv[argv.index("--ipc") + 1],
+                        ReadonlyRootfs="--read-only" in argv, Tmpfs={cache: opts},
                         CapDrop=[argv[argv.index("--cap-drop") + 1]],
                         SecurityOpt=["seccomp={}" if sec.startswith("seccomp=") else sec for sec in options])
+            # Docker can add a label option when reporting a host IPC container.
+            # Select the daemon response per node without changing the launch.
+            label = json.loads(os.environ.get("SERVICE_FLARE_LABELS", "{}")).get(node)
+            if label is not None:
+                host["SecurityOpt"].append("label=" + label)
+                security_labels = {"ProcessLabel": "", "MountLabel": ""}
+                trace(f"docker reports label={label}")
             entrypoint = ["/usr/local/bin/flare"]
             extra = dict(Image=argv[image], User=argv[argv.index("--user") + 1],
                          StopSignal=argv[argv.index("--stop-signal") + 1], StopTimeout=int(argv[argv.index("--stop-timeout") + 1]))
             if os.environ.get("SERVICE_FLARE_DRIFT") == node:
                 host.update(ReadonlyRootfs=False)
         print(json.dumps({"Id": c["id"], "Name": "/" + c["name"], "Image": IMAGE_ID, "Mounts": mounts,
-                          "HostConfig": host,
+                          "HostConfig": host, **security_labels,
                           "Config": {**extra, "Labels": c["labels"], "Env": env, "Entrypoint": entrypoint,
                                      "Cmd": argv[image + 1:], "Healthcheck": {"Test": ["NONE"]}},
                           "State": {"Running": c["state"] == "running", "Status": c["state"],
