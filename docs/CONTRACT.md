@@ -842,8 +842,18 @@ In `model files --json`, an identified incomplete acquisition adds `acquisition`
 It gives the 32-character lowercase hexadecimal `acquisition_id`, `model_id`, `snapshot_revision` and `phase`.
 Use the same node's `node_id`. Never infer an ID from a directory name.
 
+Check `result.acquisition_recovery.record_only_cleanup` in the contract before offering cleanup of a remaining record.
+Only `true` advertises this feature. Older installations can omit it.
+When `phase` is `discarding`, only `discard` is available. A remaining stage still uses the ordinary discard plan.
+If the node confirms that the staging directory is absent, `acquisition` also carries
+`cleanup_scope: "record_only"` and `stage_state: "absent"`.
+The row keeps `kind: "incomplete"`. Its `path` identifies the expected staging directory.
+Never use that path as a deletion target. A missing directory in any other phase cannot authorize cleanup.
+
 Use `model acquire --recover ID --node NODE --plan --json` or replace `--recover` with `--discard-acquisition`.
-The result kind is `pulsar-acquisition-recovery-plan`.
+The ordinary plan kind is `pulsar-acquisition-recovery-plan`.
+Record removal uses `pulsar-acquisition-record-cleanup-plan`, advertised as `acquisition_recovery.record_only_plan_kind`.
+This distinct kind lets earlier clients reject a preview they cannot describe correctly.
 Check `action` (`recover` or `discard`), `acquisition_id`, `selected_node`, `model_id` and `snapshot_revision`.
 The counts `verified_files`, `missing_files` and `invalid_files` add to `total_files`.
 Resume reports `download_bytes` as `total_bytes` minus `verified_bytes`. Discard reports zero download bytes.
@@ -851,10 +861,20 @@ Check `available_bytes`, `reserve_bytes` and `blockers`.
 The resume estimate `reclaimable_bytes` credits allocated storage in reviewed invalid files and temporary download data.
 The node checks actual free space again after cleanup. An error or a nonempty blocker list prevents execution.
 
+For record cleanup, check that the discard plan repeats both `cleanup_scope` and `stage_state` from the inventory.
+The record supplies `total_files` and `total_bytes`. The count `missing_files` equals `total_files`.
+The plan reports zero for `verified_files`, `invalid_files`, `verified_bytes`, `download_bytes` and `reclaimable_bytes`.
+The node still reports available space and the reserve. Resume fails before any Hub request.
+Clients that cannot verify the scope should skip this action.
+
 Replace `--plan` with `--review-token TOKEN --yes` after review.
-The 64-character hexadecimal `review_token` binds the action and observed stage. The node checks capacity again.
+The 64-character hexadecimal `review_token` binds the action, cleanup scope and observed state.
+A token for deleting staged files cannot authorize record cleanup. A cleanup token cannot authorize file deletion.
+Before removing a remaining record, the node checks the record and directory absence again.
 Resume returns `pulsar-acquisition-result` with `manifest` and `home`. Only resume accepts `--manifest-out FILE`.
 Discard returns `pulsar-acquisition-discarded` with the acquisition, node, model and revision identifiers.
+Record cleanup also returns `cleanup_scope: "record_only"` and `stage_state: "absent"`.
+Ordinary recovery keeps the existing version 1 fields and result kinds.
 After a lost receipt, [inspect the files again](OPERATIONS.md#recover-an-interrupted-download).
 
 ### Output forms
@@ -1232,7 +1252,7 @@ before relying on a command or format.
 | Field | Meaning |
 | --- | --- |
 | `schema_version`, `kind` | This document's format, schema 2, and `pulsar-stack-integration-contract`. Added fields keep schema version 2; removing or changing a field needs a new one. |
-| `acquisition_recovery` | Optional [acquisition recovery](#acquisition-recovery) version, actions, plan kind and result kinds. |
+| `acquisition_recovery` | Optional [acquisition recovery](#acquisition-recovery) version, actions, record cleanup support, plan kind and result kinds. |
 | `cli_contract_versions` | The CLI contracts this Stack serves: `[1]`. CLI contract 2 is reserved for breaking envelope or command changes, including removing `deprecated_commands`; it would be announced as `[1, 2]` for a transition period. |
 | `draft_schema_versions`, `spec_schema_versions`, `historical_spec_schema_versions` | Draft and spec schemas this Stack reads. Historical specs are readable but cannot start. |
 | `engine_previews` | Experimental operations by engine. Flare lists its version, draft, preview, plan, node report and live check formats. `image_stage` identifies the [Flare staging selector](#stage-a-flare-image). Preview documents cannot launch. |

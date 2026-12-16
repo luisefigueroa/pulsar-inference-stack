@@ -317,10 +317,12 @@ class UnfinishedDownload(NamedTuple):
     commit: str
     node: str
     host: str
+    mode: str
 
     @property
     def key(self) -> str:
-        return f"download:{self.acquisition_id}:{self.model}:{self.commit}:{self.node}"
+        prefix = "download" if self.mode == "resume" else f"download:{self.mode}"
+        return f"{prefix}:{self.acquisition_id}:{self.model}:{self.commit}:{self.node}"
 
 
 def unfinished_downloads(scan: dict, names: NodeNames) -> list[UnfinishedDownload]:
@@ -329,6 +331,7 @@ def unfinished_downloads(scan: dict, names: NodeNames) -> list[UnfinishedDownloa
         return []
     labels = {node: host for node, _, host in nodes(scan, names)}
     found = []
+    counts = Counter()
     for machine in scan["nodes"]:
         if machine.get("error") == OUTSIDE_MEMBERSHIP or machine.get("node_id") not in labels:
             continue
@@ -340,12 +343,20 @@ def unfinished_downloads(scan: dict, names: NodeNames) -> list[UnfinishedDownloa
             if not isinstance(record, dict):
                 continue
             identity, model, commit = (record.get(key) for key in ("acquisition_id", "model_id", "snapshot_revision"))
-            if (isinstance(identity, str) and re.fullmatch("[0-9a-f]{32}", identity)
-                    and isinstance(model, str) and MODEL.fullmatch(model)
-                    and isinstance(commit, str) and COMMIT.fullmatch(commit)
-                    and isinstance(record.get("phase"), str) and record["phase"]):
-                found.append(UnfinishedDownload(identity, model, commit, node, labels[node]))
-    counts = Counter((row.node, row.acquisition_id) for row in found)
+            if not isinstance(identity, str) or not re.fullmatch("[0-9a-f]{32}", identity):
+                continue
+            counts[node, identity] += 1
+            if (not isinstance(model, str) or not MODEL.fullmatch(model)
+                    or not isinstance(commit, str) or not COMMIT.fullmatch(commit)
+                    or not isinstance(record.get("phase"), str) or not record["phase"]):
+                continue
+            mode = "discard" if record["phase"] == "discarding" else "resume"
+            if "cleanup_scope" in record or "stage_state" in record:
+                if (mode != "discard" or record.get("cleanup_scope") != "record_only"
+                        or record.get("stage_state") != "absent"):
+                    continue
+                mode = "record_only"
+            found.append(UnfinishedDownload(identity, model, commit, node, labels[node], mode))
     return [row for row in found if counts[row.node, row.acquisition_id] == 1]
 
 
@@ -371,7 +382,13 @@ def recovery_plan(args, width: int) -> int:
     expected = {"kind": "pulsar-acquisition-recovery-plan", "action": args.action,
                 "selected_node": selected.node, "acquisition_id": selected.acquisition_id,
                 "model_id": selected.model, "snapshot_revision": selected.commit}
-    if any(plan.get(key) != value for key, value in expected.items()):
+    record_only = selected.mode == "record_only"
+    if record_only:
+        expected.update(kind="pulsar-acquisition-record-cleanup-plan", cleanup_scope="record_only", stage_state="absent")
+    elif "cleanup_scope" in plan or "stage_state" in plan:
+        return blocked("The cleanup scope changed. Refresh model information.")
+    if ((selected.mode != "resume" and args.action != "discard")
+            or any(plan.get(key) != value for key, value in expected.items())):
         return blocked("The plan does not match the selected download and action. Refresh model information.")
     blockers = plan.get("blockers")
     if isinstance(blockers, list) and blockers:
@@ -383,6 +400,9 @@ def recovery_plan(args, width: int) -> int:
     reclaim = plan.get("reclaimable_bytes", 0)
     if type(reclaim) is not int or reclaim < 0:
         return blocked("The cleanup estimate changed. Review the unfinished download again.")
+    if record_only and any(plan.get(key) != 0 for key in
+                           ("reclaimable_bytes", "verified_bytes", "verified_files", "invalid_files")):
+        return blocked("The plan must remove only the acquisition record. Refresh model information.")
     if (blockers != [] or not isinstance(token, str) or not re.fullmatch("[0-9a-f]{64}", token)
             or any(type(plan.get(key)) is not int or plan[key] < 0 for key in counters)
             or sum(plan[key] for key in counters[:3]) != plan["total_files"]
@@ -402,6 +422,15 @@ def recovery_plan(args, width: int) -> int:
     elif Path(args.review).read_text(encoding="utf-8") != facts:
         return blocked("The download or manifest changed. Review it again.")
 
+    if record_only:
+        out.emit(f"Finish cleanup for {selected.model} on {selected.host}", role="heading")
+        out.emit(f"Commit {selected.commit}")
+        out.emit(f"Acquisition ID {selected.acquisition_id}")
+        out.emit("The staging directory is absent. Remove only the acquisition record. No model files will change.")
+        if not args.brief:
+            out.field("Files in the record", f"{plan['total_files']:,} ({short_size(plan['total_bytes'])})")
+            out.emit("No download needed. Cleanup frees no model storage.")
+        return 0
     verb = "Discard" if discard else "Resume"
     out.emit(f"{verb} {selected.model} on {selected.host}", role="heading")
     out.emit(f"Commit {selected.commit}")

@@ -108,10 +108,22 @@ def combine(saved: dict, observations: list[dict]) -> dict:
         unidentified = []
         for item in (files or {}).get("unidentified", []):
             if item.get("kind") == "incomplete":
-                # Purge checks a recorded preparation's staging folder for mounts before deleting anything.
+                targets = [item["path"]]
+                if item.get("acquisition"):
+                    from .acquisition import overlaps_acquisition, paths
+                    stage = Path(item["path"])
+                    _, record = paths(stage.parents[1], item["acquisition"]["acquisition_id"])
+                    targets.append(str(record))
+                    # The observed payload can replace a different saved path in the joined location below.
+                    if any(row["node_id"] == node_id and overlaps_acquisition(row, (stage, record))
+                           for rows in (saved["homes"], saved["views"]) for row in rows):
+                        item = {**item, "reason": "another managed location references this acquisition"}
+                        item.pop("acquisition")
+                        item["kind"] = "home"
                 item = {**item, "container_references": None if containers is None else [
                     container for container in containers
-                    if _covering_mount({"hub_path": item["path"], "path": item["path"]}, container["mounts"]) is not None]}
+                    if any(_covering_mount({"hub_path": target, "path": target}, container["mounts"]) is not None
+                           for target in targets)]}
             unidentified.append(item)
         node = {"node_id": node_id, "hostname": observation["hostname"], "observed_at": (files or {}).get("observed_at"),
                 "status": "observed" if files is not None else "unknown",
@@ -613,10 +625,19 @@ def render(document: dict, *, writer=None, snapshot: str | None = None, menu: bo
                 if item["kind"] == "incomplete":
                     spec = item.get("preparation_spec_id")
                     if info := item.get("acquisition"):
-                        line("Unfinished download", f"{info['model_id']} at {info['snapshot_revision']} "
-                             f"({info['phase']}) — {item['path']}")
+                        remaining = info.get("cleanup_scope") == "record_only"
+                        if remaining:
+                            out.emit("Interrupted download cleanup", role="heading")
+                            out.emit(f"{info['model_id']} at {info['snapshot_revision']}")
+                            out.emit("Staging folder absent. Only the acquisition record remains.")
+                        else:
+                            line("Unfinished download", f"{info['model_id']} at {info['snapshot_revision']} "
+                                 f"({info['phase']}) — {item['path']}")
                         out.emit(info["acquisition_id"])
-                        line("Review", "Use model acquire --recover ID or --discard-acquisition ID with --node NODE --plan.")
+                        if info["phase"] == "discarding":
+                            out.emit("Review with model acquire --discard-acquisition ID --node NODE --plan.")
+                        else:
+                            line("Review", "Use model acquire --recover ID or --discard-acquisition ID with --node NODE --plan.")
                     elif spec and item.get("reason") == MISSING_STAGE:
                         line("Unfinished copy", f"{item['path']} — staging directory absent. Purge on {spec} clears "
                              "its record and any matching files at the destination.")

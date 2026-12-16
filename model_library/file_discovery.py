@@ -119,8 +119,10 @@ def inspect_files(request: dict, home_root: Path, view_root: Path) -> dict:
 
     for namespace, kind in sorted(namespaces, key=lambda pair: (str(pair[0]), pair[1])):
         scope = {"path": str(namespace), "kind": kind, "status": "observed"}
+        opened = False
         try:
             with directory(namespace) as fd:
+                opened = True
                 observed = set(os.listdir(fd))
                 for name in sorted(observed):
                     if not (IDENTITY.fullmatch(name) or PENDING.fullmatch(name)):
@@ -148,10 +150,18 @@ def inspect_files(request: dict, home_root: Path, view_root: Path) -> dict:
                         result["unidentified"].append(item)
                     else:
                         candidates[str(path)] = kind
+                if kind == "home":
+                    from .acquisition import remaining_records
+                    items = remaining_records(namespace.parent, node_id, observed)
+                    for item in items:
+                        if item["path"] in preparations:
+                            item["preparation_spec_id"] = preparations[item["path"]]["spec_id"]
+                            item.pop("acquisition", None)
+                    result["unidentified"].extend(items)
                 if kind == "prepared":
                     result["unidentified"].extend(_unlinked_preparations(preparations, view_root, observed))
         except (OSError, StorageError) as exc:
-            scope["status"] = "not-found" if _missing(exc) else "unknown"
+            scope["status"] = "not-found" if not opened and _missing(exc) else "unknown"
             if scope["status"] == "unknown":
                 scope["error"] = str(exc)
         result["scopes"].append(scope)
