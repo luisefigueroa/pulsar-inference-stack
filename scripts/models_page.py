@@ -419,17 +419,17 @@ class Cluster:
 
     def readiness(self, spec: str) -> str:
         """What the page says of SPEC's readiness: Serve a model…'s phrase (saved_readiness), except
-        that "ready to start" is the result of the last saved check, which the scan does not repeat.
+        that file readiness comes from the last saved check, which the scan does not repeat.
         Where the scan, which is newer, did not find a home or a copy the records name for SPEC, or
-        could not check one, the page says that instead. A "ready to start" that stays carries the
+        could not check one, the page says that instead. An unchanged readiness phrase carries the
         saved check's own age, as in Serve a model…, since the page's first line gives only the
         scan's. A record on a node outside confirmed membership does not count: no scan reads that
         node, and Start does not use it."""
         from model_library.file_inventory import OUTSIDE_MEMBERSHIP
         from scripts.serve_plan import READINESS
         phrase = self.saved_readiness(spec)
-        # Only a phrase that says ready to start rests on the saved check; the others claim no readiness.
-        if not phrase.startswith(READINESS["ready"]):
+        # Both readiness claims rest on the last saved file check.
+        if not phrase.startswith((READINESS["ready"], READINESS["flare-files"])):
             return phrase
         outside = {node["node_id"] for node in self.nodes if node.get("error") == OUTSIDE_MEMBERSHIP}
         locations = [location for location in self.homes(spec).values() if location]
@@ -450,7 +450,8 @@ class Cluster:
                  for name, manifest in self.manifests(spec).items()}
         ring = {"host": self.host, "pairs": self.pairs, "topology_id": self.topology_id} if self.names.ring else {}
         return readiness(self.catalog[spec], order=self.names.order, archive_location=self.archive_location,
-                         sizes=sizes, service=None, ring=self.names.ring, archives=self.archives(spec), **ring)
+                         sizes=sizes, service=None, ring=self.names.ring, archives=self.archives(spec),
+                         topology=self.names.topology, **ring)
 
     # -- containers that use files --------------------------------------------
 

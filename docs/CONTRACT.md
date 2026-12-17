@@ -1105,6 +1105,33 @@ plan not eligible; a move, restore or archive plan then also carries
 carry before, and `--yes` exits 1 before it copies anything. `transfer_route`
 keeps its values. Nothing was removed or renamed.
 
+Each entry of `models list --json` and `models show SPEC --json` includes
+`serving_requirements`. The integration contract advertises
+`catalog.serving_requirements_schema_version`. Version 1 describes the
+verified spec before site settings or machine checks. It leaves catalog
+schema 1, existing fields, spec IDs and launch plans unchanged.
+
+- `engine` identifies `vllm`, `flare` or a `historical` entry. The two Start
+  support fields repeat the entry's support and reason. They do not establish
+  readiness or grant permission to publish a spec.
+- `placement` gives the node count, cabling (`single`, `loop` or `mesh`),
+  rails per link and whether the full saved order is required. Flare requires
+  four verified machines in saved order, with two rails per link. A vLLM
+  loop follows the recipe's container environment.
+- `authentication` is `site_configured` for vLLM, `required_rank_zero` for
+  Flare and `unknown` for historical specs. Flare's `snapshot_access` gives
+  the numeric user ID, file and directory permissions and the separate
+  Prepare option. The field is null for other entries.
+- `defaults` records declared values or an unknown status with its reason.
+  vLLM argument values retain their original spelling and units. Context
+  and batch limits count tokens. An explicit vLLM cache size applies per GPU.
+  Flare's cache limit names a mode. Its concurrency cannot exceed the signed
+  limit. A spec without recorded context or parser information gives no
+  assurance about those settings.
+- `mutable_controls` is empty. `constraints` explains this restriction and
+  lists applicable site settings, checks or unsupported actions. The object
+  contains no site paths, machine identities, credentials or live observations.
+
 Change note, 2026-11-10: each entry of `models list --json` and `models show
 --json` gained `container_env`, the recipe's frozen container environment as
 its spec holds it, beside the existing `engine_args`. A multi-node recipe whose

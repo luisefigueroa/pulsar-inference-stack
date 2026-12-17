@@ -61,13 +61,12 @@ class TheRequirementSteersOnlyTheGate(unittest.TestCase):
             if path.suffix == '.py' and path.name not in shape_readers:
                 with self.subTest(path=path.name):
                     self.assertNotIn('roce-ring', text)
-        # Only the loader reads the declaration for the launch; it reaches the rest as the
-        # requirement alone. The Serve list reads it too, for its words only, and Running
-        # services… to offer Restart only where the launch check accepts the cabling.
+        # The shared projection reads the declaration. The loader and menu
+        # also support historical inputs without a projected requirement.
         readers = {str(path.relative_to(ROOT)) for path, text in sources()
                    if re.search(r'\bring_pattern\b|RING_PATTERN_KEY|recipe_ring_pattern', text)}
         self.assertEqual(readers, {'scripts/release_consumer.py', 'scripts/lib.sh', 'scripts/serve_plan.py',
-                                   'scripts/services_page.py'})
+                                   'scripts/services_page.py', 'release_spec/serving_requirements.py'})
 
     def test_the_unused_profile_contract_builder_is_gone(self):
         names = re.compile(r'append_loaded_profile_contract_args|build_profile_contract')

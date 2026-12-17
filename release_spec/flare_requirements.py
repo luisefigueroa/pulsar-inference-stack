@@ -10,6 +10,9 @@ import re
 import stat
 
 SITE_SCHEMA_VERSION = 1
+API_PORT = 8000
+RENDEZVOUS_PORT = 29800
+KV_CACHE_LIMIT = "memory"
 UID = 10001
 GID = 10001
 USER = f"{UID}:{GID}"

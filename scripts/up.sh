@@ -180,9 +180,6 @@ else
   fi
   OFF_DEFAULT_ORDER=0
   for ((slot=0;slot<NODES;slot++)); do [ "${SERVING_NODE_INDEXES[$slot]}" = "$slot" ] || OFF_DEFAULT_ORDER=1; done
-  if [ "$SERVING_ENGINE" = flare ] && [ "$OFF_DEFAULT_ORDER" = 1 ]; then
-    usage_die "Flare requires all four nodes in the saved ring order."
-  fi
   if [ "$REPLACE" = 1 ] && [ "$OFF_DEFAULT_ORDER" = 1 ]; then
     usage_die "--replace replaces a service on the default node order only. To start this spec on $PLACEMENT_NODES, stop its service first (./pulsar stop $(spec_reference "$NAME")), then start it without --replace"
   fi

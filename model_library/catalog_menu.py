@@ -27,7 +27,7 @@ import textwrap
 from typing import Any, NamedTuple
 
 from .catalog import (NOT_CHECKED, ROOT, age_seconds, age_text, archive_facts, archive_text, blocker_text, files_text,
-                      recipe_text)
+                      flare_summary, recipe_text)
 from .published_results import collect as published_results, frame_line as published_line
 from .node_names import NodeNames
 from .render import (HOME_REMOVAL_RECOVERY, blocker_detail_text, blocker_message, copy_route_lines,
@@ -876,10 +876,20 @@ def _recipe_facts(row: dict, *, unit: str = "node") -> list[tuple[object, str, s
     nodes = (row.get("geometry") or {}).get("nodes")
     count = node_count(nodes, unit=unit)
     facts: list[tuple[object, str, str]] = [(nodes, count, count)]
+    requirements = row.get("serving_requirements", {})
+    engine = requirements.get("engine", "vllm")
+    label = "Flare" if engine == "flare" else "vLLM" if engine == "vllm" else "historical"
+    facts.append((engine, label, label))
     arguments = row.get("engine_args")
     for flag, values in setting_values(arguments or []).items():
         label = SETTING_FLAGS[flag]
-        if arguments is None:
+        if engine == "flare":
+            if flag == "--max-num-seqs":
+                limit = requirements["defaults"]["concurrency"]["value"]
+                facts.append((limit, f"concurrency {limit}", f"concurrency {limit}"))
+            else:
+                facts.append((None, f"{label} not recorded", f"{label} not recorded"))
+        elif arguments is None:
             # Unknown is not absent: a row without its arguments says so.
             facts.append((None, f"{label} not recorded", f"{label} not recorded"))
         elif not values:
@@ -912,7 +922,7 @@ class RecipeFacts(NamedTuple):
 def distinguishing_facts(rows: list[dict], *, unit: str = "node") -> dict[str, RecipeFacts]:
     """For recipes that share a model, the facts that tell each one apart, by spec ID.
 
-    Facts are tried in order: node count, context (--max-model-len), max
+    Facts are tried in order: node count, engine, context (--max-model-len), max
     sequences (--max-num-seqs), quantization, then a short image digest. A
     fact is named when it differs between recipes not yet told apart. A
     shorter set leaves out facts earliest first, and only where the facts it
@@ -990,6 +1000,7 @@ def setting_values(arguments: list[str]) -> dict[str, list[str]]:
     values: dict[str, list[str]] = {flag: [] for flag in SETTING_FLAGS}
     for index, token in enumerate(arguments):
         flag, separator, value = token.partition("=")
+        flag = flag.replace("_", "-")
         if flag in SETTING_FLAGS:
             if not separator:
                 value = arguments[index + 1] if index + 1 < len(arguments) and not arguments[index + 1].startswith("--") else "not supplied"
@@ -1040,7 +1051,11 @@ def header(row: dict, hidden: dict[str, str], suggested: tuple[str, str] | None,
         out.emit(line)
     unit = "machine" if browse else "node"
     field("Recipe", recipe_text(row["geometry"], unit=unit))
-    field("Settings", explicit_settings(row.get("engine_args") or [], browse=browse))
+    requirements = row.get("serving_requirements", {})
+    if requirements.get("engine") == "flare":
+        field("Settings", flare_summary(requirements))
+    else:
+        field("Settings", explicit_settings(row.get("engine_args") or [], browse=browse))
     digest = str((row.get("image") or {}).get("digest") or "not recorded")
     image = digest if len(digest) <= 24 else digest[:24] + "…"
     field("Image", f"{image} (exact digest)" if digest != "not recorded" else digest)

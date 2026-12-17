@@ -96,18 +96,7 @@ prepare_snapshot() {
   local -a flare_stage=()
   local access_record access_report
   if [ "${SERVING_ENGINE:-}" = flare ]; then
-    python3 -c '
-import sys
-from release_spec import serving
-from scripts.flare_preview import checked_ring
-try:
-    ring, _ = checked_ring(serving.load_json(sys.argv[1]))
-except (OSError, ValueError) as exc:
-    raise SystemExit(str(exc)) from exc
-if ring["topology_id"] != sys.argv[2] or [n["node_id"] for n in ring["nodes"]] != sys.argv[3:]:
-    raise SystemExit("The selected nodes differ from the saved ring or rank order.")
-' "$CLUSTER_TOPOLOGY_FILE" "$CLUSTER_TOPOLOGY_ID" "${SELECTED_IDS[@]}" \
-      || die "Flare preparation requires the saved four-node ring in its original order."
+    # selected_nodes already checked the original saved order and links.
     flare_stage=(flare_stage: true)
   fi
   home_node=$(json_fields "$HOME_JSON" node_id)
