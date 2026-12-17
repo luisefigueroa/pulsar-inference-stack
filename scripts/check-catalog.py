@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify every maintainer-published catalog spec's schema and filename.
+"""Verify every maintainer-published catalog spec's schema, filename and engine policy.
 
 No private checkout, model bytes, GPU, Docker, or network access is required.
 Catalog membership is the maintainer's decision. Evidence and current launch
@@ -21,7 +21,7 @@ STACK_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(STACK_ROOT))
 
 from release_spec import load_spec
-from release_spec.catalog_policy import check_required_engine_args
+from release_spec.catalog_policy import validate_catalog_spec
 from release_spec.catalog_removals import LEDGER_PATH, parse_removals
 
 
@@ -66,7 +66,7 @@ def check_catalog(repo_root: str | Path) -> dict:
         if name != f'{spec_id}.json':
             raise CatalogError(f'releases/{name}: filename differs from catalog identity')
         if spec['schema_version'] in (2, 3):  # historical schema-1 records stay readable
-            check_required_engine_args(spec, label=f'releases/{name}')
+            validate_catalog_spec(spec, label=f'releases/{name}')
         declared_evidence_count += len(spec.get('evidence', []))
         specs.append(spec)
     ledger = root / LEDGER_PATH

@@ -56,7 +56,7 @@ class IntegrationContract(unittest.TestCase):
             self.assertIn(requirements[key], contract['operations'])
         self.assertFalse(engine['catalog_supported'])
 
-    def test_contract_names_schema_only_catalog_and_public_commands(self):
+    def test_contract_names_catalog_checks_and_public_commands(self):
         document=integration_contract.contract()
         self.assertEqual(document['kind'],'pulsar-stack-integration-contract')
         self.assertNotIn('recipe_projector',document)
@@ -72,6 +72,11 @@ class IntegrationContract(unittest.TestCase):
         self.assertFalse(any(operation.startswith('diagnostic.') for operation in document['operations']))
         self.assertIn('spec.freeze',document['operations'])
         self.assertIn('logs',document['operations'])
+        self.assertEqual(document['catalog']['admission_schema_version'],1)
+        self.assertEqual(document['catalog']['required_checks'],
+                         ['spec-schema','filename-spec-id','privacy','engine-policy'])
+        self.assertTrue(document['serving_engines']['vllm']['catalog_supported'])
+        self.assertFalse(document['catalog']['launch_compatibility_gate'])
         self.assertFalse(document['catalog']['state_gate'])
         self.assertFalse(document['catalog']['review_gate'])
         self.assertFalse(document['catalog']['evidence_gate'])

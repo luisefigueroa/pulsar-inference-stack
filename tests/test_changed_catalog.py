@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 from release_spec import serving
 from release_spec.catalog_policy import CatalogPolicyError
 
-REQUIRED_ARGS = ['--enable-auto-tool-choice', '--tool-call-parser', 'example_tools',
+EXAMPLE_ARGS = ['--enable-auto-tool-choice', '--tool-call-parser', 'example_tools',
                  '--reasoning-parser', 'example_reasoning']
 
 
@@ -43,7 +43,7 @@ class ChangedCatalog(unittest.TestCase):
         self.git('commit', '-qm', 'Historical fixture')
         self.base = self.git('rev-parse', 'HEAD').strip()
         self.fixture = json.loads((ROOT/'tests/fixtures/contracts/spec.json').read_text())
-        self.spec = with_engine_args(self.fixture, self.fixture['recipe']['engine_args']+REQUIRED_ARGS)
+        self.spec = with_engine_args(self.fixture, self.fixture['recipe']['engine_args']+EXAMPLE_ARGS)
         self.path = self.root/'releases'/(self.spec['spec_id']+'.json')
 
     def git(self, *args):
@@ -65,10 +65,17 @@ class ChangedCatalog(unittest.TestCase):
         self.path.unlink()
         self.assertEqual(checker.check(self.root, base=self.base, head=head), 1)
 
+    def test_new_historical_spec_is_rejected(self):
+        self.git('rm', '-q', str(self.old))
+        self.git('commit', '-qm', 'Empty catalog fixture')
+        self.git('checkout', self.base, '--', str(self.old))
+        with self.assertRaisesRegex(ValueError, 'unsupported spec'):
+            checker.check(self.root, staged=True)
+
     def test_changed_history_is_rejected(self):
-        self.old.write_text('{"schema_version":1,"edited":true}')
+        self.old.write_text(self.old.read_text() + '\n')
         self.git('add', '.')
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, 'unsupported spec'):
             checker.check(self.root, staged=True)
 
     def assert_removal_rejected(self, base):
@@ -128,23 +135,23 @@ class ChangedCatalog(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'deletion or renaming'):
             checker.check(self.root,base=base,merge_base=True)
 
-    def test_added_spec_without_required_engine_args_is_rejected(self):
+    def test_auto_tool_choice_without_tool_parser_is_rejected(self):
         args = self.spec['recipe']['engine_args']
-        index = args.index('--reasoning-parser')
+        index = args.index('--tool-call-parser')
         spec = with_engine_args(self.spec, args[:index]+args[index+2:])
         path = self.root/'releases'/(spec['spec_id']+'.json')
         path.write_text(json.dumps(spec));self.git('add','.')
-        message = f"releases/{spec['spec_id']}.json: .*missing: --reasoning-parser$"
+        message = f"releases/{spec['spec_id']}.json: --enable-auto-tool-choice requires --tool-call-parser NAME$"
         with self.assertRaisesRegex(CatalogPolicyError, message):
             checker.check(self.root, staged=True)
-        self.git('commit','-qm','Parser-less recipe')
+        self.git('commit','-qm','Incomplete automatic tool choice')
         with self.assertRaisesRegex(CatalogPolicyError, message):
             checker.check(self.root, base=self.base)
         with self.assertRaisesRegex(CatalogPolicyError, message):
             checker.check(self.root, base=self.base, merge_base=True)
 
     def test_policy_failure_exits_like_other_catalog_change_errors(self):
-        spec = self.fixture
+        spec = self.incomplete_spec()
         (self.root/'releases'/(spec['spec_id']+'.json')).write_text(json.dumps(spec))
         self.git('add','.')
         result = subprocess.run([sys.executable, str(ROOT/'scripts/check-new-specs.py'),
@@ -152,7 +159,7 @@ class ChangedCatalog(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         # The message leads; the tool name is only for PULSAR_VERBOSE=1.
         self.assertIn('error: releases/', result.stderr)
-        self.assertIn('missing: --enable-auto-tool-choice, --tool-call-parser, --reasoning-parser', result.stderr)
+        self.assertIn('--enable-auto-tool-choice requires --tool-call-parser NAME', result.stderr)
 
     def test_modified_compliant_spec_is_checked_and_accepted(self):
         self.stage_current();self.git('commit','-qm','Current recipe')
@@ -163,16 +170,20 @@ class ChangedCatalog(unittest.TestCase):
         self.git('commit','-qm','Promote recipe')
         self.assertEqual(checker.check(self.root, base=base), 1)
 
+    def incomplete_spec(self):
+        return with_engine_args(self.fixture, self.fixture['recipe']['engine_args']+['--enable-auto-tool-choice'])
+
     def test_deleted_noncompliant_spec_is_not_policy_checked(self):
-        legacy = self.root/'releases'/(self.fixture['spec_id']+'.json')
-        legacy.write_text(json.dumps(self.fixture))
-        self.git('add','.');self.git('commit','-qm','Parser-less catalog member')
+        spec = self.incomplete_spec()
+        legacy = self.root/'releases'/(spec['spec_id']+'.json')
+        legacy.write_text(json.dumps(spec))
+        self.git('add','.');self.git('commit','-qm','Incomplete automatic tool choice')
         base = self.git('rev-parse','HEAD').strip()
         legacy.unlink()
-        self.write_ledger({'spec_id':self.fixture['spec_id'],'removed_at':'2026-10-10','reason':'Superseded'})
+        self.write_ledger({'spec_id':spec['spec_id'],'removed_at':'2026-10-10','reason':'Superseded'})
         self.git('add','-A')
         self.assertEqual(checker.check(self.root, staged=True), 0)
-        self.git('commit','-qm','Remove parser-less recipe')
+        self.git('commit','-qm','Remove incomplete recipe')
         self.assertEqual(checker.check(self.root, base=base), 0)
 
     def write_ledger(self, *entries):

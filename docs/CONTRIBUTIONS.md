@@ -50,22 +50,33 @@ filename-to-`spec_id` binding. `check-new-specs.py` checks the catalog files the
 change adds, modifies, or deletes. The privacy scanner remains a separate
 mandatory publication safeguard.
 
-Every new or modified catalog spec must declare three engine arguments in
-`recipe.engine_args`: `--enable-auto-tool-choice`, `--tool-call-parser NAME`,
-and `--reasoning-parser NAME`. Publication checks only that the flags are present,
-that each parser has a non-empty name, and that `--enable-auto-tool-choice` is
-a bare switch without a value. Parser names are model-specific;
-whether the serving image provides a named parser is established by serving the
-recipe, not by this check. `check-catalog.py` applies the rule to every
-schema-2 and schema-3 catalog member, and `check-new-specs.py` to added and
-modified catalog files. The public package verifier (`pulsar contribution verify`)
-and `scripts/verify-contribution.py` apply the same rule before publication,
-reporting the required arguments the selected spec lacks. Freezing a draft,
-`pulsar spec verify`, and `pulsar evidence verify` do not apply it, so experimental
-recipes without parsers remain valid attempts with independently verifiable
-evidence. Their exported packages must meet the engine-argument requirement
-before contribution verification succeeds. Historical schema-1 records stay
-readable.
+### Catalog admission
+
+The catalog checker, changed-file checker, `pulsar contribution verify` and
+`scripts/verify-contribution.py` apply the same engine policy after schema and
+identity checks. Freezing, spec verification and evidence verification stay
+independent of admission.
+
+For vLLM, you can omit all three settings. Use either parser independently
+or combine them.
+
+- `--tool-call-parser NAME` and `--reasoning-parser NAME` each need a nonempty name.
+- `--enable-auto-tool-choice` requires `--tool-call-parser NAME`.
+  It does not require a reasoning parser.
+- Automatic tool choice switches take no value. Specify at most one switch.
+  Dash and underscore spellings count as the same option. Do not repeat a parser.
+- Omit the standalone `--` separator. It stops parsing before Stack's launch options.
+
+Stack leaves omitted settings unchanged. Check parser availability against
+the selected model and serving image separately.
+
+The Flare prototype keeps its parser settings in the signed deployment.
+Its frozen specs can pass spec verification. Catalog publication remains
+unavailable until the operator workflow supports Flare.
+
+Check `catalog.admission_schema_version` and
+`serving_engines.<name>.catalog_supported` in `pulsar contract --json`.
+Earlier installations can still require all three vLLM settings.
 
 Select additional tests for the changed behavior using
 [validation guidance](TESTING.md#select-checks-for-the-change). A catalog-only
@@ -78,7 +89,7 @@ and check the exact staged content and commit metadata before publishing.
 New publications support schema-2 and schema-3 specs. Historical files already in
 the catalog remain readable; CI rejects adding or editing schema-1 specs for new operations.
 Use the public package verifier for an exported contribution. It checks the
-exact package's identities, paths, hashes, catalog engine arguments, included
+exact package's identities, paths, hashes, catalog engine policy, included
 evidence integrity, and publication privacy:
 
 ```sh
