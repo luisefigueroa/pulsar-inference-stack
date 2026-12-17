@@ -242,11 +242,11 @@ class CurrentSpecContribution(unittest.TestCase):
                     root,manifest=self.package(self.write(arguments,schema_version))
                     self.assertEqual(verify_package(root),manifest)
 
-    def test_public_package_reports_missing_args_while_experimental_spec_verifies(self):
+    def test_public_package_reports_parser_dependency_while_experimental_spec_verifies(self):
         import subprocess
         for schema_version in (2,3):
             with self.subTest(schema_version=schema_version):
-                path=self.write([],schema_version)
+                path=self.write(['--enable-auto-tool-choice'],schema_version)
                 root,_=self.package(path)
                 command=[str(ROOT/'pulsar'),'contribution','verify','--package',str(root)]
                 result=subprocess.run(command+['--json'],capture_output=True,text=True)
@@ -256,7 +256,7 @@ class CurrentSpecContribution(unittest.TestCase):
                 self.assertEqual(error['error']['code'],'invalid_spec')
                 message=error['error']['message']
                 self.assertIn(f'releases/{path.name}:',message)
-                self.assertIn('missing: --enable-auto-tool-choice, --tool-call-parser, --reasoning-parser',message)
+                self.assertIn('--enable-auto-tool-choice requires --tool-call-parser NAME',message)
                 human=subprocess.run(command,capture_output=True,text=True)
                 self.assertEqual(human.returncode,2,human.stderr+human.stdout)
                 self.assertEqual(human.stderr,'error: '+message+'\n')
@@ -266,7 +266,7 @@ class CurrentSpecContribution(unittest.TestCase):
                 self.assertEqual(experimental.returncode,0,experimental.stderr+experimental.stdout)
                 self.assertEqual(json.loads(experimental.stdout)['result'],json.loads(path.read_bytes()))
 
-    def test_packages_require_named_parsers(self):
+    def test_explicit_parsers_require_names(self):
         for flag,arguments in (
             ('--tool-call-parser',['--enable-auto-tool-choice','--tool-call-parser',
                                   '--reasoning-parser','example_reasoning']),
@@ -274,7 +274,7 @@ class CurrentSpecContribution(unittest.TestCase):
                                   '--reasoning-parser'])):
             with self.subTest(flag=flag):
                 root,_=self.package(self.write(arguments))
-                with self.assertRaisesRegex(ValueError,'missing: '+flag+' value$'):
+                with self.assertRaisesRegex(ValueError,flag+' requires a nonempty parser name$'):
                     verify_package(root)
 
     def test_compliant_current_spec_passes(self):
@@ -282,16 +282,16 @@ class CurrentSpecContribution(unittest.TestCase):
                          '--reasoning-parser','example_reasoning'])
         self.assertTrue(verify_contribution(path)['schema_valid'])
 
-    def test_current_spec_without_required_engine_args_fails(self):
+    def test_current_spec_with_auto_but_no_tool_parser_fails(self):
         from release_spec.catalog_policy import CatalogPolicyError
         path=self.write(['--enable-auto-tool-choice','--reasoning-parser','example_reasoning'])
-        with self.assertRaisesRegex(CatalogPolicyError,path.name+': .*missing: --tool-call-parser$'):
+        with self.assertRaisesRegex(CatalogPolicyError,path.name+': --enable-auto-tool-choice requires --tool-call-parser NAME$'):
             verify_contribution(path)
         import subprocess
         result=subprocess.run([sys.executable,str(ROOT/'scripts/verify-contribution.py'),'--spec',str(path)],
                               capture_output=True,text=True)
         self.assertEqual(result.returncode,2)
-        self.assertIn('missing: --tool-call-parser',result.stderr)
+        self.assertIn('--enable-auto-tool-choice requires --tool-call-parser NAME',result.stderr)
 
 
 if __name__=='__main__':unittest.main()

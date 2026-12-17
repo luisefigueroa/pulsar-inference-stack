@@ -10,7 +10,7 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from release_spec import flare, flare_requirements as requirements
+from release_spec import catalog_policy, flare, flare_requirements as requirements
 from release_spec.schema import FLARE_PLAN_KIND
 from release_spec.serving import SUPPORTED_SPEC_SCHEMAS
 from release_spec.contribution import APPROVED_POLICY_DIGEST
@@ -74,7 +74,8 @@ def contract() -> dict:
         'run_record_schema_versions': [3, 4],
         'memory_estimate_schema_versions': [1],
         'serving_guard_schema_versions': [1, 2],
-        'serving_engines': {'vllm': {'default': True, 'spec_schema_versions': [2, 3]},
+        'serving_engines': {'vllm': {'default': True, 'spec_schema_versions': [2, 3],
+                                     'catalog_supported': catalog_policy.CATALOG_SUPPORTED['vllm']},
                             'flare': {'default': False, 'version': flare.VERSION, 'stage': 'prototype',
                                       'spec_schema_versions': [2], 'launch_plan_schema_version': 7,
                                       'freeze_options': ['--engine', '--draft', '--manifest', '--publisher', '--inspection'],
@@ -90,7 +91,8 @@ def contract() -> dict:
                                                               'schema_version': requirements.SITE_SCHEMA_VERSION,
                                                               'metadata_only': True},
                                           'preparation_preview': 'model.prepare', 'launch_preflight': 'start'},
-                                      'catalog_supported': False, 'replace_supported': False}},
+                                      'catalog_supported': catalog_policy.CATALOG_SUPPORTED['flare'],
+                                      'replace_supported': False}},
         'engine_previews': {'flare': {'version': flare.VERSION, 'schema_version': flare.SCHEMA_VERSION,
                                       'draft_kind': flare.DRAFT_KIND, 'kind': flare.PREVIEW_KIND,
                                       'plan_kind': FLARE_PLAN_KIND, 'plan_schema_version': flare.PLAN_SCHEMA_VERSION,
@@ -114,7 +116,8 @@ def contract() -> dict:
         'baseline_policies': dict(SUPPORTED_POLICY_DIGESTS),
         'catalog': {
             'authority': 'workbench-maintainer',
-            'required_checks': ['spec-schema', 'filename-spec-id', 'privacy'],
+            'admission_schema_version': 1,
+            'required_checks': ['spec-schema', 'filename-spec-id', 'privacy', 'engine-policy'],
             'state_gate': False,
             'review_gate': False,
             'evidence_gate': False,

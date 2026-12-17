@@ -26,9 +26,9 @@ vLLM recipes include engine argument tokens and a literal container environment.
 The [Flare prototype](#flare-serving-prototype) uses a typed engine and package instead.
 Snapshot manifests retain schema 1
 and their original `snapshot_revision` field and hashing for storage reuse.
-Schema verification does not require tool-choice or parser engine arguments;
-catalog publication does, as described in
-[catalog contribution review](CONTRIBUTIONS.md).
+vLLM tool choice and both parsers are optional. Publication checks explicit
+settings against the [catalog admission policy](CONTRIBUTIONS.md#catalog-admission).
+Flare spec verification remains available while catalog publication is disabled.
 
 Container settings may include the optional [guard policy](SERVING_GUARD_SCHEMA.md).
 `contract` advertises its supported document versions through
@@ -730,7 +730,7 @@ Execution operations independently check their live prerequisites.
 | `resources --spec-file FILE [--node NODE] [--override-file FILE] --jsonl` | Start node sampling before launch; attach only to the matching owned recipe |
 | `policy show baseline-v1` / `policy show baseline-v2` | Read the selected fixed policy and digest; the human form explains each gate |
 | `evidence measurement/evaluate/verify/summary` | Construct and assess compact evidence, independently of catalog membership |
-| `contribution verify --package DIR` | Validate the exact package, identities, hashes, required catalog engine arguments, and publication privacy |
+| `contribution verify --package DIR` | Validate the exact package, identities, hashes, catalog engine policy and publication privacy |
 | `privacy check`, `privacy commits` | Check publication files or commit metadata |
 | `selftest` | Run deterministic repository checks |
 
@@ -1261,7 +1261,8 @@ before relying on a command or format.
 | `operations` | Public operations callers may use. Only completed, tested operations are listed. |
 | `operation_outputs` | How each operation prints its result, keyed by the names in `operations`. `form` is `envelope`, `document`, `text` or `stream`, as [output forms](#output-forms) describes. `kind` is the `kind` of the JSON document that an operation of the form `document` prints, or null when that document carries none; it is null for the other forms. |
 | `baseline_policies`, `baseline_policy_digest` | Supported baseline suites and their fixed policy digests. The legacy field names baseline-v1's digest. |
-| `catalog` | Catalog rules: the maintainer decides membership (`authority`), every member passes `required_checks`, and state, review, evidence and launch compatibility are not gates. |
+| `catalog` | The maintainer decides membership (`authority`). Admission version 1 (`admission_schema_version`) adds `engine-policy` to `required_checks`. State, review, evidence and launch compatibility remain independent. |
+| `serving_engines.<name>.catalog_supported` | Whether the engine supports catalog publication. This is true for vLLM and false for the Flare prototype. |
 | `diagnostics` | Optional assessments; they never change catalog membership. |
 | `error_codes`, `exit_statuses` | The tables above. An `exit_status` is an integer, or the string `128+signal`. |
 | `start_blocker_codes` | The codes `start --json` reports in `error.details`, described below. |

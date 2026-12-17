@@ -134,7 +134,7 @@ their operation doubles never contact serving hardware.
 The refactor removes tests that required a shell profile projector, launch
 commit labels, or runtime commit equality. Their replacement checks recipe
 identity, direct container bindings, actual configuration drift, stored launch
-plans, all-rank boot continuity, and schema-only catalog admission. Storage,
+plans, all-rank boot continuity, and catalog schema and engine policy checks. Storage,
 archive, topology, ownership, privacy, and historical-reader coverage remains.
 
 New catalog tests distinguish unchanged historical blobs from newly contributed
