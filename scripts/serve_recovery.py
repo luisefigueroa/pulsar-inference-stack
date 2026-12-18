@@ -206,13 +206,15 @@ def inspection(plan, document, catalog):
             return False
         row = rows[0]
         geometry = row.get("geometry")
+        if row.get("serving_requirements", {}).get("placement", {}).get("saved_order_required") and placement != order:
+            return False
         return (conf not in observed and placement and len(set(placement)) == len(placement)
                 and set(placement) <= set(order) - occupied and isinstance(geometry, dict)
                 and type(geometry.get("nodes")) is int and geometry["nodes"] == len(placement)
                 and type(row.get("historical")) is bool and type(row.get("start_supported")) is bool
                 and guided_recipe(row))
 
-    if available(plan["spec_id"], plan["serving"]):
+    if plan.get("engine") != "flare" and available(plan["spec_id"], plan["serving"]):
         eligible.append("memory")
     if plan["spec_id"] not in observed:
         for index, item in enumerate(plan["stopped"]):

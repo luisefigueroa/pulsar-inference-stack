@@ -247,9 +247,9 @@ for storage_path in "${PULSAR_HOME_ROOT:-$HOME/.cache/pulsar-inference-stack}" "
   fi
 done
 if [ -n "${VLLM_API_KEY:-${API_KEY:-}}" ]; then
-  record ok api_auth "API key authentication is configured"
+  record ok api_auth "API key authentication is configured for vLLM"
 else
-  record warn api_auth "API key authentication is not configured"
+  record warn api_auth "API key authentication is not configured for vLLM"
 fi
 
 if [ -n "${PULSAR_COLD_ROOT+x}" ]; then

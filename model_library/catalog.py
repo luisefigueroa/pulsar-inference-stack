@@ -15,6 +15,7 @@ import shlex
 import sys
 
 from release_spec import load_spec
+from release_spec.serving_requirements import serving_requirements, start_support
 from .integrity import StorageError
 from .node_names import NodeNames
 from .state import Store, checked_id
@@ -128,24 +129,6 @@ def blocker_text(blocker: object, row: dict, names: NodeNames, now=None) -> obje
 START_UNSUPPORTED_LABELS = {"guard_unsupported": "serving guard", "historical_spec": "historical schema-1 spec"}
 
 
-def start_support(spec):
-    """Whether this Stack can start the spec, judged from the spec alone.
-
-    Returns (start_supported, start_unsupported_reason). A serving guard in
-    recipe.container needs enforcement this Stack does not implement, so every
-    launcher refuses it as the guard_unsupported start blocker. Historical
-    schema-1 specs have no launch compiler (historical_spec). This is not a
-    readiness check and never gates catalog membership.
-    """
-    if spec.get("schema_version") not in (2, 3):
-        return False, "historical_spec"
-    recipe = spec.get("recipe")
-    container = recipe.get("container") if isinstance(recipe, dict) else None
-    if isinstance(container, dict) and "guard" in container:
-        return False, "guard_unsupported"
-    return True, None
-
-
 def project(spec, store, *, now=None, catalog_spec_ids=None):
     """One catalog row from the spec and saved records.
 
@@ -215,14 +198,15 @@ def project(spec, store, *, now=None, catalog_spec_ids=None):
     if not isinstance(blockers, list) or any(not isinstance(x, str) for x in blockers):
         raise StorageError("saved blockers must be a list of explanations")
     checked_at = observed.get("checked_at")
-    start_supported, start_unsupported_reason = start_support(spec)
+    requirements = serving_requirements(spec)
     return {"historical": spec.get("schema_version") not in (2,3), "spec_id": spec_id, "model_id": identity_fields(spec)["model_id"],
         "snapshot_revision": identity_fields(spec)["snapshot_revision"], "snapshot_manifest_id": manifest_id,
         "geometry": identity_fields(spec)["geometry"], "image": identity_fields(spec)["image"],
         "engine_args": identity_fields(spec)["engine_args"],
         "container_env": identity_fields(spec).get("container_env") or [], "state": spec["state"],
         "review": spec["review"],
-        "start_supported": start_supported, "start_unsupported_reason": start_unsupported_reason,
+        "serving_requirements": requirements, "start_supported": requirements["start_supported"],
+        "start_unsupported_reason": requirements["start_unsupported_reason"],
         "local_state": local_state, "archive_state": archive_state,
         "checked_at": checked_at, "observation_age_seconds": age_seconds(checked_at, now),
         "blockers": blockers, "home": home, "prepared_copies": views, "other_specs_prepared_copies": others,
@@ -426,6 +410,12 @@ def _heading(out, row):
         out.emit(f"spec {row['spec_id'][:12]}", initial_indent="  ")
 
 
+def flare_summary(requirements):
+    """Shared wording for the catalog list, recipe frame and plan review."""
+    limit = requirements["defaults"]["concurrency"]["value"]
+    return f"Flare · saved ring · {limit} concurrent requests · private API key on rank 0"
+
+
 def _details(out, row, names, label_width, now=None):
     def field(label, value):
         out.field(label, value, indent=2, label_width=label_width)
@@ -437,7 +427,19 @@ def _details(out, row, names, label_width, now=None):
     out.emit("Image", initial_indent="  ")
     # An identifier to copy whole: never wrapped, even past the width.
     print("    " + str(row["image"].get("digest")), file=out.stream)
-    _groups_field(out, "Arguments", argument_groups(row["engine_args"]), label_width=label_width)
+    requirements = row.get("serving_requirements", {})
+    if requirements.get("engine") == "flare":
+        defaults = requirements["defaults"]
+        access = requirements["snapshot_access"]
+        field("Placement", "All four machines in saved order with two rails on each link. Use the CPU proxy.")
+        field("Endpoint", f"{defaults['served_name']['value']} on port {defaults['port']['value']}")
+        field("Limits", f"Package concurrency limit {requirements['constraints']['max_concurrency']}. "
+              "Context and parser settings are not recorded. Flare manages the token cache in memory.")
+        field("Access", f"User {access['uid']} needs file read and directory read and traverse access on every machine. "
+              "Prepare requires separate approval for grants.")
+        field("Site", "Check the rank configuration, publisher trust, system call filter and private API key before Start.")
+    else:
+        _groups_field(out, "Arguments", argument_groups(row["engine_args"]), label_width=label_width)
     snapshots = row["snapshots"] if isinstance(row.get("snapshots"), dict) else {}
     homes = ([(f"{name}: ", member.get("home")) for name, member in snapshots.items()]
              or [("", row.get("home"))])
@@ -496,6 +498,11 @@ def render(rows, *, details=False, writer=None, names=None, location=None, now=N
             out.blank()
         _heading(out, row)
         field("Recipe", recipe_text(row["geometry"]))
+        requirements = row.get("serving_requirements", {})
+        if requirements.get("engine") == "flare":
+            field("Engine", flare_summary(requirements))
+        elif requirements.get("engine") == "vllm":
+            field("Engine", "vLLM")
         startable = row.get("start_supported") is not False
         if not startable:
             reason = row.get("start_unsupported_reason")

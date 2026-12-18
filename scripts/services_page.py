@@ -245,15 +245,17 @@ class Page:
         placement = self.placement(conf)
         if len(placement) != nodes or len(set(placement)) != nodes:
             return "the inventory did not identify a distinct machine for each role"
+        from scripts.serve_plan import placement_blocker, ring_pattern
+        if reason := placement_blocker(row, self.names, placement, self.inventory, self.topology):
+            return reason
         if placement != order[:nodes]:
             # Start runs it again on its own nodes when it accepts them
             # (scripts/start_placement.py) and they are cabled as the recipe
             # needs, as the launch check reads the saved links.
-            from scripts.release_consumer import ring_pattern
             from scripts.start_placement import cabling_refusal, ordinary_start_refusal
             if self.topology is not None:
                 return (ordinary_start_refusal(self.topology, placement, guarded=False)
-                        or cabling_refusal(self.topology, placement, loop=ring_pattern(row.get("container_env"))))
+                        or cabling_refusal(self.topology, placement, loop=ring_pattern(row)))
             serving = [self.names(node) for node in order[:nodes]] if len(order) >= nodes else []
             return (f"it runs on {_list(service['hosts'])}, but Start serves it on "
                     f"{_list(serving) or 'nodes the cluster does not have'}")
@@ -262,11 +264,8 @@ class Page:
     def placement(self, conf: str) -> list[str]:
         """The node IDs a multi-node service runs on, in role order, or [] when
         a rank's node is not identified."""
-        ranks = sorted((rank for rank in self.raw(conf).get("ranks") or [] if isinstance(rank, dict)),
-                       key=lambda rank: int(rank.get("rank")) if str(rank.get("rank")).isdigit() else -1)
-        nodes = self.inventory.get("nodes") or {}
-        ids = [(nodes.get(rank.get("node")) or {}).get("node_id") for rank in ranks]
-        return ids if ids and all(isinstance(item, str) and item for item in ids) else []
+        from scripts.serve_plan import is_flare, service_nodes
+        return service_nodes(self.inventory, conf, strict=is_flare(self.row(conf) or {}))
 
     @property
     def partial(self) -> bool:

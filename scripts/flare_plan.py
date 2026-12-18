@@ -78,6 +78,16 @@ def _placement(ring: dict, devices: list[list[str]]) -> list[dict]:
     return nodes
 
 
+def checked_placement(document, ordered_ids, topology_id):
+    """Check a frozen selection against the saved ring before any transfer."""
+    ring, devices = flare_preview.checked_ring(document)
+    if "topology" in document:
+        _check_observation(document, ring)
+    _placement(ring, devices)
+    if ring["topology_id"] != topology_id or [node["node_id"] for node in ring["nodes"]] != ordered_ids:
+        raise ValueError("Flare requires all four nodes in the saved ring order.")
+
+
 def compile_plan(draft, manifest, publisher, inspection, ring=None):
     """Bind runtime settings separately from the portable preview ID and saved observations."""
     preview, binding, memory = flare.package_inputs(draft, manifest, publisher, inspection)

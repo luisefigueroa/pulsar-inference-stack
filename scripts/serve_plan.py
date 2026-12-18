@@ -58,7 +58,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from model_library.catalog import archive_facts, recipe_text  # noqa: E402
+from model_library.catalog import archive_facts, flare_summary, recipe_text  # noqa: E402
 from model_library.catalog_menu import (ARCHIVE_LOCATION, SERVICE_STATES, CARD_NAME_COLUMN,  # noqa: E402
                                         CARD_SPEC_COLUMN, CARD_WRAP_COLUMN, _fit_name, _plan_actions,
                                         _plan_document, clean, copy_route_sentences, distinguishing_facts,
@@ -85,6 +85,8 @@ READINESS = {
     "ring": "needs every machine cabled to every other machine; the cluster is a ring",
     "loop": "needs {needed} cabled in a closed loop; the ring has {have}",
     "unsupported": "start unsupported",
+    "saved-ring": "Flare needs the verified four-machine ring in its saved order with two rails per link",
+    "flare-files": "files ready · Flare access and site checks still required",
     "unknown": "size unknown",
     # On a saved ring a one- or two-node recipe can serve on several
     # placements, so its phrase names the nodes it is about; a pair is named
@@ -157,7 +159,7 @@ def serving_nodes(row: dict, order: list[str], node: str | None) -> list[str]:
     count = row["geometry"]["nodes"]
     if count == 1:
         return [node] if node else []
-    if node and "," in node:
+    if node and ("," in node or requires_saved_ring(row)):
         chosen = node.split(",")
         return chosen if len(chosen) == count else []
     return list(order[:count]) if len(order) >= count else []
@@ -339,10 +341,48 @@ def own_service(row: dict, inventory: dict | None, entries: list[dict]) -> dict 
 # ---------------------------------------------------------------------------
 
 def ring_pattern(row: dict) -> bool:
-    """Whether the recipe passes data around a loop of its nodes (NCCL_ALGO=Ring
-    in its container_env), so it needs only each node cabled to the next."""
-    from scripts.release_consumer import ring_pattern as declares
+    """Older vLLM rows carry only the environment declaration."""
+    from release_spec.serving_requirements import ring_pattern as declares
+    if "serving_requirements" in row:
+        return row["serving_requirements"]["placement"]["cabling"] == "loop"
     return row["geometry"]["nodes"] > 1 and declares(row.get("container_env"))
+
+
+def is_flare(row):
+    return row.get("serving_requirements", {}).get("engine") == "flare"
+
+
+def requires_saved_ring(row):
+    return row.get("serving_requirements", {}).get("placement", {}).get("saved_order_required", False)
+
+
+def saved_ring_error(row, topology, serving, topology_id):
+    """Only Flare requires the entire verified ring in its original order."""
+    if not requires_saved_ring(row):
+        return None
+    from scripts.flare_plan import checked_placement
+    try:
+        checked_placement(topology, serving, topology_id)
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+        return READINESS["saved-ring"]
+    return None
+
+
+def placement_blocker(row, names, serving, inventory=None, topology=None):
+    """Check the operator's selection and any inventory against the same saved record."""
+    if not requires_saved_ring(row):
+        return None
+    if topology is None:
+        topology = names.topology
+    from scripts.topology_manifest import extract_topology
+    try:
+        topology_id = extract_topology(topology)["topology_id"]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        topology_id = None
+    error = saved_ring_error(row, topology, serving, topology_id)
+    if error or inventory is None:
+        return error
+    return placement_error(inventory, serving, names, topology_id)
 
 
 def machine_count(count: int) -> str:
@@ -351,7 +391,7 @@ def machine_count(count: int) -> str:
 
 def readiness(row: dict, *, order: list[str], archive_location: str, sizes: dict,
               service: dict | None, ring: bool = False, host=None, pairs: list[tuple[str, str]] = (),
-              topology_id: str | None = None, archives: dict | None = None) -> str:
+              topology_id: str | None = None, archives: dict | None = None, topology: dict | None = None) -> str:
     """One phrase for where the recipe stands, from saved records and the inventory.
 
     RING: the saved cluster is a ring. Its ranks 0 and 1 are neighbours, so a
@@ -373,6 +413,8 @@ def readiness(row: dict, *, order: list[str], archive_location: str, sizes: dict
     nodes = row["geometry"]["nodes"]
     if start_unsupported(row):
         return READINESS["unsupported"]
+    if error := saved_ring_error(row, topology, order, topology_id):
+        return error
     if order and nodes > len(order):
         return READINESS["too-big"].format(needed=machine_count(nodes), have=machine_count(len(order)))
     if ring and nodes > 2 and not ring_pattern(row):
@@ -391,7 +433,8 @@ def readiness(row: dict, *, order: list[str], archive_location: str, sizes: dict
     if row.get("checked_at") and row.get("local_state") == "ready":
         # The last saved check found the files ready; the list repeats no check, so it says when that was.
         from model_library.catalog import _checked
-        return f"{READINESS['ready']} ({_checked(row.get('observation_age_seconds'))})"
+        label = "flare-files" if is_flare(row) else "ready"
+        return f"{READINESS[label]} ({_checked(row.get('observation_age_seconds'))})"
     count = copies_needed(row, serving_nodes(row, order, recorded_node(row)))
     if not count:
         return READINESS["verify"]
@@ -557,10 +600,12 @@ def list_lines(entries: list[dict], *, width: int, inventory: dict | None, archi
                 name = writer.paint(name, ["choice"] * len(name))
             lines.append("heading\t" + " " * CARD_NAME_COLUMN + name)
         parts = list(facts.get(row["spec_id"]) or [])
+        if is_flare(row) and "Flare" not in parts:
+            parts.insert(0, "Flare")
         phrase = readiness(row, order=order, archive_location=archive_location,
                            sizes=snapshot_sizes(repo, row["spec_id"]),
                            service=own_service(row, inventory, entries), ring=ring, host=host, pairs=pairs,
-                           topology_id=topology_id)
+                           topology_id=topology_id, topology=getattr(host, "topology", None))
         # Keep one machine count, even when it also distinguishes this recipe.
         count = machine_count(row["geometry"]["nodes"])
         if phrase.startswith(f"needs {count}"):
@@ -876,12 +921,22 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
                   "serving": serving, "hosts": hosts, "steps": [], "blocked": [], "warnings": [], "notes": [],
                   "projected": [], "stopped": [], "already": None, "api_key": api_key}
     blocked, steps = plan["blocked"], plan["steps"]
+    requirements = row.get("serving_requirements", {})
+    if requirements.get("authentication") == "required_rank_zero":
+        plan["api_key"] = KEY_ON_RANK_ZERO
+        plan["engine"] = requirements["engine"]
+        access = requirements["snapshot_access"]
+        plan["access"] = (f"Flare user {access['uid']} needs read access to files and read and traverse access "
+                          "to directories on every serving machine. Prepare requires separate approval for grants.")
     if start_unsupported(row):
         blocked.append(f"This Stack cannot start this recipe: {start_unsupported(row)}.")
         return plan
     if not serving:
         blocked.append(f"It needs {machine_count(nodes)}; the cluster has {machine_count(len(order))}."
                        if nodes > 1 else "No machine was chosen to serve it.")
+        return plan
+    if error := placement_blocker(row, names, serving, inventory):
+        blocked.append(error)
         return plan
     if names.ring and nodes > 2 and not ring_pattern(row):
         from scripts.topology_manifest import RING_CABLING
@@ -1055,6 +1110,8 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
             if plan_blocked(document):
                 for line in plan_summary("prepare", row, document, names=names):
                     blocked.append(line.removeprefix("Blocked: "))
+            elif is_flare(row) and any(item.get("flare_access") == "grant" for item in _plan_actions(document)):
+                blocked.append("Review Flare snapshot permission changes separately before preparing these files.")
             step["facts"] = {"copy_to": copied}
             taken = effect["taken_over"]
             takeover = (f" It takes over {_count(taken, 'copy', 'copies')} "
@@ -1112,6 +1169,8 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
     elif lacking is None:
         blocked.append("The serving image could not be checked: "
                        f"{clean((image_error or {}).get('message') or 'its preview did not finish')}.")
+    elif lacking and is_flare(row):
+        blocked.append("Flare needs its verified image on every machine. Stage the image separately before serving.")
     elif lacking:
         by_index = {str(index): item for index, item in enumerate(order)}
         targets = [by_index.get(index, index) for index in lacking]
@@ -1176,8 +1235,11 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
                                for item in inventory.get("services") or [] if isinstance(item, dict))
                 # A multi-node service starts again on the nodes it ran on, in role
                 # order, named as Start names them; unknown nodes offer no restart.
-                ran_on = service_nodes(inventory, stop["conf"]) if own is not None and not single else []
+                ran_on = (service_nodes(inventory, stop["conf"], strict=is_flare(own))
+                          if own is not None and not single else [])
                 known = single or len(ran_on) == (own or {}).get("geometry", {}).get("nodes")
+                if own and placement_blocker(own, names, ran_on, inventory):
+                    known = False
                 where_again = (["--node", names.selector(again)] if again else
                                placement_args(own, names, ran_on, ",".join(ran_on)) if not single and known else [])
                 restart = (["./pulsar", "start", stop["conf"], *where_again]
@@ -1188,7 +1250,7 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
 
     # 5. Start, and what its dry run said.
     if not ready_only:
-        key = key_sentence(api_key)
+        key = key_sentence(plan["api_key"])
         step = {"kind": "start", "authority": False, "projected": True, "node": None, "facts": {},
                 "sentence": f"Start the service and wait until it answers. This can take several minutes. {key}",
                 "changes": f"starts the service on {_list(hosts)}",
@@ -1216,7 +1278,7 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
         # A dry run accepts a memory warning; Start itself refuses on one, and
         # this plan never passes --accept-memory-warn. Only the outcome of a
         # Start refused for nothing else offers it, as a choice of its own.
-        if any(isinstance(check, dict) and check.get("id") == "memory" and check.get("outcome") == "info"
+        if not is_flare(row) and any(isinstance(check, dict) and check.get("id") == "memory" and check.get("outcome") == "info"
                for check in checks):
             plan["warnings"].append("Start's dry run found free memory below the recommended headroom. If it is "
                                     "still low when Start runs, Start refuses and this plan stops there; its "
@@ -1277,10 +1339,12 @@ def _restart(plan: dict, row: dict, entries: list[dict], inventory: dict, servic
     if observed["modified"]:
         blocked.append(f"{model} was started from a modified recipe, so Start would not start the same service.")
     # Two machines can have the same hostname. Each role must stay on its original machine.
-    current = service_nodes(inventory, spec)
+    current = service_nodes(inventory, spec, strict=is_flare(row))
     if current != plan["serving"] or len(set(current)) != len(current):
         blocked.append(f"{model} runs on {_list(observed['hosts'])}, but Start serves it on {_list(hosts)}, so a "
                        "restart would not use the same machines.")
+    if blocked and is_flare(row):
+        return plan
     plan["coexisting"] = [item["conf"] for item in beside]
     where = _list(observed["hosts"]) or "its machines"
     start = ["./pulsar", "start", ref, *placement]
@@ -1303,12 +1367,18 @@ def _restart(plan: dict, row: dict, entries: list[dict], inventory: dict, servic
     return plan
 
 
-def service_nodes(inventory: dict, conf: str) -> list[str]:
+def service_nodes(inventory: dict, conf: str, *, strict: bool = False) -> list[str]:
     """The node_ids a service's ranks ran on, in role order; [] when a rank's
     node is not identified."""
     for service in inventory.get("services") or []:
         if isinstance(service, dict) and service.get("conf") == conf:
-            ranks = sorted((rank for rank in service.get("ranks") or [] if isinstance(rank, dict)),
+            raw = service.get("ranks") or []
+            if strict:
+                # Inventory records rank labels as strings. Sorting alone hides gaps and duplicates.
+                if (not isinstance(raw, list) or any(not isinstance(item, dict) for item in raw)
+                        or {str(item.get("rank")) for item in raw} != {str(i) for i in range(len(raw))}):
+                    return []
+            ranks = sorted((rank for rank in raw if isinstance(rank, dict)),
                            key=lambda rank: int(rank.get("rank")) if str(rank.get("rank")).isdigit() else -1)
             ids = [((inventory.get("nodes") or {}).get(rank.get("node")) or {}).get("node_id") for rank in ranks]
             return ids if ids and all(isinstance(item, str) and item for item in ids) else []
@@ -1394,6 +1464,9 @@ def checked_membership(plan: dict, names: NodeNames, repo: Path) -> str:
     """A default placement must still mean the same ordered machines as at review."""
     current = review_membership(names, repo)
     serving = plan["serving"]
+    if plan.get("engine") == "flare":
+        from scripts.flare_plan import checked_placement
+        checked_placement(names.topology, serving, current["id"])
     if (not plan.get("review") or current != plan.get("membership") or not serving
             or len(set(serving)) != len(serving) or not set(serving) <= set(names.order)
             or [names(item) for item in serving] != plan["hosts"]):
@@ -1586,6 +1659,9 @@ def review_identity(row: dict, entries: list[dict], names: NodeNames) -> list[st
     spec = row["spec_id"]
     prefix = human_reference(spec, (entry["spec_id"] for entry in entries))
     lines = [f"Selected spec  {prefix}", f"Recipe  {recipe_text(row['geometry'], unit='machine')}"]
+    requirements = row.get("serving_requirements", {})
+    if requirements.get("engine") == "flare":
+        lines.append(flare_summary(requirements))
     for role, member in members(row).items():
         home = (member.get("home") or {}).get("node_id")
         location = names(home) if home else "no recorded location"
@@ -1596,6 +1672,8 @@ def review_identity(row: dict, entries: list[dict], names: NodeNames) -> list[st
 
 def review_heading(out: TerminalWriter, plan: dict) -> None:
     out.emit(plan["title"], role="heading")
+    if plan.get("access"):
+        out.emit(plan["access"])
     for line in plan.get("review", ()):
         out.emit(line)
     if plan.get("modified_service"):
@@ -1959,7 +2037,7 @@ def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ra
         elif stopped and not stopped_ran:
             out.emit(f"Still serving: {_list([item['name'] for item in stopped])}; the plan stopped before "
                      "stopping it.")
-        if step["kind"] == "start" and rc == 1 and memory is not None:
+        if step["kind"] == "start" and rc == 1 and memory is not None and plan.get("engine") != "flare":
             # Start refused for nothing but its memory warning: starting anyway
             # is the operator's own choice here, never part of the plan.
             out.emit("Start refused only because free memory is below the recommended headroom"
@@ -2067,7 +2145,7 @@ def preview_requests(row: dict, entries: list[dict], *, names: NodeNames, node: 
     dry run. A download's own plan resolves its source on the Hub, so it runs
     only when its turn comes, after the hf check."""
     serving = serving_nodes(row, names.order, node)
-    if not serving or restart:
+    if not serving or restart or placement_blocker(row, names, serving):
         return []
     if without_home(row) and not files_scanned and source is None:
         return [("files", ["./pulsar", "model", "files", "--json"])]
@@ -2159,12 +2237,16 @@ def _topology_id(repo: Path) -> str | None:
 
 # The plan's `api_key` when .env sets the key with a shell expression: only start knows its value.
 KEY_FROM_EXPRESSION = "expression"
+KEY_ON_RANK_ZERO = "rank-zero"
+KEY_UNREADABLE = "unreadable"
 
 
 def _api_key(repo: Path) -> str | None:
     from scripts.cluster_status import api_key_source
     name, source = api_key_source(repo)
-    if name in (None, "unreadable"):
+    if name == "unreadable":
+        return KEY_UNREADABLE
+    if name is None:
         return None
     if source == "expression":
         return KEY_FROM_EXPRESSION
@@ -2173,6 +2255,10 @@ def _api_key(repo: Path) -> str | None:
 
 def key_sentence(api_key: str | None) -> str:
     """What start does about a key: API_KEY is where it is set, KEY_FROM_EXPRESSION, or None."""
+    if api_key == KEY_ON_RANK_ZERO:
+        return "Flare inference requires the private API key on the first machine (rank 0)."
+    if api_key == KEY_UNREADABLE:
+        return "The checkout settings could not be read. The API key requirement is unknown."
     if api_key == KEY_FROM_EXPRESSION:
         return ("Whether the API will require a key is not known: this checkout's .env file sets it with a "
                 "shell expression, which only start reads.")
@@ -2417,7 +2503,7 @@ def main(argv: list[str] | None = None) -> int:
                            inventory_error=error, sources=found, previews=loaded,
                            hf=load_json(args.hf) if args.hf else None,
                            unanswered=_unanswered(args.repo_root, topology_id),
-                           ready_only=args.ready_only, api_key=_api_key(args.repo_root),
+                           ready_only=args.ready_only, api_key=None if is_flare(row) else _api_key(args.repo_root),
                            image_source=args.image_source, stop=args.stop, restart=args.restart,
                            from_home=args.from_home)
             if args.from_home:
@@ -2518,6 +2604,8 @@ def main(argv: list[str] | None = None) -> int:
                     print(plan["stopped"][args.restart]["restart_shown"])
                     return 0
             elif args.accept_memory_warning:
+                if plan.get("engine") == "flare":
+                    raise ValueError("Flare does not allow a memory warning override")
                 # Start's existing acknowledgement flag, added only here: the
                 # operator chose it on the outcome of a Start refused for it.
                 start = next((step for step in plan["steps"] if step["kind"] == "start"), None)

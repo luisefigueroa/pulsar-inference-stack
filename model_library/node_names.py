@@ -55,13 +55,16 @@ class NodeNames:
         # The saved topology's validation.class, when known.
         self.shape = shape
         self.aliases = aliases or {}
+        # Preserve the source for engines that require verified links and trust.
+        self.topology = None
 
     @classmethod
     def from_path(cls, path: str | Path) -> "NodeNames":
         """Read the order, names and other selectors from the same saved record."""
         from scripts.topology_manifest import extract_topology
         try:
-            topology = extract_topology(json.loads(Path(path).read_text(encoding="utf-8")))
+            document = json.loads(Path(path).read_text(encoding="utf-8"))
+            topology = extract_topology(document)
             nodes = [node for node in topology.get("nodes") or [] if isinstance(node, dict) and node.get("node_id")]
             order = [str(node["node_id"]) for node in nodes]
             hosts = {str(node["node_id"]): str(node["hostname"]) for node in nodes if node.get("hostname")}
@@ -70,7 +73,9 @@ class NodeNames:
                 endpoints = node.get("ssh_host"), (node.get("control") or {}).get("ip")
                 aliases[str(node["node_id"])] = tuple(str(value) for value in endpoints if value)
             shape = (topology.get("validation") or {}).get("class")
-            return cls(hosts, order, str(shape) if shape else None, aliases=aliases)
+            names = cls(hosts, order, str(shape) if shape else None, aliases=aliases)
+            names.topology = document
+            return names
         except (OSError, UnicodeError, ValueError, TypeError, KeyError, AttributeError):
             return cls({})
 

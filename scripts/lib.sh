@@ -793,16 +793,8 @@ _finalize_loaded_profile() {
   VARIANT_LABEL="${VARIANT_LABEL:-${NODES}-node}"
   FAMILY_RECOMMENDED="${FAMILY_RECOMMENDED:-0}"
   PROFILE_PURPOSE="${PROFILE_PURPOSE:-serving}"
-  if [ "$NODES" = 1 ]; then
-    TOPOLOGY_CLASS="${TOPOLOGY_CLASS:-single}"
-    MIN_RAILS_PER_PAIR="${MIN_RAILS_PER_PAIR:-0}"
-  elif [ "$SERVING_ENGINE" = flare ] || recipe_ring_pattern; then
-    TOPOLOGY_CLASS="${TOPOLOGY_CLASS:-roce-ring}"
-    MIN_RAILS_PER_PAIR="${MIN_RAILS_PER_PAIR:-2}"
-  else
-    TOPOLOGY_CLASS="${TOPOLOGY_CLASS:-roce-full-mesh}"
-    MIN_RAILS_PER_PAIR="${MIN_RAILS_PER_PAIR:-2}"
-  fi
+  # The verified spec loader owns placement defaults for both engines.
+  [ -n "$TOPOLOGY_CLASS" ] && [ -n "$MIN_RAILS_PER_PAIR" ] || die "$name: missing serving requirements"
   CONF_NAME="$name"
   if [ "$NODES" -gt 1 ] && [ "$SERVING_ENGINE" = vllm ]; then
     for item in ${CONTAINER_ENV[@]+"${CONTAINER_ENV[@]}"}; do
@@ -942,7 +934,7 @@ validate_profile_contract() {
 # recipe_ring_pattern: whether the loaded CONTAINER_ENV declares that the
 # recipe's ranks pass data around a loop: exactly one NCCL_ALGO entry whose
 # whole value is Ring, in any case. The same rule as ring_pattern in
-# scripts/release_consumer.py, which sets TOPOLOGY_CLASS from it.
+# release_spec/serving_requirements.py. This checks the loaded shell values.
 recipe_ring_pattern() {
   local item count=0 value=""
   for item in ${CONTAINER_ENV[@]+"${CONTAINER_ENV[@]}"}; do
@@ -1533,6 +1525,21 @@ resolve_serving_placement() {
     fi
   fi
   for index in "${SERVING_NODE_INDEXES[@]}"; do SERVING_NODE_IDS+=("${CLUSTER_NODE_IDS[$index]}"); done
+  if [ "${SERVING_ENGINE:-}" = flare ]; then
+    for ((slot=0;slot<NODES;slot++)); do
+      [ "${SERVING_NODE_INDEXES[$slot]}" = "$slot" ] ||
+        usage_die "Flare requires all four nodes in the saved ring order. Select the original order."
+    done
+    python3 -c '
+import sys
+from release_spec import serving
+from scripts.flare_plan import checked_placement
+try:
+    checked_placement(serving.load_json(sys.argv[1]), sys.argv[3:], sys.argv[2])
+except (OSError, ValueError) as exc:
+    raise SystemExit(str(exc)) from exc
+' "$CLUSTER_TOPOLOGY_FILE" "$CLUSTER_TOPOLOGY_ID" "${SERVING_NODE_IDS[@]}" || return 1
+  fi
   if [ -n "$selection" ] && [ "$NODES" -gt 1 ] && [ "$defer" != defer-fabric ]; then
     require_profile_topology "$NODES" "$TOPOLOGY_CLASS" "$MIN_RAILS_PER_PAIR" || return 1
   fi

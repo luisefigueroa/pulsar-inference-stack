@@ -1016,9 +1016,10 @@ def api_key_text(repo: Path, *, width: int | None = None, environ: dict | None =
         value = ("not configured: the API accepts requests without a key. To require one, set `VLLM_API_KEY` "
                  "in this checkout's .env file or the environment that starts Pulsar, then start the service "
                  "again. The menu takes no secret.")
-    out.emit("API key for future launches", role="heading")
+    out.emit("API key for future launches with vLLM", role="heading")
     out.field("API key", value, label_width=LABEL_WIDTH, markup=True)
     out.blank()
+    out.emit("Flare inference always requires a separate private API key on rank 0.")
     out.emit("Running services keep the authentication they used at launch. "
              "Check **How to connect** under **Running services…** when available.", markup=True)
     return output.getvalue()

@@ -6,15 +6,13 @@ import json
 import math
 
 from release_spec import flare, serving
-from release_spec.flare_requirements import FILES, GID, PLATFORM, UID, site_files
+from release_spec.flare_requirements import API_PORT, FILES, GID, KV_CACHE_LIMIT, PLATFORM, RENDEZVOUS_PORT, UID, site_files
 from scripts import topology_manifest as topology
 from scripts.terminal_format import TerminalWriter
 
 CONFIG = "/run/pulsar/" + FILES["rank_config"]
 TRUST = "/run/pulsar/" + FILES["publisher_trust"]
 API_KEY = "/run/pulsar/" + FILES["api_key"]
-RENDEZVOUS_PORT = 29800
-API_PORT = 8000
 
 
 def checked_ring(document: dict) -> tuple[dict, list[list[str]]]:
@@ -68,7 +66,7 @@ def rank_template(preview: dict, index: int, address: str, devices: list[str] | 
         "--publisher-keys", root + "/" + preview["publisher_profile"], "--trust-store", TRUST,
         "--max-concurrency", str(engine["max_concurrency"]),
         "--mtp-draft-tokens", str(engine["mtp_draft_tokens"]),
-        "--kv-cache-limit", "memory", "--embedding-table-storage", "disk",
+        "--kv-cache-limit", KV_CACHE_LIMIT, "--embedding-table-storage", "disk",
         "--embedding-table-cache-size", str(engine["embedding_table_cache_bytes"]),
         "--embedding-table-resident-scales",
     ]

@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 
 from release_spec import catalog_policy, flare, flare_requirements as requirements
 from release_spec.schema import FLARE_PLAN_KIND
+from release_spec.serving_requirements import FLARE_ACCESS, SCHEMA_VERSION as REQUIREMENTS_VERSION
 from release_spec.serving import SUPPORTED_SPEC_SCHEMAS
 from release_spec.contribution import APPROVED_POLICY_DIGEST
 from release_spec.baseline_policy import SUPPORTED_POLICY_DIGESTS
@@ -82,9 +83,7 @@ def contract() -> dict:
                                       'geometry': dict(flare.GEOMETRY), 'placement': 'saved-ring',
                                       'operations': ['spec.freeze', 'start', 'observe', 'inventory', 'status', 'logs', 'stop',
                                                      'model.prepare', 'model.info', 'model.check'],
-                                      'snapshot_access': {'prepare_option': '--grant-flare-access', 'uid': requirements.UID,
-                                                          'files': requirements.FILE_ACCESS,
-                                                          'directories': requirements.DIRECTORY_ACCESS},
+                                      'snapshot_access': dict(FLARE_ACCESS),
                                       'prerequisites': {
                                           'schema_version': 1, 'offline': 'spec.plan', 'host_inspection': 'flare.check',
                                           'site_inspection': {'operation': 'flare.check', 'option': '--check-site',
@@ -117,6 +116,7 @@ def contract() -> dict:
         'catalog': {
             'authority': 'workbench-maintainer',
             'admission_schema_version': 1,
+            'serving_requirements_schema_version': REQUIREMENTS_VERSION,
             'required_checks': ['spec-schema', 'filename-spec-id', 'privacy', 'engine-policy'],
             'state_gate': False,
             'review_gate': False,
