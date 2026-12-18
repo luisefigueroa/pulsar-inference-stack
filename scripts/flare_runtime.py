@@ -18,11 +18,6 @@ CACHE_OPTIONS = f"rw,nosuid,nodev,noexec,uid={UID},gid={GID},mode=0700,size=6710
 NO_NEW_PRIVILEGES = "no-new-privileges=true"
 
 
-def is_flare_plan(plan):
-    """Identify the engine of an already validated launch plan."""
-    return plan["schema_version"] in (7, 8)
-
-
 def bind(plan, facts):
     """Only one Flare geometry and transport are supported by this adapter."""
     recipe = plan["spec"]["recipe"]

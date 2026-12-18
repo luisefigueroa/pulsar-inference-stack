@@ -10,8 +10,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from model_library.state import Store, checked_id
-from scripts.container_runtime import validate_plan, PLAN_LABEL, PREFIX, SELECTED_SPEC_LABEL, SPEC_LABEL
-from scripts.flare_runtime import is_flare_plan
+from scripts.container_runtime import is_flare_plan, validate_plan, PLAN_LABEL, PREFIX, SELECTED_SPEC_LABEL, SPEC_LABEL
 from release_spec.serving import load_json
 
 

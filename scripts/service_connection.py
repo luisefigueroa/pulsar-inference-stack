@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 from scripts import connect_card, service_status
-from scripts.flare_runtime import is_flare_plan
+from scripts.container_runtime import is_flare_plan
 from scripts.inventory_menu import rank_order
 from scripts.service_verification import Unverified, identify
 from scripts.terminal_format import TerminalWriter

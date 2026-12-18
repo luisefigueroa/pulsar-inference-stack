@@ -996,7 +996,7 @@ else
 fi
 # The menu's Connect card reads this (scripts/connect_card.py).
 if [ -n "${PULSAR_SERVICE_RESULT_FILE:-}" ]; then
-  python3 -c 'import json,sys; from scripts.flare_runtime import is_flare_plan
+  python3 -c 'import json,sys; from scripts.container_runtime import is_flare_plan
 plan=json.load(open(sys.argv[1]))
 open(sys.argv[2],"w").write(json.dumps(dict(state="running",service_id=plan["service_id"],api_url=sys.argv[3],
     served_name=plan.get("served_name"),api_auth=plan.get("api_auth"),

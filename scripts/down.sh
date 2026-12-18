@@ -60,7 +60,7 @@ recorded_rows() {
   python3 - "$PULSAR_MODEL_LIBRARY_DIR" "$TARGET" "$CLUSTER_TOPOLOGY_ID" "${CLUSTER_NODE_IDS[@]}" <<'PY_STOP'
 import sys
 from model_library.state import Store
-from scripts.flare_runtime import is_flare_plan
+from scripts.container_runtime import is_flare_plan
 from scripts.service_state import recorded_plan
 store=Store(sys.argv[1]);target=sys.argv[2];topology=sys.argv[3];confirmed=sys.argv[4:]
 for row in store.records('services'):

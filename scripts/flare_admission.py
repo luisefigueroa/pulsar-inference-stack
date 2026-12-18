@@ -220,7 +220,7 @@ def verify_diagnostics(plan, directory, target):
 
 def main(action, plan_file, topology, work, *args):
     plan = container_runtime.validate_plan(serving.load_json(plan_file))
-    if not flare_runtime.is_flare_plan(plan):
+    if not container_runtime.is_flare_plan(plan):
         raise ValueError("expected a Flare launch plan")
     ring = serving.load_json(topology)
     directory = Path(work)

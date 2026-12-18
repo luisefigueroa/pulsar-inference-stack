@@ -10,8 +10,7 @@ from pathlib import Path
 from model_library.node_names import NodeNames, topology_path
 from model_library.state import Store, checked_id
 from release_spec import serving
-from scripts.container_runtime import PLAN_LABEL, PREFIX, SELECTED_SPEC_LABEL, SPEC_LABEL, service_identifier
-from scripts.flare_runtime import is_flare_plan
+from scripts.container_runtime import is_flare_plan, PLAN_LABEL, PREFIX, SELECTED_SPEC_LABEL, SPEC_LABEL, service_identifier
 from scripts.inventory_menu import rank_order
 from scripts.service_state import locate
 from scripts.service_status import StatusError, check_inventory, check_observation

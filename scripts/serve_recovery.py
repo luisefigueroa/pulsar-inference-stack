@@ -66,10 +66,10 @@ def _store(root):
 def flare_replay(root, launch, ids):
     """Recover typed edits from an immutable plan. Never replay saved command text."""
     from release_spec import launch_settings, flare_requirements
-    from scripts import container_runtime, flare_runtime, launch_review, release_consumer
+    from scripts import container_runtime, launch_review, release_consumer
 
     container_runtime.validate_plan(launch)
-    if (not flare_runtime.is_flare_plan(launch) or launch["lifecycle_action"] != "start"
+    if (not container_runtime.is_flare_plan(launch) or launch["lifecycle_action"] != "start"
             or launch["flare_dir"] != flare_requirements.site_directory(os.environ.get("PULSAR_FLARE_DIR"))):
         raise ValueError("The recorded Flare deployment changed.")
     selected = release_consumer.load_release(root, launch["selected_spec_id"])

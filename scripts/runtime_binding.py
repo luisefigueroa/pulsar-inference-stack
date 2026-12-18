@@ -12,7 +12,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from release_spec import load_spec
 from scripts.release_consumer import format_shell_assignments
 from scripts import launch_plan
-from scripts.flare_runtime import is_flare_plan
+from scripts.container_runtime import is_flare_plan
 
 
 from release_spec.serving import identity_fields
