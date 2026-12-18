@@ -155,6 +155,11 @@ case "$existing_rc" in
   *) die "cannot determine whether $CONTAINER already exists on $(single_node_display); refusing launch" ;;
 esac
 if [ "$REPLACE" = 1 ]; then
+  if [ -n "${_PULSAR_SETTINGS_JSON:-}" ]; then
+    host=""
+    [ "$SINGLE_NODE_REMOTE" != 1 ] || host="$SINGLE_NODE_SSH_HOST"
+    check_reviewed_replacement_ports "$host" "$PORT"
+  fi
   stale_rc=0
   remove_stack_owned_single_at_resolved_node "$MODEL_NAME" || stale_rc=$?
   if [ "$stale_rc" -eq 2 ]; then

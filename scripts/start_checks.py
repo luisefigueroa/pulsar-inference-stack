@@ -107,6 +107,7 @@ def main(argv: list[str] | None = None) -> int:
     record.add_argument("id", choices=CHECK_IDS)
     record.add_argument("message")
     record.add_argument("--node")
+    record.add_argument("--deferred", action="store_true")
     show = sub.add_parser("checklist", help="print the recorded checks as one line")
     show.add_argument("--checks-file", required=True)
     args = parser.parse_args(argv)
@@ -129,6 +130,8 @@ def main(argv: list[str] | None = None) -> int:
     # Terminal styling never reaches JSON.
     message = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", args.message)
     value = {"id": args.id, "outcome": args.outcome, "node": args.node or None, "message": " ".join(message.split())}
+    if args.deferred:
+        value["deferred"] = True
     with open(target, "a", encoding="utf-8") as stream:
         stream.write(json.dumps(value, sort_keys=True) + "\n")
     return 0

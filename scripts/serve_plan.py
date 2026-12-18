@@ -884,7 +884,7 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
             sources: list[dict] | None = None, previews: dict | None = None,
             hf: Any = None, unanswered: list[str] = (), ready_only: bool = False,
             api_key: str | None = None, image_source: str | None = None, stop: str | None = None,
-            restart: bool = False, from_home: bool = False) -> dict:
+            restart: bool = False, from_home: bool = False, repo_root: Path | None = None) -> dict:
     """The plan for serving ROW, from saved records and the previews given.
 
     PREVIEWS maps "restore:NAME", "prepare", "image" and "start" to their
@@ -991,6 +991,10 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
         blocked.append(f"The service inventory could not be read: {exc}.")
         return plan
     if restart:
+        from scripts.serve_recovery import restart_blocker
+        if reason := restart_blocker(row, repo_root, inventory, target=plan):
+            blocked.append(reason)
+            return plan
         return _restart(plan, row, entries, inventory, service, stops, hosts, placement, ref)
     # Keep the dry run's port conflicts for the final check before Stop.
     # Restart has no earlier Start preview. It checks its own service instead.
@@ -1244,7 +1248,12 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
                                placement_args(own, names, ran_on, ",".join(ran_on)) if not single and known else [])
                 restart = (["./pulsar", "start", stop["conf"], *where_again]
                            if own is not None and not modified and (again or (not single and known)) else None)
-                plan["stopped"].append({"conf": stop["conf"], "name": stop["name"], "hosts": stop["hosts"],
+                replay = {}
+                if restart:
+                    from scripts.serve_recovery import restart_blocker
+                    if restart_blocker(own, repo_root, inventory, target=replay):
+                        restart = None
+                plan["stopped"].append({**replay, "conf": stop["conf"], "name": stop["name"], "hosts": stop["hosts"],
                                         "in_catalog": restart is not None, "node": again, "restart": restart,
                                         "restart_shown": shown(restart, entries) if restart else None})
 
@@ -1361,6 +1370,8 @@ def _restart(plan: dict, row: dict, entries: list[dict], inventory: dict, servic
     plan["stopped"].append({"conf": spec, "name": model, "hosts": list(observed["hosts"]), "in_catalog": True,
                             "node": observed.get("node_id"), "restart": start,
                             "restart_shown": shown(start, entries)})
+    if "restart_site" in plan:
+        plan["stopped"][-1]["restart_site"] = plan["restart_site"]
     for step in plan["steps"]:
         step["shown"] = shown(step["command"], entries)
     plan["projected"] = [1]
@@ -1619,6 +1630,8 @@ def prepare_only(plan: dict) -> dict:
         steps.append(step)
     if not steps:
         raise ValueError("no reviewed preparation steps")
+    plan = {key: value for key, value in plan.items() if key not in
+            ("settings_file", "launch_settings", "launch_controls", "launch_defaults", "pending_checks")}
     return {**plan, "ready_only": True, "stopped": [], "steps": steps,
             "projected": [index for index in plan["projected"] if index < len(steps)]}
 
@@ -1670,12 +1683,79 @@ def review_identity(row: dict, entries: list[dict], names: NodeNames) -> list[st
     return lines
 
 
-def review_heading(out: TerminalWriter, plan: dict) -> None:
+def review_settings(plan, row, repo, settings_file, preview, topology_id, *, from_home):
+    """Offer edits only for the current catalog selection. Bind them to Start's preview."""
+    if plan.get("ready_only") or plan.get("restart") or plan.get("already"):
+        if settings_file:
+            raise ValueError("launch settings apply only to a fresh Serve or Switch")
+        return
+    if not row.get("serving_requirements", {}).get("mutable_controls"):
+        if settings_file:
+            raise ValueError("this recipe does not allow launch settings")
+        return
+    from release_spec import serving, launch_settings
+    from scripts import launch_review, release_consumer
+    try:
+        selected = release_consumer.load_release(repo, plan["spec_id"])
+        entry = launch_review.site_entry(selected, repo)
+        plan["launch_controls"] = launch_settings.controls(selected)
+        plan["launch_defaults"] = launch_review.defaults(selected, entry)
+        if not settings_file:
+            return
+        path = str(Path(settings_file).absolute())
+        if any(char in path for char in "\n\t\r"):
+            raise ValueError("invalid settings file name")
+        launch, error = envelope_result(preview)
+        reported = launch or error or {}
+        # Only Start can resolve a shell expression in .env. Keep its requirement,
+        # never a credential. A change forces another preview before Start or Stop.
+        confirmed = reported.get("launch_settings")
+        auth = confirmed.get("api_auth") if isinstance(confirmed, dict) else None
+        if type(auth) is not bool:
+            raise ValueError("Start could not confirm API access. Review the launch again.")
+        expected = launch_review.review(selected, serving.load_json(path), entry, topology_id, plan["serving"],
+                                        int(os.environ.get("MASTER_PORT") or "29500"), api_auth=auth)
+        if (reported.get("launch_settings") != expected or reported.get("settings_id") != expected["settings_id"]
+                or (launch is not None and (launch.get("selected_spec_id") != plan["spec_id"]
+                    or launch.get("spec_id") != expected["effective_spec_id"]
+                    or launch.get("lifecycle_action") != "dry-run"))):
+            raise ValueError("Start did not confirm these settings. Review the launch again.")
+        if not from_home and any(step["kind"] == "stop" for step in plan["steps"]):
+            raise ValueError("Use Serve from Home to review the service stop with these settings.")
+        plan.update(launch_settings=expected, settings_file=path)
+        pending = reported.get("pending_checks", [])
+        if pending:
+            from scripts.start_checks import CHECK_IDS
+            if not isinstance(pending, list) or any(name not in CHECK_IDS for name in pending):
+                raise ValueError("Start did not confirm the pending checks.")
+            plan["pending_checks"] = pending
+        if plan.get("port_conflicts"):
+            raise ValueError("A port is busy. Choose a free port or check the service before a separate Stop.")
+        for index, step in enumerate(plan["steps"]):
+            if step["kind"] == "start":
+                if pending and index not in plan.setdefault("projected", []):
+                    plan["projected"].append(index)
+                    step["projected"] = True
+                step["command"].extend(["--settings-file", path, "--settings-id", expected["settings_id"]])
+                step["shown"] = shlex.join(step["command"])
+    except (OSError, ValueError) as exc:
+        plan["blocked"].append(clean(str(exc)))
+
+
+def review_heading(out: TerminalWriter, plan: dict, *, brief=False) -> None:
     out.emit(plan["title"], role="heading")
     if plan.get("access"):
         out.emit(plan["access"])
     for line in plan.get("review", ()):
         out.emit(line)
+    if plan.get("launch_settings"):
+        from scripts.launch_review import lines
+        for line in lines(plan["launch_settings"], brief=brief):
+            out.emit(line)
+        if plan.get("pending_checks"):
+            out.emit("Pending checks  " + ", ".join(plan["pending_checks"]))
+    elif not brief and plan.get("launch_controls") and not plan.get("ready_only"):
+        out.emit("Change plan to edit launch settings. Speculative decoding is locked.")
     if plan.get("modified_service"):
         out.emit("The observed service used a modified recipe.", role="warn")
 
@@ -1686,7 +1766,7 @@ def decision(plan: dict, *, width: int | None = None) -> str:
         return render(plan, width=width)
     output = io.StringIO()
     out = TerminalWriter(width=width, stream=output)
-    review_heading(out, plan)
+    review_heading(out, plan, brief=True)
     if plan["blocked"]:
         for reason in plan["blocked"]:
             out.emit(reason, "Blocked: ", "  ", prefix_role="fail")
@@ -1780,7 +1860,7 @@ def choices(plan: dict) -> list[tuple[str, str]]:
     found = [("cancel", "Cancel")]
     home = bool(plan.get("review"))
     browse = [("details", "Recipe details…" if home else "Details")]
-    if home and plan.get("membership") and plan.get("serving") and not plan.get("ready_only"):
+    if home and plan.get("membership") and plan.get("serving") and not plan.get("ready_only") and not plan.get("launch_settings"):
         browse.append(("diagnose", "Diagnose startup problems…"))
     if plan.get("already"):
         return found + browse
@@ -1799,7 +1879,7 @@ def choices(plan: dict) -> list[tuple[str, str]]:
     # If the chosen copy source disappeared, Home can still offer a new pull review.
     image = next((step.get("facts") for step in plan["steps"] if step["kind"] == "image"), None) or {}
     change_image = image.get("copy_possible") or (home and image.get("mode") == "copy")
-    if (len(plan.get("serving") or []) == 1 or (home and plan.get("pair_choice")) or change_image
+    if (plan.get("launch_controls") or len(plan.get("serving") or []) == 1 or (home and plan.get("pair_choice")) or change_image
             or any(step["kind"] in ("restore", "download") for step in plan["steps"])):
         found.append(("change", "Change plan…" if home else "Change…"))
     return found + browse
@@ -2072,7 +2152,7 @@ def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ra
                     choices_.append((f"restart:{index}", f"Start {label} again on {where}"))
         if not eligible:
             out.emit("Check Running services before you try again.")
-    if (guided and failed is not None and not stop_result and halted is None
+    if (guided and not plan.get("launch_settings") and failed is not None and not stop_result and halted is None
             and steps[failed]["kind"] == "start"):
         choices_.append(("diagnose", "Diagnose startup problems…"))
     if ran:
@@ -2312,6 +2392,7 @@ def main(argv: list[str] | None = None) -> int:
     previews = sub.add_parser("previews")
     compose_ = sub.add_parser("compose")
     for command in (previews, compose_):
+        command.add_argument("--settings-file")
         command.add_argument("--spec-id", required=True)
         command.add_argument("--node")
         command.add_argument("--files")
@@ -2469,6 +2550,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in ("previews", "compose"):
             entries = _entries(sys.stdin)
             row = _row(entries, args.spec_id)
+            if args.settings_file and (args.restart or args.ready_only or
+                                       any(c in args.settings_file for c in "\n\r\t")):
+                raise ValueError("invalid launch settings selection")
             serving = serving_nodes(row, names.order, args.node)
             discovered = discovered_files(args.files)
             found = file_sources(row, serving=serving, order=names.order, archive_location=location,
@@ -2480,6 +2564,8 @@ def main(argv: list[str] | None = None) -> int:
                 for name, command in preview_requests(row, entries, names=names, node=args.node, sources=found,
                                                       files_scanned=bool(args.files), source=args.source,
                                                       ready_only=args.ready_only, restart=args.restart):
+                    if name == "start" and args.settings_file:
+                        command[3:3] = ["--settings-file", str(Path(args.settings_file).absolute())]
                     print("\t".join([name, *command]))
                 return 0
             # A schema-2 recipe's one snapshot has no name; its restore preview is restore:-.
@@ -2505,7 +2591,9 @@ def main(argv: list[str] | None = None) -> int:
                            unanswered=_unanswered(args.repo_root, topology_id),
                            ready_only=args.ready_only, api_key=None if is_flare(row) else _api_key(args.repo_root),
                            image_source=args.image_source, stop=args.stop, restart=args.restart,
-                           from_home=args.from_home)
+                           from_home=args.from_home, repo_root=args.repo_root)
+            review_settings(plan, row, args.repo_root, args.settings_file, loaded.get("start"), topology_id,
+                            from_home=args.from_home)
             if args.from_home:
                 plan["review"] = review_identity(row, entries, names)
                 if discovered is None and found:
@@ -2554,9 +2642,9 @@ def main(argv: list[str] | None = None) -> int:
             row = {"geometry": {"nodes": len(plan["serving"])}}
             placement = placement_args(row, names, plan["serving"], ",".join(plan["serving"]))
             if args.preview_rc is None:
-                print(*reviewed_start(plan, placement), sep="\n")
+                print(*reviewed_start(plan, placement, root=args.repo_root), sep="\n")
             else:
-                print(before_stop(plan, placement, json.load(sys.stdin), args.preview_rc))
+                print(before_stop(plan, placement, json.load(sys.stdin), args.preview_rc, root=args.repo_root))
         elif args.command == "stop-request":
             print(*stop_request(plan), sep="\n")
         elif args.command == "steps":
@@ -2568,6 +2656,8 @@ def main(argv: list[str] | None = None) -> int:
                       f"{'-' if snapshot is None else snapshot}\t{clean(step['sentence'].replace(KEEP, ' '))}")
         elif args.command == "facts":
             # What Change… can offer, as KEY<TAB>VALUE lines.
+            if plan.get("launch_controls"):
+                print("launch\t1")
             kinds = {step["kind"] for step in plan["steps"]}
             print(f"nodes\t{len(plan['serving']) if plan['serving'] else 0}")
             print(f"files\t{int(bool(kinds & {'restore', 'download'}))}")
@@ -2589,6 +2679,12 @@ def main(argv: list[str] | None = None) -> int:
             for action, label in choices(plan):
                 print(f"{action}\t{label}")
         elif args.command == "command":
+            if (plan.get("launch_settings") or plan.get("restart_site")) and (args.accept_memory_warning or
+                    (args.step is not None and plan["steps"][args.step]["kind"] == "start")):
+                from scripts.serve_recovery import reviewed_start
+                row = {"geometry": {"nodes": len(plan["serving"])}}
+                placement = placement_args(row, names, plan["serving"], ",".join(plan["serving"]))
+                reviewed_start(plan, placement, root=args.repo_root)
             if args.inspect:
                 checked_membership(plan, names, args.repo_root)
                 row = {"geometry": {"nodes": len(plan["serving"])}}
@@ -2596,6 +2692,8 @@ def main(argv: list[str] | None = None) -> int:
                 owner = "models" if args.inspect == "files" else "image"
                 command = ["./pulsar", owner, "check", plan["spec_id"], *placement]
             elif args.restart is not None:
+                from scripts.serve_recovery import require_site
+                require_site(plan["stopped"][args.restart], args.repo_root)
                 command = plan["stopped"][args.restart].get("restart")
                 if not command:
                     raise ValueError("that service cannot be started again from this menu")
@@ -2651,7 +2749,7 @@ def main(argv: list[str] | None = None) -> int:
                 inspection = unavailable(plan)
             else:
                 inspection = refresh(plan, load_json(args.inventory), load_json(args.catalog),
-                                     started_ids=args.started_ids)
+                                     started_ids=args.started_ids, root=args.repo_root)
             if args.require:
                 if args.require not in inspection["eligible"]:
                     raise ValueError("the machines, recipe or service state changed. Check Running services again")

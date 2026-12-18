@@ -120,9 +120,12 @@ def serving_requirements(spec: dict) -> dict:
                          "unsupported": ["batch_tokens", "memory_warning_override", "replace", "pull_image",
                                          "skip_preflight", "memory_estimate", "custom_placement"]})
     else:
-        result.update(authentication="site_configured",
+        from .launch_settings import controls
+        editable = controls(spec)
+        result.update(authentication="site_configured", mutable_controls=sorted(editable),
                       defaults={"port": _declared(DEFAULT_PORT), "served_name": _declared(identity["model_id"]),
                                 **_vllm_defaults(identity["engine_args"])},
-                      constraints={"launch_controls": reason or "no_catalog_edits",
+                      constraints={"launch_controls": reason or ("typed_settings" if editable else "ambiguous_arguments"),
+                                   "settings": editable, "speculative_decoding": "locked",
                                    "site_overlays": ["port", "served_name"]})
     return result

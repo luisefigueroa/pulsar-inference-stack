@@ -114,6 +114,7 @@ start_blocker() {
   python3 "$REPO_DIR/scripts/start_blockers.py" record "$code" --spec="${START_BLOCKER_SPEC:-${NAME:-}}" \
     --placement="${START_BLOCKER_PLACEMENT-${PLACEMENT_ARGS[*]:-}}" \
     --spec-file="${PULSAR_SPEC_FILE:-}" --override-file="${PULSAR_OVERRIDE_FILE:-}" \
+    --settings-file="${START_BLOCKER_SETTINGS_FILE:-}" --settings-id="${_PULSAR_SETTINGS_ID:-}" \
     --memory-estimate-file="${START_BLOCKER_MEMORY_ESTIMATE_FILE:-${MEMORY_ESTIMATE_FILE:-}}" \
     --memory-estimate-id="${START_BLOCKER_MEMORY_ESTIMATE_ID:-${MEMORY_ESTIMATE_ID:-}}" \
     --start-flags="${START_BLOCKER_START_FLAGS:-}" --home-node="${START_BLOCKER_HOME_NODE:-}" \
@@ -852,6 +853,7 @@ load_spec_profile() {
   # shellcheck disable=SC1090
   eval "$output"
   export PULSAR_EFFECTIVE_SPEC_ID
+  if [ -n "${_PULSAR_SETTINGS_JSON:-}" ]; then export _PULSAR_SETTINGS_PROFILE; fi
   CONF_SOURCE=spec
   CONF_PATH="${PULSAR_SPEC_FILE:-$releases_root/${spec_id}.json}"
   _finalize_loaded_profile "$spec_id"
@@ -1092,17 +1094,50 @@ disk_free_gib() {
   df -BG "$path" 2>/dev/null | awk 'NR==2 {gsub(/G/,""); print $4}' || echo 0
 }
 
+# A busy port may be deferred only for the recorded service being replaced.
+# A plan and labels do not prove socket ownership. Always probe again after removal.
+reviewed_replacement_uses_port() {
+  local host="$1" port="$2" meta id field=port
+  local -a replacement_nodes
+  if [ "$NODES" -eq 1 ]; then
+    replacement_nodes=("$SINGLE_NODE_ID")
+  else
+    replacement_nodes=("${SERVING_NODE_IDS[@]}")
+    [ "$port" = "$PORT" ] || field=master_port
+  fi
+  if [ -n "$host" ]; then
+    meta=$(container_ownership_inspect_remote "$host" "$CONTAINER") || return 1
+  else
+    meta=$(container_ownership_inspect_local "$CONTAINER") || return 1
+  fi
+  id=$(python3 -m scripts.launch_review replacement-owner "$PULSAR_MODEL_LIBRARY_DIR" "$CONF_NAME" \
+    "$CLUSTER_TOPOLOGY_ID" "$port" "$field" "${replacement_nodes[@]}" <<<"$meta" 2>/dev/null) || return 1
+  [[ $id =~ ^[0-9a-f]{64}$ ]] && [ "$(container_state_exact "$id" "$host")" = running ]
+}
+
+check_reviewed_replacement_ports() {
+  local host="$1" port rc
+  shift
+  for port in "$@"; do
+    rc=0
+    port_free "$port" ${host:+"$host"} || rc=$?
+    [ "$rc" != 0 ] || continue
+    if [ "$rc" = 1 ] && reviewed_replacement_uses_port "$host" "$port"; then continue; fi
+    die "cannot confirm port $port is free before replacement. No service was removed."
+  done
+}
+
 parse_kv_cache_bytes() {
   local i=0
   while [ $i -lt ${#ENGINE_ARGS[@]} ]; do
-    case "${ENGINE_ARGS[$i]}" in
+    case "${ENGINE_ARGS[$i]//_/-}" in
       --kv-cache-memory-bytes)
         i=$((i + 1))
         echo "${ENGINE_ARGS[$i]}"
         return 0
         ;;
       --kv-cache-memory-bytes=*)
-        echo "${ENGINE_ARGS[$i]#--kv-cache-memory-bytes=}"
+        echo "${ENGINE_ARGS[$i]#*=}"
         return 0
         ;;
     esac
@@ -1114,14 +1149,14 @@ parse_kv_cache_bytes() {
 parse_max_model_len() {
   local i=0
   while [ $i -lt ${#ENGINE_ARGS[@]} ]; do
-    case "${ENGINE_ARGS[$i]}" in
+    case "${ENGINE_ARGS[$i]//_/-}" in
       --max-model-len)
         i=$((i + 1))
         echo "${ENGINE_ARGS[$i]}"
         return 0
         ;;
       --max-model-len=*)
-        echo "${ENGINE_ARGS[$i]#--max-model-len=}"
+        echo "${ENGINE_ARGS[$i]#*=}"
         return 0
         ;;
     esac
@@ -1775,10 +1810,10 @@ load_docker_argv_from_plan() {
     || die "launch-plan: docker argv failed for rank $rank"
   local -n dest_ref="$dest"
   dest_ref=()
-  while IFS= read -r line; do
+  while IFS= read -r -d '' line; do
     dest_ref+=("$line")
   done < <(printf '%s' "$json" | python3 -c \
-    'import json,sys; [print(x.replace("\n","\n")) for x in json.load(sys.stdin)]')
+    'import json,sys; sys.stdout.write("".join(x+"\0" for x in json.load(sys.stdin)))')
   [ "${#dest_ref[@]}" -gt 0 ] || die "launch-plan: empty docker argv for rank $rank"
 }
 
@@ -1847,8 +1882,14 @@ from scripts.container_runtime import build_plan
 spec=load_spec(os.environ['CONF_PATH'])
 selected_document=spec
 selected=spec['spec_id']
+if selected != os.environ['CONF_NAME']:
+    raise SystemExit('selected spec changed before launch')
 override=os.environ.get('PULSAR_OVERRIDE_FILE')
-if override:
+settings=os.environ.get('_PULSAR_SETTINGS_JSON')
+if settings:
+    from release_spec.launch_settings import resolve
+    spec,_=resolve(spec,json.loads(settings))
+elif override:
     spec=apply_overrides(spec,load_json(override))
 expected=os.environ.get('PULSAR_EFFECTIVE_SPEC_ID')
 if expected and expected != spec['spec_id']:
@@ -1856,6 +1897,10 @@ if expected and expected != spec['spec_id']:
 facts=dict(lifecycle_action=os.environ['PULSAR_PLAN_ACTION'],port=int(os.environ['PORT']),
            master_port=int(os.environ.get('MASTER_PORT') or '29500'),served_name=os.environ['SERVED_NAME'],
            topology_id=os.environ['CLUSTER_TOPOLOGY_ID'],ranks=json.loads(os.environ['PULSAR_PLAN_RANKS_JSON']))
+if settings:
+    from scripts.launch_review import reviewed_environment
+    reviewed_environment(selected_document, facts['topology_id'], [r['node_id'] for r in facts['ranks']],
+                         facts['port'], facts['served_name'], facts['master_port'])
 if 'engine' in spec['recipe'] and os.environ.get('PULSAR_FLARE_DIR'):
     facts['flare_dir']=os.environ['PULSAR_FLARE_DIR']
 if os.environ.get('PULSAR_MEMORY_ESTIMATE_JSON'):

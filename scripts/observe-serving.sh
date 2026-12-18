@@ -40,7 +40,7 @@ Path(sys.argv[3]).write_text(json.dumps(dict(schema_version=1,kind='pulsar-deplo
     defaults=dict(port=plan['port'],served_name=plan['served_name'],cache_root=None,placement=None),specs={})))
 PYCODE
 NAME=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["selected_spec_id"])' "$OBS/plan.json")
-unset PULSAR_OVERRIDE_FILE PULSAR_EFFECTIVE_SPEC_ID
+unset PULSAR_OVERRIDE_FILE PULSAR_EFFECTIVE_SPEC_ID _PULSAR_SETTINGS_JSON _PULSAR_SETTINGS_ID _PULSAR_SETTINGS_PROFILE
 export PULSAR_SPEC_FILE="$OBS/selected-spec.json"
 export PULSAR_OVERLAY_PATH="$OBS/overlay.json"
 SERVING_ENGINE=vllm

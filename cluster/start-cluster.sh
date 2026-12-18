@@ -427,6 +427,9 @@ if [ "$REPLACE" = 1 ]; then
   elif [ "$check_rc" != 0 ]; then
     die "the saved service records cannot be read; nothing was removed or started"
   fi
+  if [ -n "${_PULSAR_SETTINGS_JSON:-}" ]; then
+    check_reviewed_replacement_ports "$(role_host 0)" "$PORT" "${MASTER_PORT:-29500}"
+  fi
   log "removing existing stack-managed ranks (ownership required)"
   stale_rc=0
   # The service ID is the same for the service being replaced.

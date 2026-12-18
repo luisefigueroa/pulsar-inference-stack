@@ -10,25 +10,89 @@ from scripts.service_status import StatusError, check_inventory
 from scripts.service_verification import identify
 from scripts.stop_review import members
 
+ROOT = Path(__file__).resolve().parents[1]
 UNAVAILABLE = (AttributeError, KeyError, TypeError, ValueError, OSError, StatusError)
 
 
-def reviewed_start(plan, placement):
+def restart_blocker(row, root, inventory, *, target=None):
+    """Inventory can disprove a match. Executable plans also need the saved launch."""
+    if not row.get("serving_requirements", {}).get("mutable_controls"):
+        return None
+    from scripts.inventory_menu import observed_api_port
+    from scripts.launch_review import site_entry
+    from release_spec.normalize import canonical_json_digest
+    changed = "Restart would change the recorded port or served name. Review a fresh Serve instead."
+    try:
+        if root is None:
+            # Inventory-only readers have no record store. The plan builder
+            # always supplies the installation root before offering execution.
+            for service in inventory["services"]:
+                if service.get("conf") == row["spec_id"]:
+                    port = observed_api_port(service)
+                    if port and service.get("api_port") and port != service["api_port"]:
+                        return changed
+            return None
+        launch, _ = identify(root, row["spec_id"], inventory)
+        entry = site_entry(launch["selected_spec"], root)
+        if not launch["matches_selected_spec"]:
+            return "Restart cannot replay a modified recipe. Review a fresh Serve instead."
+        if any(launch[key] != entry[key] for key in ("port", "served_name")):
+            return changed
+        if target is not None:
+            target["restart_site"] = canonical_json_digest(entry)
+    except UNAVAILABLE:
+        return "Restart cannot verify the recorded port and served name. Review a fresh Serve instead."
+    return None
+
+
+def same_site(item, root):
+    """Check the reviewed site again even after Stop retires the launch record."""
+    if "restart_site" not in item:
+        return True
+    from release_spec.normalize import canonical_json_digest
+    from scripts.launch_review import site_entry
+    from scripts.release_consumer import load_release
+    try:
+        selected = load_release(root, item.get("conf") or item["spec_id"])
+        return canonical_json_digest(site_entry(selected, root)) == item["restart_site"]
+    except UNAVAILABLE:
+        return False
+
+
+def require_site(item, root):
+    if not same_site(item, root):
+        raise ValueError("The site settings changed. Review the launch again.")
+
+
+def reviewed_start(plan, placement, *, root=ROOT):
     """Only the reviewed recipe and placement can be used for Start's final checks."""
+    require_site(plan, root)
     spec = checked_id(plan["spec_id"])
+    if selection := plan.get("launch_settings"):
+        path = plan["settings_file"]
+        if not Path(path).is_absolute() or any(c in path for c in "\n\r\t"):
+            raise ValueError("Invalid reviewed settings file.")
+        placement = [*placement, "--settings-file", path, "--settings-id", checked_id(selection["settings_id"])]
     if plan["steps"][-1]["command"] != ["./pulsar", "start", spec, *placement]:
         raise ValueError("The reviewed Start has changed. Review the plan again.")
 
     return [spec, *placement]
 
 
-def before_stop(plan, placement, document, rc):
+def before_stop(plan, placement, document, rc, *, root=ROOT):
     """Validate the dry run. Return the remaining check before Stop, if any."""
-    spec = reviewed_start(plan, placement)[0]
+    spec = reviewed_start(plan, placement, root=root)[0]
     refused = "Start could not confirm the serving requirements. Review the plan again."
     if (not isinstance(document, dict) or type(document.get("schema_version")) is not int
             or document["schema_version"] != 1 or ("result" in document and "error" in document)):
         raise ValueError(refused)
+    selection = plan.get("launch_settings")
+    effective = selection["effective_spec_id"] if selection else spec
+    if selection:
+        reported = document.get("result" if rc == 0 else "error")
+        if (not isinstance(reported, dict) or reported.get("launch_settings") != selection
+                or reported.get("settings_id") != selection["settings_id"]):
+            raise ValueError(refused)
     if rc == 0 and document.get("ok") is True:
         from scripts.container_runtime import service_identifier
         from scripts.start_checks import complete_dry_run
@@ -36,7 +100,7 @@ def before_stop(plan, placement, document, rc):
         launch = document.get("result")
         service = service_identifier(spec, plan["membership"]["id"], plan["serving"])
         if (isinstance(launch, dict) and launch.get("selected_spec_id") == spec
-                and launch.get("spec_id") == spec and launch.get("matches_selected_spec") is True
+                and launch.get("spec_id") == effective and launch.get("matches_selected_spec") is (spec == effective)
                 and launch.get("service_id") == service
                 and complete_dry_run(launch, expected_nodes=len(plan["serving"]))):
             return "ready"
@@ -53,6 +117,8 @@ def before_stop(plan, placement, document, rc):
         if (not isinstance(item, dict) or item.get("field") != "blocker" or item.get("stage") != "check"
                 or not isinstance(item.get("blocker"), str) or item["blocker"] not in conflicts):
             raise ValueError(refused)
+        if selection and item["blocker"] == "port_in_use":
+            raise ValueError("A port is busy. Review the launch before stopping any service.")
         if (item["blocker"] == "port_in_use" and not plan.get("restart")
                 and item not in plan.get("port_conflicts", [])):
             raise ValueError("A port conflict changed. Review the plan again before stopping a service.")
@@ -141,7 +207,8 @@ def log_evidence(plan, ranks, machines):
         required = {PREFIX + "conf": plan["spec_id"], PREFIX + "node-id": node,
                     PREFIX + "rank": role, PREFIX + "managed": "true",
                     PREFIX + "topology": plan["membership"]["id"],
-                    SPEC_LABEL: plan["spec_id"], SELECTED_SPEC_LABEL: plan["spec_id"]}
+                    SPEC_LABEL: plan.get("launch_settings", {}).get("effective_spec_id", plan["spec_id"]),
+                    SELECTED_SPEC_LABEL: plan["spec_id"]}
         if not isinstance(labels, dict) or any(labels.get(k) != value for k, value in required.items()):
             return None
         launches.add(labels.get(PLAN_LABEL))
@@ -151,7 +218,7 @@ def log_evidence(plan, ranks, machines):
     return {"plan_id": launches.pop(), "containers": containers}
 
 
-def inspection(plan, document, catalog):
+def inspection(plan, document, catalog, *, root=ROOT):
     """Require complete inventory for absence and an unoccupied placement for a retry."""
     check_inventory(document)
     if (type(document.get("schema_version")) is not int or document["schema_version"] != 1
@@ -218,12 +285,12 @@ def inspection(plan, document, catalog):
         eligible.append("memory")
     if plan["spec_id"] not in observed:
         for index, item in enumerate(plan["stopped"]):
-            if item.get("restart") and available(item["conf"], item.get("previous_nodes")):
+            if item.get("restart") and same_site(item, root) and available(item["conf"], item.get("previous_nodes")):
                 eligible.append(f"restart:{index}")
     return {"lines": lines, "eligible": eligible, "logs": logs}
 
 
-def refresh(plan, current, catalog, *, started_ids=None):
+def refresh(plan, current, catalog, *, started_ids=None, root=ROOT):
     """A missing inventory means unknown. A missing catalog prevents any retry."""
     try:
         entries = []
@@ -231,7 +298,7 @@ def refresh(plan, current, catalog, *, started_ids=None):
                 and type(catalog.get("schema_version")) is int and catalog["schema_version"] == 1
                 and isinstance(catalog.get("entries"), list) and all(isinstance(row, dict) for row in catalog["entries"])):
             entries = catalog["entries"]
-        report = inspection(plan, current, entries)
+        report = inspection(plan, current, entries, root=root)
         logs = report["logs"]
         if logs:
             # One replacement must not hide the other roles of this attempt.
