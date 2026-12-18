@@ -25,7 +25,7 @@ print(json.dumps({"views":views,"transactions":node["transactions"]}))
 }
 
 # Check the same document as --plan, after the command's own final checks.
-# Direct commands have no menu decision to match.
+# A Flare grant can also supply the reviewed fingerprint on the command line.
 check_storage_review() {
   local current
   [ -n "${_PULSAR_STORAGE_REVIEW:-}" ] || return 0

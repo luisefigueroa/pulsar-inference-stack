@@ -279,6 +279,33 @@ Use `flare check` to inspect the confirmed four-node ring before any transfer or
 Keep its output private. The reports identify machines, control addresses and network interfaces.
 Use [the offline planner](#offline-flare-plan) to work without node access.
 
+### Check a frozen Flare spec
+
+Use the complete spec ID for JSON and private files. Select one source.
+A private candidate requires the matching spec ID and file.
+The public catalog still has no Flare entries.
+
+```sh
+./pulsar flare check --spec "$SPEC" --json
+./pulsar flare check --spec "$SPEC" --spec-file candidate.json --check-site --json
+```
+
+The frozen path uses the verified spec, its image repository and the saved ring.
+It needs no original authoring files. Discover this format under
+`result.serving_engines.flare.spec_check` in `./pulsar contract --json`.
+The `pulsar-flare-spec-check` report uses schema 1.
+Its `plan_id` binds the selected and effective IDs, package, topology, ordered ranks, ports and exact image.
+Host observations and optional site results do not change that ID.
+Read `ordered_node_ids` and `rank_configs` in rank order.
+Each configuration describes the expected file on one machine. It contains no observed site data.
+Use `seccomp_sha256` to check the expected system call filter.
+The spec supplies four memory subtotals. The detailed package inspection remains `not_run`.
+A saved package digest cannot establish a new inspection.
+
+### Check a draft
+
+Do not combine these authoring files with `--spec`.
+
 ```sh
 ./pulsar flare check --draft draft.json --manifest snapshot.json \
   --publisher publisher.json --inspection inspection.json \
@@ -286,8 +313,8 @@ Use [the offline planner](#offline-flare-plan) to work without node access.
 ```
 
 The last two files are optional reference checks. They cannot establish the state of a node.
-The command requires a pinned image and the same saved inspection as `spec plan`.
-It rejects `--topology`, `--snapshot` and `--node-report`.
+Draft checks require a pinned image and the same saved inspection as `spec plan`.
+Both selectors reject `--topology`, `--snapshot` and `--node-report`.
 Only the current Stack installation supplies confirmed membership and SSH trust.
 The command validates the saved ring and SSH configuration before contacting a peer.
 It checks each node's identity before the detailed host probe.
@@ -302,8 +329,7 @@ It never installs software, pulls images, downloads weights, accepts terms, chan
 
 Use the same inputs as the host check. Add `--check-site` when authorized to inspect site metadata.
 The default check and image staging skip this inspection. Both work without site configuration.
-The optional check still requires the draft, manifest, publisher profile and package inspection.
-Run it before acquisition when those inputs are already available.
+Either selector supports this check before acquisition. Choose the frozen selector when only the spec is available.
 
 Discover support in `pulsar contract --json` under `result.serving_engines.flare.prerequisites`.
 Version 1 names `offline` (`spec.plan`), `host_inspection` (`flare.check`), `preparation_preview`
@@ -342,13 +368,14 @@ Full validation can also reject invalid formats or mismatched contents. Diagnost
 
 `--json` returns the standard envelope. A completed check returns `ok: true` even with failures.
 Read `result.checks`, `result.host_checks` and, when requested, `result.site_checks.checks`. Each has an outcome of `pass`, `fail` or `not_run`.
-The result kind is `pulsar-flare-check`, schema 1. It has no serving spec ID.
+Draft checks return `pulsar-flare-check`, schema 1, without a serving spec ID.
+[Frozen checks](#check-a-frozen-flare-spec) carry both serving IDs.
 Without `--json`, a failed condition exits 1. An incomplete check without a failed condition exits 3.
 Both `launch_supported` and `offline_checks_passed` stay false for these host observations.
 
 - `nodes` records each rank's status and host facts. `observed` means a host returned a valid report. Individual facts can remain null.
 - `node_reports` contains four [planner inputs](#saved-flare-node-reports) bound to the same plan.
-  Save each object separately. Replay them with `spec plan --topology FILE` and four `--node-report FILE` options.
+  For a draft, save each object separately. Replay them with `spec plan --topology FILE` and four `--node-report FILE` options.
   Supply the same package and reference files. Compare the plan ID and `preflight.checks` with the live result.
   Only `flare check` evaluates `host_checks` and `fabric`.
 - `image_status` distinguishes `inspected`, `missing`, `digest_only` and `unknown`.
@@ -378,7 +405,44 @@ Recheck changing conditions before any later action. A saved report cannot estab
 
 ### Stage a Flare image
 
-Use `result.plan_id` from `flare check` and the same input files.
+#### From a frozen spec
+
+Use the full spec ID. Add `--spec-file candidate.json` to each command for a private candidate.
+Choose one preview. The default preview checks the local nodes for an exact registry pull.
+The export preview requires an existing rank-zero tag in the pinned repository.
+
+```sh
+./pulsar image stage "$SPEC" --plan --json
+./pulsar image stage "$SPEC" --export-tag "$EXPORT_TAG" --plan --json
+```
+
+Read `target_ranks`, `image`, `mode` and `export_reference` before approval.
+An empty target list needs no action. The preview does not contact the registry.
+Each destination must have a confirmed identity and an observable image store.
+Stack refuses a digest under another name, conflicting export tags and inconsistent local image IDs.
+It checks Linux ARM64, the exact reference, entry point, user, stop signal and container configuration.
+An absent image can only be checked after transfer.
+
+Set `STAGE_ID` to the selected staging preview's `result.plan_id`.
+The separate `flare_plan_id` identifies the host plan.
+The staging ID also covers the transfer source, observed image identity and exact missing ranks.
+After explicit approval, use only the matching command.
+
+```sh
+./pulsar image stage "$SPEC" --pull --plan-id "$STAGE_ID" --yes --json
+./pulsar image stage "$SPEC" --export-tag "$EXPORT_TAG" --plan-id "$STAGE_ID" --yes --json
+```
+
+A pull uses the exact repository and digest on each missing node, including rank zero.
+An export copies from rank zero to missing peers. Neither operation switches source.
+Stack checks the plan again before transfer and inspects all four nodes afterward.
+A failure can leave partial transfers. Inspect the current state with a new preview before retrying.
+A successful stage provides no launch or trust approval.
+Discover these options under `serving_engines.flare.image_stage`.
+
+#### From a draft
+
+Use `result.plan_id` from the draft `flare check` and the same input files.
 Choose an existing rank-zero tag in the pinned repository.
 Preview the operation before you approve any transfer.
 
@@ -448,7 +512,18 @@ Both previews leave model files unchanged. Inspect `result.eligible`, `blockers`
 | `grant` | The serving copy needs access. This includes the home when it serves a rank. Without the option the plan is blocked. |
 | `blocked` | Stack cannot safely change access. Inspect that node's reported blocker before retrying. |
 
-Only after approving an eligible plan, replace `--plan` with `--yes`. Keep `--grant-flare-access` if the plan needs any grants.
+Each `grant` action includes `flare_grant` with the snapshot path, serving home flag, user ID and exact file and directory rights.
+Check each affected copy. An eligible grant preview returns `result.review_token`.
+Set `TOKEN` to that value to require the same files, nodes, routes and permissions at apply time.
+
+```sh
+./pulsar model prepare "$SPEC" --spec-file candidate.json --grant-flare-access --review-token "$TOKEN" --yes
+```
+
+A changed plan blocks the reviewed action before any copy or grant.
+Without a token, the existing `--grant-flare-access --yes` authorizes the current eligible plan.
+Serve asks separately and checks the reviewed plan under the storage lock.
+If a new home needs access after acquisition or restore, review Prepare again.
 This option applies only to Flare Prepare. An adoption or a change of rank alone never authorizes a grant.
 The option gives user 10001 read access to files and read and search access to directories, including the mount root.
 It never grants write access, execution of files, or access to the owning group or other users.
@@ -479,7 +554,7 @@ Use nonempty single-link regular files up to 64 KiB.
 
 | File | Requirement |
 | --- | --- |
-| `flare.toml` | On each node, save that rank's `rank_config_toml` from the ring-bound offline plan exactly, including its final newline. |
+| `flare.toml` | On each node, save its `rank_config_toml` from the frozen check’s `rank_configs` or the offline plan. Preserve its final newline. |
 | `seccomp-io-uring.json` | Use the exact [NVIDIA v0.7.4 system call filter](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/selene-manager/deploy/seccomp-io-uring.json). |
 | `trust.toml` | Flare must already remember acceptance of the signer and applicable terms on that node. The trusted entry must match the package name, namespace, key and fingerprint. |
 | `api-key` | Rank zero only. Supply one nonempty printable ASCII token without spaces, up to 4096 bytes. Allow no access by others outside the owner and group. |
@@ -1340,9 +1415,9 @@ privacy root that is not a regular directory, or that holds a symlink, is
 instead of `prerequisite_failed` with the report as text; a check that cannot
 run is the new `check_incomplete` (exit 3). A `model` operation without a spec,
 or with `--snapshot` where it does not apply or missing where a schema-3 recipe
-needs it, is a `usage_error` instead of `prerequisite_failed`. `image stage SPEC` without
-`--yes` or `--plan` refuses with exit 1 after checking the nodes and names
-them; its usage mistakes are `usage_error`. `--help` never fails. A `resources`
+needs it, is a `usage_error` instead of `prerequisite_failed`. For vLLM, `image stage SPEC` without
+`--yes` or `--plan` refuses with exit 1 after checking the nodes and names them.
+Flare requires an explicit preview or apply operation. Usage mistakes are `usage_error`. `--help` never fails. A `resources`
 stream whose sampler ended names its rank and exits 1 instead of 3. New start
 blocker `start_interrupted`.
 

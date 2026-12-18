@@ -253,6 +253,127 @@ class Requirements(unittest.TestCase):
         self.assertNotIn("go", dict(serve.choices(plan)))
         self.assertNotIn("--grant-flare-access", json.dumps(plan["steps"]))
 
+    def grant_preview(self):
+        from model_library.planning import flare_grant
+        f = self.fixture()
+        names = NodeNames.from_path(f.path)
+        doc = dict(inventory(f), topology_id=f.topology["topology_id"])
+        preview = prepare_plan(*[(node, "reuse") for node in names.order])
+        preview.update(spec_id=self.row["spec_id"], topology_id=doc["topology_id"],
+                       snapshot_manifest_id=self.row["snapshot_manifest_id"])
+        for rank, action in enumerate(preview["actions"]):
+            action["flare_access"] = "verify"
+            if rank in (0, 2):
+                path = f"/copies/{rank}/snapshots/{self.row['snapshot_revision']}"
+                action.update(flare_access="grant", flare_grant=flare_grant(path, rank == 0))
+        home = dict(node_id=names.order[0], path=preview["actions"][0]["flare_grant"]["path"])
+        return f, names, doc, dict(self.row, home=home, local_state="ready", checked_at="saved"), preview
+
+    def test_grants_cover_only_reviewed_copies_and_stay_out_of_start(self):
+        _, names, doc, row, preview = self.grant_preview()
+        plan = serve.compose(row, [row], names=names, inventory=doc, previews={"prepare": envelope(preview)})
+        self.assertFalse(plan["blocked"])
+        step, start = plan["steps"]
+        self.assertTrue(step["authority"])
+        self.assertIn("--grant-flare-access", step["command"])
+        self.assertNotIn("--grant-flare-access", json.dumps(start))
+        self.assertEqual(serve.check_step(plan, 0, preview), ("same", ""))
+        screen = serve.render(plan, width=44)
+        self.assertTrue(all(len(line) <= 44 for line in screen.splitlines()), screen)
+        for path in ("/copies/0", "/copies/2"):
+            self.assertIn(path, "".join(screen.split()))
+        for phrase in ("Serving home", "Prepared copy", "10001", "r--", "r-x"):
+            self.assertIn(phrase, " ".join(screen.split()))
+        self.assertEqual(len(step["facts"]["flare_grants"]), 2)
+        for field, value in (("uid", 0), ("files", "rw-"), ("is_home_view", False), ("path", "/changed")):
+            changed = copy.deepcopy(preview)
+            changed["actions"][0]["flare_grant"][field] = value
+            self.assertEqual(serve.check_step(plan, 0, changed)[0], "differs")
+            refused = serve.compose(row, [row], names=names, inventory=doc, previews={"prepare": envelope(changed)})
+            self.assertTrue(refused["blocked"])
+            self.assertNotIn("--grant-flare-access", json.dumps(refused["steps"]))
+        changed = copy.deepcopy(preview)
+        changed["actions"].reverse()
+        self.assertEqual(serve.check_step(plan, 0, changed)[0], "differs")
+        projected = serve.compose(self.row, [self.row], names=names, inventory=doc, ready_only=True)
+        self.assertNotIn("--grant-flare-access", json.dumps(projected["steps"]))
+        self.assertEqual(serve.check_step(projected, 0, preview)[0], "blocked")
+
+    def test_prepare_menu_requires_a_separate_grant_choice(self):
+        from model_library.integrity import verify_tree
+        from model_library.local import home_record, location, payload
+        from model_library.menu_review import fingerprint
+        from model_library.planning import preparation_plan
+        from tests.test_flare_access import package, private_tree
+        from tests.test_cluster_menu import FORBIDDEN
+        from tests.test_serve_menu import Harness, changes
+        from tests.test_serve_plan import start_blocked
+        f = self.fixture()
+        nodes = NodeNames.from_path(f.path).order
+        doc = dict(inventory(f), topology_id=f.topology["topology_id"])
+        spec, manifest, files = package()
+        hub = location(self.root, manifest)
+        path = payload(hub, manifest)
+        private_tree(path, files)
+        home = home_record(manifest, nodes[1], hub, verify_tree(path, manifest))
+        self.store.put("homes", manifest["manifest_id"], home)
+        row = catalog.project(spec, self.store, catalog_spec_ids={spec["spec_id"]})
+        observations = [dict(node_id=node, observable=True, containers=[],
+                             destination=dict(state="missing", path=str(self.root / node / spec["spec_id"])))
+                        for node in nodes]
+        observations[1].update(flare_access={"needs_grant": True}, destination=None)
+        budget = dict(available=100000, used=0, reserve=0, limit=100000)
+        preview = preparation_plan(spec=spec, home=home, node_ids=nodes, topology_id=doc["topology_id"],
+                                   observations=observations, views=[], budgets=dict.fromkeys(nodes, budget),
+                                   grant_flare_access=True)
+        for route, choice in (("ready", "enter"), ("ready", "Grant read access"), ("serve", "Grant read access"),
+                              ("serve", "changed")):
+            menu = Harness()
+            menu.setUp()
+            self.addCleanup(menu.doCleanups)
+            menu.topology.write_text(json.dumps(f.topology))
+            record, minutes, kept = changes()
+            menu.save_changes(dict(record, topology_id=doc["topology_id"]), minutes, kept)
+            menu.entries(row)
+            menu.inventory(doc)
+            menu.fixture("prepare-plan", envelope(preview))
+            image = image_plan(*[(i, "ok") for i in range(4)])
+            image.update(model=row["spec_id"], image=spec["source"]["image_repository"] + "@" + row["image"]["digest"],
+                         mode="pull-exact-digest", topology_id=doc["topology_id"], preview=True, state="ok",
+                         selected_spec_id=spec["spec_id"], effective_spec_id=spec["spec_id"], target_ranks=[])
+            menu.fixture("image-plan", envelope(image))
+            if route == "serve":
+                (menu.root / "releases" / (row["spec_id"] + ".json")).write_text(json.dumps(spec))
+                menu.fixture("start-plan", start_blocked("model_files_not_ready"), rc=1)
+                if choice == "changed":
+                    changed = copy.deepcopy(preview)
+                    changed["actions"][1]["flare_grant"]["path"] = str(path.parent / "changed")
+                    menu.fixture("prepare-plan", envelope(changed), nth=2)
+                answers = ["Start model", *([] if choice == "changed" else [choice]), "Back"]
+                result = menu.run_menu(answers, "--selected-spec", row["spec_id"], PULSAR_MENU_PARENT="Home")
+            else:
+                result = menu.run_menu(["0", "Go ahead", choice, "Back"], "--ready")
+            self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+            self.assertIn(str(path), "".join(result.stdout.split()))
+            question = ["Review Flare permissions", "Cancel", "Grant read access"]
+            if choice == "changed":
+                self.assertNotIn(question, menu.menus())
+                self.assertIn("copies changed", " ".join(result.stdout.split()))
+                self.assertEqual(menu.ran(), [])
+                continue
+            self.assertIn(question, menu.menus())
+            for label in question[1:]:
+                self.assertIsNone(FORBIDDEN.search(label), label)
+            if choice == "enter":
+                self.assertEqual(menu.ran(), [])
+                continue
+            self.assertEqual((menu.fixtures / "prepare.review").read_text().strip(),
+                             fingerprint("prepare", spec["spec_id"], preview))
+            expected = [f"model prepare {row['spec_id']} --grant-flare-access --yes"]
+            if route == "serve":
+                expected.append(f"start {row['spec_id']}")
+            self.assertEqual(menu.ran(), expected)
+
     def test_no_implicit_image_staging_or_memory_retry(self):
         f = self.fixture()
         names = NodeNames.from_path(f.path)

@@ -1,4 +1,4 @@
-"""Plan Flare from named inputs only. No Docker, SSH, trust changes or serving specs."""
+"""Plan Flare from authoring files or a frozen spec without Docker, SSH or trust changes."""
 from __future__ import annotations
 
 import hashlib
@@ -90,7 +90,24 @@ def checked_placement(document, ordered_ids, topology_id):
 
 def compile_plan(draft, manifest, publisher, inspection, ring=None):
     """Bind runtime settings separately from the portable preview ID and saved observations."""
-    preview, binding, memory = flare.package_inputs(draft, manifest, publisher, inspection)
+    return _compile(*flare.package_inputs(draft, manifest, publisher, inspection), ring)
+
+
+def compile_frozen(spec, ring, *, api_port):
+    """Bind the frozen selection and its ordered targets, excluding host observations."""
+    spec = serving.verify_spec(spec)
+    if "engine" not in spec["recipe"]:
+        serving.invalid("spec", "expected a frozen Flare spec")
+    binding = spec["recipe"]["package"]
+    memory = [{"subtotal_bytes": total} for total in binding["memory_subtotals"]]
+    plan = _compile(flare.frozen_preview(spec), binding, memory, ring)
+    if api_port != plan["runtime"]["api_port"]:
+        serving.invalid("port", "Flare requires the selected recipe's API port")
+    return {**plan, "kind": flare.SPEC_CHECK_KIND, "schema_version": flare.SPEC_CHECK_SCHEMA_VERSION,
+            "selected_spec_id": spec["spec_id"], "effective_spec_id": spec["spec_id"]}
+
+
+def _compile(preview, binding, memory, ring):
     recipe = preview["recipe"]
     engine = recipe["engine"]
     core = engine["core"]
@@ -163,6 +180,12 @@ def _local_snapshot(directory, manifest):
 def assess(draft, manifest, publisher, inspection, *, ring=None, image=None, seccomp=None, reports=(), snapshot=None):
     """Rebuild the plan on each call. No saved verdict or supplied plan ID is authoritative."""
     plan = compile_plan(draft, manifest, publisher, inspection, ring)
+    return assess_plan(plan, ring, image=image, seccomp=seccomp, reports=reports, snapshot=snapshot,
+                       manifest=manifest)
+
+
+def assess_plan(plan, ring, *, image=None, seccomp=None, reports=(), snapshot=None, manifest=None):
+    """Check observations against the same targets used for collection."""
     plan_id = canonical_json_digest(plan) if plan["topology_id"] else None
     templates = [prerequisites.template(plan_id, row) for row in plan["ranks"]] if plan_id else []
     indexed = prerequisites.index_reports(templates, reports)
@@ -172,7 +195,10 @@ def assess(draft, manifest, publisher, inspection, *, ring=None, image=None, sec
         outcome = "not_run" if result is None else ("pass" if result else "fail")
         checks.append({"id": name, "rank": rank, "outcome": outcome, "message": message})
 
-    record("inspection", "Saved inspection matches the package", True)
+    if plan["kind"] == flare.SPEC_CHECK_KIND:
+        record("inspection", "Detailed package inspection is unavailable in a frozen spec", None)
+    else:
+        record("inspection", "Saved inspection matches the package", True)
     record("topology", "Verified four-node ring", True if plan_id else None)
     record("image", "Saved inspection of the pinned ARM64 image",
            None if image is None else prerequisites.image_matches(plan, image))

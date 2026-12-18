@@ -14,7 +14,7 @@ from model_library.filesystem import NETWORK_FILESYSTEMS
 from model_library.planning import storage_reserve
 from release_spec import flare, flare_requirements as requirements
 from scripts import flare_prerequisites
-from scripts import document_cli, flare_node, flare_plan, topology_manifest
+from scripts import document_cli, flare_node, flare_plan, launch_review, release_consumer, topology_manifest
 from scripts.terminal_format import TerminalWriter, emit_status
 
 
@@ -240,13 +240,38 @@ def host_checks(plan, nodes, links):
 
 def collect(argv, execute):
     parser = document_cli.DocumentParser(prog="pulsar flare check", allow_abbrev=False,
-        usage="%(prog)s --draft FILE --manifest FILE --publisher FILE --inspection FILE [options] [--json]",
+        usage="%(prog)s --spec ID [--spec-file FILE] [--check-site] [--json]\n"
+              "       %(prog)s --draft FILE --manifest FILE --publisher FILE --inspection FILE [options] [--json]",
         description="Inspect four confirmed hosts. No downloads, launches or changes to trust. Keep JSON private.")
-    document_cli.flare_inputs(parser, planning=True, live=True)
+    document_cli.flare_inputs(parser, planning=True, live=True, allow_spec=True)
     parser.add_argument("--check-site", action="store_true",
                         help="Check site permissions, file metadata and user mapping without reading site files.")
     args = parser.parse_args(argv)
+    authoring = (args.draft, args.manifest, args.publisher, args.inspection)
+    if args.spec is not None:
+        if any(item is not None for item in (*authoring, args.image_inspection, args.seccomp_profile)):
+            parser.error("choose --spec or the draft inputs separately")
+        if not re.fullmatch("[0-9a-f]{64}", args.spec):
+            parser.error("--spec requires a complete 64-character spec ID")
+        if args.spec_file == "":
+            parser.error("--spec-file requires a file path")
+        return observe_spec(load_frozen(args.spec, args.spec_file), execute, check_site=args.check_site)
+    if args.spec_file is not None:
+        parser.error("--spec-file requires --spec ID")
+    if not all(authoring):
+        parser.error("supply --spec ID or all of --draft, --manifest, --publisher and --inspection")
     return observe(*document_cli.load_flare_plan_inputs(args), execute, check_site=args.check_site)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load_frozen(spec_id, spec_file=None):
+    spec = (release_consumer.load_release(ROOT, spec_id) if spec_file is None else
+            release_consumer.load_spec_file_for_id(spec_file, spec_id))
+    if spec["schema_version"] != 2 or "engine" not in spec["recipe"]:
+        raise ValueError("Expected a frozen Flare spec.")
+    return spec
 
 
 def write_targets(directory, ring, plan, *, check_site=False):
@@ -264,12 +289,25 @@ def write_targets(directory, ring, plan, *, check_site=False):
 
 
 def observe(inputs, files, execute, *, expected_plan=None, check_site=False):
+    return _observe(lambda ring: flare_plan.compile_plan(*inputs, ring), files, execute, expected_plan, check_site)
+
+
+def observe_spec(spec, execute, *, expected_plan=None, check_site=False):
+    """Use the same site overlay and placement rules as Start."""
+    entry = launch_review.site_entry(spec, ROOT)
+    profile = release_consumer.spec_shell_values(spec, entry, spec["source"]["image_repository"])
+    return _observe(lambda ring: flare_plan.compile_frozen(spec, ring, api_port=int(profile["PORT"])),
+                    {}, execute, expected_plan, check_site)
+
+
+def _observe(compile_plan, files, execute, expected_plan, check_site):
     """Rebuild the plan from the confirmed ring before contacting any node."""
     saved = execute("scripts/topology.sh", ["show", "--json"], json_result=True)
     if saved.get("status") != "saved" or not saved.get("topology"):
         raise RuntimeError("Flare needs confirmed membership. Check ./pulsar topology show.")
     try:
-        plan = flare_plan.assess(*inputs, ring=saved, **files)
+        targets = compile_plan(saved)
+        plan = flare_plan.assess_plan(targets, saved, **files)
     except ValueError as exc:
         if getattr(exc, "field", "").startswith("topology") or isinstance(exc, topology_manifest.TopologyError):
             raise RuntimeError("Flare needs a verified four-node ring with enrolled SSH trust.") from exc
@@ -288,8 +326,15 @@ def observe(inputs, files, execute, *, expected_plan=None, check_site=False):
         nodes = [_report(directory, plan, node, report, observations=observations)
                  for node, report in zip(ring["nodes"], reports, strict=True)]
         links = fabric(directory, ring)
-    assessed = flare_plan.assess(*inputs, ring=saved, reports=reports, **files)
+    assessed = flare_plan.assess_plan(targets, saved, reports=reports, **files)
     extra = {}
+    if targets["kind"] == flare.SPEC_CHECK_KIND:
+        extra.update(kind=flare.SPEC_CHECK_KIND, schema_version=flare.SPEC_CHECK_SCHEMA_VERSION,
+                     selected_spec_id=plan["selected_spec_id"], effective_spec_id=plan["effective_spec_id"],
+                     ordered_node_ids=[row["node_id"] for row in reports],
+                     rank_configs=[{key: row[key] for key in ("rank", "rank_config_toml", "rank_config_sha256")}
+                                   for row in targets["ranks"]],
+                     seccomp_sha256=targets["runtime"]["seccomp_sha256"])
     hosts = host_checks(plan, nodes, links)
     if check_site:
         rows = [row for node in nodes for row in flare_prerequisites.site_rows(
@@ -299,7 +344,7 @@ def observe(inputs, files, execute, *, expected_plan=None, check_site=False):
             "schema_version": requirements.SITE_SCHEMA_VERSION, "checks": rows,
             "host_blocks": {row["id"]: list(flare_prerequisites.operations(row["id"])) for row in hosts},
         }
-    return {**extra, "schema_version": flare.CHECK_SCHEMA_VERSION, "kind": flare.CHECK_KIND,
+    return {"schema_version": flare.CHECK_SCHEMA_VERSION, "kind": flare.CHECK_KIND, **extra,
             "started_at": started, "finished_at": now(),
             "launch_supported": False, "plan_id": plan["plan_id"], "topology_id": plan["topology_id"],
             "recipe_id": plan["recipe_id"], "image": plan["image"], "snapshot_manifest_id": plan["snapshot_manifest_id"],
@@ -318,7 +363,15 @@ def render(result):
     checks = result["checks"] + result["host_checks"] + site
     failures = [row for row in checks if row["outcome"] == "fail"]
     missing = [row for row in checks if row["outcome"] == "not_run"]
-    writer.emit("Flare host check · Launch disabled", role="heading")
+    if result["kind"] == flare.SPEC_CHECK_KIND:
+        writer.emit("Flare host check", role="heading")
+        writer.field("Spec", result["selected_spec_id"][:12])
+        writer.field("Inspection", "The spec contains memory subtotals only. Detailed inspection was not run.")
+        writer.field("API", "Inference requires a private key on rank 0.")
+        if not site:
+            writer.field("Site", "Not checked. Add --check-site to inspect file metadata.")
+    else:
+        writer.emit("Flare host check · Launch disabled", role="heading")
     writer.field("Package", result["model_id"])
     writer.field("Storage", f'{result["snapshot_bytes_per_node"] / flare_plan.GIB:.2f} GiB for each copy')
     links = result["fabric"]

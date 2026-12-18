@@ -1018,7 +1018,20 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
       break
     }
     resolve "${COMMAND[@]}"
-    if [[ -n $SERVE_PATH && $kind =~ ^(prepare|download|restore|register)$ ]]; then
+    if [[ $kind = prepare && " ${COMMAND[*]} " = *" --grant-flare-access "* ]]; then
+      if [[ ! $file_review =~ ^[0-9a-f]{64}$ ]]; then
+        failed=$index halted="the Flare permissions could not be verified"
+        break
+      fi
+      local PLAN_CHOICE=""
+      _UI_MENU_PATH="$SERVE_PATH" review_plan "Review Flare permissions" 2 "Cancel" "Grant read access" \
+        python3 -m scripts.serve_plan render --grants --plan "$PLAN" --repo-root "$REPO_DIR" || rc=$?
+      if [[ $rc != 0 || $PLAN_CHOICE != 1 ]]; then
+        failed=$index halted="Flare access was not approved. Prepare did not run"
+        break
+      fi
+      COMMAND=(env "_PULSAR_STORAGE_REVIEW=$file_review" "${COMMAND[@]}")
+    elif [[ -n $SERVE_PATH && $kind =~ ^(prepare|download|restore|register)$ ]]; then
       if [[ ! $file_review =~ ^(reuse:)?[0-9a-f]{64}$ ]]; then
         failed=$index halted="the reviewed files could not be verified"
         break

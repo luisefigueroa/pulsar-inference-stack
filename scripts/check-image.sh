@@ -136,13 +136,25 @@ image_failure() {
     next="${next:-./pulsar doctor}"
   fi
   [ -z "$missing" ] || problems+=("the pinned image is missing on $missing")
-  # A copy from this node can drop registry references; a pull records the
-  # pinned name and reuses the layers already there.
-  [ -z "$other" ] || problems+=("the pinned content is present on $other, but the pinned name is not recorded; staging with --pull adds the pinned name, and the content is already here")
-  if [ -n "$missing$other" ]; then
-    # Staging copies from this node, so when it lacks the image only a pull works.
-    [ "$controller" = 0 ] && [ -z "$other" ] || stage+=(--pull)
-    next="${next:-./pulsar image stage $(python3 -c 'import shlex,sys; print(shlex.join(sys.argv[1:]))' "$NAME" ${stage[@]+"${stage[@]}"}) --plan}"
+  if [ "${SERVING_ENGINE:-}" = flare ]; then
+    # Flare checks the saved ring itself. Never recommend pulling over a mismatched name.
+    stage=("$NAME")
+    [ -z "${PULSAR_SPEC_FILE:-}" ] || stage+=(--spec-file "$PULSAR_SPEC_FILE")
+    local selection
+    selection=$(python3 -c 'import shlex,sys; print(shlex.join(sys.argv[1:]))' "${stage[@]}")
+    if [ -n "$other" ]; then
+      problems+=("verify the pinned repository on $other before staging Flare")
+      next="${next:-./pulsar flare check --spec $selection}"
+    elif [ -n "$missing" ]; then
+      next="${next:-./pulsar image stage $selection --plan}"
+    fi
+  else
+    # A vLLM copy from this node can drop registry references.
+    [ -z "$other" ] || problems+=("the pinned content is present on $other, but the pinned name is not recorded; staging with --pull adds the pinned name, and the content is already here")
+    if [ -n "$missing$other" ]; then
+      [ "$controller" = 0 ] && [ -z "$other" ] || stage+=(--pull)
+      next="${next:-./pulsar image stage $(python3 -c 'import shlex,sys; print(shlex.join(sys.argv[1:]))' "$NAME" ${stage[@]+"${stage[@]}"}) --plan}"
+    fi
   fi
   for problem in "${problems[@]}"; do message+="${message:+; }$problem"; done
   print_hanging 'FAIL  image  ' "$message"

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from release_spec import flare_requirements as requirements
+from release_spec import flare, flare_requirements as requirements
 from scripts import flare_live, flare_node, flare_plan, flare_prerequisites
 from tests.support.topology_fixture import Fixture, ring_probes, shuffled
 from tests.test_flare_plan import inputs, image_inspection
@@ -65,6 +65,130 @@ class LiveFlare(unittest.TestCase):
         envelope = json.loads(result.stdout)
         self.assertIs(envelope["ok"], not status)
         return envelope["error" if status else "result"]
+
+    def frozen(self, *, private=False):
+        spec = flare.freeze(*inputs())
+        self.args = ["--spec", spec["spec_id"]]
+        self.cluster.env["PULSAR_RELEASES_ROOT"] = str(self.root/"catalog")
+        if private:
+            self.write("candidate.json", spec)
+            self.args.extend(["--spec-file", "candidate.json"])
+        else:
+            (self.root/"catalog").mkdir()
+            self.write("catalog/" + spec["spec_id"] + ".json", spec)
+        return spec
+
+    def test_frozen_catalog_check_uses_only_the_spec_and_preserves_draft_replay(self):
+        draft = self.cli()
+        spec = self.frozen()
+        for name in ("draft", "manifest", "publisher", "inspection", "image-inspection"):
+            (self.root/name).unlink()
+        result = self.cli()
+        engine = json.loads(self.cluster.run("contract", "--json").stdout)["result"]["serving_engines"]["flare"]
+        self.assertEqual(result["kind"], engine["spec_check"]["kind"])
+        self.assertEqual(result["schema_version"], engine["spec_check"]["schema_version"])
+        self.assertEqual(result["selected_spec_id"], result["effective_spec_id"])
+        self.assertEqual(result["selected_spec_id"], spec["spec_id"])
+        self.assertEqual(result["ordered_node_ids"], [n["node_id"] for n in self.cluster.topology["nodes"]])
+        self.assertEqual(result["memory_subtotals"], spec["recipe"]["package"]["memory_subtotals"])
+        self.assertEqual(result["ports"], {"api_port": 8000, "rendezvous_port": 29800})
+        self.assertNotIn("site_checks", result)
+        self.assertFalse(result["offline_checks_passed"])
+        self.assertFalse(result["launch_supported"])
+        self.assertNotEqual(result["plan_id"], draft["plan_id"])
+        for key in ("recipe_id", "image", "topology_id", "model_id", "snapshot_manifest_id", "host_checks"):
+            self.assertEqual(result[key], draft[key], key)
+        for key in ("inspection", "seccomp", "image"):
+            self.assertEqual(outcomes(result)[None, key], "not_run")
+        self.assertEqual(result["seccomp_sha256"], flare.SECCOMP_SHA256)
+        saved = flare_plan.compile_plan(*inputs(), self.cluster.topology)
+        for rank, report in enumerate(result["node_reports"]):
+            config = result["rank_configs"][rank]
+            self.assertEqual(config, {key: saved["ranks"][rank][key]
+                                      for key in ("rank", "rank_config_toml", "rank_config_sha256")})
+            self.assertEqual(report["plan_id"], result["plan_id"])
+            self.assertEqual(outcomes(result)[rank, "image"], "pass")
+        self.write("report", result)
+        verify = self.cluster.run("spec", "verify", "--file", "report", "--json", cwd=self.root)
+        self.assertEqual(verify.returncode, 2)
+        self.assertIn("Flare observation", verify.stdout)
+
+    def test_frozen_plan_excludes_host_facts_and_includes_the_locator(self):
+        spec = self.frozen(private=True)
+        before = self.cli()
+        self.save(1, dict(host(1), image=None, image_status="unknown"))
+        self.save(2, dict(host(2), image={}, image_status="missing"))
+        after = self.cli("--check-site")
+        self.assertEqual(after["plan_id"], before["plan_id"])
+        self.assertEqual(outcomes(after)[1, "image"], "not_run")
+        self.assertEqual(outcomes(after)[2, "image"], "fail")
+        spec["source"]["image_repository"] = "example/mirror"
+        self.write("candidate.json", spec)
+        moved = self.cli()
+        self.assertNotEqual(moved["plan_id"], before["plan_id"])
+        self.assertEqual(moved["selected_spec_id"], before["selected_spec_id"])
+        self.assertEqual(outcomes(moved)[0, "image"], "fail")
+
+    def test_frozen_selection_rejects_a_stale_plan_or_unsupported_overlay_before_probing(self):
+        from scripts import release_consumer
+        spec = self.frozen()
+        ring = self.cluster.topology
+        saved = {"schema_version": 1, "kind": "pulsar-topology-observation", "status": "saved",
+                 "topology": ring, "nodes": [], "issues": []}
+        def execute(script, args, **kwargs):
+            self.assertEqual(script, "scripts/topology.sh")
+            return saved
+
+        with patch.dict(os.environ, self.cluster.env):
+            with self.assertRaisesRegex(RuntimeError, "plan changed"):
+                flare_live.observe_spec(spec, execute, expected_plan="b" * 64)
+        overlay = release_consumer.default_overlay()
+        overlay["defaults"]["port"] = 29800
+        self.write("overlay.json", overlay)
+        error = self.cli(status=2)
+        self.assertIn("port 8000", error["message"])
+        self.assertEqual(self.cluster.calls(), [])
+
+    def test_frozen_site_metadata_names_missing_files_on_the_correct_nodes(self):
+        self.frozen(private=True)
+        site = self.root/"site"
+        site.mkdir(mode=0o700)
+        rows = self.site_rows(site)
+        for rank in range(4):
+            for key in requirements.site_files(rank):
+                self.assertEqual(rows[rank, key]["reason"], "file_missing")
+        self.assertNotIn((1, "api_key"), rows)
+        self.assertEqual(rows[0, "api_key"]["blocks"], ["start"])
+        result = self.cluster.run("flare", "check", *self.args, "--check-site", cwd=self.root)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertLessEqual(max(map(len, result.stdout.splitlines())), 44, result.stdout)
+        text = " ".join(result.stdout.split())
+        self.assertIn("private key on rank 0", text)
+        self.assertIn("api-key", text)
+        self.assertIn("Detailed inspection was not run", text)
+        self.assertNotIn(str(site), text)
+        self.assertNotIn("without a key", text)
+        self.assertEqual(list(site.iterdir()), [])
+
+    def test_frozen_rejects_mixed_and_ambiguous_inputs_before_observation(self):
+        draft = self.args
+        spec = self.frozen(private=True)
+        sid = spec["spec_id"]
+        for bad in (draft, ["--spec", sid], ["--spec-file", "candidate.json"],
+                    ["--image-inspection", "absent"], ["--seccomp-profile", "absent"],
+                    ["--node", "0"], ["--placement-nodes", "wrong"], ["--yes"]):
+            with self.subTest(flags=bad):
+                self.assertEqual(self.cli(*bad, status=2)["code"], "usage_error")
+        for args in (["--spec", sid[:12]], ["--spec-file", "candidate.json"], [], ["--spec=" + sid[:12]]):
+            self.args = args
+            self.assertEqual(self.cli(status=2)["code"], "usage_error")
+        self.args = ["--spec", "a"*64, "--spec-file", "candidate.json"]
+        self.assertEqual(self.cli(status=2)["code"], "invalid_spec")
+        self.args[1] = sid
+        spec["recipe"]["package"]["memory_subtotals"][0] += 1
+        self.write("candidate.json", spec)
+        self.assertEqual(self.cli(status=2)["code"], "invalid_spec")
+        self.assertFalse(self.cluster.calls())
 
     def test_confirmed_hosts_only_no_changes_and_offline_replay(self):
         originals = [path.read_bytes() for path in (self.cluster.config, self.cluster.path)]

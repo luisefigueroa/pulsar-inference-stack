@@ -121,14 +121,18 @@ class PlanOption(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
-def flare_inputs(command, *, planning=False, live=False):
+def flare_inputs(command, *, planning=False, live=False, allow_spec=False):
     def file(*flags, **options):
         command.add_argument(*flags, action=PlanOption if planning else "store", metavar="FILE", **options)
 
-    file("--draft", required=True, help="Flare draft. Pin an image before planning.")
-    file("--manifest", required=True, help="Snapshot manifest for the prepared package.")
-    file("--publisher", required=True, help="Publisher verification file from the package.")
-    file("--inspection", required=planning, help="Saved flare inspect --graphs --frontend --json output."
+    if allow_spec:
+        command.add_argument("--spec", action=PlanOption, metavar="ID",
+                             help="Check a frozen Flare spec without the draft inputs.")
+        file("--spec-file", help="Use this candidate with its complete --spec ID.")
+    file("--draft", required=not allow_spec, help="Flare draft. Pin an image before planning.")
+    file("--manifest", required=not allow_spec, help="Snapshot manifest for the prepared package.")
+    file("--publisher", required=not allow_spec, help="Publisher verification file from the package.")
+    file("--inspection", required=planning and not allow_spec, help="Saved flare inspect --graphs --frontend --json output."
          if planning else "Check saved flare inspect --graphs --json output.")
     if not live:
         file("--topology", help="Check a saved four-node ring.")

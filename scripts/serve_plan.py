@@ -68,6 +68,7 @@ from model_library.catalog_menu import (ARCHIVE_LOCATION, SERVICE_STATES, CARD_N
                                         taken_over_reason)
 from model_library.node_names import NodeNames  # noqa: E402
 from model_library.render import short_size  # noqa: E402
+from release_spec.serving_requirements import FLARE_ACCESS  # noqa: E402
 from scripts.spec_selector import displayed_command, human_reference  # noqa: E402
 from scripts.terminal_format import MAX_WIDTH, MIN_WIDTH, TerminalWriter, terminal_width  # noqa: E402
 
@@ -110,6 +111,7 @@ COVERED_BY = {"model_files_not_ready": ("register", "restore", "download", "prep
 ACTIVE = ("running", "partial", "degraded")
 FILE_STEPS = ("register", "restore", "download")
 PLAN_KIND = "pulsar-serve-plan"
+GRANT_OPTION = FLARE_ACCESS["prepare_option"]
 
 
 # A no-break space keeps a size or a choice together when a sentence wraps; it prints as a space.
@@ -821,6 +823,39 @@ def reviewed_preview(name: str, document: Any, failed: bool) -> dict:
     return {"ok": False, "error": {"message": f"the {step} preview did not finish successfully"}}
 
 
+def review_flare_grants(plan, step, document, row, topology_id):
+    """Require the same storage review for grants from every menu entry point."""
+    from model_library.planning import flare_grant
+    home = row["home"]
+    selection = {**plan, "membership": {"id": topology_id},
+                 "file_sets": {"target": {"manifest": row["snapshot_manifest_id"]}}}
+    stamp = storage_review(selection, step, document)
+    if document.get("blockers") or document.get("blocker_details") or not home:
+        raise ValueError("missing eligible preparation")
+    grants = []
+    for item in document["actions"]:
+        is_home = item["node_id"] == home["node_id"]
+        if item.get("flare_access") == "verify" and "flare_grant" not in item and item["action"] != "copy":
+            continue
+        grant = item["flare_grant"]
+        path = grant["path"]
+        if (item.get("flare_access") != "grant" or grant != flare_grant(path, is_home)
+                or type(grant["is_home_view"]) is not bool or type(grant["uid"]) is not int
+                or not path.isprintable() or not Path(path).is_absolute() or ".." in Path(path).parts
+                or not path.endswith("/snapshots/" + row["snapshot_revision"])
+                or (is_home and path != home["path"])
+                or item["action"] not in ("reuse", "rebind", "home-view" if is_home else "copy")):
+            raise ValueError("unexpected Flare grant")
+        grants.append({**grant, "host": plan["hosts"][item["rank"]]})
+    if not grants:
+        raise ValueError("no permission changes")
+    step["storage_review"] = stamp
+    step["facts"]["flare_grants"] = grants
+    step["authority"] = True
+    step["preview"].insert(-2, GRANT_OPTION)
+    step["command"].insert(-1, GRANT_OPTION)
+
+
 def image_lacking(plan: dict | None) -> list[str] | None:
     """Topology indexes of serving nodes without the pinned image, or None when unreadable."""
     if not isinstance(plan, dict) or plan.get("kind") != "pulsar-image-check":
@@ -1111,12 +1146,15 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
             copied = sorted({str(action["node_id"]) for action in _plan_actions(document)
                              if action.get("action") == "copy"}, key=lambda item: order.index(item)
                             if item in order else len(order))
+            step["facts"] = {"copy_to": copied}
             if plan_blocked(document):
                 for line in plan_summary("prepare", row, document, names=names):
                     blocked.append(line.removeprefix("Blocked: "))
             elif is_flare(row) and any(item.get("flare_access") == "grant" for item in _plan_actions(document)):
-                blocked.append("Review Flare snapshot permission changes separately before preparing these files.")
-            step["facts"] = {"copy_to": copied}
+                try:
+                    review_flare_grants(plan, step, document, row, inventory["topology_id"])
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    blocked.append("The Flare snapshot permissions could not be verified. Preview Prepare again.")
             taken = effect["taken_over"]
             takeover = (f" It takes over {_count(taken, 'copy', 'copies')} "
                         f"{taken_over_reason(taken, effect['taken_over_reordered'])}, whose files still verify; "
@@ -1142,8 +1180,11 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
                 # bind, rebind, adopt, copy) records a prepared copy for this
                 # recipe, which Start needs, so its step stays.
                 writes = [action for action in _plan_actions(document) if action.get("action") != "reuse"]
-                if not writes and row.get("local_state") == "ready" and not sources:
+                if not writes and not step["authority"] and row.get("local_state") == "ready" and not sources:
                     step = None
+            if step and step["authority"]:
+                step["sentence"] += " Ask before granting Flare access to the listed copies."
+                step["changes"] = ("records the files" if not copied else step["changes"]) + " and grants Flare access"
         elif prepare is not None:
             error = error or {"message": "its preview did not return a plan"}
             blocked.append(f"Copying the files cannot be planned: {clean(error.get('message') or 'its preview failed')}.")
@@ -1162,6 +1203,8 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
                 step["sentence"] = f"Check the files on {_list(hosts)} and record them for this recipe."
                 step["changes"] = "records only"
         if step is not None:
+            if step["projected"] and is_flare(row):
+                step["sentence"] += " If Flare needs new permissions, review a new plan after the files arrive."
             steps.append(step)
 
     # 3. The serving image.
@@ -1174,7 +1217,7 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
         blocked.append("The serving image could not be checked: "
                        f"{clean((image_error or {}).get('message') or 'its preview did not finish')}.")
     elif lacking and is_flare(row):
-        blocked.append("Flare needs its verified image on every machine. Stage the image separately before serving.")
+        blocked.append("Flare needs its verified image on every machine. Review it separately with pulsar image stage SPEC --plan.")
     elif lacking:
         by_index = {str(index): item for index, item in enumerate(order)}
         targets = [by_index.get(index, index) for index in lacking]
@@ -1601,11 +1644,17 @@ def review_image(plan: dict, row: dict, preview: Any, names: NodeNames, repo: Pa
     if plan["blocked"] or plan.get("restart") or plan.get("already") or not plan["serving"] or not plan.get("membership"):
         return
     try:
-        # The first inspection asks about a copy, without authorizing a transfer.
-        proposal = checked_preview(row, preview, range(len(names.order)), "stream-from-controller", repo)
+        # Flare previews a registry pull. Any transfer has its own review outside Serve.
+        default_mode = "pull-exact-digest" if is_flare(row) else "stream-from-controller"
+        proposal = checked_preview(row, preview, range(len(names.order)), default_mode, repo)
         step = next((item for item in plan["steps"] if item["kind"] == "image"), None)
-        mode = ("pull-exact-digest" if step and step["facts"]["mode"] == "pull"
-                else "stream-from-controller")
+        if is_flare(row) and (step or proposal.get("target_ranks") != [] or proposal.get("state") != "ok"
+                              or proposal.get("topology_id") != plan["membership"]["id"]
+                              or proposal.get("preview") is not True
+                              or proposal.get("selected_spec_id") != plan["spec_id"]
+                              or proposal.get("effective_spec_id") != plan["spec_id"]):
+            raise ValueError("Flare needs a current preview with no image transfers")
+        mode = "pull-exact-digest" if step and step["facts"]["mode"] == "pull" else default_mode
         stamp = fingerprint(proposal, plan["spec_id"], proposal["image"], mode, plan["membership"]["id"],
                             names.order, plan["serving"])
         if step:
@@ -1746,9 +1795,23 @@ def review_settings(plan, row, repo, settings_file, preview, topology_id, *, fro
         plan["blocked"].append(clean(str(exc)))
 
 
+def grant_summary(out: TerminalWriter, grants: list[dict], *, brief: bool) -> None:
+    out.emit(f"Let Flare user {FLARE_ACCESS['uid']} read files ({FLARE_ACCESS['files']}) "
+             f"and list and enter directories ({FLARE_ACCESS['directories']}), including each snapshot root.")
+    for grant in grants:
+        label = "Serving home" if grant["is_home_view"] else "Prepared copy"
+        out.emit(f"{label} on {grant['host']}")
+        if not brief:
+            out.emit(grant["path"], "  ", "  ", role="literal")
+    out.emit("No write access. Completed grants stay in place if a later step fails.")
+
+
 def review_heading(out: TerminalWriter, plan: dict, *, brief=False) -> None:
     out.emit(plan["title"], role="heading")
-    if plan.get("access"):
+    grants = [grant for step in plan.get("steps", ()) for grant in step.get("facts", {}).get("flare_grants", [])]
+    if grants:
+        grant_summary(out, grants, brief=brief)
+    elif plan.get("access"):
         out.emit(plan["access"])
     for line in plan.get("review", ()):
         out.emit(line)
@@ -1986,6 +2049,15 @@ def check_step(plan: dict, index: int, preview: Any, rc: int = 0, *, names: Node
             return "differs", f"the files would go to {names(document.get('selected_node'))}"
         return "same", ""
     if kind == "prepare":
+        proposed = any(item.get("flare_access") == "grant" for item in _plan_actions(document))
+        if proposed and not facts.get("flare_grants"):
+            return "blocked", "Flare needs read access. Review a new preparation plan to approve the exact copies"
+        if facts.get("flare_grants") or GRANT_OPTION in step["command"]:
+            from model_library.menu_review import fingerprint
+            if (not proposed or not step.get("authority") or not facts.get("flare_grants")
+                    or GRANT_OPTION not in step["command"] or document.get("eligible") is not True
+                    or fingerprint("prepare", plan["spec_id"], document) != step.get("storage_review")):
+                return "differs", "the Flare permissions or copies changed. Review a new preparation plan"
         if plan_blocked(document):
             lines = plan_summary("prepare", {"model_id": plan["model_id"]}, document, names=names)
             return "blocked", " ".join(line.removeprefix("Blocked: ") for line in lines)
@@ -2249,7 +2321,9 @@ def preview_requests(row: dict, entries: list[dict], *, names: NodeNames, node: 
         elif item["kind"] == "download" and ("hf", [item["node"]]) not in requests:
             requests.append(("hf", [item["node"]]))
     if not sources:
-        requests.append(("prepare", ["./pulsar", "model", "prepare", ref, *placement, "--plan", "--json"]))
+        # A read-only grant preview can be eligible. Only a separate decision can apply it.
+        access = [GRANT_OPTION] if is_flare(row) else []
+        requests.append(("prepare", ["./pulsar", "model", "prepare", ref, *placement, *access, "--plan", "--json"]))
     requests.append(("image", ["./pulsar", "image", "stage", ref, *placement, "--plan", "--json"]))
     if not ready_only:
         requests.append(("start", ["./pulsar", "start", ref, *placement, "--dry-run", "--json"]))
@@ -2426,6 +2500,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.choices["prepared-files"].add_argument("--files", type=Path, required=True)
     sub.choices["before-stop"].add_argument("--preview-rc", type=int)
     sub.choices["render"].add_argument("--brief", action="store_true")
+    sub.choices["render"].add_argument("--grants", action="store_true")
     compose_.add_argument("--from-home", action="store_true")
     command_ = sub.add_parser("command")
     command_.add_argument("--plan", required=True)
@@ -2627,7 +2702,12 @@ def main(argv: list[str] | None = None) -> int:
         plan = load_json(args.plan)
         if not isinstance(plan, dict) or plan.get("kind") != PLAN_KIND:
             raise ValueError("the plan could not be read")
-        if args.command == "render":
+        if args.command == "render" and args.grants:
+            step, = [s for s in plan["steps"] if s["kind"] == "prepare"]
+            if plan["blocked"] or not step["facts"].get("flare_grants") or not step.get("storage_review"):
+                raise ValueError("no eligible Flare permission changes")
+            grant_summary(TerminalWriter(width=width), step["facts"]["flare_grants"], brief=args.brief)
+        elif args.command == "render":
             sys.stdout.write((decision if args.brief else render)(plan, width=width))
         elif args.command == "prepare-only":
             print(json.dumps(prepare_only(plan), sort_keys=True))
@@ -2740,6 +2820,8 @@ def main(argv: list[str] | None = None) -> int:
             verdict, reason = check_step(plan, args.step, preview, args.preview_rc,
                                          names=names, entries=entries, repo=args.repo_root)
             stamp = "-"
+            if verdict == "same" and step["kind"] == "prepare" and step["facts"].get("flare_grants"):
+                stamp = step["storage_review"]
             if plan.get("review") and verdict == "same" and step["kind"] in FILE_STEPS + ("prepare",):
                 try:
                     document, _ = envelope_result(preview)

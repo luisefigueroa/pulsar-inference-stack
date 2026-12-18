@@ -12,6 +12,7 @@ from .immutable_io import parse_strict_json
 from .normalize import canonical_json_digest
 from .schema import (ENGINE_PREVIEW_DRAFT_KIND as DRAFT_KIND, ENGINE_PREVIEW_KIND as PREVIEW_KIND,
                      FLARE_CHECK_KIND as CHECK_KIND, FLARE_NODE_REPORT_KIND as NODE_REPORT_KIND,
+                     FLARE_SPEC_CHECK_KIND as SPEC_CHECK_KIND,
                      require_public_string, require_sha256_hex)
 
 VERSION = "0.7.4"
@@ -22,6 +23,7 @@ SCHEMA_VERSION = 1
 PLAN_SCHEMA_VERSION = 1
 NODE_REPORT_SCHEMA_VERSION = 1
 CHECK_SCHEMA_VERSION = 1
+SPEC_CHECK_SCHEMA_VERSION = 1
 NAMESPACE = r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}"
 GEOMETRY = {"platform_id": "dgx-spark-gb10", "nodes": 4, "tp": 4, "pp": 1, "fabric": "roce-v2"}
 CORE_FIELDS = {"core_id", "deployment_id", "model_id", "publisher_namespace", "publisher_key_sha256",
@@ -204,9 +206,19 @@ def compile_with_publisher(draft: dict, manifest: dict, publisher: bytes) -> tup
         source = serving.source_location(source)
         digest = serving.canonical_image_digest(digest)
     recipe["image_digest"] = digest
+    return _preview(recipe, source, profile), label
+
+
+def frozen_preview(spec):
+    """Project the verified recipe's portable ID without claiming a new inspection."""
+    recipe = {k: v for k, v in spec["recipe"].items() if k != "package"}
+    return _preview(recipe, spec["source"], profile_name(recipe["engine"]["core"]))
+
+
+def _preview(recipe, source, profile):
     body = {"kind": PREVIEW_KIND, "schema_version": SCHEMA_VERSION, "recipe": recipe}
-    recipe_id = None if digest is None else canonical_json_digest(body)
-    return {**body, "recipe_id": recipe_id, "source": dict(source), "publisher_profile": profile}, label
+    recipe_id = None if recipe["image_digest"] is None else canonical_json_digest(body)
+    return {**body, "recipe_id": recipe_id, "source": dict(source), "publisher_profile": profile}
 
 
 def _expect(row: dict, path: str, **expected) -> None:

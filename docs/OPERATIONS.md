@@ -1144,6 +1144,20 @@ goes only to the first node, in the command that starts its container. Status
 and stop find the service from its record: suggested `status` and `stop`
 commands take no `--placement-nodes`, and a suggested start keeps it.
 
+### Review a Flare installation
+
+Use the [frozen host check](CONTRACT.md#check-a-frozen-flare-spec) before moving files.
+Add `--check-site` to inspect site metadata. Rank zero requires a private key for inference.
+**Stage serving image** in Browse shows the nodes and the
+[separate staging commands](CONTRACT.md#from-a-frozen-spec).
+Serve never pulls a Flare image.
+
+Review each [snapshot permission](CONTRACT.md#prepare-flare-snapshot-access),
+including the original files if their machine serves a rank.
+**Grant read access** allows user 10001 to read the listed files and enter their directories.
+The default is **Cancel**. Start cannot change permissions.
+After a download or restore, Prepare can require a new review once it knows the actual paths.
+
 ### Recipe identity and deployment settings
 
 Start checks the model files, image, recipe, geometry, placement, capacity
@@ -2962,7 +2976,8 @@ Each operation keeps its own preview and confirmation.
   `•` shown but not blocking, and `–` not run because an earlier blocker ended
   the checks. `start --json` reports the same list as `checks`.
 - **Check serving image** runs `image check` on the selected serving nodes.
-- **Stage serving image** previews `image stage` before confirmation. Choose
+- **Stage serving image** previews `image stage` before confirmation.
+  For Flare, follow [Review a Flare installation](#review-a-flare-installation). For vLLM, choose
   between pulling the exact catalog digest from its registry and copying the
   serving image from this node. Copying never silently falls back to a pull.
   Staging does not start or replace a service or select a different image.
