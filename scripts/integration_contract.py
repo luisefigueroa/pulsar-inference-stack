@@ -79,8 +79,10 @@ def contract() -> dict:
                                      'launch_settings': {
                                          'schema_version': launch_settings.SCHEMA_VERSION, 'kind': launch_settings.KIND,
                                          'file_option': '--settings-file', 'review_option': '--settings-id',
-                                         'fields': sorted(set(launch_settings.FLAGS) | launch_settings.SITE),
-                                         'cache_modes': ['auto', 'bytes_per_gpu'], 'speculative_decoding': 'locked'},
+                                         'fields': sorted(set(launch_settings.FLAGS) | launch_settings.SITE
+                                                          | {'speculative_decoding'}),
+                                         'cache_modes': ['auto', 'bytes_per_gpu'],
+                                         'speculative_decoding': 'reviewed_pair_only'},
                                      'catalog_supported': catalog_policy.CATALOG_SUPPORTED['vllm']},
                             'flare': {'default': False, 'version': flare.VERSION, 'stage': 'prototype',
                                       'spec_schema_versions': [2], 'launch_plan_schema_version': 7,

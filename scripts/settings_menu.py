@@ -10,7 +10,7 @@ import tempfile
 import textwrap
 
 from model_library.state import checked_id
-from release_spec import launch_settings, serving
+from release_spec import launch_settings
 from release_spec.schema import require_public_string
 from scripts.terminal_format import TerminalWriter
 
@@ -22,7 +22,9 @@ BASIC = {
     "api_port": "API port",
     "served_name": "Served name",
 }
+DECODING = "speculative_decoding"
 ADVANCED = {
+    DECODING: "Speculative decoding",
     "batch_tokens": "Batch token budget",
     "prefix_caching": "Prefix caching",
     "tool_parser": "Tool parser",
@@ -48,6 +50,10 @@ def display(key, value):
 
 def options(control):
     """Return explicit choices. None means inherit. Free text never selects a parser."""
+    if control["type"] == "mode":
+        if control["choices"] != ["on", "off"]:
+            raise ValueError("Expected only On and Off for speculative decoding.")
+        return [(mode.capitalize(), mode) for mode in control["choices"]]
     choices = [("Use default", None)]
     if control["type"] == "boolean":
         choices.extend([("On", True), ("Off", False)])
@@ -80,11 +86,25 @@ def prompt(key, control, current):
     return hint, "" if current is None else str(current)
 
 
+def draft_plan(repo, plan, draft):
+    """A recipe edit can invalidate the reviewed pair. Keep the operator's draft intact."""
+    if not plan.get("has_mode_reviews") and DECODING not in plan["launch_controls"]:
+        return plan
+    if DECODING not in plan["launch_controls"] and not draft.keys() - launch_settings.SITE:
+        return plan
+    from scripts.release_consumer import load_release
+    selected = load_release(repo, checked_id(plan["spec_id"]))
+    return {**plan, "launch_controls": launch_settings.controls(selected, edits=draft)}
+
+
 def rows(plan, draft, page):
     """Action, label, value, and optional input header and initial text."""
     controls = plan["launch_controls"]
     defaults = plan["launch_defaults"]
+    conflict = DECODING in draft and DECODING not in controls
     if page not in ("main", "advanced"):
+        if page not in controls:
+            raise ValueError("This setting is locked for this launch.")
         yield "back", "Back", ""
         for i, (label, _) in enumerate(options(controls[page])):
             yield f"{page}:{i}", label, ""
@@ -93,6 +113,9 @@ def rows(plan, draft, page):
         return
     yield ("cancel", "Cancel", "") if page == "main" else ("back", "Back", "")
     for key, label in (BASIC if page == "main" else ADVANCED).items():
+        if key == DECODING and conflict:
+            yield DECODING + ":default", "Turn speculative decoding back on", "off lacks review for these settings"
+            continue
         if key not in controls:
             continue
         current = draft.get(key, defaults.get(key))
@@ -104,11 +127,20 @@ def rows(plan, draft, page):
         else:
             yield "open:" + key, label + "…", hint
     if page == "main":
-        if ADVANCED.keys() & controls.keys():
+        review_hint = "check all settings together"
+        locked = "speculative decoding needs paired review"
+        if conflict or ADVANCED.keys() & controls.keys():
             changed = len(ADVANCED.keys() & draft.keys())
-            yield "open:advanced", "Advanced settings…", f"{changed} changed" if changed else "use recipe defaults"
+            hint = f"{changed} changed" if changed else "use recipe defaults"
+            if conflict:
+                hint = "speculative decoding off needs review"
+            elif DECODING not in controls:
+                hint = f"{changed} changed · {locked}" if changed else locked
+            yield "open:advanced", "Advanced settings…", hint
+        else:
+            review_hint = locked
         yield "reset", "Reset changes", ""
-        yield "review", "Review launch", "check all settings together"
+        yield "review", "Review launch", review_hint
 
 
 def card(writer, label, hint):
@@ -122,7 +154,14 @@ def card(writer, label, hint):
 
 def edit(plan, draft, action, text):
     key, _, index = action.partition(":")
-    control = plan["launch_controls"][key]
+    control = plan["launch_controls"].get(key)
+    if action == DECODING + ":default" and not text and DECODING in draft:
+        draft.pop(DECODING)
+        return draft
+    if control is None:
+        raise ValueError("This setting is locked for this launch.")
+    if key == DECODING and (text or index not in ("0", "1")):
+        raise ValueError("Choose a speculative decoding mode from the menu.")
     if index:
         value = options(control)[int(index)][1]
     elif control["type"] == "string":
@@ -175,7 +214,9 @@ def main():
         draft = json.load(sys.stdin)
         if args.review:
             print(review(args.repo_root, plan, draft, args.plan.parent))
-        elif args.edit:
+            return 0
+        plan = draft_plan(args.repo_root, plan, draft)
+        if args.edit:
             print(json.dumps(edit(plan, draft, args.edit, args.text)))
         else:
             writer = TerminalWriter(args.width)

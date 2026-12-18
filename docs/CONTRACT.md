@@ -705,6 +705,7 @@ Unknown fields, duplicate keys, null values and mixed override formats fail.
 | `kv_cache` | `{"mode":"auto"}` or `{"mode":"bytes_per_gpu","bytes":1073741824}`. Explicit bytes take priority. Automatic sizing retains the recipe's GPU memory utilization. |
 | `api_port`, `served_name` | Integer port 1–65535 or a single public model alias. Each changes the private launch plan only. |
 | `prefix_caching`, `automatic_tool_choice` | Boolean when supported. Automatic tool choice requires a tool parser. |
+| `speculative_decoding` | String `"on"` or `"off"` only for a [reviewed pair](#reviewed-speculative-decoding). |
 | `tool_parser`, `reasoning_parser` | The listed parser name or `{"enabled":false}`. Disable automatic tool choice in the same edit when necessary. |
 
 Counts are at most 2³¹−1 and bytes at most 2⁶³−1. Integers exclude booleans.
@@ -732,12 +733,37 @@ plan assigns that port to the same role and the running head matches
 the plan. Start checks both ports again after removal. Any other busy
 port or failed probe blocks removal. Review any separate Stop first.
 
+### Reviewed speculative decoding
+
+Speculative decoding proposes tokens for the main model to verify. For a
+reviewed vLLM pair, On uses the selected algorithm and all its parameters.
+Off removes only that speculative configuration. A named draft snapshot
+cannot be left unused. Recipes with no On configuration have no switch.
+Flare launch settings remain fixed in the current adapter.
+
+Check `result.launch_settings.launch_controls.speculative_decoding` in a
+settings preview. A matching pair offers only `on` and `off`. To turn it off,
+include `"speculative_decoding": "off"` in the settings object. Omit the
+field to inherit the selected recipe. An explicit mode requires a review for
+the exact execution settings after other edits. A port or served name change
+preserves the pair. Changing context can require a different pair.
+
+The settings ID binds the matching record through `mode_review_sha256`.
+A changed record requires another preview. A missing or invalid policy
+leaves the original recipe available and locks the switch. An alternate
+launch records the review digest in its private plan. Start rechecks the
+digest before constructing the container command. Observation and Stop
+use the recorded plan even after review removal.
+
+See [review records](CONTRIBUTIONS.md#speculative-mode-reviews) for the
+approval and evidence requirements.
+
 ### Legacy overrides
 
-Do not combine `--override-file` with `--settings-file`. Speculative decoding
-stays fixed for catalog launches, including a catalog ID selected through
-`--spec-file`. A different draft, method or depth cannot be selected at launch.
-This restriction leaves observation and Stop of historical launches available.
+Do not combine `--override-file` with `--settings-file`. A catalog override
+can preserve the speculative configuration or select the exact reviewed
+plain recipe. This also applies to catalog IDs selected through `--spec-file`.
+A different draft, method, depth or verification setting requires another recipe.
 
 For vLLM, `pulsar start SPEC --override-file overrides.json` accepts a typed partial object
 over `engine_args`, `container_env`, and `container`. Arrays replace arrays;

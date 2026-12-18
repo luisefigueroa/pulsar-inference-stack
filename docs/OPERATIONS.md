@@ -1158,6 +1158,12 @@ effective spec ID and pending checks before you start. **Cancel** discards
 the current edit. **Reset changes** restores the recipe and site defaults.
 A fresh Serve always starts from these defaults.
 
+**Advanced settings… → Speculative decoding…** appears only for a
+[reviewed pair](CONTRACT.md#reviewed-speculative-decoding). On uses the
+recipe's fixed settings. Off uses plain decoding. If another edit removes
+the match, restore On or undo the edit before reviewing the launch.
+A recipe can still run with its default when the switch is locked.
+
 Use [one-launch settings](CONTRACT.md#one-launch-settings) for the same
 review from the command line. Keep the settings file until Start completes.
 With `--replace`, Start can defer a port that the recorded service uses.

@@ -51,6 +51,85 @@ class Editor(unittest.TestCase):
                 self.assertIn(value, screens[0])
             self.assertNotIn("Reasoning parser", screens[0])
             self.assertNotIn("Speculative decoding…", screens[0])
+            self.assertIn("speculative decoding needs paired review", screens[0])
+
+    def test_decoding_is_locked_without_a_pair_and_never_accepts_parameters(self):
+        key = "speculative_decoding"
+        self.plan["launch_defaults"][key] = "on"
+        with self.assertRaisesRegex(ValueError, "locked"):
+            editor.edit(self.plan, {}, key + ":1", "")
+        with self.assertRaisesRegex(ValueError, "locked"):
+            list(editor.rows(self.plan, {}, key))
+        self.plan["launch_controls"] = {key: {"type": "mode", "choices": ["on", "off"]}}
+        self.assertIn("open:advanced", [row[0] for row in editor.rows(self.plan, {}, "main")])
+        self.assertEqual(list(editor.rows(self.plan, {}, "advanced"))[1:],
+                         [("open:" + key, "Speculative decoding…", "default on")])
+        self.assertEqual(list(editor.rows(self.plan, {}, key)),
+                         [("back", "Back", ""), (key + ":0", "On", ""), (key + ":1", "Off", "")])
+        draft = {}
+        for action, text in ((key, "off"), (key, "5"), (key + ":1", "mtp"), (key + ":-1", ""),
+                             (key + ":2", ""), ("draft_tokens", "5"), ("verification_alpha", "0.5")):
+            with self.subTest(action=action, text=text), self.assertRaises(ValueError):
+                editor.edit(self.plan, draft, action, text)
+        self.assertEqual(draft, {})
+        editor.edit(self.plan, draft, key + ":1", "")
+        self.assertEqual(draft, {key: "off"})
+        self.assertEqual(list(editor.rows(self.plan, draft, "advanced"))[1][2], "this launch off · default on")
+        editor.edit(self.plan, draft, key + ":0", "")
+        self.assertEqual(draft, {})
+
+    def test_only_a_reviewed_context_unlocks_off_and_other_edits_can_restore_on(self):
+        from release_spec import speculative_modes
+        from scripts import serve_plan
+        from tests.support.speculative_modes import on_spec, policy
+        selected = on_spec()
+        key = "speculative_decoding"
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(speculative_modes, "ROOT", root))
+        self.enterContext(mock.patch.dict(os.environ, PULSAR_RELEASES_ROOT="", PULSAR_OVERLAY_PATH=""))
+        (root / "releases").mkdir()
+        (root / "releases" / (selected["spec_id"] + ".json")).write_text(json.dumps(selected))
+        (root / "policy").mkdir()
+        (root / "policy/speculative-modes.json").write_text(json.dumps(policy(selected, {"context_tokens": 512})))
+        plan = {"spec_id": selected["spec_id"], "blocked": []}
+        row = {"serving_requirements": {"mutable_controls": True}}
+        serve_plan.review_settings(plan, row, root, None, None, "a" * 64, from_home=True)
+        self.assertEqual(plan["blocked"], [])
+        self.assertEqual(plan["launch_defaults"][key], "on")
+        draft = {"api_port": 8100}
+        self.assertIs(editor.draft_plan(root, plan, draft), plan)
+        self.assertNotIn(key, plan["launch_controls"])
+        editor.edit(plan, draft, "context_tokens", "512")
+        reviewed = editor.draft_plan(root, plan, draft)
+        editor.edit(reviewed, draft, key + ":1", "")
+        self.assertIn(key, editor.draft_plan(root, plan, draft)["launch_controls"])
+        previous = Path(editor.review(root, plan, draft, root))
+        with mock.patch.object(speculative_modes, "reviews_for", return_value={}):
+            for edited in ({}, {"api_port": 8100}, {key: "off"}):
+                revoked = editor.draft_plan(root, reviewed, edited)
+                self.assertNotIn(key, revoked["launch_controls"])
+                choices = list(editor.rows(revoked, edited, "advanced"))
+                self.assertNotIn("open:" + key, [row[0] for row in choices])
+                if key in edited:
+                    self.assertIn(key + ":default", [row[0] for row in choices])
+        editor.edit(reviewed, draft, "context_tokens", "256")
+        conflict = editor.draft_plan(root, plan, draft)
+        self.assertNotIn(key, conflict["launch_controls"])
+        with self.assertRaisesRegex(ValueError, "speculative_decoding"):
+            editor.review(root, plan, draft, root)
+        self.assertEqual(draft, {"api_port": 8100, "context_tokens": 256, key: "off"})
+        self.assertEqual(json.loads(previous.read_text()),
+                         document(selected, api_port=8100, context_tokens=512, speculative_decoding="off"))
+        choices = list(editor.rows(conflict, draft, "advanced"))
+        self.assertNotIn("open:" + key, [row[0] for row in choices])
+        restore = next(row for row in choices if row[1] == "Turn speculative decoding back on")
+        self.assertIn("off lacks review", restore[2])
+        editor.edit(conflict, draft, restore[0], "")
+        self.assertEqual(draft, {"api_port": 8100, "context_tokens": 256})
+        restored = Path(editor.review(root, plan, draft, root))
+        self.assertEqual(json.loads(restored.read_text()), document(selected, api_port=8100, context_tokens=256))
+        editor.edit(conflict, draft, "context_tokens", "2048")
+        self.assertEqual(draft, {"api_port": 8100})
 
     def test_ready_launch_keeps_review_and_choices_together(self):
         from scripts import launch_review, release_consumer, serve_plan

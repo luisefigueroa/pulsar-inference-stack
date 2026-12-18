@@ -6,10 +6,10 @@ import os
 from pathlib import Path
 import sys
 
-from release_spec import launch_settings as launch, serving
+from release_spec import launch_settings as launch, serving, speculative_modes
 from release_spec.normalize import canonical_json_digest
 
-POLICY_VERSION = 1
+POLICY_VERSION = 2
 
 
 def site_entry(selected, repo):
@@ -21,11 +21,15 @@ def site_entry(selected, repo):
 def resolved_profile(selected, document, entry):
     """Edit only the two deployment fields after resolving the selected overlay."""
     effective, changes = launch.resolve(selected, document)
+    return effective, _deployment(selected, changes, entry)
+
+
+def _deployment(selected, changes, entry):
     if "engine" in selected["recipe"]:
         raise ValueError("Flare does not support --settings-file")
     bound = {**entry, "port": changes.get("api_port", entry["port"]),
              "served_name": changes.get("served_name", entry["served_name"])}
-    return effective, bound
+    return bound
 
 
 def profile_id(selected, effective, entry):
@@ -34,31 +38,37 @@ def profile_id(selected, effective, entry):
     return canonical_json_digest([selected["spec_id"], selected["source"], effective["spec_id"], entry])
 
 
-def defaults(selected, entry):
-    return {**launch.defaults(selected), "api_port": entry["port"], "served_name": entry["served_name"]}
+def defaults(selected, entry, *, pairs=None):
+    if pairs is None:
+        pairs = speculative_modes.reviews_for(selected)
+    return {**launch.defaults(selected), "api_port": entry["port"], "served_name": entry["served_name"],
+            **({"speculative_decoding": "on"} if pairs else {})}
 
 
 def review(selected, document, entry, topology_id, ordered_ids, master_port=29500, *, api_auth=False):
     """No live observations, credentials or authority are part of this digest."""
-    effective, bound = resolved_profile(selected, document, entry)
+    effective, site, pairs, digest = launch.resolve_review(selected, document)
+    bound = _deployment(selected, site, entry)
     count = selected["recipe"]["geometry"]["nodes"]
     if (not topology_id or len(ordered_ids) != count or not all(ordered_ids)
             or len(set(ordered_ids)) != count):
         raise ValueError("launch settings require all serving machines in role order")
     if count > 1 and bound["port"] == master_port:
         raise ValueError("settings.api_port conflicts with the cluster rendezvous port")
-    base = defaults(selected, entry)
+    base = defaults(selected, entry, pairs=pairs)
     resolved = {**base, **document["settings"]}
     changes = sorted(key for key in document["settings"] if base.get(key) != resolved[key])
     info = {"schema_version": 1, "policy_version": POLICY_VERSION,
             "selected_spec_id": selected["spec_id"], "effective_spec_id": effective["spec_id"],
             "launch_defaults": base, "resolved": resolved, "changed_fields": changes,
-            "launch_controls": launch.controls(selected), "speculative_decoding": "locked",
+            "launch_controls": launch.controls(selected, edits=document["settings"], pairs=pairs),
+            "speculative_decoding": "reviewed_pair" if digest else "locked",
+            "mode_review_sha256": digest,
             "capacity": "unverified", "api_auth": api_auth}
     return {**info, "settings_id": canonical_json_digest({
         "review": info, "settings": document, "source": selected["source"],
         "site": entry, "topology_id": topology_id, "ordered_ids": ordered_ids,
-        "master_port": master_port, "mode_review": None})}
+        "master_port": master_port, "mode_review": digest})}
 
 
 def reviewed_environment(selected, topology_id, ordered_ids, port, alias, master_port, *, initial=False):
@@ -100,7 +110,10 @@ def lines(result, *, brief=False):
             prior = display(name, result["launch_defaults"].get(name))
             current = f"{prior} → {current}"
         yield f"{label}  {current}"
-    yield "Speculative decoding is locked. No paired review is available."
+    if result.get("mode_review_sha256"):
+        yield "Speculative decoding uses reviewed settings. The algorithm is fixed."
+    else:
+        yield "Speculative decoding is locked. No paired review matches these settings."
     yield "Cache capacity is unverified. Start checks memory again."
     if modified:
         yield "Catalog measurements describe the selected recipe only."
