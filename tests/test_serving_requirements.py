@@ -305,6 +305,7 @@ class Requirements(unittest.TestCase):
         from model_library.menu_review import fingerprint
         from model_library.planning import preparation_plan
         from tests.test_flare_access import package, private_tree
+        from tests.test_cluster_menu import FORBIDDEN
         from tests.test_serve_menu import Harness, changes
         from tests.test_serve_plan import start_blocked
         f = self.fixture()
@@ -361,6 +362,8 @@ class Requirements(unittest.TestCase):
                 self.assertEqual(menu.ran(), [])
                 continue
             self.assertIn(question, menu.menus())
+            for label in question[1:]:
+                self.assertIsNone(FORBIDDEN.search(label), label)
             if choice == "enter":
                 self.assertEqual(menu.ran(), [])
                 continue

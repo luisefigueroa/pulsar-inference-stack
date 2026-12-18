@@ -1808,7 +1808,7 @@ def grant_summary(out: TerminalWriter, grants: list[dict], *, brief: bool) -> No
 
 def review_heading(out: TerminalWriter, plan: dict, *, brief=False) -> None:
     out.emit(plan["title"], role="heading")
-    grants = [grant for step in plan["steps"] for grant in step.get("facts", {}).get("flare_grants", [])]
+    grants = [grant for step in plan.get("steps", ()) for grant in step.get("facts", {}).get("flare_grants", [])]
     if grants:
         grant_summary(out, grants, brief=brief)
     elif plan.get("access"):
