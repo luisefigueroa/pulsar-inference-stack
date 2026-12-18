@@ -1807,6 +1807,7 @@ load_docker_argv_from_plan() {
   local json
   local -a argv_flags=(docker-argv "$plan_file" --rank "$rank")
   [ "$detach" = 1 ] && argv_flags+=(--detach)
+  [ "${5:-0}" = 1 ] && argv_flags+=(--preview)
   json=$(python3 "$REPO_DIR/scripts/launch_plan.py" "${argv_flags[@]}") \
     || die "launch-plan: docker argv failed for rank $rank"
   local -n dest_ref="$dest"

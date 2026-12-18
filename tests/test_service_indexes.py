@@ -74,6 +74,14 @@ class FlareServiceIndexes(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("matching active service record", result.stderr)
         self.assertEqual([cmd[-1] for _, cmd in c.calls()["docker"] if cmd[0] == "logs"], [c.remaining()[1]["id"]])
+        for rank, active in (("1", True), ("0", False)):
+            with self.subTest(rank=rank):
+                c.forget_calls()
+                result = c.pulsar("logs", self.changed["selected_spec_id"], "--rank", rank, "--tail", "1")
+                self.assertEqual(result.returncode, 0 if active else 1, result.stderr)
+                self.assertEqual("matching active service record" in result.stderr, not active)
+                selected = [c.remaining()[1]["id"]] if active else []
+                self.assertEqual([cmd[-1] for _, cmd in c.calls()["docker"] if cmd[0] == "logs"], selected)
 
     def test_a_dry_run_never_establishes_a_service(self):
         for settings in ({}, {"api_port": 8123}):

@@ -217,6 +217,23 @@ class FlareServing(unittest.TestCase):
         self.assertFalse(any(args[0] == "run" for _, args in self.cluster.calls()["docker"]))
         self.assertFalse(any(line.startswith("api ") for line in self.cluster.trace()))
 
+    def test_cluster_dry_run_prints_both_plan_formats_without_launching(self):
+        from tests.test_launch_settings import resolve
+        edited, _ = resolve(self.spec, kv_cache={"mode": "context"})
+        path = self.root / "preview-spec.json"
+        for spec in (self.spec, edited):
+            with self.subTest(spec=spec["spec_id"]):
+                path.write_text(json.dumps(spec))
+                result = self.menu("../cluster/start-cluster.sh", spec["spec_id"], "--spec-file", str(path),
+                                   "--dry-run")
+                self.success(result)
+                self.assertIn("RANKS", result.stdout)
+                self.assertEqual(result.stdout.count("docker run "), 4)
+                self.assertIn("API key file on rank 0", result.stdout)
+                self.assertFalse(self.cluster.store.records("services") or self.cluster.remaining())
+                self.assertFalse(any("diagnostic " in line for line in self.cluster.trace()))
+                self.assertFalse(any(cmd[0] == "run" for _, cmd in self.cluster.calls()["docker"]))
+
     def test_edited_dry_run_uses_the_reviewed_ports_and_never_writes_a_service(self):
         from tests.test_launch_settings import document
         from scripts import launch_review

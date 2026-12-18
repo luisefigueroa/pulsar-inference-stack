@@ -89,6 +89,10 @@ for ((index = 0; index < count; index++)); do
     fi
     IFS=$'\t' read -r observed_id _ _ have_conf rank < <(container_ownership_fields "$meta")
     [ "$have_conf" = "$SPEC" ] || continue
+    # A one-node service's container is labelled rank "single"; it is rank 0.
+    number="$rank"
+    [ "$number" != single ] || number=0
+    [ -z "$RANK" ] || [ "$number" = "$RANK" ] || continue
     # A menu can select a captured service or a failed attempt.
     # A later launch of the same recipe has different containers.
     if [ -n "${_PULSAR_LOG_CONTAINERS:-}" ]; then
@@ -120,10 +124,6 @@ for ((index = 0; index < count; index++)); do
       refused=$((refused + 1))
       continue
     fi
-    # A one-node service's container is labelled rank "single"; it is rank 0.
-    number="$rank"
-    [ "$number" != single ] || number=0
-    [ -z "$RANK" ] || [ "$number" = "$RANK" ] || continue
     found+=("$number"$'\t'"$index"$'\t'"$id")
   done
 done

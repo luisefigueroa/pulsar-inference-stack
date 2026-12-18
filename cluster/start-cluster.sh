@@ -232,7 +232,7 @@ write_launch_plan_file "$PLAN_FILE" "$([ "$DRY_RUN" = 1 ] && echo dry-run || ech
 build_docker_cmd() {
   local role_rank="${1:?rank required}"
   shift
-  load_docker_argv_from_plan "$PLAN_FILE" "$role_rank" _DOCKER_CMD 1
+  load_docker_argv_from_plan "$PLAN_FILE" "$role_rank" _DOCKER_CMD 1 "$DRY_RUN"
 }
 
 shell_join_q() {

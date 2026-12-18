@@ -165,6 +165,21 @@ class FlareRuntime(unittest.TestCase):
                     self.assertEqual(cmd[cmd.index("--port")+1], "8123")
                 self.assertTrue(all(m["mode"] == "ro" for m in runtime.rank_spec(saved, rank)["mounts"]))
 
+    def test_preview_arguments_are_only_available_for_dry_runs(self):
+        import sys
+        path = self.root / "plan.json"
+        command = [sys.executable, "-m", "scripts.launch_plan", "docker-argv", str(path)]
+        for plan in (self.build(), self.preview(api_port=8123)):
+            path.write_text(json.dumps(plan))
+            for flags in ([], ["--preview"]):
+                result = subprocess.run([*command, *flags], text=True, capture_output=True, timeout=10)
+                allowed = (plan["lifecycle_action"] == "dry-run") == bool(flags)
+                self.assertEqual(result.returncode, 0 if allowed else 2, result.stderr)
+                if allowed:
+                    self.assertEqual(json.loads(result.stdout)[:2], ["docker", "run"])
+                else:
+                    self.assertFalse(result.stdout)
+
     def test_only_validated_start_plans_can_be_saved_or_launched(self):
         from model_library.state import Store
         from scripts import service_state
