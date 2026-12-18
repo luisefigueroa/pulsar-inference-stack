@@ -2172,18 +2172,52 @@ class Sources(Harness):
         self.assertIn("GiB available", self.choose_log.read_text())
         self.assertEqual(result.returncode, 0)
 
-    def test_get_a_model_ready_offers_the_machines_serve_offers(self):
+    def test_get_a_model_ready_also_offers_a_machine_without_the_memory_to_start(self):
+        # Getting a model ready starts nothing, so a full machine can still receive the files.
+        # A machine that could start comes first, even where the files already are.
         self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home=HOME, local_state="ready"))
         self.inventory(NOTHING_RUNNING)
-        (self.fixtures / "low-memory-n1").touch()
+        (self.fixtures / "low-memory-n0").touch()
         result = self.run_menu(["0", "Back", "Back"], "--ready")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.menus()[0][0], "Get a model ready")
         machines = " ".join(self.menus()[1])
-        self.assertIn("spark-1 · 100 GiB available · Docker OK · idle · recommended", machines)
+        self.assertIn("spark-1 · 12 GiB available · Docker OK · idle · files only; not enough free memory to "
+                      "start now", machines)
+        self.assertIn("spark-2 · 100 GiB available · Docker OK · idle · recommended", machines)
         self.assertIn("spark-3 · 100 GiB available", machines)
-        self.assertNotIn("spark-2", machines)
+        self.assertNotIn("stop required", machines)
         self.assertEqual(self.ran(), [])
+
+    def assert_ready_on_full_machines(self, *running):
+        self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home={**HOME, "node_id": "n0"},
+                             local_state="ready"),
+                     checked(spec_id=OTHER, model_id="org/other", home=HOME, local_state="ready"))
+        self.inventory(inventory(*running) if running else NOTHING_RUNNING)
+        for node in ("n0", "n1", "n2"):
+            (self.fixtures / f"low-memory-{node}").touch()
+        self.fixture("prepare-plan", envelope(prepare_plan(("n1", "copy"))))
+        self.fixture("image-plan", envelope(image_plan((0, "ok"))))
+        result = self.run_menu(["0", "1", "Go ahead", "Back"], "--ready")
+        machines = " ".join(self.menus()[1])
+        self.assertNotIn("stop required", machines)
+        for host in ("spark-1", "spark-2", "spark-3"):
+            self.assertIn(f"{host} · 12 GiB available · Docker OK", machines)
+        self.assertEqual(machines.count("files only; not enough free memory to start now"), 3, machines)
+        # The files go to the chosen full machine; nothing is stopped or started.
+        self.assertEqual(self.ran(), [f"model prepare {SPEC} --node spark-2 --yes"])
+        self.assertNotIn("Stop org/other", " ".join(result.stdout.split()))
+        return result
+
+    def test_get_a_model_ready_prepares_files_when_every_machine_is_full(self):
+        result = self.assert_ready_on_full_machines()
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertNotIn("No confirmed machine passed", result.stderr)
+
+    def test_get_a_model_ready_never_says_stop_required_beside_a_stoppable_service(self):
+        # org/other holds spark-1's memory and Serve could stop it, but this plan stops nothing.
+        result = self.assert_ready_on_full_machines((OTHER, "running", ["head"]))
+        self.assertEqual(result.returncode, 4, result.stderr)
 
     def test_an_unreadable_inventory_is_named_and_no_machine_is_said_to_fail(self):
         self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home=HOME, local_state="ready"))

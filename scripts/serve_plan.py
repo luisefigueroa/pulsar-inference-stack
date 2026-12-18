@@ -644,9 +644,11 @@ def _card(parts: list[str], width: int) -> list[str]:
 
 
 def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, checks: dict, width: int, catalog: list[dict],
-                        switch_from: str | None = None) -> list[str]:
+                        switch_from: str | None = None, ready_only: bool = False) -> list[str]:
     """Prefer machines that can start now. Otherwise offer an explicit stop of a running service.
-    SWITCH_FROM is the service Switch to another model… stops anyway: its machine stays on offer."""
+    SWITCH_FROM is the service Switch to another model… stops anyway: its machine stays on offer.
+    READY_ONLY (Get a model ready…) starts and stops nothing: a machine without the memory to
+    start now still receives the files, after the machines that could start."""
     import textwrap
     from math import isfinite
     nodes = inventory.get("nodes") or {}
@@ -659,6 +661,7 @@ def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, checks: di
     available = {}
     needs_stop = {}
     in_place = {}
+    short = set()
     unknown = set(names.order)
     for key, observation in nodes.items():
         node = observation.get("node_id")
@@ -675,6 +678,10 @@ def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, checks: di
         except (OSError, KeyError, TypeError, ValueError):
             continue
         unknown.discard(node)
+        if check["result"] == "fail" and ready_only:
+            short.add(node)
+            available[node] = (key in occupied, False, free)
+            continue
         if check["result"] == "fail":
             stops, notes = services_in_the_way(inventory, row, [node], catalog)
             freed = {stop["conf"] for stop in stops if (key, stop["conf"]) in running}
@@ -694,7 +701,7 @@ def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, checks: di
         return ["unavailable\tNo confirmed machine passed the Docker and cold-start memory checks."]
     preferred = recorded_node(row)
     default = min((n for n in names.order if n in available),
-                  key=lambda n: (*available[n][:2], n != preferred, -available[n][2]))
+                  key=lambda n: (n in short, *available[n][:2], n != preferred, -available[n][2]))
     lines = [f"title\tWhich machine should serve {clean(row['model_id'])}?", f"default\t{default}"]
     if unknown:
         lines[0] += f" Could not check: {unobserved}."
@@ -705,6 +712,8 @@ def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, checks: di
         label = f"{names(node)} · {free:g} GiB available · Docker OK · {'occupied' if busy else 'idle'}"
         if node in needs_stop:
             label += " · stop required; memory rechecked afterward"
+        if node in short:
+            label += " · files only; not enough free memory to start now"
         if warn:
             label += " · memory warning"
         if node == default:
@@ -2308,6 +2317,8 @@ def main(argv: list[str] | None = None) -> int:
     nodes.add_argument("--inventory-error")
     nodes.add_argument("--eligible", action="store_true", help="check one-node cold-start capacity")
     nodes.add_argument("--stop", help="with --eligible: the service Switch to another model… stops before Start")
+    nodes.add_argument("--ready-only", action="store_true",
+                       help="with --eligible: Get a model ready… may prepare files on a machine without the memory to start")
     nodes.add_argument("--inventory", help="the captured service inventory, for what runs on each pair")
     previews = sub.add_parser("previews")
     compose_ = sub.add_parser("compose")
@@ -2455,7 +2466,7 @@ def main(argv: list[str] | None = None) -> int:
                     catalog = [{"spec_id": e["spec_id"], "model_id": e["model_id"], "nodes": e["geometry"]["nodes"]}
                                for e in entries]
                     print("\n".join(eligible_node_lines(row, names, inventory, {n: (s, f) for n, s, f in args.memory_check or []}, width, catalog,
-                                                        switch_from=args.stop)))
+                                                        switch_from=args.stop, ready_only=args.ready_only)))
                 else:
                     print("\n".join(node_lines(row, names.order, names, width=width)))
             elif args.pairs and asks_for_a_pair(row, names):

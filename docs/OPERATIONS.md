@@ -2063,15 +2063,19 @@ needs, which the operator approves once.
    it is under a minute old.
 3. **The machine.** For a one-machine recipe, **Serve a model…**,
    **Switch to another model…** and **Prepare without starting…** ask
-   which machine to use. The list includes reachable machines with
-   working Docker and sufficient cold-start memory. If none pass, a machine can
-   still appear, marked `stop required`, when stopping a running service the
-   plan can stop would release memory. Start then rechecks memory. Switch
-   stops the service it switches from anyway, so that service's machine appears
-   as `stop required` even when other machines pass, and the new model can
-   replace it in place. Getting a model ready stops nothing, so on such
-   a machine a Stop is still needed before the model starts there. The chooser names the machines it could not check, and says so
-   when none qualify or when running services could not be checked.
+   which machine to use. For Serve and Switch, the list includes reachable
+   machines with working Docker and sufficient cold-start memory. If none pass,
+   a machine can still appear, marked `stop required`, when stopping a running
+   service the plan can stop would release memory. Start then rechecks memory.
+   Switch stops the service it switches from anyway, so that service's machine
+   appears as `stop required` even when other machines pass, and the new model
+   can replace it in place. **Prepare without starting…** starts and stops
+   nothing, so it lists every reachable machine with working Docker. A machine
+   without the memory to start the model now comes after the others, marked
+   `files only; not enough free memory to start now`, and still receives the
+   files; a later Start checks memory there again. The chooser names the
+   machines it could not check, and says so when none qualify or when running
+   services could not be checked.
    **Restart…** asks no machine question: it starts the service again on the
    node it runs on, and Start runs its own checks there. The menu allows 15
    seconds per node for the memory check. It skips a node that times out and
