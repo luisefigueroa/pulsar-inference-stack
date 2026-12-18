@@ -107,6 +107,64 @@ class LaunchReview(unittest.TestCase):
         self.assertIn("settings_id", proc.stderr)
         self.assertFalse(self.c.trace())
 
+    def test_replacing_service_rechecks_its_own_rendezvous_port(self):
+        self.c.run(self.c.plan(self.spec, self.manifest, [0, 1]))
+        held = {"SERVICE_HELD_PORT": "29500:local"}
+        preview = self.preview("--replace", **held)["result"]
+        self.assertIn("port", preview["pending_checks"])
+        self.c.forget_calls()
+        proc = self.c.start(self.sid, *self.flags, "--settings-id", preview["settings_id"],
+                            "--replace", "--skip-preflight", "--json", **held)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        result = json.loads(proc.stdout)["result"]
+        self.assertFalse({"port", "memory"}.intersection(result["pending_checks"]))
+        self.assertEqual({c["id"] for c in result["checks"] if c.get("deferred")}, {"port", "memory"})
+        trace = self.c.trace()
+        probes = [i for i, line in enumerate(trace) if line == "port 29500 on local"]
+        self.assertEqual(len(probes), 3, trace)
+        self.assertLess(probes[1], trace.index("node-1 docker rm by id over ssh"))
+        self.assertGreater(probes[2], trace.index("node-0 docker rm by id"))
+
+    def test_unrecorded_replacement_cannot_defer_a_busy_rendezvous_port(self):
+        self.c.run(self.c.plan(self.spec, self.manifest, [0, 1], record=False))
+        proc = self.c.start(self.sid, *self.flags, "--replace", "--dry-run", "--json",
+                            SERVICE_BUSY_PORT="29500:local")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("port_in_use", proc.stdout)
+        self.assertEqual(len(self.c.remaining()), 2)
+
+    def test_stale_or_stopped_head_cannot_defer_a_recorded_port(self):
+        plan = self.c.plan(self.spec, self.manifest, [0, 1])
+        head = self.c.run(plan)[0]
+        for case in ("stale", "stopped"):
+            with self.subTest(case=case):
+                head["labels"][container_runtime.PLAN_LABEL] = "0" * 64 if case == "stale" else plan["plan_id"]
+                head["state"] = "running" if case == "stale" else "exited"
+                self.c.write()
+                proc = self.c.start(self.sid, *self.flags, "--replace", "--dry-run", "--json",
+                                    SERVICE_BUSY_PORT="29500:local")
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("port_in_use", proc.stdout)
+        self.assertFalse(any("docker rm" in entry for entry in self.c.trace()))
+
+    def test_busy_recorded_api_port_after_removal_blocks_new_launch(self):
+        spec, manifest = self.c.spec(1)
+        self.sid = spec["spec_id"]
+        self.settings["selected_spec_id"] = self.sid
+        self.settings["settings"].pop("api_port")
+        self.path.write_text(json.dumps(self.settings))
+        self.c.run(self.c.plan(spec, manifest, [0]))
+        busy = {"SERVICE_BUSY_PORT": "8000:local"}
+        preview = self.preview("--replace", **busy)["result"]
+        self.assertIn("port", preview["pending_checks"])
+        proc = self.c.start(self.sid, *self.flags, "--settings-id", preview["settings_id"],
+                            "--replace", "--skip-preflight", "--json", **busy)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("port_in_use", proc.stdout)
+        self.assertIn("node-0 docker rm by id", self.c.trace())
+        self.assertFalse(any("docker run" in entry for entry in self.c.trace()))
+        self.assertEqual(len(self.c.remaining()), 0)
+
     def test_busy_edited_port_never_removes_the_previous_service(self):
         preview = self.preview()["result"]
         self.c.run(self.c.plan(self.spec, self.manifest, [0, 1]))

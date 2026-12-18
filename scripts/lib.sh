@@ -1094,13 +1094,36 @@ disk_free_gib() {
   df -BG "$path" 2>/dev/null | awk 'NR==2 {gsub(/G/,""); print $4}' || echo 0
 }
 
-# A reviewed launch may select a different endpoint. Recheck immediately before
-# removal as well as after it. No CLI replacement can assume a busy port is its own.
+# A busy port may be deferred only for the recorded service being replaced.
+# A plan and labels do not prove socket ownership. Always probe again after removal.
+reviewed_replacement_uses_port() {
+  local host="$1" port="$2" meta id field=port
+  local -a replacement_nodes
+  if [ "$NODES" -eq 1 ]; then
+    replacement_nodes=("$SINGLE_NODE_ID")
+  else
+    replacement_nodes=("${SERVING_NODE_IDS[@]}")
+    [ "$port" = "$PORT" ] || field=master_port
+  fi
+  if [ -n "$host" ]; then
+    meta=$(container_ownership_inspect_remote "$host" "$CONTAINER") || return 1
+  else
+    meta=$(container_ownership_inspect_local "$CONTAINER") || return 1
+  fi
+  id=$(python3 -m scripts.launch_review replacement-owner "$PULSAR_MODEL_LIBRARY_DIR" "$CONF_NAME" \
+    "$CLUSTER_TOPOLOGY_ID" "$port" "$field" "${replacement_nodes[@]}" <<<"$meta" 2>/dev/null) || return 1
+  [[ $id =~ ^[0-9a-f]{64}$ ]] && [ "$(container_state_exact "$id" "$host")" = running ]
+}
+
 check_reviewed_replacement_ports() {
-  local host="$1" port
+  local host="$1" port rc
   shift
   for port in "$@"; do
-    port_free "$port" ${host:+"$host"} || die "cannot confirm port $port is free before replacement. No service was removed."
+    rc=0
+    port_free "$port" ${host:+"$host"} || rc=$?
+    [ "$rc" != 0 ] || continue
+    if [ "$rc" = 1 ] && reviewed_replacement_uses_port "$host" "$port"; then continue; fi
+    die "cannot confirm port $port is free before replacement. No service was removed."
   done
 }
 

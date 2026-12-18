@@ -494,6 +494,7 @@ rm -f "$img_err"
 check_start_ports() {
   local -a port_rows
   local ports_busy head_index row index checked_port port_host port_rc ports
+  local deferred=""
   port_rows=() ports_busy=0
   if [ "$NODES" -eq 1 ]; then
     port_rows=("${SINGLE_NODE_INDEX:-0}:$PORT")
@@ -506,6 +507,11 @@ check_start_ports() {
     if [ "$index" -gt 0 ]; then port_host="${CLUSTER_NODE_SSH_HOSTS[$index]}"; fi
     port_free "$checked_port" ${port_host:+"$port_host"} || port_rc=$?
     [ "$port_rc" != 0 ] || continue
+    if [[ $port_rc = 1 && $REPLACING = 1 && -n $SETTINGS_FILE ]] &&
+        reviewed_replacement_uses_port "$port_host" "$checked_port"; then
+      deferred="${deferred:+$deferred, }$checked_port"
+      continue
+    fi
     ports_busy=1
     if [ "$port_rc" = 1 ]; then
       status_line "FAIL  port      $checked_port is in use on $(human_node_name "$index")"
@@ -520,7 +526,10 @@ check_start_ports() {
         --detail "port $checked_port"
     fi
   done
-  if [ "$ports_busy" = 0 ]; then
+  if [ -n "$deferred" ]; then
+    echo "INFO  port      recheck $deferred after removing the recorded service"
+    start_check info port "recheck $deferred after removing the recorded service" --deferred
+  elif [ "$ports_busy" = 0 ]; then
     ports=$(printf '%s, ' "${port_rows[@]##*:}")
     start_check pass port "${ports%, } free on $(human_node_name "${port_rows[0]%%:*}")"
   fi

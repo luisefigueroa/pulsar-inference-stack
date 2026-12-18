@@ -108,7 +108,29 @@ def lines(result, *, brief=False):
     yield f"Settings ID  {result['settings_id']}"
 
 
+def replacement_owner(metadata, root, selected, topology, port, field, nodes):
+    """Match a busy port to the active plan and its exact head container."""
+    from model_library.state import Store, checked_id
+    from scripts.container_runtime import rank_spec, service_identifier
+    from scripts.service_state import locate
+
+    service = service_identifier(selected, topology, nodes)
+    plan = locate(Store(root), service_id=service)
+    labels = metadata["labels"]
+    name = plan["container_name"]
+    if (field not in ("port", "master_port") or plan[field] != port
+            or (field == "master_port" and len(nodes) < 2)
+            or plan["service_id"] != service or metadata["name"] not in (name, "/" + name)
+            or not isinstance(labels, dict)
+            or any(labels.get(k) != v for k, v in rank_spec(plan, 0)["labels"].items())):
+        raise ValueError("busy port does not match the recorded service")
+    return checked_id(metadata["id"])
+
+
 def main(args):
+    if args[0] == "replacement-owner":
+        print(replacement_owner(json.load(sys.stdin), args[1], args[2], args[3], int(args[4]), args[5], args[6:]))
+        return
     if args[0] == "freeze":
         document = serving.load_json(args[1])
         if not isinstance(document, dict):

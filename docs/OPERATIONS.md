@@ -1160,8 +1160,10 @@ A fresh Serve always starts from these defaults.
 
 Use [one-launch settings](CONTRACT.md#one-launch-settings) for the same
 review from the command line. Keep the settings file until Start completes.
-If an edited launch needs a busy port, check the listener before you
-approve a separate Stop. Restart can replay only a matching recipe and
+With `--replace`, Start can defer a port that the recorded service uses.
+Check the listener before replacement. Another process could still hold
+the port after removal and prevent the new launch. Review any separate
+Stop first. Restart can replay only a matching recipe and
 endpoint. Use a fresh Serve to review changes.
 
 A changed execution recipe gets a new effective ID. Port and served name

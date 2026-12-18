@@ -537,6 +537,9 @@ api_auth_curl_args() {
 port_free() {
   printf '%s\n' "port $1 ${2:-local}" >>"$SERVICE_FIXTURE/checks.log"
   printf '%s\n' "port $1 on ${2:-local}" >>"$SERVICE_FIXTURE/trace.log"
+  if [ "$1:${2:-local}" = "${SERVICE_HELD_PORT:-}" ] && ! grep -q 'node-0 docker rm by id' "$SERVICE_FIXTURE/trace.log"; then
+    return 1
+  fi
   [ "$1:${2:-local}" != "${SERVICE_BUSY_PORT:-}" ]
 }
 '''

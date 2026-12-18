@@ -465,8 +465,12 @@ def dispatch(command, args):
             def add_review(target):
                 if review.exists():
                     info = serving.load_json(review)
+                    # Successful replacement passed the launchers' final checks.
+                    # Keep the original deferrals in checks for the review history.
+                    completed = {"port", "memory"} if target.get("lifecycle_action") == "replace" else set()
                     pending = [item["id"] for item in target["checks"]
-                               if item["outcome"] == "not_run" or item.get("deferred")]
+                               if item["outcome"] == "not_run"
+                               or (item.get("deferred") and item["id"] not in completed)]
                     target.update(launch_settings=info, settings_id=info["settings_id"], pending_checks=pending)
 
             try:

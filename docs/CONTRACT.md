@@ -714,17 +714,23 @@ An explicit resident-weight estimate must match the effective recipe ID.
 `launch_settings` contains the selected and effective spec IDs, defaults,
 resolved values, changed fields, available controls, API key requirement
 and review ID. The outer `spec_id` is the effective ID. `pending_checks`
-lists checks that Start deferred or could not reach. Prerequisite failures
-after resolution include the review and checks in `error`. Correct the
-blockers and repeat the review. Repeating all defaults preserves the recipe
-ID, argument order and metadata. Changing execution settings derives a
-candidate with its own ID. Catalog measurements apply to the selected recipe.
+lists checks that Start deferred or could not reach. After a successful
+replacement, the original memory and port deferrals remain in `checks`
+and leave `pending_checks`. Prerequisite failures after resolution include
+the review and checks in `error`. Correct the blockers and repeat the review.
+
+Repeating all defaults preserves the recipe ID, argument order and metadata.
+Changing execution settings derives a candidate with its own ID. Catalog
+measurements apply to the selected recipe.
 
 The review ID binds the settings, selected source, policy, effective recipe,
 deployment, cluster and ordered nodes. It excludes key contents, timestamps
 and live memory. A mismatch requires a new preview. The ID grants no
-permission. Start checks live prerequisites again. A busy or unconfirmed
-port blocks edited replacement before removal. Review any separate Stop first.
+permission. Start checks live prerequisites again. With edited settings and
+`--replace`, Start defers a busy API or rendezvous port only if the active
+plan assigns that port to the same role and the running head matches
+the plan. Start checks both ports again after removal. Any other busy
+port or failed probe blocks removal. Review any separate Stop first.
 
 ### Legacy overrides
 
