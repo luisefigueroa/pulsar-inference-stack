@@ -140,6 +140,12 @@ docker_double() { echo "$*" >> transfers; }
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.log.read_text().splitlines(), [f"1 docker pull {IMAGE}"])
 
+    def test_flare_plan_id_cannot_authorize_vllm(self):
+        result = self.stage(self.initial, "--pull", "--plan-id", "d" * 64)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--plan-id", result.stderr)
+        self.assertFalse(self.log.exists())
+
     def test_copy_never_pulls(self):
         result = self.stage(self.initial, mode="stream-from-controller")
         self.assertEqual(result.returncode, 0, result.stderr)

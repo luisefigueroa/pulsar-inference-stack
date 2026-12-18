@@ -734,11 +734,13 @@ if os.path.basename(sys.argv[0]) == "pulsar":
                     stream.write(json.dumps({"id": check, "outcome": outcome, "node": None, "message": ""}) + "\\n")
     elif sys.argv[1:3] == ["image", "stage"] and "--plan" in sys.argv:
         state = fixture.get("image_state", "missing")
-        index = fixture["nodes"].index(sys.argv[sys.argv.index("--node") + 1])
+        indices = ([fixture["nodes"].index(sys.argv[sys.argv.index("--node") + 1])] if "--node" in sys.argv
+                   else list(range(len(fixture["nodes"]))))
         plan = {"schema_version": 1, "kind": "pulsar-image-check", "operation": "stage-image",
-                "model": sys.argv[3], "image": fixture["image"], "nodes": 1,
+                "model": sys.argv[3], "image": fixture["image"], "nodes": len(indices),
                 "mode": "pull-exact-digest" if "--pull" in sys.argv else "stream-from-controller",
-                "ranks": [{"rank": 0, "topology_index": index, "state": state}]}
+                "ranks": [{"rank": rank, "topology_index": index, "state": state}
+                          for rank, index in enumerate(indices)]}
         print(json.dumps({"schema_version": 1, "ok": True, "result": plan, **fixture.get("image_envelope", {})}))
         rc = fixture.get("plan_rc", 0)
     elif sys.argv[1:3] == ["image", "stage"]:

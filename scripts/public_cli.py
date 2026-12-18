@@ -232,6 +232,7 @@ COMMAND_HELP = {
     'image': """\
 usage: pulsar image check SPEC [--node NODE] [--spec-file FILE] [--json]
        pulsar image stage SPEC [--node NODE] [--spec-file FILE] (--plan | --yes) [--pull | --export-tag repository:tag] [--json]
+       pulsar image stage SPEC [--spec-file FILE] --yes --plan-id ID (--pull | --export-tag repository:tag) [--json]
        pulsar image stage --flare-plan ID [options] (--plan | --yes) [--json]
 
 Check or stage the spec's pinned image on its serving nodes; staging never starts or replaces a service.
@@ -239,7 +240,8 @@ Check or stage the spec's pinned image on its serving nodes; staging never start
   check SPEC        Verify the pinned image on every serving node; never pulls
   stage SPEC        Copy the pinned image from this node to serving nodes that lack it
   --plan            Preview the stage without changing any node
-  --flare-plan ID   Use the four-node Flare plan. See image stage --flare-plan --help
+  --plan-id ID      Apply the reviewed Flare stage. Its default preview uses the registry
+  --flare-plan ID   Use a draft Flare plan. See image stage --flare-plan --help
   --yes             Apply the stage that --plan previewed
   --pull            Pull the exact pinned digest from its registry instead of copying
   --export-tag repository:tag  Copy a full repository:tag verified against the pinned digest and image ID
@@ -309,7 +311,7 @@ Run this checkout's deterministic checks: unit tests, then syntax, catalog and p
 # each subcommand with a one-line description for --help.
 SUBCOMMANDS = {
     'flare': ('Inspect the confirmed ring. Only a frozen Flare spec can start a service.', {
-        'check': 'Inspect four nodes. Add --check-site to check site file metadata'}),
+        'check': 'Inspect four nodes with --spec ID or draft files. Add --check-site to check site file metadata'}),
     'memory': ('Validate explicit memory estimates for an exact spec.', {
         'verify': 'Validate an estimate of resident weights against the exact spec'}),
     'evidence': ('Construct and assess compact evidence, independently of catalog membership.', {
@@ -371,7 +373,8 @@ def dispatch(command, args):
     if command == 'image':
         if not args or args in (['--help'], ['-h']):
             return {'check': 'image check SPEC [--spec-file FILE] [--json]',
-                    'stage': 'image stage SPEC [--spec-file FILE] (--plan | --yes) [--export-tag repository:tag] [--json]',
+                    'stage': 'image stage SPEC [--spec-file FILE] (--plan | --yes [--plan-id ID]) '
+                             '[--pull | --export-tag repository:tag] [--json]',
                     'scope': 'Exact images on selected confirmed serving ranks; named exports never pull.'}
         if args[0] == 'check':
             return execute('scripts/check-image.sh', [*args[1:], '--json'], json_result=True,
@@ -635,7 +638,7 @@ def main(argv=None):
         path_flags={'--spec-file','--manifest','--manifest-out','--override-file','--settings-file','--overlay','--memory-estimate-file','--output-dir'}
         for index in range(1,len(argv)):
             if argv[index-1] in path_flags:
-                if argv[0] == "start" and (not argv[index] or argv[index].startswith("--")):
+                if argv[0] in ("start", "image", "flare") and (not argv[index] or argv[index].startswith("--")):
                     raise UsageError(argv[index-1], "supply a file path")
                 argv[index]=str(Path(argv[index]).absolute())
         human_scripts={'start':'scripts/up.sh','stop':'scripts/down.sh',
@@ -648,7 +651,7 @@ def main(argv=None):
             # A missing subcommand is a usage mistake: help on stderr, exit 2.
             emit_help(COMMAND_HELP[argv[0]], TerminalWriter(stream=sys.stderr))
             return 2
-        if json_output and argv[0] in ('start', 'stop', 'status', 'model') \
+        if json_output and argv[0] in ('start', 'stop', 'status', 'model', 'image', 'flare') \
                 and not any(a in ('--help', '-h') for a in argv[1:]):
             require_complete_spec_id(argv[0], argv[1:])
         # --help is for people: it prints help and exits 0, with or without --json.

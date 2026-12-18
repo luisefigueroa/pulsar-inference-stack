@@ -356,6 +356,8 @@ def double_main():
         if str(rank) in os.environ.get('TOPOLOGY_UNREACHABLE', '').split(','):
             return 255
         command = args[-1]
+        if os.environ.get('TOPOLOGY_FLARE_EXPORT') and command == 'true':
+            return 0
         if os.environ.get('TOPOLOGY_FLARE_EXPORT') and command.startswith('docker '):
             return flare_docker_double(root, rank, shlex.split(command)[1:])
         if command.startswith('python3 '): action = 'python3'
@@ -410,14 +412,38 @@ def double_main():
 
 
 def flare_docker_double(root, rank, args):
-    """Allow only a named export between synthetic hosts, with exact readback."""
+    """Allow a named export or the exact fixture digest, with synthetic readback."""
     mode = os.environ['TOPOLOGY_FLARE_EXPORT']
     tag = 'example/flare:verified'
+    if args[:1] == ['info']:
+        return 0
+    if args[:3] == ['image', 'inspect', '--format']:
+        doc = json.loads((root/f'flare-{rank}.json').read_text())
+        if doc['image_status'] == 'inspected' and args[-1] in doc['image']['RepoDigests']:
+            print(json.dumps(doc['image']))
+            return 0
+        if doc['image_status'] == 'digest_only' and args[-1].startswith('sha256:'):
+            print(json.dumps(dict(Id=args[-1], Architecture='arm64', RepoTags=['mirror:local'])))
+            return 0
+        return 1
+    if args[:1] == ['pull']:
+        image = json.loads((root/'registry.json').read_text())
+        if args != ['pull', image['RepoDigests'][0]]:
+            raise RuntimeError('unexpected registry reference')
+        with (root/'pulled').open('a') as stream:
+            print(rank, file=stream)
+        target = root/f'flare-{rank}.json'
+        host = json.loads(target.read_text())
+        host.update(image=image, image_status='inspected')
+        target.write_text(json.dumps(host))
+        return 0
     source = json.loads((root/'flare-0.json').read_text())['image']
     if rank == 0 and args == ['image', 'inspect', source['RepoDigests'][0], tag]:
         tagged = dict(source)
         if mode == 'drift' and (root/'loaded').exists():
             tagged['Id'] = 'sha256:' + 'e'*64
+        if mode == 'wrong-tag-config':
+            tagged['Config'] = dict(source['Config'], User='root')
         print(json.dumps([source, tagged]))
     elif rank and args == ['image', 'ls', '--all', '--quiet', '--no-trunc', tag]:
         if mode == f'collision-{rank}':

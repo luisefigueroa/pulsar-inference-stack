@@ -46,6 +46,15 @@ class IntegrationContract(unittest.TestCase):
         self.assertEqual(engine['snapshot_access'], {
             'prepare_option': '--grant-flare-access', 'uid': fixed.UID, 'files': fixed.FILE_ACCESS,
             'directories': fixed.DIRECTORY_ACCESS})
+        self.assertEqual(engine['grant_review'], {
+            'option': '--review-token', 'field': 'review_token', 'required': False})
+        self.assertEqual(engine['spec_check'], {
+            'operation': 'flare.check', 'selector': '--spec', 'spec_file_option': '--spec-file',
+            'kind': 'pulsar-flare-spec-check', 'schema_version': 1})
+        self.assertEqual(engine['image_stage'], {
+            'operation': 'image.stage', 'selector': 'SPEC', 'review_option': '--plan-id',
+            'sources': ['--pull', '--export-tag']})
+        self.assertTrue({'flare.check', 'image.stage'} <= set(engine['operations']))
         requirements = engine['prerequisites']
         self.assertEqual(requirements, {
             'schema_version': 1, 'offline': 'spec.plan', 'host_inspection': 'flare.check',

@@ -26,7 +26,7 @@ refuse_json_for_menu() {
 command="${1:-}"
 [ $# -eq 0 ] || shift
 case "$command" in
-  start|stop|status|model|models|logs)
+  start|stop|status|model|models|logs|flare|image)
     # Human mode accepts a unique shortened catalog spec ID and prints the
     # complete ID it selected. --json and --spec-file keep the exact contract.
     selection=$(python3 "$REPO_DIR/scripts/spec_selector.py" --repo-root "$REPO_DIR" "$command" "$@") || exit $?

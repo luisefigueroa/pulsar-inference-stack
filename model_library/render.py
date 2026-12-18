@@ -452,6 +452,10 @@ def _plan(out: TerminalWriter, document: dict, operation: str, names: NodeNames,
         if item.get('flare_access') == 'grant':
             out.field('Access', f'Let user {FLARE_UID} read files and list and enter directories.',
                       indent=2, label_width=8)
+            if grant := item.get('flare_grant'):
+                out.field('Home' if grant['is_home_view'] else 'Copy', grant['path'], indent=2, label_width=8)
+                out.field('Rights', f"Files {grant['files']}, directories including the root {grant['directories']}.",
+                          indent=2, label_width=8)
         elif item.get('flare_access') == 'verify':
             out.field('Access', f'Verify existing Flare access for user {FLARE_UID}.', indent=2, label_width=8)
         for line in copy_route_lines({'passes_through': item.get('passes_through')}, names):
@@ -463,6 +467,9 @@ def _plan(out: TerminalWriter, document: dict, operation: str, names: NodeNames,
             _copy(out, view, names)
     for spec_id in document.get('dependent_spec_ids') or []:
         out.field('Depends on', spec_id)
+    if operation == 'prepare' and document.get('review_token'):
+        out.field('Review token', document['review_token'])
+        out.emit('Use --review-token with --grant-flare-access and --yes to require this exact plan.')
     if capacity and document.get('kind') == 'pulsar-preparation-plan':
         _preparation_capacity(out, [document], names)
     elif capacity and document.get('kind') == 'pulsar-restore-plan':

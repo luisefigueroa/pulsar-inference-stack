@@ -418,7 +418,7 @@ if [ "$img_rc" = 0 ]; then
   start_check pass image "${img_message:-pinned image verified on every serving rank}"
 elif [ "$SERVING_ENGINE" = flare ]; then
   start_check fail image "the pinned Flare image must be present on every node"
-  blocked image_check_failed --detail "Check all four local references. Use image stage --flare-plan for a named export."
+  blocked image_check_failed --detail "Check the four references with pulsar flare check --spec SPEC before reviewing image staging."
   stop_if_blocked
 else
   if [ -z "$img_state" ]; then

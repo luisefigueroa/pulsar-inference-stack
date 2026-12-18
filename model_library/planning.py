@@ -32,8 +32,12 @@ eligible.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 from release_spec.flare_requirements import UID as FLARE_UID
+from release_spec.serving_requirements import FLARE_ACCESS
 from .integrity import StorageError
+from .local import payload
 from .node import UNRECORDED_DESTINATION_FIX, UNRECORDED_MISMATCH_FIX
 from .state import checked_id, validate_home, validate_view, view_record_key, copy_references
 
@@ -140,8 +144,12 @@ def with_copy_routes(plan: dict, routes: list[dict]) -> dict:
         if route.get('refusal'):
             blockers.append(f"{action['node_id']}: {route['refusal']}")
             details.append(detail('copy-route', blockers[-1], COPY_ROUTE_FIX, action['node_id']))
-    return {**plan, 'actions': actions, 'eligible': not blockers, 'blockers': blockers,
-            'blocker_details': details}
+    result = {**plan, 'actions': actions, 'eligible': not blockers, 'blockers': blockers,
+              'blocker_details': details}
+    if result['eligible'] and any(item.get('flare_access') == 'grant' for item in actions):
+        from .menu_review import fingerprint
+        result['review_token'] = fingerprint('prepare', result['spec_id'], result)
+    return result
 
 
 def with_copy_route(plan: dict, node_id: str, passes_through: list, refusal: str = '') -> dict:
@@ -257,9 +265,20 @@ def preparation_candidates(*, spec: dict, home: dict, node_id: str, views: list[
     return result
 
 
+def flare_grant(path: str, is_home_view: bool) -> dict:
+    """The exact snapshot mount and named-user rights, including the root directory."""
+    return {'path': path, 'is_home_view': is_home_view,
+            **{key: FLARE_ACCESS[key] for key in ('uid', 'files', 'directories')}}
+
+
 def _flare_action(action, spec, record, views, observed, checked, destination, allow_grant):
     """A storage action and a permission change are separate decisions."""
     if action == 'copy':
+        # A matching interrupted transfer reserves its missing destination.
+        # The node reports retained_bytes only after validating that transaction.
+        if (destination.get('state') != 'missing'
+                or (destination.get('recorded') and 'retained_bytes' not in destination)):
+            return 'blocked', 'Could not confirm an unused destination for the Flare copy'
         needed = True
     elif action == 'adopt':
         needed = destination.get('needs_grant')
@@ -405,6 +424,9 @@ def preparation_plan(*, spec: dict, home: dict, node_ids: list[str], topology_id
             access, problem = _flare_action(action, spec, record, views, obs, checked, destination,
                                             grant_flare_access)
             actions[-1]['flare_access'] = access
+            if access == 'grant':
+                path = record['path'] if record else str(payload(Path(destination['path']), manifest))
+                actions[-1]['flare_grant'] = flare_grant(path, node_id == home['node_id'])
             if problem:
                 blockers.append(f'{node_id}: {problem}')
                 details.append(detail('flare-access', blockers[-1],

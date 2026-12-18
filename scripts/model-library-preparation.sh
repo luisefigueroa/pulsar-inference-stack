@@ -61,7 +61,17 @@ prepare_flare_access() {
     node=$(json_fields "$row" node_id)
     rank=$(model_physical_rank "$node") || return 2
     [ "$slot" = "$reviewed" ] && [ "$node" = "${SELECTED_IDS[$slot]:-}" ] || die "Flare preparation changed serving nodes."
-    access=$(printf '%s' "$plan" | python3 -c 'import json,sys; print(json.load(sys.stdin)["actions"][int(sys.argv[1])]["flare_access"])' "$slot")
+    access=$(printf '%s' "$plan" | python3 -c '
+import json,sys
+from model_library.planning import flare_grant
+plan, view = json.load(sys.stdin), json.loads(sys.argv[1])
+action = plan["actions"][view["rank"]]
+if (action["node_id"] != view["node_id"] or action["rank"] != view["rank"]
+        or any(plan[k] != view[k] for k in ("spec_id", "snapshot_manifest_id", "topology_id"))
+        or (action["flare_access"] == "grant" and
+            action.get("flare_grant") != flare_grant(view["path"], view["is_home_view"]))):
+    sys.exit(1)
+print(action["flare_access"])' "$row") || die "The Flare copy changed. Preview Prepare again."
     allow=false
     if [ "$access" = grant ] && [ "$GRANT_FLARE_ACCESS" = 1 ]; then allow=true; fi
     result=$(flare_view_request review-flare-view "$rank" "$row" "$allow") \
@@ -69,7 +79,7 @@ prepare_flare_access() {
     case "$(json_fields "$result" needs_grant)" in
       true) [ "$allow" = true ] || die "Flare access changed. Preview Prepare again."
             grants+=("$row") ;;
-      false) ;;
+      false) [ "$allow" = false ] || die "Flare access changed. Preview Prepare again." ;;
       *) die "Incomplete Flare access check on $(human_node_name "$rank")." ;;
     esac
     reviewed=$((reviewed+1))

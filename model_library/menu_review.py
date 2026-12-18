@@ -67,6 +67,8 @@ def fingerprint(action: str, spec: str, document: dict) -> str:
     if action in ("prepare", "adopt"):
         action = "prepare"
         document = _preparation(document)
+        # A preview can include this same fingerprint for a direct Flare grant.
+        document.pop("review_token", None)
     if action == "restore":
         # Disk usage can change between two reads. Preserve the distinction
         # between enough space, a shortfall and an unavailable estimate.
