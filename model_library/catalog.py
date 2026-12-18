@@ -126,8 +126,7 @@ def blocker_text(blocker: object, row: dict, names: NodeNames, now=None) -> obje
 
 # Why this Stack cannot start a spec, as the start blocker code a start would
 # report, and the human wording for it.
-START_UNSUPPORTED_LABELS = {"guard_unsupported": "serving guard", "historical_spec": "historical schema-1 spec",
-                            "flare_cache_preview": "Flare cache preview only"}
+START_UNSUPPORTED_LABELS = {"guard_unsupported": "serving guard", "historical_spec": "historical schema-1 spec"}
 
 
 def project(spec, store, *, now=None, catalog_spec_ids=None):

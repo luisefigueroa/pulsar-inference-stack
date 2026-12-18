@@ -83,9 +83,11 @@ class Requirements(unittest.TestCase):
     def test_flare_defaults_are_declared_once_without_inventing_package_settings(self):
         self.assertEqual(self.req["engine"], "flare")
         self.assertEqual(self.req["authentication"], "required_rank_zero")
-        self.assertEqual(self.req["mutable_controls"], [])
-        self.assertEqual(self.req["preview_controls"], ["api_port", "kv_cache", "max_concurrency"])
-        self.assertEqual(self.req["constraints"]["launch_controls"], "preview_only")
+        self.assertEqual(self.req["mutable_controls"], ["api_port", "kv_cache", "max_concurrency"])
+        self.assertNotIn("preview_controls", self.req)
+        self.assertEqual(self.req["constraints"]["launch_controls"], "typed_settings")
+        self.assertEqual(self.req["constraints"]["speculative_decoding"], "locked")
+        self.assertTrue(self.req["start_supported"])
         self.assertEqual(self.req["constraints"]["cache_scope"], "shared_tokens")
         self.assertEqual(self.req["snapshot_access"]["uid"], 10001)
         self.assertEqual(self.req["placement"], dict(nodes=4, cabling="loop", rails_per_link=2,

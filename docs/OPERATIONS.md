@@ -1131,8 +1131,8 @@ the spec is recorded on other nodes, in another order or under an earlier saved
 cluster, it refuses (`service_recorded_elsewhere`) and names those nodes and
 `./pulsar stop <spec-id>`, which stops that service or clears a record whose
 containers are gone. A failed multi-node start retires its service's record
-once it confirmed every container gone (below), so it blocks nothing. A record of the same service that is kept does not block a retry on
-the same nodes. `--replace` replaces a service on the
+after it confirms every container is gone. A retained Flare record blocks Start, even on the same nodes.
+Use Stop on the recorded ring to verify absence before retrying. Other services can retry on the same nodes. `--replace` replaces a service on the
 default node order only: with a placement off it, stop the service, then start
 it.
 
@@ -1154,9 +1154,18 @@ Serve never pulls a Flare image.
 
 For a supported Flare selection, open **Change plan… → Launch settings…**.
 Preview the API port, concurrency and shared token cache. Choose **Review launch** to inspect the result.
-While edits are active, Serve cannot run any step. **Reset changes** returns to the recipe and site defaults.
-Start requires port 8000 and the original memory mode.
+Review the effective recipe and the API port. **Reset changes** returns to the recipe and site defaults.
 See [Preview Flare launch settings](CONTRACT.md#preview-flare-launch-settings) for CLI checks and limits.
+
+**Restart** requires a supported catalog selection and a complete recorded service.
+Pulsar reconstructs the recorded port, concurrency and cache settings on the original four machines.
+It checks the current deployment, files, image and running containers before a separate Stop.
+Start checks the ports, GPU availability and memory again after Stop.
+
+If Start fails, check the new inventory. Stop keeps the prepared files.
+A retry needs a new decision. Pulsar cannot guarantee that the old service will start.
+If a machine did not answer, restore access and check the inventory again.
+Use a reviewed Stop to clear a remaining service record after you verify ownership.
 
 Review each [snapshot permission](CONTRACT.md#prepare-flare-snapshot-access),
 including the original files if their machine serves a rank.
@@ -1630,7 +1639,9 @@ retired, and the output says so. A container with the service's name but
 another launch plan is left and named, and `--node` is refused for such a
 service.
 
-A record saved under an earlier saved cluster, a one-node or multi-node
+Flare requires the original saved ring. If the topology changes, Stop keeps the Flare record and refuses removal.
+
+For other engines, a record saved under an earlier saved cluster, a one-node or multi-node
 service's or a guarded trial's whose controller has exited, names containers
 whose labels name that cluster, so Pulsar never removes them. Stop looks on
 every node of the current cluster for the recorded container: its recorded

@@ -165,20 +165,24 @@ class FlareRuntime(unittest.TestCase):
                     self.assertEqual(cmd[cmd.index("--port")+1], "8123")
                 self.assertTrue(all(m["mode"] == "ro" for m in runtime.rank_spec(saved, rank)["mounts"]))
 
-    def test_edited_plans_cannot_be_started_saved_or_relabelled(self):
+    def test_only_validated_start_plans_can_be_saved_or_launched(self):
         from model_library.state import Store
         from scripts import service_state
         store = Store(self.root / "records")
         saved = self.preview(max_concurrency=1)
-        with self.assertRaisesRegex(ValueError, "preview only"):
-            runtime.build_plan(saved["spec"], self.spec["spec_id"], self.facts, self.prepared, selected_spec=self.spec)
+        active = runtime.build_plan(saved["spec"], self.spec["spec_id"], self.facts, self.prepared,
+                                    selected_spec=self.spec)
+        self.assertEqual(active["lifecycle_action"], "start")
+        self.assertNotEqual(active["plan_id"], saved["plan_id"])
+        with self.assertRaises(ValueError):
+            runtime.validate_plan(dict(saved, lifecycle_action="start"))
         for operation in (service_state.check_save, service_state.save):
-            with self.assertRaisesRegex(ValueError, "preview-only"):
+            with self.assertRaisesRegex(ValueError, "dry run"):
                 operation(store, saved)
         for namespace in ("service-plans", "services"):
             self.assertFalse(store.records(namespace))
         for rank in range(4):
-            with self.assertRaisesRegex(ValueError, "preview only"):
+            with self.assertRaisesRegex(ValueError, "dry run"):
                 runtime.docker_argv(saved, rank)
         self.assertFalse(flare_api.confirm(saved, {}))
         edited = saved["flare_settings"]
@@ -186,7 +190,7 @@ class FlareRuntime(unittest.TestCase):
         ranks[1]["hub_path"] = "/tmp/../alternate"
         for field, value in (("schema_version", 7), ("api_auth", False), ("port", 8100), ("master_port", 8100),
                              ("ranks", ranks), ("ranks", saved["ranks"][::-1]), ("served_name", "alias"),
-                             ("lifecycle_action", "start"), ("mode_review_sha256", "a"*64),
+                             ("lifecycle_action", "replace"), ("mode_review_sha256", "a"*64),
                              ("spec_id", self.spec["spec_id"]), ("flare_settings", {}),
                              ("flare_settings", dict(edited, max_concurrency=True)),
                              ("flare_settings", dict(edited, api_key="fixture"))):

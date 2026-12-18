@@ -12,6 +12,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from release_spec import load_spec
 from scripts.release_consumer import format_shell_assignments
 from scripts import launch_plan
+from scripts.flare_runtime import is_flare_plan
 
 
 from release_spec.serving import identity_fields
@@ -65,12 +66,15 @@ def main():
         spec=load_spec(args.spec)
         if args.command=='prepared-shell':print(prepared_shell(json.load(sys.stdin),spec,args.topology_id));return 0
         plan=launch_plan.validate_launch_plan(json.loads(Path(args.plan).read_text()))
-        if plan.get('schema_version') in (3, 4, 5, 6, 7):
+        flare = is_flare_plan(plan)
+        if flare or plan['schema_version'] in (3, 4, 5, 6):
             from datetime import datetime, timezone
             from scripts.container_runtime import observe_rank as observe_current_rank
             if spec['spec_id'] != plan['selected_spec_id']:
                 fail('observation selects another spec')
-            if plan["schema_version"] == 7:
+            if flare:
+                if plan["lifecycle_action"] != "start":
+                    fail("Cannot observe a Flare dry run as a running service")
                 from scripts.flare_api import endpoint
                 if args.api_url != endpoint(plan) or args.served_name != plan["served_name"]:
                     fail("Flare endpoint differs from its recorded binding")
@@ -95,7 +99,7 @@ def main():
                 item['host_context']=json.loads(context_file.read_text()) if context_file.exists() else {'available':False}
                 ranks.append(item)
             print(json.dumps(dict(schema_version=3 if spec["schema_version"]==3 else 2,kind='pulsar-serving-observation',
-                **({"launch_plan_id": plan["plan_id"]} if plan["schema_version"] == 7 else {}),
+                **({"launch_plan_id": plan["plan_id"]} if flare else {}),
                 observed_at=datetime.now(timezone.utc).isoformat().replace('+00:00','Z'),
                 service_id=plan['service_id'],selected_spec_id=plan['selected_spec_id'],spec_id=plan['spec_id'],
                 matches_selected_spec=plan['matches_selected_spec'],effective_spec=plan['spec'],

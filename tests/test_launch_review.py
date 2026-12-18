@@ -161,6 +161,7 @@ class LaunchReview(unittest.TestCase):
                             "--replace", "--skip-preflight", "--json", **busy)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("port_in_use", proc.stdout)
+        self.assertEqual(json.loads(proc.stdout)["error"]["details"][0]["port"], 8000)
         self.assertIn("node-0 docker rm by id", self.c.trace())
         self.assertFalse(any("docker run" in entry for entry in self.c.trace()))
         self.assertEqual(len(self.c.remaining()), 0)

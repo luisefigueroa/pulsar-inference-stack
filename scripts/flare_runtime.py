@@ -44,8 +44,6 @@ def bind(plan, facts):
         expected, _ = launch_settings.resolve_execution(selected, edits)
         if expected != plan["spec"]:
             raise ValueError("Flare settings cannot change the package, source or fixed recipe fields")
-        if plan["lifecycle_action"] != "dry-run":
-            raise ValueError("Changed Flare plans are for preview only")
         plan["flare_settings"] = {**values, "api_port": plan["port"]}
     root = site_directory(facts.get("flare_dir"))
     if plan["home_node_id"] not in {row["node_id"] for row in plan["ranks"]}:

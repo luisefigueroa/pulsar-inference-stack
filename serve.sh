@@ -186,7 +186,7 @@ port_rc=0
 port_free "$PORT" ${port_host:+"$port_host"} || port_rc=$?
 if [ "$port_rc" = 1 ]; then
   START_BLOCKER_SPEC="$MODEL_NAME" start_blocker port_in_use --node "${SINGLE_NODE_HOSTNAME:-}" \
-    --node-id "${SINGLE_NODE_ID:-}" --detail "port $PORT"
+    --node-id "${SINGLE_NODE_ID:-}" --busy-port "$PORT" --detail "port $PORT"
   refuse_launch "port $PORT is unavailable on $(single_node_display); refusing launch"
 elif [ "$port_rc" != 0 ]; then
   START_BLOCKER_SPEC="$MODEL_NAME" start_blocker port_check_failed --node "${SINGLE_NODE_HOSTNAME:-}" \

@@ -1916,8 +1916,8 @@ if result_path:
     result=dict(service_id=plan['service_id'],
         selected_spec_id=selected,spec_id=plan['spec_id'],matches_selected_spec=plan['matches_selected_spec'],
         effective_spec=plan['spec'],lifecycle_action=plan['lifecycle_action'])
-    if plan['schema_version'] == 8:
-        result['preview_only']=True
+    if 'engine' in plan['spec']['recipe']:
+        result['api_port']=plan['port']
     if 'mode_review_sha256' in plan:
         result['mode_review_sha256']=plan['mode_review_sha256']
     if 'memory_estimate' in plan:
@@ -3187,6 +3187,10 @@ for row in plan["ranks"]:
     return 1
   fi
   if [ "$CLUSTER_TOPOLOGY_ID" != "$topology" ]; then
+    if [ "$flare" = 1 ]; then
+      error_line "Cannot verify the recorded Flare ring. The service record is kept. Check ./pulsar topology show"
+      return 1
+    fi
     stop_earlier_cluster_record "$spec" "$plan_id" "$name" "$run" "$rerun"
     return
   fi
@@ -3306,6 +3310,9 @@ for row in plan["ranks"]:
       || { error_line "removed $removed container(s) before $changed"; return 1; }
     probe=0
     ids=$(recorded_service_containers "${indexes[$i]}" "${absent_of[$i]}") || probe=$?
+    if [[ $flare = 1 && $probe = 0 && -z $ids ]]; then
+      ids=$(recorded_service_containers "${indexes[$i]}" "${filters_of[$i]}") || probe=$?
+    fi
     [ "$probe" != 130 ] || return 130
     if [ "$probe" != 0 ] || [ -n "$ids" ]; then
       if [ "$trial_run" != - ]; then

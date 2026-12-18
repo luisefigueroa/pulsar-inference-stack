@@ -10,13 +10,142 @@ import threading
 import unittest
 
 from model_library.state import Store
-from scripts.container_runtime import build_plan
+from scripts import service_state
+from scripts.container_runtime import PLAN_LABEL, build_plan
 from scripts.service_state import save, locate, retire, retire_plan
 from tests.test_container_runtime import fixture
 from release_spec.normalize import canonical_json_digest
 from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
+
+
+def flare_launch(cluster, *, action="start", **settings):
+    from release_spec import flare
+    from tests.test_flare_plan import inputs
+    from tests.test_flare_runtime import plan_inputs
+    from tests.test_launch_settings import resolve
+
+    selected = flare.freeze(*inputs())
+    effective, site = resolve(selected, **settings)
+    facts, prepared = plan_inputs(selected, cluster.topology)
+    facts.update(lifecycle_action=action, port=site.get("api_port", facts["port"]))
+    return build_plan(effective, selected["spec_id"], facts, prepared, selected_spec=selected)
+
+
+class FlareServiceIndexes(unittest.TestCase):
+    """A service ID survives settings changes. Only the active launch proves ownership."""
+
+    def setUp(self):
+        from tests.support.service_cluster import ServiceCluster
+
+        self.cluster = ServiceCluster(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        self.store = self.cluster.store
+        self.original = flare_launch(self.cluster)
+        self.changed = flare_launch(self.cluster, api_port=8123)
+        self.assertEqual([self.original["schema_version"], self.changed["schema_version"]], [7, 8])
+        self.assertEqual(self.original["service_id"], self.changed["service_id"])
+
+    def test_different_ring_cannot_retire_a_flare_record(self):
+        from scripts.container_runtime import service_identifier
+        from tests.support.service_cluster import replanned
+        c = self.cluster
+        ranks = copy.deepcopy(self.changed["ranks"])
+        ranks[3].update(node_id="other-peer", hostname="previous", ssh_host="other-peer")
+        spec = self.changed["selected_spec_id"]
+        plan = replanned(self.changed, topology_id="e"*64, ranks=ranks,
+                         service_id=service_identifier(spec, "e"*64, [row["node_id"] for row in ranks]))
+        save(c.store, plan)
+        c.write()
+        for flags in ((spec,), ("--all", "--yes")):
+            with self.subTest(flags=flags):
+                result = c.pulsar("stop", *flags)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("recorded Flare ring", result.stderr)
+                self.assertTrue(c.recorded(plan))
+                self.assertFalse(c.removed())
+
+    def test_logs_require_the_active_flare_plan_even_for_default_placement(self):
+        c = self.cluster
+        save(c.store, self.changed)
+        c.run(self.original, ranks=[0])
+        c.run(self.changed, ranks=[1])
+        result = c.pulsar("logs", self.changed["selected_spec_id"], "--tail", "1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("matching active service record", result.stderr)
+        self.assertEqual([cmd[-1] for _, cmd in c.calls()["docker"] if cmd[0] == "logs"], [c.remaining()[1]["id"]])
+
+    def test_a_dry_run_never_establishes_a_service(self):
+        for settings in ({}, {"api_port": 8123}):
+            plan = flare_launch(self.cluster, action="dry-run", **settings)
+            for operation in (service_state.check_save, save):
+                with self.subTest(action=operation, settings=settings), self.assertRaisesRegex(ValueError, "dry run"):
+                    operation(self.store, plan)
+        self.assertEqual(self.store.records("services"), [])
+        self.assertEqual(self.store.records("service-plans"), [])
+
+    def test_a_new_start_requires_cleanup_even_when_only_the_port_changed(self):
+        for plan, other in ((self.original, self.changed), (self.changed, self.original)):
+            service_state.check_save(self.store, plan)
+            save(self.store, plan)
+            for operation in (service_state.check_save, save):
+                for retry in (plan, other):
+                    with self.subTest(operation=operation, port=retry["port"]), self.assertRaisesRegex(
+                            ValueError, "Stop the recorded Flare service"):
+                        operation(self.store, retry)
+            nodes = [row["node_id"] for row in plan["ranks"]]
+            self.assertEqual(retire(self.store, topology_id=plan["topology_id"], node_ids=nodes), [])
+            self.assertFalse(retire_plan(self.store, other))
+            self.assertEqual(locate(self.store, service_id=plan["service_id"]), plan)
+            self.assertTrue(retire_plan(self.store, plan))
+            self.assertEqual(self.store.get("service-plans", plan["plan_id"]), plan)
+
+    def test_history_cannot_verify_a_replacement_or_authorize_stop(self):
+        save(self.store, self.original)
+        self.assertTrue(retire_plan(self.store, self.original))
+        current = self.changed
+        save(self.store, current)
+        old = [{"Config": {"Labels": {PLAN_LABEL: self.original["plan_id"]}}} for _ in range(4)]
+        for selector in (self.original, current):
+            with self.assertRaisesRegex(ValueError, "active service record"):
+                service_state.actual_plan(self.store, selector, old)
+        self.assertIsNone(service_state.recorded_binding(self.store, self.original["plan_id"]))
+        containers = self.cluster.run(self.original)
+        verdict = service_state.recorded_ownership(
+            containers[0], position=0, topology_id=current["topology_id"],
+            node_ids=[r["node_id"] for r in current["ranks"]], bindings=service_state.recorded_bindings(self.store))
+        self.assertIs(verdict[0], False)
+        self.assertEqual(locate(self.store, service_id=current["service_id"]), current)
+
+    def test_corrupt_active_index_cannot_authorize_inspection_or_cleanup(self):
+        plan = self.changed
+        save(self.store, plan)
+        key = plan["service_id"]
+        index = self.store.get("services", key)
+        for change in (dict(schema_version=True), dict(selected_spec_id="f" * 64)):
+            altered = dict(index, **change)
+            self.store.put("services", key, altered)
+            with self.subTest(change=change):
+                with self.assertRaises(ValueError):
+                    locate(self.store, service_id=key)
+                self.assertEqual(service_state.recorded_bindings(self.store, skip_invalid=True), [])
+                with self.assertRaises(ValueError):
+                    retire_plan(self.store, plan)
+                self.assertEqual(self.store.get("services", key), altered)
+
+    def test_stale_record_needs_an_explicit_stop_and_all_peers_must_answer(self):
+        c = self.cluster
+        plan = self.changed
+        save(self.store, plan)
+        c.write()
+        result = c.pulsar("stop", plan["selected_spec_id"], SERVICE_UNREACHABLE=c.node_id(3))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(c.recorded(plan))
+        result = c.pulsar("stop", plan["selected_spec_id"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(c.recorded(plan))
+        self.assertEqual(c.removed(), [])
+        self.assertEqual(self.store.get("service-plans", plan["plan_id"]), plan)
 
 
 class ServiceIndexes(unittest.TestCase):

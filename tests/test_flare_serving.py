@@ -46,7 +46,7 @@ class Connection(http.client.HTTPConnection):
     sock = None
 
     def __init__(self, address, port, timeout):
-        assert address == os.environ["SERVICE_HEALTHY"] and port == 8000 and timeout == 3
+        assert address == os.environ["SERVICE_HEALTHY"] and port == int(os.environ.get("FIXTURE_API_PORT", "8000")) and timeout == 3
 
     def request(self, method, path, body, headers):
         auth = headers.get("Authorization")
@@ -81,7 +81,8 @@ http.client.HTTPConnection = Connection
 
 def public_health(opener, request, *, timeout):
     assert timeout == 3 and request.get_method() == "GET"
-    assert request.full_url == "http://" + os.environ["SERVICE_HEALTHY"] + ":8000/health"
+    port = os.environ.get("FIXTURE_API_PORT", "8000")
+    assert request.full_url == "http://" + os.environ["SERVICE_HEALTHY"] + ":" + port + "/health"
     assert not request.has_header("Authorization")
     with (root / "trace.log").open("a") as f:
         print("api GET /health public", file=f)
@@ -172,6 +173,21 @@ class FlareServing(unittest.TestCase):
     def start(self, *args, **env):
         return self.cluster.start(self.name, "--spec-file", str(self.root / "spec.json"), *args, **env)
 
+    def edited_start(self, *args, **env):
+        from tests.test_launch_settings import document
+        self.cluster.env["FIXTURE_API_PORT"] = "8123"
+        sample = responses()
+        sample["models"]["body"]["data"][0]["flare"]["max_concurrency"] = 8
+        (self.root / "responses").write_text(json.dumps(sample))
+        path = self.root / "settings.json"
+        edits = document(self.spec, max_concurrency=8, api_port=8123,
+                         kv_cache={"mode": "shared_tokens", "tokens": 131072})
+        path.write_text(json.dumps(edits))
+        flags = ("--settings-file", str(path))
+        dry = self.start(*flags, "--dry-run", "--json")
+        self.success(dry)
+        return self.start(*flags, "--settings-id", json.loads(dry.stdout)["result"]["settings_id"], *args, **env)
+
     def menu(self, script, *args, **env):
         stack = self.cluster.install()
         return subprocess.run([stack / "scripts" / script, *args], cwd=stack, text=True,
@@ -214,7 +230,7 @@ class FlareServing(unittest.TestCase):
         self.success(result)
         outcome = json.loads(result.stdout)["result"]
         saved = container_runtime.validate_plan(json.loads(plan.read_text()))
-        self.assertTrue(outcome["preview_only"])
+        self.assertEqual(outcome["api_port"], 8123)
         self.assertEqual(saved["schema_version"], 8)
         self.assertEqual(saved["port"], 8123)
         self.assertEqual(saved["master_port"], 29800)
@@ -226,7 +242,7 @@ class FlareServing(unittest.TestCase):
             review = launch_review.review(self.spec, edits, launch_review.site_entry(self.spec, stack),
                                           saved["topology_id"], [r["node_id"] for r in saved["ranks"]], 29800)
         self.assertEqual(outcome["launch_settings"], review)
-        self.assertTrue(review["preview_only"])
+        self.assertNotIn("preview_only", review)
         self.assertTrue(review["api_auth"])
         self.assertEqual(outcome["settings_id"], review["settings_id"])
         self.assertEqual([msg for msg in self.cluster.trace() if msg.startswith("port ")],
@@ -235,10 +251,10 @@ class FlareServing(unittest.TestCase):
         self.refused(blocked)
         self.assertIn("port_in_use", blocked.stdout)
         self.assertEqual(json.loads(blocked.stdout)["error"]["settings_id"], outcome["settings_id"])
-        for flags in (("--settings-id", review["settings_id"]), ("--settings-id", "f"*64, "--dry-run")):
+        for flags in ((), ("--settings-id", "f"*64), ("--settings-id", "f"*64, "--dry-run")):
             result = self.start(*args, *flags)
             self.refused(result)
-            self.assertIn("preview only" if "--dry-run" not in flags else "settings_id", result.stderr + result.stdout)
+            self.assertIn("settings_id" if flags else "settings-id", result.stderr + result.stdout)
         self.assertEqual(self.cluster.remaining(), [])
         self.assertFalse(any(args[0] == "run" for _, args in self.cluster.calls()["docker"]))
         self.assertFalse(any(line.startswith("api ") for line in self.cluster.trace()))
@@ -251,44 +267,48 @@ class FlareServing(unittest.TestCase):
         result = self.start(*args, "--dry-run")
         self.success(result)
         data = json.loads(result.stdout)["result"]
-        self.assertTrue(data["preview_only"])
         self.assertTrue(data["matches_selected_spec"])
-        blocked = self.start(*args, "--settings-id", data["settings_id"])
-        self.refused(blocked)
-        self.assertIn("preview only", blocked.stdout + blocked.stderr)
+        self.refused(self.start(*args))
         self.assertFalse(any(args[0] == "run" for _, args in self.cluster.calls()["docker"]))
+        self.success(self.start(*args, "--settings-id", data["settings_id"]))
+        self.assertEqual(self.cluster.store.records("service-plans")[0]["schema_version"], 7)
 
-    def test_site_port_without_settings_is_a_preview(self):
+    def test_site_port_without_settings_uses_the_site_default(self):
         from scripts.release_consumer import default_overlay
         overlay = default_overlay()
         path = self.root / "alternate-site.json"
+        overlay["defaults"]["port"] = 29800
+        path.write_text(json.dumps(overlay))
+        result = self.start("--json", PULSAR_OVERLAY_PATH=str(path))
+        self.refused(result)
+        self.assertIn("rendezvous port", result.stdout + result.stderr)
+        self.assertFalse(self.cluster.calls()["docker"])
         overlay["defaults"]["port"] = 8181
         path.write_text(json.dumps(overlay))
-        preview = self.start("--dry-run", "--json", PULSAR_OVERLAY_PATH=str(path))
-        self.success(preview)
-        data = json.loads(preview.stdout)["result"]
-        self.assertTrue(data["preview_only"])
-        self.assertTrue(data["matches_selected_spec"])
+        for flags in (("--dry-run",), ()):
+            result = self.start(*flags, "--json", PULSAR_OVERLAY_PATH=str(path), FIXTURE_API_PORT="8181")
+            self.success(result)
+            data = json.loads(result.stdout)["result"]
+            self.assertEqual(data["api_port"], 8181)
+            self.assertTrue(data["matches_selected_spec"])
         self.assertIn("port 8181 on local", self.cluster.trace())
 
-    def test_site_port_and_extended_spec_cannot_bypass_the_preview_gate(self):
-        from scripts.release_consumer import default_overlay
+    def test_reviewed_port_taken_between_start_checks_and_launch(self):
+        with (self.root / "start-env.sh").open("a") as script:
+            script.write('\nif [[ ${0##*/} = start-cluster.sh ]]; then SERVICE_BUSY_PORT=8123:local; fi\n')
+        result = self.edited_start("--json")
+        self.refused(result)
+        detail, = json.loads(result.stdout)["error"]["details"]
+        self.assertEqual((detail["blocker"], detail["port"]), ("port_in_use", 8123))
+        self.assertFalse(self.cluster.store.records("services") or self.cluster.remaining())
+
+    def test_extended_cache_spec_uses_the_new_plan_even_at_defaults(self):
         from tests.test_launch_settings import resolve
-        overlay = default_overlay()
-        path = self.root / "alternate-site.json"
-        for port in (8181, 29800):
-            overlay["defaults"]["port"] = port
-            path.write_text(json.dumps(overlay))
-            result = self.start("--json", PULSAR_OVERLAY_PATH=str(path))
-            self.refused(result)
-            self.assertIn("preview only" if port == 8181 else "rendezvous port", result.stdout + result.stderr)
         spec, _ = resolve(self.spec, kv_cache={"mode": "context"})
         (self.root / "spec.json").write_text(json.dumps(spec))
         self.name = spec["spec_id"]
-        blocked = self.start("--json")
-        self.refused(blocked)
-        self.assertIn("preview only", blocked.stderr + blocked.stdout)
-        self.assertFalse(self.cluster.calls()["docker"])
+        self.success(self.start("--json"))
+        self.assertEqual(self.cluster.store.records("service-plans")[0]["schema_version"], 8)
 
     def test_start_observe_status_and_stop(self):
         receipt = self.root / "started.ids"
@@ -645,6 +665,26 @@ container_launch_plan_field() {
         self.success(self.cluster.pulsar("stop", self.name, "--json"))
         self.assertFalse(self.cluster.remaining())
         self.assertFalse(self.cluster.store.records("services"))
+
+    def test_same_ring_record_with_no_containers_blocks_preview_and_diagnostics(self):
+        from scripts.service_state import save
+        from tests.test_flare_runtime import plan_inputs
+        facts, prepared = plan_inputs(self.spec, self.cluster.topology)
+        plan = container_runtime.build_plan(self.spec, self.name, facts, prepared)
+        save(self.cluster.store, plan)
+        for args in (("--dry-run",), ()):
+            with self.subTest(args=args):
+                result = self.start(*args, "--json")
+                self.refused(result)
+                detail, = json.loads(result.stdout)["error"]["details"]
+                self.assertEqual(detail["blocker"], "service_exists")
+                self.assertIn("record", detail["message"])
+                self.assertTrue(self.cluster.recorded(plan))
+                self.assertFalse(any("diagnostic " in line for line in self.cluster.trace()))
+                self.assertFalse(self.cluster.remaining())
+        self.success(self.cluster.pulsar("stop", self.name, "--json"))
+        self.assertFalse(self.cluster.store.records("services"))
+        self.success(self.start("--dry-run", "--json"))
 
     def test_interrupted_start_stop_refuses_uncertain_ownership_then_retries(self):
         self.refused(self.start(SERVICE_AFTER_RANK="2", SERVICE_AFTER_RANK_DOES="interrupt"))
