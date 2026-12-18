@@ -28,7 +28,7 @@ VALUE_OPTIONS = {
     "--recover", "--discard-acquisition", "--review-token",
     "--snapshot", "--spec-file", "--manifest", "--model-id", "--model-commit",
     "--revision", "--node", "--placement-nodes", "--manifest-out", "--verification-jobs",
-    "--override-file", "--memory-estimate-file", "--memory-estimate-id",
+    "--override-file", "--settings-file", "--settings-id", "--memory-estimate-file", "--memory-estimate-id",
     "--backend", "--transport", "--copy-streams", "--repo-root", "--state-root",
     "--service-id", "--rank", "--tail",
 }

@@ -794,12 +794,20 @@ confirm() {
 # exclusive lock. A running service can block the dry run before file checks.
 check_start_before_stop() {
   local -a check=(python3 -m scripts.serve_plan before-stop --repo-root "$REPO_DIR" --plan "$1") request
-  local rows preview verdict rc=0
+  local rows preview verdict rc=0 base=1
   rows=$("${check[@]}") || return $?
   mapfile -t request <<<"$rows"
   [[ ${request[0]:-} =~ ^[a-f0-9]{64}$ ]] || return 1
-  if [ "${#request[@]}" != 1 ]; then
-    [[ ${#request[@]} = 3 && ( ${request[1]} = --node || ${request[1]} = --placement-nodes ) ]] || return 1
+  # File checks take only the selected recipe and placement. Start must
+  # also recheck the complete settings pair from the reviewed plan.
+  if [[ ${request[1]:-} = --node || ${request[1]:-} = --placement-nodes ]]; then
+    [[ -n ${request[2]:-} ]] || return 1
+    base=3
+  fi
+  if (( ${#request[@]} != base )); then
+    (( ${#request[@]} == base + 4 )) || return 1
+    [[ ${request[base]} = --settings-file && ${request[base+1]} = /* &&
+       ${request[base+2]} = --settings-id && ${request[base+3]} =~ ^[a-f0-9]{64}$ ]] || return 1
   fi
   preview=$(spin "Rechecking the serving requirements before Stop…" \
     bash -c 'unset PULSAR_LAUNCH_PLAN_OUT; exec "$@" </dev/null 2>/dev/null' _ \
@@ -810,7 +818,7 @@ check_start_before_stop() {
     ready) return 0 ;;
     weights)
       spin "Checking the prepared files before Stop…" bash -c 'exec "$@" </dev/null >/dev/null 2>&1' _ \
-        "$REPO_DIR/scripts/check-weights.sh" "${request[@]}" || {
+        "$REPO_DIR/scripts/check-weights.sh" "${request[@]:0:base}" || {
           [ "$?" != 130 ] || return 130
           python3 -m scripts.terminal_format --status fail "✗" \
             "The prepared files could not be verified. Review the plan again." >&2

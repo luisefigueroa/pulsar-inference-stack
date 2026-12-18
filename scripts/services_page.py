@@ -236,6 +236,9 @@ class Page:
             return "the selected spec conflicts with the inventory"
         if start_unsupported(row):
             return "this Stack cannot start its recipe"
+        from scripts.serve_recovery import restart_blocker
+        if reason := restart_blocker(row, self.repo_root if self.from_home else None, self.inventory):
+            return reason
         nodes = row["geometry"]["nodes"]
         if nodes == 1:
             if not service.get("node_id"):

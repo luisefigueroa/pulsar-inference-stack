@@ -1146,18 +1146,29 @@ commands take no `--placement-nodes`, and a suggested start keeps it.
 
 ### Recipe identity and deployment settings
 
-Start immediately rechecks the actual model files, image, recipe, geometry,
-placement, capacity and ownership. Recipe or image changes require another
-spec. Deployment settings such as API port, served name and placement remain
-separately configurable through the deployment overlay.
+Start checks the model files, image, recipe, geometry, placement, capacity
+and ownership. The deployment overlay sets site defaults, including the port
+and served name.
 
-Schema-2 recipes explicitly freeze container parameters and literal environment,
-including multi-node `NCCL_IB_QPS_PER_CONNECTION`. Supported execution changes
-use `--override-file` and produce a new effective spec ID, displayed as a modified
-recipe. The selected catalog entry and its historical measurements are unchanged.
-The immutable private launch plan records site bindings. Observation verifies
-actual configuration against that plan; a Stack commit change does not require
-restarting a container. See [the public contract](CONTRACT.md) for exact fields.
+For a supported vLLM recipe, open **Serve a model… → Change plan… →
+Launch settings…**. Select context, concurrency, cache size, port or served
+name. **Advanced settings…** shows available batch, caching and parser
+controls. **Review launch** checks the combination. Inspect the changes,
+effective spec ID and pending checks before you start. **Cancel** discards
+the current edit. **Reset changes** restores the recipe and site defaults.
+A fresh Serve always starts from these defaults.
+
+Use [one-launch settings](CONTRACT.md#one-launch-settings) for the same
+review from the command line. Keep the settings file until Start completes.
+If an edited launch needs a busy port, check the listener before you
+approve a separate Stop. Restart can replay only a matching recipe and
+endpoint. Use a fresh Serve to review changes.
+
+A changed execution recipe gets a new effective ID. Port and served name
+changes affect only the private launch plan. The catalog entry and its
+measurements stay unchanged. The legacy `--override-file` option remains
+available separately. Observation checks the recorded configuration.
+A Stack commit change alone requires no restart.
 
 ## Send your first API request
 

@@ -15,7 +15,9 @@ up_usage() {
 usage: pulsar start SPEC_ID [options]
 
   --spec-file FILE       Use an explicit workbench candidate
-  --override-file FILE   Explicit typed execution changes; report a modified recipe
+  --settings-file FILE   Review one launch with typed settings and --dry-run
+  --settings-id ID       Require this review for Start with --settings-file
+  --override-file FILE   Legacy recipe changes. Cannot be combined with launch settings
   --memory-estimate-file FILE  Explicit estimate of resident weights for this spec
   --memory-estimate-id ID      Require the previously reviewed estimate digest
   --dry-run             Check prerequisites without launching
@@ -39,7 +41,8 @@ case "${1:-}" in -h|--help) up_usage; exit 0 ;; esac
 
 NAME="${1:-}"
 unset PULSAR_OVERRIDE_FILE PULSAR_EFFECTIVE_SPEC_ID
-unset PULSAR_MEMORY_ESTIMATE_JSON
+unset PULSAR_MEMORY_ESTIMATE_JSON _PULSAR_SETTINGS_JSON _PULSAR_SETTINGS_ID _PULSAR_SETTINGS_PROFILE
+SETTINGS_FILE="" SETTINGS_ID=""
 [ -n "$NAME" ] || usage_die "usage: pulsar start SPEC_ID [options]; see ./pulsar start --help"
 shift
 
@@ -49,7 +52,9 @@ MEMORY_ESTIMATE_FILE="" MEMORY_ESTIMATE_ID=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --placement-nodes) [ -n "${2:-}" ] || usage_die "--placement-nodes requires an ordered node list"; PLACEMENT_NODES="$2"; shift ;;
-    --override-file) [ "$#" -ge 2 ] || usage_die "--override-file requires a JSON file"; export PULSAR_OVERRIDE_FILE="$2"; shift ;;
+    --settings-file) [[ -z $SETTINGS_FILE && -n ${2:-} && $2 != --* ]] || usage_die "supply one --settings-file FILE"; SETTINGS_FILE=$2; shift ;;
+    --settings-id) [[ -z $SETTINGS_ID && ${2:-} =~ ^[0-9a-f]{64}$ ]] || usage_die "supply one --settings-id digest"; SETTINGS_ID=$2; shift ;;
+    --override-file) [ -n "${2:-}" ] || usage_die "--override-file requires a JSON file"; export PULSAR_OVERRIDE_FILE="$2"; shift ;;
     --spec-file) [ "$#" -ge 2 ] || usage_die "--spec-file requires a file"; export PULSAR_SPEC_FILE="$2"; shift ;;
     --memory-estimate-file) [ "$#" -ge 2 ] && [ -n "$2" ] || usage_die "--memory-estimate-file requires a file"; MEMORY_ESTIMATE_FILE="$2"; shift ;;
     --memory-estimate-id) [ "$#" -ge 2 ] && [ -n "$2" ] || usage_die "--memory-estimate-id requires a digest"; MEMORY_ESTIMATE_ID="$2"; shift ;;
@@ -82,6 +87,15 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+if [ -n "$SETTINGS_FILE" ]; then
+  [ -z "${PULSAR_OVERRIDE_FILE:-}" ] || usage_die "choose --settings-file or --override-file"
+  [[ $DRY = 1 || -n $SETTINGS_ID ]] || usage_die "preview --settings-file with --dry-run first, then supply --settings-id"
+  _PULSAR_SETTINGS_JSON=$(python3 -m scripts.launch_review freeze "$SETTINGS_FILE") || usage_die "cannot read --settings-file"
+  export _PULSAR_SETTINGS_JSON
+  export _PULSAR_SETTINGS_ID="$SETTINGS_ID" START_BLOCKER_SETTINGS_FILE="$SETTINGS_FILE"
+elif [ -n "$SETTINGS_ID" ]; then
+  usage_die "--settings-id requires --settings-file"
+fi
 if [ "$DRY" = 1 ] && [ "$_pulsar_mcp_start_preview" = 1 ]; then
   # The command can report its plan, but must not export it to a configured path.
   unset PULSAR_LAUNCH_PLAN_OUT
@@ -190,6 +204,14 @@ else
       --spec "$CONF_PATH" "${SERVING_NODE_IDS[@]}") \
       || usage_die "start does not run this recipe on $PLACEMENT_NODES: ${placement_refusal:-the placement could not be judged}"
   fi
+fi
+if [ -n "$SETTINGS_FILE" ]; then
+  review_nodes=()
+  if [ "$NODES" = 1 ]; then review_nodes=("$SINGLE_NODE_ID")
+  else review_nodes=("${SERVING_NODE_IDS[@]}"); fi
+  _PULSAR_SETTINGS_ID=$(python3 -m scripts.launch_review bind "$CONF_PATH" "$CLUSTER_TOPOLOGY_ID" \
+    "$PORT" "$SERVED_NAME" "${MASTER_PORT:-29500}" "${review_nodes[@]}") || die "launch settings review failed"
+  export _PULSAR_SETTINGS_ID
 fi
 resolve_spec_decode "$SPEC_MODE"
 SPEC_REVIEW_CELL="${SPEC_REVIEW_STATUS:-not specified}"
@@ -612,7 +634,7 @@ memory_reason() {
 # Flare checks each rank's subtotal and system reserve in its host preflight.
 if [ "$REPLACING" = 1 ]; then
   echo "SKIP  memory    rechecked after the previous service is removed"
-  start_check info memory "rechecked after the previous service is removed"
+  start_check info memory "rechecked after the previous service is removed" --deferred
 elif [ "$SERVING_ENGINE" != flare ]; then
   m_err=$(mktemp "${TMPDIR:-/tmp}/pulsar-memory.XXXXXX")
   set +e
@@ -655,9 +677,9 @@ elif [ "$SERVING_ENGINE" != flare ]; then
 fi
 
 # --- port: after the existence check; a service being replaced frees its port ---
-if [ "$REPLACING" = 1 ]; then
+if [[ $REPLACING = 1 && -z $SETTINGS_FILE ]]; then
   echo "SKIP  port      rechecked after the previous service is removed"
-  start_check info port "rechecked after the previous service is removed"
+  start_check info port "rechecked after the previous service is removed" --deferred
 else
   check_start_ports
 fi
@@ -685,7 +707,7 @@ if [ "$NODES" -gt 1 ] && [ "$SERVING_ENGINE" != flare ]; then
   if [ "$SKIP_PF" != 1 ]; then
     if [ "$DRY" = 1 ]; then
       echo "PASS  preflight would run before launch"
-      start_check info preflight "would run before launch"
+      start_check info preflight "would run before launch" --deferred
     else
       echo "│  running cluster preflight…"
       preflight_flags=("${PLACEMENT_ARGS[@]}")
