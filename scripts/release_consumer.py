@@ -247,8 +247,8 @@ def spec_shell_values(
             str(pipeline_parallel),
         ]
     served_name = overlay_entry.get("served_name")
-    if not isinstance(served_name, str) or not served_name:
-        fail("overlay served_name is missing")
+    if not isinstance(served_name, str) or not served_name or served_name.startswith("-"):
+        fail("overlay served_name is missing or looks like an option")
     port = overlay_entry.get("port")
     if isinstance(port, bool) or not isinstance(port, int):
         fail("overlay port must be an integer")
@@ -585,14 +585,14 @@ def cmd_shell_values(
         spec = load_release(repo_root, spec_id, releases_root=releases_root)
     selected_spec_id = spec['spec_id']
     selected_document = spec
+    document = os.environ.get('_PULSAR_SETTINGS_JSON')
     if spec['schema_version'] in (2, 3):
         from release_spec.serving import apply_overrides, load_json as load_contract_json
         override = os.environ.get('PULSAR_OVERRIDE_FILE')
+        if override and document:
+            fail('choose --settings-file or --override-file')
         if override:
             spec = apply_overrides(spec, load_contract_json(override))
-        previous = os.environ.get('PULSAR_EFFECTIVE_SPEC_ID')
-        if previous and previous != spec['spec_id']:
-            fail('effective recipe changed after selection; review the override again')
     overlay_file = (
         pathlib.Path(overlay_path)
         if overlay_path not in (None, "")
@@ -600,12 +600,28 @@ def cmd_shell_values(
     )
     overlay = load_overlay(overlay_file)
     entry = overlay_for_spec(overlay, selected_document)
+    binding = None
+    if document:
+        from scripts.launch_review import resolved_profile, profile_id
+        spec, updated = resolved_profile(selected_document, json.loads(document), entry)
+        binding = profile_id(selected_document, spec, entry)
+        if os.environ.get('_PULSAR_SETTINGS_PROFILE', binding) != binding:
+            fail('deployment changed after selection. Repeat the settings review.')
+        entry = updated
+    if spec['schema_version'] in (2, 3):
+        from scripts.container_runtime import check_launch_policy
+        check_launch_policy(selected_document, spec, _releases_root(repo_root, releases_root))
+        previous = os.environ.get('PULSAR_EFFECTIVE_SPEC_ID')
+        if previous and previous != spec['spec_id']:
+            fail('effective recipe changed after selection; review the override again')
     repo = image_repo_from_reference(
         image_repo or os.environ.get("VLLM_IMAGE_MAINLINE")
     )
     variables = spec_shell_values(
         spec, entry, repo, active_platform_id=active_platform_id or None
     )
+    if binding:
+        variables['_PULSAR_SETTINGS_PROFILE'] = binding
     variables['CONF_NAME'] = selected_spec_id
     variables['SPEC_REVIEW_STATUS'] = (selected_document.get('review') or {}).get('status') or 'not specified'
     variables['PULSAR_EFFECTIVE_SPEC_ID'] = spec['spec_id'] if spec['schema_version'] in (2, 3) else ''

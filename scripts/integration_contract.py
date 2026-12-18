@@ -10,7 +10,7 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from release_spec import catalog_policy, flare, flare_requirements as requirements
+from release_spec import catalog_policy, launch_settings, flare, flare_requirements as requirements
 from release_spec.schema import FLARE_PLAN_KIND
 from release_spec.serving_requirements import FLARE_ACCESS, SCHEMA_VERSION as REQUIREMENTS_VERSION
 from release_spec.serving import SUPPORTED_SPEC_SCHEMAS
@@ -76,6 +76,11 @@ def contract() -> dict:
         'memory_estimate_schema_versions': [1],
         'serving_guard_schema_versions': [1, 2],
         'serving_engines': {'vllm': {'default': True, 'spec_schema_versions': [2, 3],
+                                     'launch_settings': {
+                                         'schema_version': launch_settings.SCHEMA_VERSION, 'kind': launch_settings.KIND,
+                                         'file_option': '--settings-file', 'review_option': '--settings-id',
+                                         'fields': sorted(set(launch_settings.FLAGS) | launch_settings.SITE),
+                                         'cache_modes': ['auto', 'bytes_per_gpu'], 'speculative_decoding': 'locked'},
                                      'catalog_supported': catalog_policy.CATALOG_SUPPORTED['vllm']},
                             'flare': {'default': False, 'version': flare.VERSION, 'stage': 'prototype',
                                       'spec_schema_versions': [2], 'launch_plan_schema_version': 7,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -26,7 +27,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         spec = serving.load_spec(args.spec_file)
-        if args.override_file:
+        if document := os.environ.get("_PULSAR_SETTINGS_JSON"):
+            from release_spec.launch_settings import resolve
+            spec, _ = resolve(spec, json.loads(document))
+        elif args.override_file:
             spec = serving.apply_overrides(spec, serving.load_json(args.override_file))
         if spec["spec_id"] != args.effective_spec_id:
             raise ValueError("effective spec changed before selecting the memory estimate")

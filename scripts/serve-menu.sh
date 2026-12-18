@@ -398,6 +398,8 @@ build_plan() {
   PLAN_START="" PLAN_START_RC=0
   local spec="$1" line name rest rc again=1 file
   local -a args=(--spec-id "$spec") previews=() hf=() command=() inventory=()
+  local -a settings=()
+  [ -z "$settings_file" ] || settings=(--settings-file "$settings_file")
   [ -z "$NODE" ] || args+=(--node "$NODE")
   [ -z "$SOURCE" ] || args+=(--source "$SOURCE")
   [ -z "$FILES_NODE" ] || args+=(--files-node "$FILES_NODE")
@@ -415,7 +417,7 @@ build_plan() {
     # The list arrives on descriptor 3 and each preview reads /dev/null: a
     # preview that reads its standard input (ssh to a remote node does) must
     # not take the previews still to run. Gum's spinner keeps the terminal.
-    printf '%s' "$CATALOG" | serve_plan previews "${args[@]}" >"$WORK/preview-commands" || {
+    printf '%s' "$CATALOG" | serve_plan previews "${args[@]}" "${settings[@]}" >"$WORK/preview-commands" || {
       rc=$?
       [ "$rc" = 130 ] || printf 'Preview commands unavailable. Nothing changed.\n' >&2
       return "$rc"
@@ -460,15 +462,75 @@ build_plan() {
   mapfile -t inventory < <(inventory_args)
   COMPOSE_ARGS=("${args[@]}" "${previews[@]}" "${hf[@]}" "${inventory[@]}")
   [ -z "$SERVE_PATH" ] || COMPOSE_ARGS+=(--from-home)
-  printf '%s' "$CATALOG" | serve_plan compose "${COMPOSE_ARGS[@]}" --out "$PLAN"
+  printf '%s' "$CATALOG" | serve_plan compose "${COMPOSE_ARGS[@]}" "${settings[@]}" --out "$PLAN"
 }
 COMPOSE_ARGS=()
+
+# Keep a draft until Review launch validates all fields together. Cancel
+# leaves the plan and its reviewed settings file unchanged.
+settings_menu() {
+  local draft=$1
+  shift
+  python3 -m scripts.settings_menu --plan "$PLAN" --repo-root "$REPO_DIR" \
+    ${COLUMNS_SEEN:+--width "$COLUMNS_SEEN"} "$@" <<<"$draft"
+}
+
+edit_launch_settings() {
+  local draft=$launch_edits page=main title rows action label header current choice rc value result
+  local -a actions=() labels=() headers=() values=()
+  rebuild=0
+  while true; do
+    rows=$(settings_menu "$draft" --page "$page") || return $?
+    title=${rows%%$'\n'*}
+    actions=() labels=() headers=() values=()
+    while IFS=$'\t' read -r action label header current; do
+      actions+=("$action")
+      labels+=("${label//$'\x1f'/$'\n'}")
+      headers+=("$header")
+      values+=("$current")
+    done <<<"${rows#*$'\n'}"
+    choice=$(_UI_MENU_PATH="${1:+$1 › $title}" _UI_KEEP_PARENT=1 PULSAR_CHOOSE_DEFAULT=0 \
+      choose_index "$title" "${labels[@]}") || {
+        rc=$?
+        [[ $rc != 90 && $rc != 130 ]] || return "$rc"
+        choice=0
+      }
+    action=${actions[$choice]}
+    case "$action" in
+      cancel) return 0 ;;
+      back) if [[ $page = advanced || $page = kv_cache ]]; then page=main; else page=advanced; fi ;;
+      reset) draft='{}' ;;
+      open:*) page=${action#open:} ;;
+      review)
+        result=$(settings_menu "$draft" --review) || {
+          [ "$?" != 130 ] || return 130
+          continue
+        }
+        launch_edits=$draft settings_file=$result rebuild=1
+        return 0 ;;
+      *)
+        value=""
+        if [ -n "${headers[$choice]}" ]; then
+          value=$(prompt_input "${headers[$choice]}" "" "${values[$choice]}") || {
+            [ "$?" != 130 ] || return 130
+            continue
+          }
+        fi
+        result=$(settings_menu "$draft" --edit "$action" --text="$value") || {
+          [ "$?" != 130 ] || return 130
+          continue
+        }
+        draft=$result
+        if [ "$page" = kv_cache ]; then page=main; elif [ "$page" != main ]; then page=advanced; fi ;;
+    esac
+  done
+}
 
 change_menu() {
   local key a b choice rc path="${SERVE_PATH:+$SERVE_PATH › $1 › Change the plan}"
   [ -z "$SELECTED_SPEC" ] || path="$SERVE_PATH › Change the plan"
   local -a labels=() actions=() destinations=() names=()
-  local nodes=0 files=0 archive=0 source=- image=- copy=0 rows
+  local nodes=0 files=0 archive=0 launch=0 source=- image=- copy=0 rows
   rows=$(serve_plan facts --plan "$PLAN") || {
     [ "$?" != 130 ] || return 130
     printf 'Plan details unavailable. Nothing changed.\n' >&2
@@ -479,6 +541,7 @@ change_menu() {
     case "$key" in
       image) image=$a copy=$b ;;
       nodes) nodes=$a ;;
+      launch) launch=$a ;;
       files) files=$a ;;
       archive) archive=$a ;;
       source) source=$a ;;
@@ -491,6 +554,9 @@ change_menu() {
     if [ -n "$NODE" ]; then labels+=("Serving machines…"); actions+=(node); fi
   elif [[ -n $NODE && $NODE != *,* ]]; then
     labels+=("Serve it on another machine…"); actions+=(node)
+  fi
+  if [[ $launch = 1 && ( $MODE = serve || $MODE = switch ) ]]; then
+    labels+=("Launch settings…"); actions+=(launch)
   fi
   if [ "$files" = 1 ] && [ "$source" = restore ]; then
     labels+=("Download the files instead of restoring them"); actions+=(download)
@@ -528,6 +594,7 @@ change_menu() {
         rm -f -- "$WORK/files.json"
         forget_inventory
       fi ;;
+    launch) edit_launch_settings "$path"; return $? ;;
     download) SOURCE=download ;;
     archive) SOURCE=archive ;;
     pull) IMAGE_SOURCE=pull ;;
@@ -630,6 +697,7 @@ diagnose_plan() {
 
 serve_recipe() {
   SPEC="$1" NODE="" SOURCE="" FILES_NODE="" IMAGE_SOURCE="" NOT_FOUND=()
+  local launch_edits='{}' settings_file=""
   local rc=0 action label PLAN_CHOICE rebuild=1 model="" rows
   local -a actions=() labels=() browse=()
   if [ "$MODE" = restart ]; then

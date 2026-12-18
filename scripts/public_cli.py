@@ -460,9 +460,22 @@ def dispatch(command, args):
         from scripts.start_blockers import read as read_blockers
         from scripts.start_checks import read as read_checks
         with tempfile.TemporaryDirectory(prefix='pulsar-start-result.') as temp:
+            review=Path(temp)/'review.json'
             path=Path(temp)/'result.json'; blockers=Path(temp)/'blockers.jsonl'; checks=Path(temp)/'checks.jsonl'
+            def add_review(target):
+                if review.exists():
+                    info = serving.load_json(review)
+                    # Successful replacement passed the launchers' final checks.
+                    # Keep the original deferrals in checks for the review history.
+                    completed = {"port", "memory"} if target.get("lifecycle_action") == "replace" else set()
+                    pending = [item["id"] for item in target["checks"]
+                               if item["outcome"] == "not_run"
+                               or (item.get("deferred") and item["id"] not in completed)]
+                    target.update(launch_settings=info, settings_id=info["settings_id"], pending_checks=pending)
+
             try:
                 execute('scripts/up.sh',args,env={**os.environ,'PULSAR_LAUNCH_RESULT_FILE':str(path),
+                                                  '_PULSAR_REVIEW_RESULT':str(review),
                                                   'PULSAR_START_BLOCKERS_FILE':str(blockers),
                                                   'PULSAR_START_CHECKS_FILE':str(checks)})
             except Cancelled as exc:
@@ -482,11 +495,15 @@ def dispatch(command, args):
             except RuntimeError as exc:
                 recorded=read_blockers(blockers)
                 if recorded:
-                    raise StartBlocked(str(exc),recorded,read_checks(checks)) from exc
+                    failure = StartBlocked(str(exc), recorded, read_checks(checks))
+                    add_review(failure.envelope_extra)
+                    raise failure from exc
                 # A failure without blocker records, such as image staging, keeps its code.
                 exc.envelope_extra={'checks':read_checks(checks)}
                 raise
-            return {**serving.load_json(path),'checks':read_checks(checks)}
+            result = {**serving.load_json(path), 'checks': read_checks(checks)}
+            add_review(result)
+            return result
     if command == 'model':
         if not args or args[0].startswith('-'):
             raise UsageError('command', 'pulsar model needs an operation such as acquire, prepare, info or restore; '
@@ -615,9 +632,11 @@ def main(argv=None):
             raise UsageError('command', 'a public command is required')
         # Interpret artifact paths at the user's working directory before
         # entering Stack's implementation directory.
-        path_flags={'--spec-file','--manifest','--manifest-out','--override-file','--overlay','--memory-estimate-file','--output-dir'}
+        path_flags={'--spec-file','--manifest','--manifest-out','--override-file','--settings-file','--overlay','--memory-estimate-file','--output-dir'}
         for index in range(1,len(argv)):
             if argv[index-1] in path_flags:
+                if argv[0] == "start" and (not argv[index] or argv[index].startswith("--")):
+                    raise UsageError(argv[index-1], "supply a file path")
                 argv[index]=str(Path(argv[index]).absolute())
         human_scripts={'start':'scripts/up.sh','stop':'scripts/down.sh',
                        'status':'scripts/status.sh','model':'scripts/model-library.sh'}
@@ -655,6 +674,7 @@ def main(argv=None):
             os.chdir(ROOT)
             os.execvp('bash', ['bash', str(ROOT/'scripts'/script), *argv[2:]])
         if argv[0] in human_scripts and (not json_output or any(a in ('--help','-h') for a in argv[1:])):
+            os.environ.pop('_PULSAR_REVIEW_RESULT', None)
             command=['bash',str(ROOT/human_scripts[argv[0]]),*argv[1:]]
             os.chdir(ROOT)
             os.execvp('bash',command)

@@ -670,6 +670,75 @@ and model mounts when available.
 
 ## Operator overrides
 
+### One-launch settings
+
+For a supported vLLM spec, read `serving_requirements.mutable_controls` and
+`constraints.settings` in `./pulsar models show "$SPEC" --json`. The integration
+contract advertises `serving_engines.vllm.launch_settings`. Each spec limits
+the available fields. Flare, guarded trials and historical specs have no editor.
+
+Use the complete selected spec ID. Keep settings free of credentials and paths.
+This example changes the API port for one launch.
+
+```sh
+printf '{"kind":"pulsar-launch-settings","schema_version":1,"selected_spec_id":"%s","settings":{"api_port":8100}}\n' "$SPEC" > settings.json
+./pulsar start "$SPEC" --settings-file settings.json --dry-run --json
+```
+
+Review `result.launch_settings` and the check outcomes. Set `REVIEWED_ID`
+to the complete `result.settings_id` from that review. Use the same placement
+for Start. The example assumes the default placement.
+
+```sh
+./pulsar start "$SPEC" --settings-file settings.json --settings-id "$REVIEWED_ID" --json
+```
+
+Start reads the document once. Omitted settings inherit recipe values and
+applicable site settings. Explicit values take precedence. Use one JSON object
+with exactly the four fields above. The compact encoding limit is 64 KiB.
+Unknown fields, duplicate keys, null values and mixed override formats fail.
+
+| Setting | Accepted input and constraints |
+| --- | --- |
+| `context_tokens` | Positive integer for input and output together. Reduce within known limits. An increase requires an exact reviewed combination. |
+| `max_concurrency`, `batch_tokens` | Positive integers. An explicit batch budget must cover the concurrency and, with chunked prefill disabled, the context. |
+| `kv_cache` | `{"mode":"auto"}` or `{"mode":"bytes_per_gpu","bytes":1073741824}`. Explicit bytes take priority. Automatic sizing retains the recipe's GPU memory utilization. |
+| `api_port`, `served_name` | Integer port 1–65535 or a single public model alias. Each changes the private launch plan only. |
+| `prefix_caching`, `automatic_tool_choice` | Boolean when supported. Automatic tool choice requires a tool parser. |
+| `tool_parser`, `reasoning_parser` | The listed parser name or `{"enabled":false}`. Disable automatic tool choice in the same edit when necessary. |
+
+Counts are at most 2³¹−1 and bytes at most 2⁶³−1. Integers exclude booleans.
+These limits describe inputs. Cache capacity remains unverified.
+An explicit resident-weight estimate must match the effective recipe ID.
+
+`launch_settings` contains the selected and effective spec IDs, defaults,
+resolved values, changed fields, available controls, API key requirement
+and review ID. The outer `spec_id` is the effective ID. `pending_checks`
+lists checks that Start deferred or could not reach. After a successful
+replacement, the original memory and port deferrals remain in `checks`
+and leave `pending_checks`. Prerequisite failures after resolution include
+the review and checks in `error`. Correct the blockers and repeat the review.
+
+Repeating all defaults preserves the recipe ID, argument order and metadata.
+Changing execution settings derives a candidate with its own ID. Catalog
+measurements apply to the selected recipe.
+
+The review ID binds the settings, selected source, policy, effective recipe,
+deployment, cluster and ordered nodes. It excludes key contents, timestamps
+and live memory. A mismatch requires a new preview. The ID grants no
+permission. Start checks live prerequisites again. With edited settings and
+`--replace`, Start defers a busy API or rendezvous port only if the active
+plan assigns that port to the same role and the running head matches
+the plan. Start checks both ports again after removal. Any other busy
+port or failed probe blocks removal. Review any separate Stop first.
+
+### Legacy overrides
+
+Do not combine `--override-file` with `--settings-file`. Speculative decoding
+stays fixed for catalog launches, including a catalog ID selected through
+`--spec-file`. A different draft, method or depth cannot be selected at launch.
+This restriction leaves observation and Stop of historical launches available.
+
 For vLLM, `pulsar start SPEC --override-file overrides.json` accepts a typed partial object
 over `engine_args`, `container_env`, and `container`. Arrays replace arrays;
 container object fields merge by name. Model, image, and geometry changes require
@@ -1128,8 +1197,8 @@ schema 1, existing fields, spec IDs and launch plans unchanged.
   Flare's cache limit names a mode. Its concurrency cannot exceed the signed
   limit. A spec without recorded context or parser information gives no
   assurance about those settings.
-- `mutable_controls` is empty. `constraints` explains this restriction and
-  lists applicable site settings, checks or unsupported actions. The object
+- `mutable_controls` lists supported [one-launch settings](#one-launch-settings).
+  `constraints` lists limits, site settings, checks and unsupported actions. The object
   contains no site paths, machine identities, credentials or live observations.
 
 Change note, 2026-11-10: each entry of `models list --json` and `models show
