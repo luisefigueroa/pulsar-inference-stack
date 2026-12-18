@@ -129,6 +129,7 @@ def flare_inputs(command, *, planning=False, live=False, allow_spec=False):
         command.add_argument("--spec", action=PlanOption, metavar="ID",
                              help="Check a frozen Flare spec without the draft inputs.")
         file("--spec-file", help="Use this candidate with its complete --spec ID.")
+        file("--settings-file", help="Check the launch settings for this frozen spec.")
     file("--draft", required=not allow_spec, help="Flare draft. Pin an image before planning.")
     file("--manifest", required=not allow_spec, help="Snapshot manifest for the prepared package.")
     file("--publisher", required=not allow_spec, help="Publisher verification file from the package.")

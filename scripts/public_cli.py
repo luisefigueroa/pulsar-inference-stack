@@ -475,6 +475,8 @@ def dispatch(command, args):
                                if item["outcome"] == "not_run"
                                or (item.get("deferred") and item["id"] not in completed)]
                     target.update(launch_settings=info, settings_id=info["settings_id"], pending_checks=pending)
+                    if info.get("preview_only"):
+                        target["preview_only"] = True
 
             try:
                 execute('scripts/up.sh',args,env={**os.environ,'PULSAR_LAUNCH_RESULT_FILE':str(path),

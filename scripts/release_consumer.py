@@ -317,9 +317,13 @@ def spec_shell_values(
         fail("spec identity.model_id is missing")
     if engine:
         defaults = requirements["defaults"]
-        if port != defaults["port"]["value"] or served_name != defaults["served_name"]["value"] or placement_node:
-            fail("Flare requires its core model name, port 8000 and the saved ring order")
-        variables.update(SERVING_ENGINE="flare", FLARE_RENDEZVOUS_PORT=str(requirements["constraints"]["rendezvous_port"]))
+        from release_spec.flare import validate_api_port
+        validate_api_port(port)
+        if served_name != defaults["served_name"]["value"] or placement_node:
+            fail("Flare requires its core model name and the saved ring order")
+        preview = port != defaults["port"]["value"] or "kv_cache_limit" in spec["recipe"]["engine"]
+        variables.update(SERVING_ENGINE="flare", FLARE_PREVIEW_ONLY="1" if preview else "0",
+                         FLARE_RENDEZVOUS_PORT=str(requirements["constraints"]["rendezvous_port"]))
     if isinstance(cache_root, str) and cache_root:
         variables["HF_CACHE"] = cache_root
     return variables

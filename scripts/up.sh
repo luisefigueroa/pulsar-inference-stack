@@ -146,6 +146,9 @@ acquire_model_library_lifecycle_lock shared
 SERVING_ENGINE=vllm
 load_conf "$NAME"
 if [ "$SERVING_ENGINE" = flare ]; then
+  if [[ $DRY != 1 && ( -n $SETTINGS_FILE || $FLARE_PREVIEW_ONLY = 1 ) ]]; then
+    usage_die "Flare settings are for preview only. Use --dry-run or start the original configuration."
+  fi
   [[ "$REPLACE$PULL_IMG$ACCEPT_MEM$SKIP_PF" = 0000 && -z "$MEMORY_ESTIMATE_FILE$MEMORY_ESTIMATE_ID" ]] \
     || usage_die "Flare needs staged images and a separate stop. Its host and memory checks cannot be overridden."
 fi
@@ -210,7 +213,7 @@ if [ -n "$SETTINGS_FILE" ]; then
   if [ "$NODES" = 1 ]; then review_nodes=("$SINGLE_NODE_ID")
   else review_nodes=("${SERVING_NODE_IDS[@]}"); fi
   _PULSAR_SETTINGS_ID=$(python3 -m scripts.launch_review bind "$CONF_PATH" "$CLUSTER_TOPOLOGY_ID" \
-    "$PORT" "$SERVED_NAME" "${MASTER_PORT:-29500}" "${review_nodes[@]}") || die "launch settings review failed"
+    "$PORT" "$SERVED_NAME" "${FLARE_RENDEZVOUS_PORT:-${MASTER_PORT:-29500}}" "${review_nodes[@]}") || die "launch settings review failed"
   export _PULSAR_SETTINGS_ID
 fi
 resolve_spec_decode "$SPEC_MODE"
@@ -822,6 +825,9 @@ if [ "$DRY" = 1 ]; then
       would_where+="${would_where:+, }$(human_node_name "${SERVING_NODE_INDEXES[$slot]:-$slot}") (rank $slot)"
     done
     would="start a $NODES-node service on $would_where"
+    if [[ $SERVING_ENGINE = flare && ( -n $SETTINGS_FILE || $FLARE_PREVIEW_ONLY = 1 ) ]]; then
+      would="preview only. This Stack cannot start the changed Flare configuration."
+    fi
   else
     would="start the service on ${SINGLE_NODE_HOSTNAME:-$(single_node_display)}"
   fi

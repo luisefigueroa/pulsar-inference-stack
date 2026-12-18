@@ -13,7 +13,7 @@ import tempfile
 from model_library.filesystem import NETWORK_FILESYSTEMS
 from model_library.planning import storage_reserve
 from release_spec import flare, flare_requirements as requirements
-from scripts import flare_prerequisites
+from scripts import flare_prerequisites, flare_preview
 from scripts import document_cli, flare_node, flare_plan, launch_review, release_consumer, topology_manifest
 from scripts.terminal_format import TerminalWriter, emit_status
 
@@ -240,7 +240,7 @@ def host_checks(plan, nodes, links):
 
 def collect(argv, execute):
     parser = document_cli.DocumentParser(prog="pulsar flare check", allow_abbrev=False,
-        usage="%(prog)s --spec ID [--spec-file FILE] [--check-site] [--json]\n"
+        usage="%(prog)s --spec ID [--spec-file FILE] [--settings-file FILE] [--check-site] [--json]\n"
               "       %(prog)s --draft FILE --manifest FILE --publisher FILE --inspection FILE [options] [--json]",
         description="Inspect four confirmed hosts. No downloads, launches or changes to trust. Keep JSON private.")
     document_cli.flare_inputs(parser, planning=True, live=True, allow_spec=True)
@@ -255,9 +255,15 @@ def collect(argv, execute):
             parser.error("--spec requires a complete 64-character spec ID")
         if args.spec_file == "":
             parser.error("--spec-file requires a file path")
-        return observe_spec(load_frozen(args.spec, args.spec_file), execute, check_site=args.check_site)
+        if args.settings_file == "":
+            parser.error("--settings-file requires a file path")
+        spec = load_frozen(args.spec, args.spec_file)
+        settings = launch_review.load_settings(args.settings_file) if args.settings_file is not None else None
+        return observe_spec(spec, execute, check_site=args.check_site, settings=settings)
     if args.spec_file is not None:
         parser.error("--spec-file requires --spec ID")
+    if args.settings_file is not None:
+        parser.error("--settings-file requires --spec ID")
     if not all(authoring):
         parser.error("supply --spec ID or all of --draft, --manifest, --publisher and --inspection")
     return observe(*document_cli.load_flare_plan_inputs(args), execute, check_site=args.check_site)
@@ -274,13 +280,13 @@ def load_frozen(spec_id, spec_file=None):
     return spec
 
 
-def write_targets(directory, ring, plan, *, check_site=False):
+def write_targets(directory, ring, plan, *, check_site=False, reviewed_site=None):
     # Keep identity and ping targets bound to the same saved membership.
     (directory/"ring.json").write_text(json.dumps(ring))
     for row in plan["ranks"]:
         placement = row["placement"]
         target = {"rank": row["rank"], "image": plan["image"], "head": plan["ranks"][0]["placement"]["control_ip"],
-                  **({"site_metadata": True} if check_site else {}),
+                  **({"site_metadata": reviewed_site or True} if check_site else {}),
                   **({"site": row["site"]} if "site" in row else {}),
                   "api_port": plan["runtime"]["api_port"],
                   "rendezvous_port": plan["runtime"]["rendezvous_port"],
@@ -289,15 +295,27 @@ def write_targets(directory, ring, plan, *, check_site=False):
 
 
 def observe(inputs, files, execute, *, expected_plan=None, check_site=False):
-    return _observe(lambda ring: flare_plan.compile_plan(*inputs, ring), files, execute, expected_plan, check_site)
+    return _observe(lambda ring: (flare_plan.compile_plan(*inputs, ring), None),
+                    files, execute, expected_plan, check_site)
 
 
-def observe_spec(spec, execute, *, expected_plan=None, check_site=False):
+def observe_spec(spec, execute, *, expected_plan=None, check_site=False, settings=None):
     """Use the same site overlay and placement rules as Start."""
     entry = launch_review.site_entry(spec, ROOT)
-    profile = release_consumer.spec_shell_values(spec, entry, spec["source"]["image_repository"])
-    return _observe(lambda ring: flare_plan.compile_frozen(spec, ring, api_port=int(profile["PORT"])),
-                    {}, execute, expected_plan, check_site)
+
+    def compile_plan(saved):
+        effective, bound, review = spec, entry, None
+        if settings is not None:
+            ring, _ = flare_preview.checked_ring(saved)
+            effective, bound, review = launch_review.review_profile(
+                spec, settings, entry, ring["topology_id"], [node["node_id"] for node in ring["nodes"]],
+                master_port=requirements.RENDEZVOUS_PORT, api_auth=True)
+        profile = release_consumer.spec_shell_values(effective, bound, effective["source"]["image_repository"])
+        targets = flare_plan.compile_frozen(effective, saved, api_port=int(profile["PORT"]),
+                                            selected_spec_id=spec["spec_id"])
+        return targets, review
+
+    return _observe(compile_plan, {}, execute, expected_plan, check_site)
 
 
 def _observe(compile_plan, files, execute, expected_plan, check_site):
@@ -306,7 +324,7 @@ def _observe(compile_plan, files, execute, expected_plan, check_site):
     if saved.get("status") != "saved" or not saved.get("topology"):
         raise RuntimeError("Flare needs confirmed membership. Check ./pulsar topology show.")
     try:
-        targets = compile_plan(saved)
+        targets, review = compile_plan(saved)
         plan = flare_plan.assess_plan(targets, saved, **files)
     except ValueError as exc:
         if getattr(exc, "field", "").startswith("topology") or isinstance(exc, topology_manifest.TopologyError):
@@ -318,7 +336,9 @@ def _observe(compile_plan, files, execute, expected_plan, check_site):
     started = now()
     with tempfile.TemporaryDirectory(prefix="pulsar-flare-check-") as scratch:
         directory = Path(scratch)
-        write_targets(directory, ring, plan, check_site=check_site)
+        # Keep the location used for the digest even if a child reloads the site environment.
+        reviewed_site = requirements.site_directory(os.environ.get("PULSAR_FLARE_DIR")) if review else None
+        write_targets(directory, ring, plan, check_site=check_site, reviewed_site=reviewed_site)
         observations = {} if check_site else None
         # This adapter leaves observations in scratch. Only the controller emits a report.
         execute("scripts/flare-check.sh", [directory, plan["topology_id"]], report=lambda _: False)
@@ -328,6 +348,8 @@ def _observe(compile_plan, files, execute, expected_plan, check_site):
         links = fabric(directory, ring)
     assessed = flare_plan.assess_plan(targets, saved, reports=reports, **files)
     extra = {}
+    if review is not None:
+        extra.update(launch_settings=review, settings_id=review["settings_id"])
     if targets["kind"] == flare.SPEC_CHECK_KIND:
         extra.update(kind=flare.SPEC_CHECK_KIND, schema_version=flare.SPEC_CHECK_SCHEMA_VERSION,
                      selected_spec_id=plan["selected_spec_id"], effective_spec_id=plan["effective_spec_id"],
@@ -366,6 +388,9 @@ def render(result):
     if result["kind"] == flare.SPEC_CHECK_KIND:
         writer.emit("Flare host check", role="heading")
         writer.field("Spec", result["selected_spec_id"][:12])
+        if "launch_settings" in result:
+            for line in launch_review.lines(result["launch_settings"], brief=True):
+                writer.emit(line)
         writer.field("Inspection", "The spec contains memory subtotals only. Detailed inspection was not run.")
         writer.field("API", "Inference requires a private key on rank 0.")
         if not site:

@@ -10,7 +10,7 @@ import tempfile
 import textwrap
 
 from model_library.state import checked_id
-from release_spec import launch_settings
+from release_spec import flare, launch_settings
 from release_spec.schema import require_public_string
 from scripts.terminal_format import TerminalWriter
 
@@ -34,12 +34,22 @@ ADVANCED = {
 LABELS = {**BASIC, **ADVANCED}
 
 
+def label(key, value):
+    if key == "kv_cache" and value and value["mode"] in flare.CACHE_MODES:
+        return "Shared cache"
+    return LABELS[key]
+
+
 def display(key, value):
     if value is None:
         return "engine default"
     if isinstance(value, bool):
         return "on" if value else "off"
     if key == "kv_cache":
+        if value["mode"] == "shared_tokens":
+            return f"{value['tokens']:,} tokens"
+        if value["mode"] in flare.CACHE_MODES:
+            return f"{value['mode']} mode"
         return "automatic" if value["mode"] == "auto" else f"{value['bytes']:,} bytes"
     if value == {"enabled": False}:
         return "off"
@@ -60,6 +70,9 @@ def options(control):
     elif control["type"] == "cache":
         if "auto" in control["modes"]:
             choices.append(("Size automatically", {"mode": "auto"}))
+        for mode in control["modes"]:
+            if mode in flare.CACHE_MODES and mode != "shared_tokens":
+                choices.append((f"Use {mode} mode", {"mode": mode}))
     elif control["type"] == "parser":
         choices = [("Use " + name, name) for name in control["choices"]]
         if control["can_disable"]:
@@ -70,10 +83,12 @@ def options(control):
 def prompt(key, control, current):
     if control["type"] == "string":
         return "Enter one public model name.", current or ""
-    if key == "kv_cache":
-        current = (current or {}).get("bytes")
     limit = control["maximum"]
-    unit = "Cache in bytes per GPU" if key == "kv_cache" else LABELS[key]
+    unit = LABELS[key]
+    if key == "kv_cache":
+        shared = "shared_tokens" in control["modes"]
+        current = (current or {}).get("tokens" if shared else "bytes")
+        unit = ("Shared cache in tokens for all requests and draft storage" if shared else "Cache in bytes per GPU")
     if key == "context_tokens":
         unit += " in tokens, including input and output"
     increase = control.get("reviewed_increase")
@@ -106,26 +121,31 @@ def rows(plan, draft, page):
         if page not in controls:
             raise ValueError("This setting is locked for this launch.")
         yield "back", "Back", ""
-        for i, (label, _) in enumerate(options(controls[page])):
-            yield f"{page}:{i}", label, ""
-        if page == "kv_cache" and "bytes_per_gpu" in controls[page]["modes"]:
-            yield page, "Set bytes per GPU…", "", *prompt(page, controls[page], draft.get(page, defaults.get(page)))
+        for i, (choice, _) in enumerate(options(controls[page])):
+            yield f"{page}:{i}", choice, ""
+        if page == "kv_cache":
+            shared = "shared_tokens" in controls[page]["modes"]
+            if shared or "bytes_per_gpu" in controls[page]["modes"]:
+                choice = "Set shared tokens…" if shared else "Set bytes per GPU…"
+                hint = "all requests and draft storage" if shared else ""
+                yield page, choice, hint, *prompt(page, controls[page], draft.get(page, defaults.get(page)))
         return
     yield ("cancel", "Cancel", "") if page == "main" else ("back", "Back", "")
-    for key, label in (BASIC if page == "main" else ADVANCED).items():
+    for key in (BASIC if page == "main" else ADVANCED):
         if key == DECODING and conflict:
             yield DECODING + ":default", "Turn speculative decoding back on", "off lacks review for these settings"
             continue
         if key not in controls:
             continue
         current = draft.get(key, defaults.get(key))
+        choice = label(key, current) + "…"
         hint = "default " + display(key, defaults[key]) if key in defaults else "engine default"
         if key in draft:
             hint = "this launch " + display(key, current) + " · " + hint
         if controls[key]["type"] in ("integer", "string"):
-            yield key, label + "…", hint, *prompt(key, controls[key], current)
+            yield key, choice, hint, *prompt(key, controls[key], current)
         else:
-            yield "open:" + key, label + "…", hint
+            yield "open:" + key, choice, hint
     if page == "main":
         review_hint = "check all settings together"
         locked = "speculative decoding needs paired review"
@@ -137,6 +157,8 @@ def rows(plan, draft, page):
             elif DECODING not in controls:
                 hint = f"{changed} changed · {locked}" if changed else locked
             yield "open:advanced", "Advanced settings…", hint
+        elif plan.get("engine") == "flare":
+            review_hint = "preview only · no steps will run" if draft else "only recipe defaults can start"
         else:
             review_hint = locked
         yield "reset", "Reset changes", ""
@@ -163,7 +185,10 @@ def edit(plan, draft, action, text):
     if key == DECODING and (text or index not in ("0", "1")):
         raise ValueError("Choose a speculative decoding mode from the menu.")
     if index:
-        value = options(control)[int(index)][1]
+        choices = options(control)
+        if text or index not in {str(i) for i in range(len(choices))}:
+            raise ValueError("Choose a value from the menu.")
+        value = choices[int(index)][1]
     elif control["type"] == "string":
         if not text or not text.isascii() or not text.isprintable() or text.strip() != text:
             raise ValueError("Enter one public model name.")
@@ -172,11 +197,18 @@ def edit(plan, draft, action, text):
         if not re.fullmatch(r"[0-9]{1,19}", text) or not control["minimum"] <= int(text) <= control["maximum"]:
             raise ValueError(prompt(key, control, None)[0])
         value = int(text)
+        if key == "api_port" and plan.get("engine") == "flare":
+            flare.validate_api_port(value)
         increase = control.get("reviewed_increase")
         if increase and value > control["reductions_through"] and value != increase["context_tokens"]:
             raise ValueError(prompt(key, control, None)[0])
         if key == "kv_cache":
-            value = {"mode": "bytes_per_gpu", "bytes": value}
+            if "shared_tokens" in control["modes"]:
+                value = {"mode": "shared_tokens", "tokens": value}
+            elif "bytes_per_gpu" in control["modes"]:
+                value = {"mode": "bytes_per_gpu", "bytes": value}
+            else:
+                raise ValueError("This cache setting is locked for this launch.")
     if value is None or value == plan["launch_defaults"].get(key):
         draft.pop(key, None)
     else:
@@ -220,12 +252,13 @@ def main():
             print(json.dumps(edit(plan, draft, args.edit, args.text)))
         else:
             writer = TerminalWriter(args.width)
-            print({"main": "Launch settings", "advanced": "Advanced settings", **LABELS}[args.page])
-            for action, label, hint, *field in rows(plan, draft, args.page):
+            title = {"main": "Launch settings", "advanced": "Advanced settings"}.get(args.page)
+            print(title or label(args.page, plan["launch_defaults"].get(args.page)))
+            for action, choice, hint, *field in rows(plan, draft, args.page):
                 # Neither catalog values nor site defaults can add rows or fields to Gum's input.
-                if any(item and not item.isprintable() for item in (label, hint, *field)):
+                if any(item and not item.isprintable() for item in (choice, hint, *field)):
                     raise ValueError("A setting contains a control character.")
-                print(action, card(writer, label, hint), *field, sep="\t")
+                print(action, card(writer, choice, hint), *field, sep="\t")
     except (OSError, ValueError) as exc:
         TerminalWriter(args.width, stream=sys.stderr).emit(f"Check launch settings. {exc}")
         return 1

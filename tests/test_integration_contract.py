@@ -51,6 +51,14 @@ class IntegrationContract(unittest.TestCase):
         self.assertEqual(engine['spec_check'], {
             'operation': 'flare.check', 'selector': '--spec', 'spec_file_option': '--spec-file',
             'kind': 'pulsar-flare-spec-check', 'schema_version': 1})
+        self.assertEqual(engine['launch_plan_schema_version'], 7)
+        self.assertEqual(engine['launch_settings'], {
+            'kind': 'pulsar-launch-settings', 'schema_version': 1,
+            'file_option': '--settings-file', 'preview_only': True,
+            'operations': ['flare.check', 'start'], 'start_option': '--dry-run',
+            'fields': ['api_port', 'kv_cache', 'max_concurrency'],
+            'cache_modes': ['memory', 'context', 'concurrency', 'shared_tokens'], 'cache_scope': 'shared_tokens',
+            'kv_cache_limit_schema_version': 1, 'preview_plan_schema_version': 8})
         self.assertEqual(engine['image_stage'], {
             'operation': 'image.stage', 'selector': 'SPEC', 'review_option': '--plan-id',
             'sources': ['--pull', '--export-tag']})

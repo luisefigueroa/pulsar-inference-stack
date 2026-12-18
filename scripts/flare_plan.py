@@ -93,21 +93,20 @@ def compile_plan(draft, manifest, publisher, inspection, ring=None):
     return _compile(*flare.package_inputs(draft, manifest, publisher, inspection), ring)
 
 
-def compile_frozen(spec, ring, *, api_port):
-    """Bind the frozen selection and its ordered targets, excluding host observations."""
+def compile_frozen(spec, ring, *, api_port, selected_spec_id=None):
+    """Bind the selected ID, effective recipe and ordered targets, excluding host observations."""
     spec = serving.verify_spec(spec)
     if "engine" not in spec["recipe"]:
         serving.invalid("spec", "expected a frozen Flare spec")
     binding = spec["recipe"]["package"]
     memory = [{"subtotal_bytes": total} for total in binding["memory_subtotals"]]
-    plan = _compile(flare.frozen_preview(spec), binding, memory, ring)
-    if api_port != plan["runtime"]["api_port"]:
-        serving.invalid("port", "Flare requires the selected recipe's API port")
+    plan = _compile(flare.frozen_preview(spec), binding, memory, ring, api_port=api_port)
     return {**plan, "kind": flare.SPEC_CHECK_KIND, "schema_version": flare.SPEC_CHECK_SCHEMA_VERSION,
-            "selected_spec_id": spec["spec_id"], "effective_spec_id": spec["spec_id"]}
+            "selected_spec_id": selected_spec_id if selected_spec_id is not None else spec["spec_id"],
+            "effective_spec_id": spec["spec_id"]}
 
 
-def _compile(preview, binding, memory, ring):
+def _compile(preview, binding, memory, ring, *, api_port=flare_preview.API_PORT):
     recipe = preview["recipe"]
     engine = recipe["engine"]
     core = engine["core"]
@@ -129,7 +128,7 @@ def _compile(preview, binding, memory, ring):
     for index, estimate in enumerate(memory):
         node = placement[index] if placement else None
         address = placement[0]["control_ip"] if placement else "<rank-0-control-ip>"
-        row = flare_preview.rank_template(preview, index, address, node["devices"] if node else None)
+        row = flare_preview.rank_template(preview, index, address, node["devices"] if node else None, api_port=api_port)
         # Even prestaged peers open the core cache. Keep it outside the immutable snapshot.
         row["argv"].extend(["--core-cache", CORE_CACHE])
         row["writable_mount_targets"] = {"core_cache": CORE_CACHE}
@@ -156,7 +155,7 @@ def _compile(preview, binding, memory, ring):
         "runtime": {"platform": PLATFORM, "uid": UID, "gid": GID,
                     "seccomp_sha256": SECCOMP_SHA256, "pull": "never", "read_only_root": True,
                     "stop_signal": "SIGTERM", "stop_timeout_seconds": 60,
-                    "api_port": flare_preview.API_PORT, "rendezvous_port": flare_preview.RENDEZVOUS_PORT},
+                    "api_port": api_port, "rendezvous_port": flare_preview.RENDEZVOUS_PORT},
         "ranks": ranks,
     }
 

@@ -491,7 +491,50 @@ The spec ID covers the manifest, image digest, geometry, container settings and 
 It also covers the publisher name, envelope digest, proxy ABI and four memory subtotals.
 The engine fixes the verified offline execution mode and the container policy below.
 Change a recipe by freezing a new candidate. Start refuses overrides, replacement, image pulls, memory overrides and skipped preflight.
-Deployment settings must preserve the core model ID, API port 8000 and the original rank order.
+Keep the core model ID and original rank order. Start uses API port 8000.
+Use [Flare settings previews](#preview-flare-launch-settings) to check another port, concurrency or shared cache budget.
+
+### Preview Flare launch settings
+
+Read `result.serving_engines.flare.launch_settings` in `./pulsar contract --json`.
+Require `preview_only: true` for this workflow. Use a frozen spec and its full ID.
+The following checks contact the selected hosts. Keep their results private.
+
+```sh
+printf '{"kind":"pulsar-launch-settings","schema_version":1,"selected_spec_id":"%s","settings":{"api_port":8123,"max_concurrency":4,"kv_cache":{"mode":"shared_tokens","tokens":131072}}}\n' "$SPEC" > settings.json
+./pulsar flare check --spec "$SPEC" --spec-file candidate.json --settings-file settings.json --json
+./pulsar start "$SPEC" --spec-file candidate.json --settings-file settings.json --dry-run --json
+```
+
+Omit a field to keep its recipe or site default. Explicit settings take precedence.
+
+| Field | Accepted values and scope |
+| --- | --- |
+| `api_port` | Rank zero accepts ports 1 through 65535 except 29800. The rendezvous port stays fixed at 29800. A port change preserves the spec ID. |
+| `max_concurrency` | Use a positive integer within the signed limit. The same value applies on all four ranks. |
+| `kv_cache` | Use `{"mode":"memory"}`, `{"mode":"context"}`, `{"mode":"concurrency"}` or `{"mode":"shared_tokens","tokens":131072}`. Stack accepts 1 through 2147483647 shared tokens. |
+
+The [Flare cache](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/docs/cli-design.md#runtime-memory-limits)
+includes draft storage. Requests share the budget. Page rounding and the prepared prefill chunk can limit usable capacity.
+A preview cannot verify capacity. Flare has no per-request `context_tokens` setting here.
+The package fixes parser behavior. The adapter locks speculative decoding and rejects other edits.
+
+Compare `launch_settings` and `settings_id` in both results.
+The review binds the site directory, source, settings, ordered machines, topology and ports.
+It excludes credentials and changing host observations. Repeat the review if a binding changes.
+A settings ID does not authorize execution. Image staging has its own review and accepts no settings file.
+
+Changing concurrency or cache changes the effective spec ID.
+The recipe keeps `engine.max_concurrency`. A nondefault cache adds `engine.kv_cache_limit`
+with `schema_version: 1` and the fields from `kv_cache`.
+Omit the extension for the original `memory` mode. Unchanged configurations keep their schema-7 plans.
+A changed port, effective recipe or nondefault cache produces a private schema-8 dry-run plan.
+Stack reconstructs the permitted changes before it accepts that plan.
+
+Start refuses all Flare settings files outside a dry run, including files that repeat defaults.
+A nondefault site port or cache extension also prevents Start without a settings file.
+A successful preview returns `preview_only: true` in the Start result for these cases.
+Stack cannot save a schema-8 preview as a service.
 
 ### Prepare Flare snapshot access
 
@@ -592,6 +635,8 @@ Only run Start with authority to execute the image and the signed package.
    They receive no API key. The inspector has no network.
    Before inspection, the container checks access to the full mounted tree as user 10001.
    Rank reports must match the signed package, devices and distinct GPUs.
+   Stack compares reported parser kinds, prompt encoder, token limits and sampling details across ranks.
+   Missing details remain unknown. Investigate conflicting values before retrying. Errors omit the raw reports.
 3. Stack saves a private schema-7 launch plan. Rank zero starts first, then the three peers join.
    Each container uses `--prestaged --offline --verify-weights`, read-only inputs and root, unlimited locked memory and a 64 MiB writable [temporary cache](https://docs.docker.com/engine/storage/tmpfs/).
    Docker drops all capabilities and prevents privilege escalation. Only rank zero mounts the API key file.
@@ -750,7 +795,8 @@ and model mounts when available.
 For a supported vLLM spec, read `serving_requirements.mutable_controls` and
 `constraints.settings` in `./pulsar models show "$SPEC" --json`. The integration
 contract advertises `serving_engines.vllm.launch_settings`. Each spec limits
-the available fields. Flare, guarded trials and historical specs have no editor.
+the available fields. Guarded trials and historical specs have no editor.
+Flare has separate [preview controls](#preview-flare-launch-settings).
 
 Use the complete selected spec ID. Keep settings free of credentials and paths.
 This example changes the API port for one launch.
@@ -814,7 +860,7 @@ Speculative decoding proposes tokens for the main model to verify. For a
 reviewed vLLM pair, On uses the selected algorithm and all its parameters.
 Off removes only that speculative configuration. A named draft snapshot
 cannot be left unused. Recipes with no On configuration have no switch.
-Flare launch settings remain fixed in the current adapter.
+The Flare adapter keeps speculative decoding fixed.
 
 Check `result.launch_settings.launch_controls.speculative_decoding` in a
 settings preview. A matching pair offers only `on` and `off`. To turn it off,
@@ -1295,10 +1341,11 @@ schema 1, existing fields, spec IDs and launch plans unchanged.
 - `defaults` records declared values or an unknown status with its reason.
   vLLM argument values retain their original spelling and units. Context
   and batch limits count tokens. An explicit vLLM cache size applies per GPU.
-  Flare's cache limit names a mode. Its concurrency cannot exceed the signed
+  Flare's cache limit names a mode or a shared token count. Its concurrency cannot exceed the signed
   limit. A spec without recorded context or parser information gives no
   assurance about those settings.
 - `mutable_controls` lists supported [one-launch settings](#one-launch-settings).
+  Flare lists its preview fields separately in `preview_controls` and leaves `mutable_controls` empty.
   `constraints` lists limits, site settings, checks and unsupported actions. The object
   contains no site paths, machine identities, credentials or live observations.
 
@@ -1460,6 +1507,7 @@ before relying on a command or format.
 | `baseline_policies`, `baseline_policy_digest` | Supported baseline suites and their fixed policy digests. The legacy field names baseline-v1's digest. |
 | `catalog` | The maintainer decides membership (`authority`). Admission version 1 (`admission_schema_version`) adds `engine-policy` to `required_checks`. State, review, evidence and launch compatibility remain independent. |
 | `serving_engines.<name>.catalog_supported` | Whether the engine supports catalog publication. This is true for vLLM and false for the Flare prototype. |
+| `serving_engines.flare.launch_settings` | [Preview controls](#preview-flare-launch-settings), cache units, supported operations and preview plan schema. |
 | `diagnostics` | Optional assessments; they never change catalog membership. |
 | `error_codes`, `exit_statuses` | The tables above. An `exit_status` is an integer, or the string `128+signal`. |
 | `start_blocker_codes` | The codes `start --json` reports in `error.details`, described below. |

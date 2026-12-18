@@ -1,4 +1,5 @@
 """One-launch edits with local catalog fixtures and the Serve command doubles."""
+import io
 import json
 import os
 from pathlib import Path
@@ -270,6 +271,179 @@ done
         self.serve(["Change plan…", "Back", "Cancel"], "--ready")
         self.assertNotIn("Launch settings…", self.menus()[1])
         self.assertFalse(any(line.startswith("start ") for line in self.commands()))
+
+
+class FlareEditor(Harness):
+    def setUp(self):
+        from scripts import serve_plan
+        from tests.test_serving_requirements import Requirements
+        super().setUp()
+        self.enterContext(mock.patch.dict(os.environ, PULSAR_RELEASES_ROOT="", PULSAR_OVERLAY_PATH=""))
+        fixture = Requirements()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        ring, self.names, self.live, self.row, self.prepare = fixture.grant_preview()
+        self.topology.write_text(json.dumps(ring.topology))
+        self.selected = fixture.spec
+        self.sid = self.selected["spec_id"]
+        self.topology_id = self.live["topology_id"]
+        (self.root / "releases" / (self.sid + ".json")).write_text(json.dumps(self.selected))
+        self.plan = self.compose()
+        self.assertFalse(self.plan["blocked"])
+        self.assertIn("go", dict(serve_plan.choices(self.plan)))
+
+    def compose(self, path=None, preview=None):
+        from scripts import serve_plan
+        plan = serve_plan.compose(self.row, [self.row], names=self.names, inventory=self.live,
+                                  previews={"prepare": envelope(self.prepare), "start": preview})
+        plan.update(review=serve_plan.review_identity(self.row, [self.row], self.names),
+                    membership={"id": self.topology_id})
+        serve_plan.review_settings(plan, self.row, self.root, path, preview, self.topology_id, from_home=True)
+        return plan
+
+    def preview(self, draft):
+        from scripts import launch_review
+        entry = launch_review.site_entry(self.selected, self.root)
+        info = launch_review.review(self.selected, document(self.selected, **draft), entry, self.topology_id,
+                                    self.names.order, 29800, api_auth=True)
+        return envelope(dict(selected_spec_id=self.sid, spec_id=info["effective_spec_id"],
+                             lifecycle_action="dry-run", settings_id=info["settings_id"], launch_settings=info))
+
+    def test_cache_modes_and_numeric_units_follow_the_controls(self):
+        draft = {}
+        main = {action: title for action, title, *_ in editor.rows(self.plan, draft, "main")}
+        self.assertEqual(set(main), {"cancel", "max_concurrency", "open:kv_cache", "api_port", "reset", "review"})
+        self.assertEqual(main["open:kv_cache"], "Shared cache…")
+        actions = {title: action for action, title, *_ in editor.rows(self.plan, draft, "kv_cache")}
+        self.assertNotIn("Set bytes per GPU…", actions)
+        for mode in ("context", "concurrency", "memory"):
+            editor.edit(self.plan, draft, actions[f"Use {mode} mode"], "")
+            self.assertEqual(draft, {} if mode == "memory" else {"kv_cache": {"mode": mode}})
+        for key, text in (("kv_cache", "0"), ("kv_cache", "2147483648"), ("kv_cache", "2GiB"),
+                          ("kv_cache:-1", ""), ("kv_cache:2", "123"), ("max_concurrency", "33"),
+                          ("served_name", "alias"), ("context_tokens", "1024"), ("api_port", "65536"),
+                          ("api_port", "29800")):
+            with self.subTest(key=key, text=text), self.assertRaises(ValueError):
+                editor.edit(self.plan, draft, key, text)
+        self.assertEqual(draft, {})
+        editor.edit(self.plan, draft, actions["Set shared tokens…"], "8192")
+        self.assertEqual(draft, {"kv_cache": {"mode": "shared_tokens", "tokens": 8192}})
+        _, _, hint, header, current = list(editor.rows(self.plan, draft, "kv_cache"))[-1]
+        self.assertIn("draft storage", hint)
+        self.assertIn("tokens", header)
+        self.assertEqual(current, "8192")
+        editor.edit(self.plan, draft, actions["Use default"], "")
+        self.assertEqual(draft, {})
+
+    def test_preview_keeps_grants_visible_but_cannot_run_any_step(self):
+        from scripts import serve_plan
+        draft = {"max_concurrency": 8, "kv_cache": {"mode": "shared_tokens", "tokens": 8192}, "api_port": 8100}
+        path = editor.review(self.root, self.plan, draft, self.root)
+        preview = self.preview(draft)
+        with mock.patch.dict(os.environ, MASTER_PORT="8100"):
+            plan = self.compose(path, preview)
+        self.assertEqual(plan["launch_settings"], preview["result"]["launch_settings"])
+        self.assertTrue(plan["launch_settings"]["preview_only"])
+        self.assertEqual(set(dict(serve_plan.choices(plan))), {"cancel", "change", "details"})
+        with self.assertRaises(ValueError):
+            serve_plan.prepare_only(plan)
+        self.assertEqual(len(plan["steps"][0]["facts"]["flare_grants"]), 2)
+        for render in (serve_plan.render, serve_plan.decision):
+            for width in (32, 44, 80):
+                screen = render(plan, width=width)
+                self.assertTrue(all(len(line) <= width for line in screen.splitlines()), screen)
+                text = " ".join(screen.split())
+                for part in ("preview only", "Shared cache", "8,192 tokens", "8100", "private API key", "10001"):
+                    self.assertIn(part, text)
+                for part in ("Cache per GPU", "without a key", "No API key required"):
+                    self.assertNotIn(part, text)
+        saved = self.root / "preview.json"
+        saved.write_text(json.dumps(plan))
+        for args in (["steps"], ["command", "--step", "0"], ["command", "--step", "1"], ["stop-request"]):
+            with mock.patch("sys.stderr", io.StringIO()) as error, mock.patch("sys.stdout", io.StringIO()) as out:
+                self.assertEqual(serve_plan.main([*args, "--repo-root", str(self.root), "--plan", str(saved)]), 2)
+                self.assertIn("preview only", error.getvalue())
+                self.assertEqual(out.getvalue(), "")
+
+    def test_missing_or_untrusted_preview_never_restores_runnable_defaults(self):
+        from scripts import serve_plan
+        draft = {"api_port": 8100}
+        path = editor.review(self.root, self.plan, draft, self.root)
+        bad = self.preview(draft)
+        bad["result"]["launch_settings"]["api_auth"] = False
+        for preview in (None, bad, self.preview({"api_port": 8123})):
+            plan = self.compose(path, preview)
+            self.assertTrue(plan["blocked"])
+            self.assertNotIn("launch_settings", plan)
+            self.assertEqual(set(dict(serve_plan.choices(plan))), {"cancel", "change", "details"})
+
+    def test_restoring_the_site_port_cannot_promote_an_earlier_preview(self):
+        from scripts import serve_plan
+        plan = self.compose(preview=envelope(dict(lifecycle_action="dry-run", preview_only=True)))
+        self.assertTrue(plan["preview_only"])
+        self.assertIn("different settings", " ".join(plan["blocked"]))
+        self.assertFalse({"go", "ready"} & dict(serve_plan.choices(plan)).keys())
+
+    def test_site_port_blocks_serve_and_restart_even_without_an_editor_file(self):
+        from scripts import release_consumer, serve_plan, serve_recovery
+        def restart():
+            plan = dict(self.plan, restart=True, blocked=[], steps=[{"kind": "stop"}, self.plan["steps"][-1]])
+            serve_plan.review_settings(plan, self.row, self.root, None, None, self.topology_id, from_home=True)
+            return plan
+
+        reviewed = restart()
+        self.assertFalse(reviewed["blocked"])
+        serve_recovery.reviewed_start(reviewed, [], root=self.root)
+        overlay = release_consumer.default_overlay()
+        overlay["defaults"]["port"] = 8100
+        (self.root / release_consumer.OVERLAY_FILENAME).write_text(json.dumps(overlay))
+        with self.assertRaisesRegex(ValueError, "site settings changed"):
+            serve_recovery.reviewed_start(reviewed, [], root=self.root)
+        for plan in (self.compose(), restart()):
+            self.assertIn("8100", " ".join(plan["blocked"]))
+            self.assertTrue(plan["preview_only"])
+            self.assertFalse({"go", "ready"} & dict(serve_plan.choices(plan)).keys())
+
+    def test_selected_nondefault_cache_cannot_start_without_an_editor_file(self):
+        from scripts import serve_plan
+        extended, _ = launch_settings.resolve(self.selected, document(self.selected, kv_cache={"mode": "context"}))
+        sid = extended["spec_id"]
+        (self.root / "releases" / (sid + ".json")).write_text(json.dumps(extended))
+        row = catalog.project(extended, Store(self.root / "state"), catalog_spec_ids={sid})
+        plan = serve_plan.compose(row, [row], names=self.names, inventory=self.live)
+        self.assertIn("preview only", " ".join(plan["blocked"]))
+        serve_plan.review_settings(plan, row, self.root, None, None, self.topology_id, from_home=True)
+        self.assertTrue(plan["preview_only"])
+        self.assertIn("cache", " ".join(plan["blocked"]))
+        self.assertFalse({"go", "ready"} & dict(serve_plan.choices(plan)).keys())
+
+    def test_serve_can_preview_shared_tokens_then_reset_before_any_action(self):
+        from tests.test_serve_menu import changes
+        record, minutes, kept = changes()
+        self.save_changes(dict(record, topology_id=self.topology_id), minutes, kept)
+        self.entries(self.row)
+        self.inventory(self.live)
+        self.fixture("prepare-plan", envelope(self.prepare))
+        image = image_plan(*[(i, "ok") for i in range(4)])
+        image.update(model=self.sid, image=self.selected["source"]["image_repository"] + "@" + self.row["image"]["digest"],
+                     mode="pull-exact-digest", topology_id=self.topology_id, preview=True, state="ok",
+                     selected_spec_id=self.sid, effective_spec_id=self.sid, target_ranks=[])
+        self.fixture("image-plan", envelope(image))
+        self.fixture("start-plan", envelope({}))
+        preview = self.preview({"kv_cache": {"mode": "shared_tokens", "tokens": 8192}, "api_port": 8100})
+        self.fixture("start-plan", preview, nth=2)
+        result = self.run_menu([*OPEN, "Shared cache…", "Set shared tokens…", "8192", "API port…", "8100",
+                                "Review launch", *OPEN, "Reset changes", "Review launch", "Cancel"],
+                               "--selected-spec", self.sid, PULSAR_MENU_PARENT="Home", COLUMNS="44", PULSAR_COLOR="never")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Shared cache", [menu[0] for menu in self.menus()])
+        self.assertIn("8,192 tokens", " ".join(result.stdout.split()))
+        self.assertIn("preview only", " ".join(result.stdout.split()))
+        self.assertIn("Start model", self.menus()[-1])
+        self.assertEqual(sum("Start model" in menu for menu in self.menus()), 2)
+        self.assertEqual(self.ran(), [])
+        starts = [line for line in self.commands() if line.startswith("start ")]
+        self.assertEqual(["--settings-file" in line for line in starts], [False, True, False])
 
 
 class BeforeStop(Harness):

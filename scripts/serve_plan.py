@@ -1723,8 +1723,8 @@ def review_identity(row: dict, entries: list[dict], names: NodeNames) -> list[st
     lines = [f"Selected spec  {prefix}", f"Recipe  {recipe_text(row['geometry'], unit='machine')}"]
     requirements = row.get("serving_requirements", {})
     if requirements.get("engine") == "flare":
-        lines.append(flare_summary(requirements))
-        lines.append("Speculative decoding is locked. Flare runs the selected recipe.")
+        lines.append("Recipe defaults  " + flare_summary(requirements))
+        lines.append("Speculative decoding is locked.")
     for role, member in members(row).items():
         home = (member.get("home") or {}).get("node_id")
         location = names(home) if home else "no recorded location"
@@ -1733,13 +1733,38 @@ def review_identity(row: dict, entries: list[dict], names: NodeNames) -> list[st
     return lines
 
 
+def review_flare_settings(plan, requirements, entry, settings_file):
+    """Restrict the entire plan when Start can only preview this configuration."""
+    from release_spec import flare_requirements
+    from release_spec.normalize import canonical_json_digest
+    defaults = requirements["defaults"]
+    if defaults["cache_limit"]["value"] != flare_requirements.KV_CACHE_LIMIT:
+        reason = "This Flare cache setting is for preview only. Choose a recipe with memory mode to start."
+    elif entry["port"] != defaults["port"]["value"]:
+        reason = (f"Flare API port {entry['port']} is for preview only. "
+                  f"Set the site port to {defaults['port']['value']} to start.")
+    elif settings_file:
+        reason = "Flare edits are for preview only. Reset changes to serve the recipe defaults."
+    else:
+        # The site port must still be usable immediately before Stop.
+        if any(step["kind"] == "stop" for step in plan["steps"]):
+            plan["restart_site"] = canonical_json_digest(entry)
+        return
+    plan["preview_only"] = True
+    plan["blocked"].append(reason)
+
+
 def review_settings(plan, row, repo, settings_file, preview, topology_id, *, from_home):
     """Offer edits only for the current catalog selection. Bind them to Start's preview."""
+    requirements = row.get("serving_requirements", {})
+    flare = is_flare(row)
     if plan.get("ready_only") or plan.get("restart") or plan.get("already"):
         if settings_file:
             raise ValueError("launch settings apply only to a fresh Serve or Switch")
-        return
-    if not row.get("serving_requirements", {}).get("mutable_controls"):
+        # A Flare restart must check the site port before it can stop the service.
+        if not (flare and plan.get("restart")):
+            return
+    if not (requirements.get("mutable_controls") or (flare and requirements.get("preview_controls"))):
         if settings_file:
             raise ValueError("this recipe does not allow launch settings")
         return
@@ -1748,7 +1773,14 @@ def review_settings(plan, row, repo, settings_file, preview, topology_id, *, fro
     try:
         selected = release_consumer.load_release(repo, plan["spec_id"])
         entry = launch_review.site_entry(selected, repo)
-        pairs = speculative_modes.reviews_for(selected)
+        if flare:
+            review_flare_settings(plan, requirements, entry, settings_file)
+            launch, error = envelope_result(preview)
+            if (launch or error or {}).get("preview_only") and not plan.get("preview_only"):
+                raise ValueError("The Flare preview used different settings. Review the plan again.")
+        if plan.get("restart"):
+            return
+        pairs = {} if flare else speculative_modes.reviews_for(selected)
         plan["launch_controls"] = launch_settings.controls(selected, pairs=pairs)
         plan["launch_defaults"] = launch_review.defaults(selected, entry, pairs=pairs)
         if pairs:
@@ -1764,10 +1796,12 @@ def review_settings(plan, row, repo, settings_file, preview, topology_id, *, fro
         # never a credential. A change forces another preview before Start or Stop.
         confirmed = reported.get("launch_settings")
         auth = confirmed.get("api_auth") if isinstance(confirmed, dict) else None
-        if type(auth) is not bool:
+        if type(auth) is not bool or (flare and not auth):
             raise ValueError("Start could not confirm API access. Review the launch again.")
+        master = (requirements["constraints"]["rendezvous_port"] if flare
+                  else int(os.environ.get("MASTER_PORT") or "29500"))
         expected = launch_review.review(selected, serving.load_json(path), entry, topology_id, plan["serving"],
-                                        int(os.environ.get("MASTER_PORT") or "29500"), api_auth=auth)
+                                        master, api_auth=auth)
         if (reported.get("launch_settings") != expected or reported.get("settings_id") != expected["settings_id"]
                 or (launch is not None and (launch.get("selected_spec_id") != plan["spec_id"]
                     or launch.get("spec_id") != expected["effective_spec_id"]
@@ -1784,6 +1818,8 @@ def review_settings(plan, row, repo, settings_file, preview, topology_id, *, fro
             plan["pending_checks"] = pending
         if plan.get("port_conflicts"):
             raise ValueError("A port is busy. Choose a free port or check the service before a separate Stop.")
+        if plan.get("preview_only"):
+            return
         for index, step in enumerate(plan["steps"]):
             if step["kind"] == "start":
                 if pending and index not in plan.setdefault("projected", []):
@@ -1792,6 +1828,8 @@ def review_settings(plan, row, repo, settings_file, preview, topology_id, *, fro
                 step["command"].extend(["--settings-file", path, "--settings-id", expected["settings_id"]])
                 step["shown"] = shlex.join(step["command"])
     except (OSError, ValueError) as exc:
+        if flare:
+            plan["preview_only"] = True
         plan["blocked"].append(clean(str(exc)))
 
 
@@ -1822,11 +1860,14 @@ def review_heading(out: TerminalWriter, plan: dict, *, brief=False) -> None:
         if plan.get("pending_checks"):
             out.emit("Pending checks  " + ", ".join(plan["pending_checks"]))
     elif not brief and plan.get("launch_controls") and not plan.get("ready_only"):
-        out.emit("Change plan to edit launch settings.")
-        if "speculative_decoding" in plan["launch_controls"]:
-            out.emit("Speculative decoding is on. You can turn it off in Advanced settings.")
+        if plan.get("engine") == "flare":
+            out.emit("Change plan to preview Flare settings. Only the recipe defaults can start.")
         else:
-            out.emit("Speculative decoding is locked. No paired review matches these settings.")
+            out.emit("Change plan to edit launch settings.")
+            if "speculative_decoding" in plan["launch_controls"]:
+                out.emit("Speculative decoding is on. You can turn it off in Advanced settings.")
+            else:
+                out.emit("Speculative decoding is locked. No paired review matches these settings.")
     if plan.get("modified_service"):
         out.emit("The observed service used a modified recipe.", role="warn")
 
@@ -1870,6 +1911,10 @@ def render(plan: dict, *, width: int | None = None) -> str:
     out = TerminalWriter(width=width, stream=output)
     review_heading(out, plan)
     out.blank()
+    if plan.get("preview_only"):
+        for reason in plan["blocked"]:
+            out.emit(reason, "Blocked: ", "  ", prefix_role="fail")
+        return output.getvalue().replace(KEEP, " ")
     if plan.get("already"):
         # "Nothing to do" only when it runs on the machines chosen.
         out.emit(plan["already"] + ("" if plan.get("elsewhere") else " Nothing to do."))
@@ -1931,7 +1976,8 @@ def choices(plan: dict) -> list[tuple[str, str]]:
     found = [("cancel", "Cancel")]
     home = bool(plan.get("review"))
     browse = [("details", "Recipe details…" if home else "Details")]
-    if home and plan.get("membership") and plan.get("serving") and not plan.get("ready_only") and not plan.get("launch_settings"):
+    if (home and plan.get("membership") and plan.get("serving") and not plan.get("ready_only")
+            and not plan.get("launch_settings") and not plan.get("preview_only")):
         browse.append(("diagnose", "Diagnose startup problems…"))
     if plan.get("already"):
         return found + browse
@@ -2702,6 +2748,12 @@ def main(argv: list[str] | None = None) -> int:
         plan = load_json(args.plan)
         if not isinstance(plan, dict) or plan.get("kind") != PLAN_KIND:
             raise ValueError("the plan could not be read")
+        if plan.get("preview_only") and args.command not in ("render", "model", "facts", "choices"):
+            raise ValueError("Flare edits are for preview only. No step can run.")
+        if (plan.get("engine") == "flare" and plan.get("restart_site")
+                and args.command in ("steps", "command", "stop-request")):
+            from scripts.serve_recovery import require_site
+            require_site(plan, args.repo_root)
         if args.command == "render" and args.grants:
             step, = [s for s in plan["steps"] if s["kind"] == "prepare"]
             if plan["blocked"] or not step["facts"].get("flare_grants") or not step.get("storage_review"):

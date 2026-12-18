@@ -1152,6 +1152,12 @@ Add `--check-site` to inspect site metadata. Rank zero requires a private key fo
 [separate staging commands](CONTRACT.md#from-a-frozen-spec).
 Serve never pulls a Flare image.
 
+For a supported Flare selection, open **Change plan… → Launch settings…**.
+Preview the API port, concurrency and shared token cache. Choose **Review launch** to inspect the result.
+While edits are active, Serve cannot run any step. **Reset changes** returns to the recipe and site defaults.
+Start requires port 8000 and the original memory mode.
+See [Preview Flare launch settings](CONTRACT.md#preview-flare-launch-settings) for CLI checks and limits.
+
 Review each [snapshot permission](CONTRACT.md#prepare-flare-snapshot-access),
 including the original files if their machine serves a rank.
 **Grant read access** allows user 10001 to read the listed files and enter their directories.
