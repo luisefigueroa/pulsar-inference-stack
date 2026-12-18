@@ -91,16 +91,23 @@ def check_launch_policy(selected, effective, catalog_root=None):
     """New launches check both catalogs, even when selected with --spec-file."""
     if selected["spec_id"] == effective["spec_id"]:
         return
+    from release_spec import speculative_modes
     from release_spec.decoding_lock import check_decoding
-    root = Path(__file__).resolve().parents[1] / "releases"
+    root = speculative_modes.ROOT / "releases"
     active = catalog_root or os.environ.get("PULSAR_RELEASES_ROOT") or root
-    for catalog in {root, Path(active)}:
-        check_decoding(selected, effective, catalog)
+    reviews = {check_decoding(selected, effective, catalog) for catalog in {root, Path(active)}}
+    reviews.discard(None)
+    if len(reviews) > 1:
+        fail("speculative decoding review changed during selection")
+    return next(iter(reviews), None)
 
 
 def build_plan(spec, selected_spec_id, facts, prepared, *, selected_spec=None):
     plan = _build_plan(spec, selected_spec_id, facts, prepared, selected_spec=selected_spec)
-    check_launch_policy(plan["selected_spec"], plan["spec"])
+    review = check_launch_policy(plan["selected_spec"], plan["spec"])
+    if review:
+        plan["mode_review_sha256"] = review
+        plan["plan_id"] = canonical_json_digest({k: v for k, v in plan.items() if k != "plan_id"})
     return plan
 
 
@@ -241,6 +248,10 @@ def validate_plan(plan):
     if "engine" not in spec["recipe"]:
         rebuilt["api_auth"] = plan["api_auth"]
     rebuilt.pop("plan_id")
+    if "mode_review_sha256" in plan:
+        if plan["matches_selected_spec"] or "engine" in spec["recipe"] or "guard_run_id" in plan:
+            fail("unexpected speculative decoding review")
+        rebuilt["mode_review_sha256"] = digest(plan["mode_review_sha256"], "mode_review_sha256")
     if rebuilt != body:
         fail("launch plan differs from its validated inputs")
     return plan
@@ -295,7 +306,9 @@ def environment(plan, rank):
 def docker_argv(plan, rank, *, detach=False, include_secrets=True):
     spec = rank_spec(plan, rank)
     if include_secrets:
-        check_launch_policy(plan["selected_spec"], plan["spec"])
+        review = check_launch_policy(plan["selected_spec"], plan["spec"])
+        if review != plan.get("mode_review_sha256"):
+            fail("speculative decoding review changed. Repeat the launch review.")
     recipe = plan["spec"]["recipe"]
     c = recipe["container"]
     guard = c.get("guard")

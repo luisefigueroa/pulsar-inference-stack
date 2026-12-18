@@ -1675,6 +1675,7 @@ def review_identity(row: dict, entries: list[dict], names: NodeNames) -> list[st
     requirements = row.get("serving_requirements", {})
     if requirements.get("engine") == "flare":
         lines.append(flare_summary(requirements))
+        lines.append("Speculative decoding is locked. Flare runs the selected recipe.")
     for role, member in members(row).items():
         home = (member.get("home") or {}).get("node_id")
         location = names(home) if home else "no recorded location"
@@ -1693,13 +1694,16 @@ def review_settings(plan, row, repo, settings_file, preview, topology_id, *, fro
         if settings_file:
             raise ValueError("this recipe does not allow launch settings")
         return
-    from release_spec import serving, launch_settings
+    from release_spec import serving, launch_settings, speculative_modes
     from scripts import launch_review, release_consumer
     try:
         selected = release_consumer.load_release(repo, plan["spec_id"])
         entry = launch_review.site_entry(selected, repo)
-        plan["launch_controls"] = launch_settings.controls(selected)
-        plan["launch_defaults"] = launch_review.defaults(selected, entry)
+        pairs = speculative_modes.reviews_for(selected)
+        plan["launch_controls"] = launch_settings.controls(selected, pairs=pairs)
+        plan["launch_defaults"] = launch_review.defaults(selected, entry, pairs=pairs)
+        if pairs:
+            plan["has_mode_reviews"] = True
         if not settings_file:
             return
         path = str(Path(settings_file).absolute())
@@ -1755,7 +1759,11 @@ def review_heading(out: TerminalWriter, plan: dict, *, brief=False) -> None:
         if plan.get("pending_checks"):
             out.emit("Pending checks  " + ", ".join(plan["pending_checks"]))
     elif not brief and plan.get("launch_controls") and not plan.get("ready_only"):
-        out.emit("Change plan to edit launch settings. Speculative decoding is locked.")
+        out.emit("Change plan to edit launch settings.")
+        if "speculative_decoding" in plan["launch_controls"]:
+            out.emit("Speculative decoding is on. You can turn it off in Advanced settings.")
+        else:
+            out.emit("Speculative decoding is locked. No paired review matches these settings.")
     if plan.get("modified_service"):
         out.emit("The observed service used a modified recipe.", role="warn")
 

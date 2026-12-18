@@ -50,6 +50,35 @@ filename-to-`spec_id` binding. `check-new-specs.py` checks the catalog files the
 change adds, modifies, or deletes. The privacy scanner remains a separate
 mandatory publication safeguard.
 
+### Speculative mode reviews
+
+Publish the default recipe through ordinary catalog admission. A mode
+review is optional. Add it in a separate reviewed change to
+[`policy/speculative-modes.json`](../policy/speculative-modes.json).
+Keep raw evidence and approvals outside the public repository. Contribution
+packages do not carry mode reviews.
+
+The file has kind `pulsar-speculative-modes`, integer `schema_version` 1 and a
+`pairs` array. Each record has the following fields.
+
+| Field | Required value |
+| --- | --- |
+| `selected_spec_id` | Full ID of the selected catalog recipe with speculation enabled |
+| `settings` | Other typed execution edits shared by both modes, or `{}` for the original recipe. Exclude site and mode settings. |
+| `approved`, `reviewed_on` | Boolean `true` and calendar date `YYYY-MM-DD` |
+| `protocol_sha256`, `hardware_sha256` | Digests of the common predeclared test protocol and exact hardware conditions |
+| `on`, `off` | One object per mode with its effective `spec_id`, `accuracy` and `stability` both set to `"pass"`, and `evidence_sha256` |
+
+Use 64 lowercase hexadecimal characters for each digest. Verify the underlying
+evidence for each effective ID before approval. The public checks verify
+the assertion and both derived IDs. They cannot establish hardware results.
+Record a new pair for a changed execution configuration. Remove a pair to
+revoke it. Remove all its pairs when removing a catalog selection.
+
+Both catalog checkers validate the entire policy. A missing file grants no
+switches. Duplicate pairs or invalid records fail verification. See
+[operator behavior](CONTRACT.md#reviewed-speculative-decoding).
+
 ### Catalog admission
 
 The catalog checker, changed-file checker, `pulsar contribution verify` and

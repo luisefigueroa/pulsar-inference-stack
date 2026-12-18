@@ -1,4 +1,4 @@
-"""Resolve a single, strictly decoded launch settings document without site I/O.
+"""Resolve typed launch settings against the selected recipe and reviewed mode policy.
 
 A missing setting inherits the exact recipe tokens. A missing parser has no
 reviewed choices, so it has no control. An existing parser can be retained or
@@ -141,7 +141,7 @@ def _constraints(selected, values):
     return result
 
 
-def controls(selected: dict) -> dict:
+def controls(selected: dict, *, edits=None, pairs=None) -> dict:
     """Describe editable fields for a verified selection. Ambiguous recipes stay locked."""
     if not _supported(selected):
         return {}
@@ -149,7 +149,19 @@ def controls(selected: dict) -> dict:
         values, _ = _read(selected)
     except serving.SpecValidationError:
         return {}
-    return _constraints(selected, values)
+    controls = _constraints(selected, values)
+    from . import speculative_modes
+    if pairs is None:
+        pairs = speculative_modes.reviews_for(selected)
+    if pairs:
+        try:
+            other = {k: v for k, v in (edits or {}).items() if k not in SITE and k != "speculative_decoding"}
+            effective, _ = resolve_execution(selected, other)
+        except ValueError:
+            return controls  # Allow the operator to correct a partially edited combination.
+        if effective["spec_id"] in pairs:
+            controls["speculative_decoding"] = {"type": "mode", "choices": ["on", "off"]}
+    return controls
 
 
 def _number(value, maximum, path):
@@ -217,6 +229,12 @@ def _tokens(name, value):
 
 def resolve(selected: dict, document: dict) -> tuple[dict, dict]:
     """Return a canonical effective spec and only the site fields supplied by the caller."""
+    effective, site, _, _ = resolve_review(selected, document)
+    return effective, site
+
+
+def resolve_review(selected, document):
+    """Use one policy snapshot for the resolved mode, choices and review ID."""
     selected = serving.verify_spec(selected)
     serving.closed(document, {"kind", "schema_version", "selected_spec_id", "settings"}, "launch_settings")
     if (document["kind"] != KIND or type(document["schema_version"]) is not int
@@ -227,9 +245,28 @@ def resolve(selected: dict, document: dict) -> tuple[dict, dict]:
     edits = document["settings"]
     if not isinstance(edits, dict):
         invalid("settings", "expected an object")
+    mode = edits.get("speculative_decoding")
     if "speculative_decoding" in edits:
-        invalid("settings.speculative_decoding", "locked without a reviewed mode pair")
-    if not edits:
+        serving.choice(mode, ("on", "off"), "settings.speculative_decoding")
+        edits = {k: v for k, v in edits.items() if k != "speculative_decoding"}
+    effective, site = resolve_execution(selected, edits) if edits else (selected, {})
+    from . import speculative_modes
+    pairs = speculative_modes.reviews_for(selected)
+    pair = pairs.get(effective["spec_id"])
+    if mode is not None:
+        if not pair:
+            invalid("settings.speculative_decoding", "speculative decoding is locked. No reviewed pair matches "
+                    "these execution settings. Restore the original mode or undo the other edits.")
+        if mode == "off":
+            effective = speculative_modes.plain_spec(effective)
+            if effective["spec_id"] != pair[0]:
+                invalid("settings.speculative_decoding", "the plain recipe differs from its review")
+    return effective, site, pairs, pair[1] if pair else None
+
+
+def resolve_execution(selected, edits):
+    """Derive the on-side recipe without consulting policy, also used to validate pairs."""
+    if not edits and "engine" in selected["recipe"]:
         return selected, {}
     if not _supported(selected):
         invalid("settings", "launch edits are unavailable for Flare and guarded recipes")

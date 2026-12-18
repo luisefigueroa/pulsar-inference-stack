@@ -40,7 +40,7 @@ HELP
 case "${1:-}" in -h|--help) up_usage; exit 0 ;; esac
 
 NAME="${1:-}"
-unset PULSAR_OVERRIDE_FILE PULSAR_EFFECTIVE_SPEC_ID
+unset PULSAR_OVERRIDE_FILE PULSAR_EFFECTIVE_SPEC_ID _PULSAR_MODE_REVIEW
 unset PULSAR_MEMORY_ESTIMATE_JSON _PULSAR_SETTINGS_JSON _PULSAR_SETTINGS_ID _PULSAR_SETTINGS_PROFILE
 SETTINGS_FILE="" SETTINGS_ID=""
 [ -n "$NAME" ] || usage_die "usage: pulsar start SPEC_ID [options]; see ./pulsar start --help"
@@ -232,6 +232,9 @@ if [ "$NODES" -eq 1 ]; then
 fi
 if [ "${PULSAR_EFFECTIVE_SPEC_ID:-$NAME}" != "$NAME" ]; then
   echo "│  Modified recipe: ${PULSAR_EFFECTIVE_SPEC_ID}"
+  if [ -n "${_PULSAR_MODE_REVIEW:-}" ]; then
+    echo "│  Speculative decoding off · paired review ${_PULSAR_MODE_REVIEW:0:12}"
+  fi
   echo "│  Selected spec: $NAME; its measurements are reference only"
 else
   echo "│  recipe=exact selected spec"

@@ -853,6 +853,7 @@ load_spec_profile() {
   # shellcheck disable=SC1090
   eval "$output"
   export PULSAR_EFFECTIVE_SPEC_ID
+  if [ -n "${_PULSAR_MODE_REVIEW:-}" ]; then export _PULSAR_MODE_REVIEW; fi
   if [ -n "${_PULSAR_SETTINGS_JSON:-}" ]; then export _PULSAR_SETTINGS_PROFILE; fi
   CONF_SOURCE=spec
   CONF_PATH="${PULSAR_SPEC_FILE:-$releases_root/${spec_id}.json}"
@@ -1907,12 +1908,16 @@ if os.environ.get('PULSAR_MEMORY_ESTIMATE_JSON'):
     from release_spec.memory_estimate import parse, validate_frozen
     facts['memory_estimate']=validate_frozen(parse(os.environ['PULSAR_MEMORY_ESTIMATE_JSON'].encode()),spec)
 plan=build_plan(spec,selected,facts,json.loads(os.environ['PULSAR_PREPARED_SET_JSON']),selected_spec=selected_document)
+if plan.get('mode_review_sha256') != os.environ.get('_PULSAR_MODE_REVIEW'):
+    raise SystemExit('speculative decoding review changed. Repeat the launch review.')
 pathlib.Path(sys.argv[1]).write_text(json.dumps(plan,sort_keys=True,indent=2)+'\n')
 result_path=os.environ.get('PULSAR_LAUNCH_RESULT_FILE')
 if result_path:
     result=dict(service_id=plan['service_id'],
         selected_spec_id=selected,spec_id=plan['spec_id'],matches_selected_spec=plan['matches_selected_spec'],
         effective_spec=plan['spec'],lifecycle_action=plan['lifecycle_action'])
+    if 'mode_review_sha256' in plan:
+        result['mode_review_sha256']=plan['mode_review_sha256']
     if 'memory_estimate' in plan:
         result['memory_estimate_id']=plan['memory_estimate']['estimate_id']
     pathlib.Path(result_path).write_text(json.dumps(result))
