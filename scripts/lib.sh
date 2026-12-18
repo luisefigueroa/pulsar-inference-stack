@@ -1916,6 +1916,8 @@ if result_path:
     result=dict(service_id=plan['service_id'],
         selected_spec_id=selected,spec_id=plan['spec_id'],matches_selected_spec=plan['matches_selected_spec'],
         effective_spec=plan['spec'],lifecycle_action=plan['lifecycle_action'])
+    if plan['schema_version'] == 8:
+        result['preview_only']=True
     if 'mode_review_sha256' in plan:
         result['mode_review_sha256']=plan['mode_review_sha256']
     if 'memory_estimate' in plan:

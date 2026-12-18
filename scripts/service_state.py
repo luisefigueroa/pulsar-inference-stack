@@ -74,12 +74,18 @@ def _others(store, plan):
     return others
 
 
+def _validate_for_save(plan):
+    validate_plan(plan)
+    if plan["schema_version"] == 8:
+        raise ValueError("Cannot record a preview-only Flare plan as a service")
+
+
 def check_save(store, plan):
     """Raise RecordedElsewhere when save would refuse PLAN, changing nothing:
     for a step that must not run when the save will refuse, such as --replace
     removing the old service."""
     with store.lock(name='services.lock'):
-        validate_plan(plan)
+        _validate_for_save(plan)
         others = _others(store, plan)
         if others:
             raise RecordedElsewhere(others)
@@ -89,7 +95,7 @@ def save(store, plan):
     # Callers may share the lifecycle lock; serialize index compare/write/remove
     # separately, without upgrading the lifecycle lock held by a foreground run.
     with store.lock(name='services.lock'):
-        validate_plan(plan)
+        _validate_for_save(plan)
         # One service per spec, decided here, under the lock every save and
         # retire takes, so two Starts of one spec at once cannot both record
         # one. A guarded trial and a one-node service keep their own rules.

@@ -148,6 +148,8 @@ def read(document: Any, rc: int) -> tuple[list[dict], list[dict], str | None]:
     if document.get("ok") is True and isinstance(document.get("result"), dict):
         from scripts.start_checks import complete_dry_run
         result = document["result"]
+        if result.get("preview_only") is True:
+            return [], [], "these Flare settings are for preview only. Use the original defaults to start"
         if (type(document.get("schema_version")) is not int or document["schema_version"] != 1
                 or rc != 0 or not complete_dry_run(result)):
             return [], [], "the dry run did not confirm every required check"
@@ -446,14 +448,14 @@ def main(argv: list[str] | None = None) -> int:
             entries = [row for row in rows if isinstance(row, dict) and isinstance(row.get("spec_id"), str)]
     recipe = next((row for row in entries if row["spec_id"] == args.spec_id), None)
     if isinstance(document, dict) and document.get("ok") is True:
-        from scripts.start_checks import complete_dry_run
+        from scripts.start_checks import checks_passed
         result = document.get("result")
         geometry = (recipe or {}).get("geometry")
         count = geometry.get("nodes") if isinstance(geometry, dict) else None
         if (not isinstance(result, dict) or result.get("spec_id") != args.spec_id
                 or result.get("selected_spec_id") != args.spec_id or result.get("matches_selected_spec") is not True
                 or (args.service is not None and (args.service == "unavailable" or result.get("service_id") != args.service))
-                or (args.with_selection and (type(count) is not int or not complete_dry_run(result, expected_nodes=count)))):
+                or (args.with_selection and (type(count) is not int or not checks_passed(result, expected_nodes=count)))):
             document = {"ok": False, "error": {"message": "the selected recipe and machines were not confirmed"}}
     log_ids = ""
     if args.attempt and args.service and isinstance(document, dict):

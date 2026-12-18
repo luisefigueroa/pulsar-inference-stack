@@ -347,6 +347,13 @@ class WhyNotStart(Harness):
         self.assertIn("Run diagnostics", self.menus()[-1])
         self.assertNotIn("Serve a model…", self.menus()[-1])
 
+    def test_selected_diagnosis_preserves_the_preview_only_reason(self):
+        self.fixture("start-plan", envelope(dict(passing_checks(), preview_only=True)))
+        result = self.run_menu(["enter"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("preview only", self.text(result))
+        self.assertNotIn("Serve a model…", self.menus()[-1])
+
     def test_another_placement_cannot_supply_a_successful_diagnosis(self):
         self.fixture("start-plan", envelope({**passing_checks(), "service_id": "a" * 64}))
         result = self.run_menu(["enter"], "--selected-spec", SPEC, PULSAR_MENU_PARENT="Home › Models")
@@ -603,6 +610,16 @@ class Screen(unittest.TestCase):
             details[0]["cleanup"] = "removed"
             self.assertEqual(start_reasons.choices(doc, 1, home=True, logs=True),
                              [("diagnostics", "Run diagnostics"), ("again", "Check again"), ("back", "Back")])
+
+    def test_preview_only_settings_cannot_offer_serve_or_confirm_readiness(self):
+        from scripts.start_checks import complete_dry_run
+        preview = dict(passing_checks(4), preview_only=True)
+        self.assertFalse(complete_dry_run(preview, expected_nodes=4))
+        for home in (False, True):
+            text = start_reasons.screen(envelope(preview), 0, "Startup checks", home=home)
+            self.assertIn("preview only", " ".join(text.split()))
+            self.assertNotIn("Nothing blocks it", text)
+            self.assertNotIn("serve", dict(start_reasons.choices(envelope(preview), 0, home=home)))
 
     def test_only_a_complete_dry_run_can_report_all_checks_passed(self):
         for count in (1, 2):

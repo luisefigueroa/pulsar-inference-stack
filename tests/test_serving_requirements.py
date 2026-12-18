@@ -84,6 +84,9 @@ class Requirements(unittest.TestCase):
         self.assertEqual(self.req["engine"], "flare")
         self.assertEqual(self.req["authentication"], "required_rank_zero")
         self.assertEqual(self.req["mutable_controls"], [])
+        self.assertEqual(self.req["preview_controls"], ["api_port", "kv_cache", "max_concurrency"])
+        self.assertEqual(self.req["constraints"]["launch_controls"], "preview_only")
+        self.assertEqual(self.req["constraints"]["cache_scope"], "shared_tokens")
         self.assertEqual(self.req["snapshot_access"]["uid"], 10001)
         self.assertEqual(self.req["placement"], dict(nodes=4, cabling="loop", rails_per_link=2,
                                                     saved_order_required=True))

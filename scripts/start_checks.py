@@ -31,7 +31,12 @@ NOT_RUN = "not checked: an earlier blocker ended the checks"
 
 
 def complete_dry_run(result: dict, *, expected_nodes: int | None = None) -> bool:
-    """Require a successful result for every check applicable to the recipe."""
+    """Only a startable configuration can pass a readiness gate."""
+    return checks_passed(result, expected_nodes=expected_nodes) and result.get("preview_only", False) is False
+
+
+def checks_passed(result: dict, *, expected_nodes: int | None = None) -> bool:
+    """Report check coverage separately from permission to launch."""
     try:
         count = result["effective_spec"]["recipe"]["geometry"]["nodes"]
     except (KeyError, TypeError):

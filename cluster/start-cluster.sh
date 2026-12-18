@@ -108,6 +108,9 @@ acquire_model_library_lifecycle_lock shared
 SERVING_ENGINE=vllm
 load_conf "$MODEL_NAME"
 if [ "$SERVING_ENGINE" = flare ]; then
+  if [[ $DRY_RUN != 1 && ( -n ${_PULSAR_SETTINGS_JSON:-} || $FLARE_PREVIEW_ONLY = 1 ) ]]; then
+    usage_die "Flare settings are for preview only."
+  fi
   [[ "$REPLACE$SKIP_PREFLIGHT$SKIP_WARMUP" = 000 && "$SPEC_MODE" = auto &&
      -z "$MEMORY_ESTIMATE_FILE$MEMORY_ESTIMATE_FROZEN$MEMORY_ESTIMATE_ID" ]] \
     || usage_die "Flare requires all checks, fixed settings and a separate stop."

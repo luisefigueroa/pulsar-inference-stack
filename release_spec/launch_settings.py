@@ -6,9 +6,10 @@ removed. Automatic tool choice requires a tool parser after all edits.
 """
 from __future__ import annotations
 
+import copy
 import re
 
-from . import serving
+from . import flare, serving
 from .catalog_policy import AUTO, AUTO_SWITCHES, OPTION
 from .schema import FORBIDDEN_ENGINE_FLAGS, ReleaseSpecError, require_public_string
 from .serving import invalid
@@ -105,7 +106,10 @@ def _supported(selected):
 
 
 def defaults(selected: dict) -> dict:
-    """Return typed vLLM settings only. Site defaults belong to the deployment."""
+    """Return typed recipe settings. Site defaults belong to the deployment."""
+    if "engine" in selected.get("recipe", {}):
+        engine = selected["recipe"]["engine"]
+        return {"max_concurrency": engine["max_concurrency"], "kv_cache": flare.cache_setting(engine)}
     if not _supported(selected):
         return {}
     try:
@@ -143,6 +147,12 @@ def _constraints(selected, values):
 
 def controls(selected: dict, *, edits=None, pairs=None) -> dict:
     """Describe editable fields for a verified selection. Ambiguous recipes stay locked."""
+    if "engine" in selected.get("recipe", {}):
+        core = selected["recipe"]["engine"]["core"]
+        return {"api_port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                "max_concurrency": {"type": "integer", "minimum": 1, "maximum": min(MAX_COUNT, core["max_concurrency"])},
+                "kv_cache": {"type": "cache", "modes": list(flare.CACHE_MODES),
+                             "minimum": 1, "maximum": flare.MAX_SHARED_TOKENS}}
     if not _supported(selected):
         return {}
     try:
@@ -264,12 +274,42 @@ def resolve_review(selected, document):
     return effective, site, pairs, pair[1] if pair else None
 
 
+def _resolve_flare(selected, edits):
+    constraints = controls(selected)
+    for key, value in edits.items():
+        if key == "context_tokens":
+            invalid("settings.context_tokens", "Flare has a shared cache and cannot set a per-request context")
+        if key not in constraints:
+            invalid("settings." + key, "unsupported Flare setting")
+        if key == "kv_cache":
+            flare.validate_cache(value, "settings.kv_cache")
+        elif key == "api_port":
+            flare.validate_api_port(value)
+        else:
+            _validate(key, value, constraints[key])
+    site = {"api_port": edits["api_port"]} if "api_port" in edits else {}
+    effective = copy.deepcopy(selected)
+    engine = effective["recipe"]["engine"]
+    if "max_concurrency" in edits:
+        engine["max_concurrency"] = edits["max_concurrency"]
+    if "kv_cache" in edits:
+        cache = edits["kv_cache"]
+        if cache["mode"] == "memory":
+            engine.pop("kv_cache_limit", None)
+        else:
+            engine["kv_cache_limit"] = {"schema_version": flare.CACHE_SCHEMA_VERSION, **cache}
+    if effective == selected:
+        return selected, site
+    effective.update(spec_id=serving.spec_id(effective["recipe"]), state="candidate", review=None)
+    return serving.verify_spec(effective), site
+
+
 def resolve_execution(selected, edits):
     """Derive the on-side recipe without consulting policy, also used to validate pairs."""
-    if not edits and "engine" in selected["recipe"]:
-        return selected, {}
+    if "engine" in selected["recipe"]:
+        return _resolve_flare(selected, edits)
     if not _supported(selected):
-        invalid("settings", "launch edits are unavailable for Flare and guarded recipes")
+        invalid("settings", "launch edits are unavailable for guarded recipes")
 
     values, spans = _read(selected)
     constraints = _constraints(selected, values)

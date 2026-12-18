@@ -7,7 +7,7 @@ import sys
 
 from release_spec import serving
 from release_spec.immutable_io import parse_strict_json
-from scripts import container_runtime, flare_node, flare_preview
+from scripts import container_runtime, flare_node, flare_preview, flare_runtime
 
 
 def endpoint(plan):
@@ -68,7 +68,7 @@ def check(plan, *, complete=False):
 
 def confirm(plan, observation, container_ids=None):
     """Require a complete observation. Start also matches the IDs actually returned by this launch."""
-    if (plan["schema_version"] != 7 or plan["lifecycle_action"] != "start"
+    if (not flare_runtime.is_flare_plan(plan) or plan["lifecycle_action"] != "start"
             or observation.get("kind") != "pulsar-serving-observation"
             or observation.get("launch_plan_id") != plan["plan_id"]
             or observation.get("service_id") != plan["service_id"]

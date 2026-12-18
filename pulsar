@@ -25,6 +25,23 @@ refuse_json_for_menu() {
 }
 command="${1:-}"
 [ $# -eq 0 ] || shift
+# Resolve the same paths as Serve for a frozen Flare check. Source the
+# location allowlist in isolation. Keep the dispatcher's own checkout.
+if [[ $command == flare && ${1:-} == check ]]; then
+  frozen_check=0
+  for option in "$@"; do
+    case "$option" in
+      -h|--help) frozen_check=0; break ;;
+      --spec|--spec=*) frozen_check=1 ;;
+    esac
+  done
+  if [[ $frozen_check == 1 ]]; then
+    dispatcher_root=$REPO_DIR
+    # shellcheck source=scripts/menu-settings.sh
+    . "$REPO_DIR/scripts/menu-settings.sh"
+    REPO_DIR=$dispatcher_root
+  fi
+fi
 case "$command" in
   start|stop|status|model|models|logs|flare|image)
     # Human mode accepts a unique shortened catalog spec ID and prints the

@@ -17,7 +17,7 @@ from release_spec import serving
 from release_spec.memory_estimate import validate_frozen as validate_memory_estimate
 from release_spec.normalize import canonical_json_digest
 
-PLAN_SCHEMA_VERSION = 7
+PLAN_SCHEMA_VERSION = 8
 SELECTED_SPEC_LABEL = "io.pulsar.gb10.selected-spec-id"
 SPEC_LABEL = "io.pulsar.gb10.spec-id"
 PLAN_LABEL = "io.pulsar.gb10.launch-plan"
@@ -205,14 +205,11 @@ def _build_plan(spec, selected_spec_id, facts, prepared, *, selected_spec=None):
 
 
 def validate_plan(plan):
-    if not isinstance(plan, dict) or type(plan.get("schema_version")) is not int or plan["schema_version"] not in (3, 4, 5, 6, 7):
+    if not isinstance(plan, dict) or type(plan.get("schema_version")) is not int or plan["schema_version"] not in (3, 4, 5, 6, 7, 8):
         fail("unsupported launch-plan schema")
     spec = serving.verify_spec(plan["spec"])
-    expected_version = (7 if "engine" in spec["recipe"] else
-                        6 if spec["recipe"]["container"].get("guard") else
-                        5 if "memory_estimate" in plan else spec["schema_version"] + 1)
-    if plan["schema_version"] != expected_version:
-        fail("launch-plan schema differs from spec schema")
+    # The reconstruction below chooses the unique schema for these inputs.
+    # Flare retains schema 7 for original plans and 8 for edited previews.
     if plan.get("spec_id") != spec["spec_id"]:
         fail("launch plan spec identity differs")
     body = {key: value for key, value in plan.items() if key != "plan_id"}
@@ -252,7 +249,10 @@ def validate_plan(plan):
         if plan["matches_selected_spec"] or "engine" in spec["recipe"] or "guard_run_id" in plan:
             fail("unexpected speculative decoding review")
         rebuilt["mode_review_sha256"] = digest(plan["mode_review_sha256"], "mode_review_sha256")
-    if rebuilt != body:
+    if rebuilt["schema_version"] != plan["schema_version"]:
+        fail("launch-plan schema differs from spec schema")
+    # Python equality alone would allow true in a recorded setting that expects 1.
+    if rebuilt != body or (plan["schema_version"] == 8 and canonical_json_digest(rebuilt) != plan["plan_id"]):
         fail("launch plan differs from its validated inputs")
     return plan
 
@@ -306,6 +306,8 @@ def environment(plan, rank):
 def docker_argv(plan, rank, *, detach=False, include_secrets=True):
     spec = rank_spec(plan, rank)
     if include_secrets:
+        if plan["schema_version"] == 8:
+            fail("Changed Flare plans are for preview only")
         review = check_launch_policy(plan["selected_spec"], plan["spec"])
         if review != plan.get("mode_review_sha256"):
             fail("speculative decoding review changed. Repeat the launch review.")

@@ -6,7 +6,7 @@ import hashlib
 import math
 import re
 
-from . import serving
+from . import serving, flare_requirements
 from .identity import _canonical_geometry
 from .immutable_io import parse_strict_json
 from .normalize import canonical_json_digest
@@ -30,6 +30,35 @@ CORE_FIELDS = {"core_id", "deployment_id", "model_id", "publisher_namespace", "p
                "max_concurrency", "supported_draft_tokens", "layer_count", "embedding_table_count"}
 ENGINE_FIELDS = {"name", "version", "transport", "relay", "core", "max_concurrency", "mtp_draft_tokens",
                  "adaptive_verification_alpha", "embedding_table_cache_bytes"}
+
+
+CACHE_SCHEMA_VERSION = 1
+CACHE_MODES = ("memory", "context", "concurrency", "shared_tokens")
+MAX_SHARED_TOKENS = 2**31 - 1
+
+
+def validate_api_port(port):
+    if serving.integer(port, "api_port", 1) > 65535:
+        serving.invalid("api_port", "expected a TCP port from 1 through 65535")
+    if port == flare_requirements.RENDEZVOUS_PORT:
+        serving.invalid("api_port", "conflicts with the Flare rendezvous port")
+
+
+def validate_cache(value, path):
+    """The numeric limit applies to the complete shared token pool."""
+    mode = serving.choice(value.get("mode") if isinstance(value, dict) else None, CACHE_MODES, path + ".mode")
+    if mode == "shared_tokens":
+        serving.closed(value, {"mode", "tokens"}, path)
+        if serving.integer(value["tokens"], path + ".tokens", 1) > MAX_SHARED_TOKENS:
+            serving.invalid(path + ".tokens", "shared token count exceeds the supported range")
+    else:
+        serving.closed(value, {"mode"}, path)
+
+
+def cache_setting(engine):
+    if "kv_cache_limit" not in engine:
+        return {"mode": flare_requirements.KV_CACHE_LIMIT}
+    return {k: v for k, v in engine["kv_cache_limit"].items() if k != "schema_version"}
 
 
 def example(nodes: int, schema_version: int) -> dict:
@@ -56,7 +85,16 @@ def example(nodes: int, schema_version: int) -> dict:
 def _validate_engine(engine: dict) -> None:
     """Check declared capabilities. Authenticating a signed core is a separate step."""
     path = "recipe.engine"
-    serving.closed(engine, ENGINE_FIELDS, path)
+    extended = isinstance(engine, dict) and "kv_cache_limit" in engine
+    serving.closed(engine, ENGINE_FIELDS | {"kv_cache_limit"} if extended else ENGINE_FIELDS, path)
+    if extended:
+        limit = engine["kv_cache_limit"]
+        version = limit.get("schema_version") if isinstance(limit, dict) else None
+        if type(version) is not int or version != CACHE_SCHEMA_VERSION:
+            serving.invalid(path + ".kv_cache_limit", "expected Flare cache schema 1")
+        validate_cache(cache_setting(engine), path + ".kv_cache_limit")
+        if limit["mode"] == flare_requirements.KV_CACHE_LIMIT:
+            serving.invalid(path + ".kv_cache_limit", "omit the default memory mode")
     for field, expected in (("name", "flare"), ("version", VERSION), ("transport", "ring"), ("relay", "proxy")):
         serving.choice(engine[field], (expected,), f"{path}.{field}")
     core = serving.closed(engine["core"], CORE_FIELDS, path + ".core")

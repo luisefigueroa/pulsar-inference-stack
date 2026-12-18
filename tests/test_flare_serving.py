@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from release_spec import flare
 from scripts import container_runtime, flare_plan, service_verification
@@ -199,6 +200,95 @@ class FlareServing(unittest.TestCase):
         self.assertFalse(self.cluster.remaining())
         self.assertFalse(any(args[0] == "run" for _, args in self.cluster.calls()["docker"]))
         self.assertFalse(any(line.startswith("api ") for line in self.cluster.trace()))
+
+    def test_edited_dry_run_uses_the_reviewed_ports_and_never_writes_a_service(self):
+        from tests.test_launch_settings import document
+        from scripts import launch_review
+        path = self.root / "settings.json"
+        edits = document(self.spec, max_concurrency=8, api_port=8123,
+                         kv_cache={"mode": "shared_tokens", "tokens": 131072})
+        path.write_text(json.dumps(edits))
+        args = ("--settings-file", str(path), "--json")
+        plan = self.root / "preview.json"
+        result = self.start(*args, "--dry-run", PULSAR_LAUNCH_PLAN_OUT=str(plan))
+        self.success(result)
+        outcome = json.loads(result.stdout)["result"]
+        saved = container_runtime.validate_plan(json.loads(plan.read_text()))
+        self.assertTrue(outcome["preview_only"])
+        self.assertEqual(saved["schema_version"], 8)
+        self.assertEqual(saved["port"], 8123)
+        self.assertEqual(saved["master_port"], 29800)
+        self.assertEqual(outcome["effective_spec"], saved["spec"])
+        self.assertEqual(outcome["spec_id"], saved["spec_id"])
+        self.assertNotEqual(outcome["spec_id"], self.name)
+        stack = self.cluster.install()
+        with patch.dict("os.environ", PULSAR_FLARE_DIR=self.cluster.env["PULSAR_FLARE_DIR"]):
+            review = launch_review.review(self.spec, edits, launch_review.site_entry(self.spec, stack),
+                                          saved["topology_id"], [r["node_id"] for r in saved["ranks"]], 29800)
+        self.assertEqual(outcome["launch_settings"], review)
+        self.assertTrue(review["preview_only"])
+        self.assertTrue(review["api_auth"])
+        self.assertEqual(outcome["settings_id"], review["settings_id"])
+        self.assertEqual([msg for msg in self.cluster.trace() if msg.startswith("port ")],
+                         ["port 8123 on local", "port 29800 on local"])
+        blocked = self.start(*args, "--dry-run", SERVICE_BUSY_PORT="8123:local")
+        self.refused(blocked)
+        self.assertIn("port_in_use", blocked.stdout)
+        self.assertEqual(json.loads(blocked.stdout)["error"]["settings_id"], outcome["settings_id"])
+        for flags in (("--settings-id", review["settings_id"]), ("--settings-id", "f"*64, "--dry-run")):
+            result = self.start(*args, *flags)
+            self.refused(result)
+            self.assertIn("preview only" if "--dry-run" not in flags else "settings_id", result.stderr + result.stdout)
+        self.assertEqual(self.cluster.remaining(), [])
+        self.assertFalse(any(args[0] == "run" for _, args in self.cluster.calls()["docker"]))
+        self.assertFalse(any(line.startswith("api ") for line in self.cluster.trace()))
+
+    def test_defaults_in_a_settings_file_still_require_a_dry_run(self):
+        from tests.test_launch_settings import document
+        path = self.root / "defaults.json"
+        path.write_text(json.dumps(document(self.spec, api_port=8000, kv_cache={"mode": "memory"})))
+        args = ("--settings-file", str(path), "--json")
+        result = self.start(*args, "--dry-run")
+        self.success(result)
+        data = json.loads(result.stdout)["result"]
+        self.assertTrue(data["preview_only"])
+        self.assertTrue(data["matches_selected_spec"])
+        blocked = self.start(*args, "--settings-id", data["settings_id"])
+        self.refused(blocked)
+        self.assertIn("preview only", blocked.stdout + blocked.stderr)
+        self.assertFalse(any(args[0] == "run" for _, args in self.cluster.calls()["docker"]))
+
+    def test_site_port_without_settings_is_a_preview(self):
+        from scripts.release_consumer import default_overlay
+        overlay = default_overlay()
+        path = self.root / "alternate-site.json"
+        overlay["defaults"]["port"] = 8181
+        path.write_text(json.dumps(overlay))
+        preview = self.start("--dry-run", "--json", PULSAR_OVERLAY_PATH=str(path))
+        self.success(preview)
+        data = json.loads(preview.stdout)["result"]
+        self.assertTrue(data["preview_only"])
+        self.assertTrue(data["matches_selected_spec"])
+        self.assertIn("port 8181 on local", self.cluster.trace())
+
+    def test_site_port_and_extended_spec_cannot_bypass_the_preview_gate(self):
+        from scripts.release_consumer import default_overlay
+        from tests.test_launch_settings import resolve
+        overlay = default_overlay()
+        path = self.root / "alternate-site.json"
+        for port in (8181, 29800):
+            overlay["defaults"]["port"] = port
+            path.write_text(json.dumps(overlay))
+            result = self.start("--json", PULSAR_OVERLAY_PATH=str(path))
+            self.refused(result)
+            self.assertIn("preview only" if port == 8181 else "rendezvous port", result.stdout + result.stderr)
+        spec, _ = resolve(self.spec, kv_cache={"mode": "context"})
+        (self.root / "spec.json").write_text(json.dumps(spec))
+        self.name = spec["spec_id"]
+        blocked = self.start("--json")
+        self.refused(blocked)
+        self.assertIn("preview only", blocked.stderr + blocked.stdout)
+        self.assertFalse(self.cluster.calls()["docker"])
 
     def test_start_observe_status_and_stop(self):
         receipt = self.root / "started.ids"

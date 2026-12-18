@@ -106,6 +106,8 @@ class FlarePlan(unittest.TestCase):
         self.assertEqual(self.base["recipe_id"], "8541856106f8df3ba25d146e878ae6cbfff7dc541767cfa8152a7d79bec61cc5")
         self.assertEqual(spec["spec_id"], "54d5e5e78ddcd4d6538b1abaf179d682eafa732d911d9191c97394149034694f")
         self.assertEqual(self.base["plan_id"], "0533e243072f278e4241b6913e5f9b18c8e81b0ab868eed26602ea2b1d9b0d1a")
+        frozen = flare_plan.compile_frozen(spec, self.ring, api_port=8000)
+        self.assertEqual(canonical_json_digest(frozen), "8f2b6aa8402701f88ef168d8a7ffade09ea88368392bf531a545846ed1431e7e")
         facts, prepared = plan_inputs(spec, self.ring)
         plan = container_runtime.build_plan(spec, spec["spec_id"], facts, prepared)
         self.assertEqual(plan["plan_id"], "19a9a46d09b94628b856b1731b91fff99c5eaa9c0c3ac72402fdf86eeb526590")

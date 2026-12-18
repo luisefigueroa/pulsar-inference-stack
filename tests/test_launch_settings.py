@@ -201,14 +201,70 @@ class LaunchSettings(unittest.TestCase):
             with self.assertRaisesRegex(serving.SpecValidationError, "deployment"):
                 resolve(selected, served_name="edited")
 
-    def test_flare_has_no_editable_fields(self):
+    def test_flare_edits_preserve_site_and_recipe_identity_boundaries(self):
         selected = flare.freeze(*inputs())
-        self.assertEqual(launch.defaults(selected), {})
-        self.assertEqual(launch.controls(selected), {})
+        selected["state"] = "released"
+        original = copy.deepcopy(selected)
+        defaults = {"max_concurrency": 32, "kv_cache": {"mode": "memory"}}
+        self.assertEqual(launch.defaults(selected), defaults)
+        self.assertEqual(set(launch.controls(selected)), {"api_port", *defaults})
         self.assertEqual(resolve(selected), (selected, {}))
-        for edits in ({"api_port": 8100}, {"served_name": "other"}, {"max_concurrency": 1}):
-            with self.subTest(edits=edits), self.assertRaisesRegex(serving.SpecValidationError, "Flare"):
+        self.assertEqual(resolve(selected, **defaults), (selected, {}))
+        self.assertEqual(resolve(selected, api_port=8100), (selected, {"api_port": 8100}))
+        ids = set()
+        for cache_mode in ({"mode": "memory"}, {"mode": "context"}, {"mode": "concurrency"},
+                           {"mode": "shared_tokens", "tokens": 131072}):
+            edited, deployment = resolve(selected, api_port=8100, max_concurrency=3, kv_cache=cache_mode)
+            self.assertEqual(deployment, {"api_port": 8100})
+            self.assertEqual((edited["state"], edited["review"]), ("candidate", None))
+            self.assertEqual(launch.defaults(edited), {"kv_cache": cache_mode, "max_concurrency": 3})
+            self.assertEqual(edited["recipe"]["package"], original["recipe"]["package"])
+            self.assertEqual(edited["recipe"]["engine"]["core"], original["recipe"]["engine"]["core"])
+            ids.add(edited["spec_id"])
+            frozen = inputs()
+            engine = frozen[0]["recipe"]["engine"]
+            engine["max_concurrency"] = 3
+            if cache_mode["mode"] != "memory":
+                engine["kv_cache_limit"] = {"schema_version": 1, **cache_mode}
+            self.assertEqual(flare.freeze(*frozen), edited)
+            reset, _ = resolve(edited, **defaults)
+            self.assertEqual(reset["spec_id"], selected["spec_id"])
+            self.assertNotIn("kv_cache_limit", reset["recipe"]["engine"])
+        self.assertEqual(len(ids), 4)
+        self.assertNotIn(selected["spec_id"], ids)
+        self.assertEqual(original, selected)
+
+    def test_flare_rejects_unsupported_controls_and_invalid_units(self):
+        from scripts import launch_review
+        selected = flare.freeze(*inputs())
+        for edits in ({"context_tokens": 1024}, {"served_name": "other"}, {"batch_tokens": 100},
+                      {"tool_parser": "x"}, {"automatic_tool_choice": True}, {"reasoning_parser": "x"},
+                      {"mtp_draft_tokens": 2}, {"relay": "gpu"}, {"api_key": "x"}, {"prefix_caching": True},
+                      {"api_port": 29800}, {"api_port": 65536}, {"max_concurrency": 33}):
+            with self.subTest(edits=edits), self.assertRaises(serving.SpecValidationError):
                 resolve(selected, **edits)
+        for value in (True, 0, 1.5, -1, 2**31, None, "32", {}):
+            for edits in ({"api_port": value}, {"max_concurrency": value},
+                          {"kv_cache": {"mode": "shared_tokens", "tokens": value}}):
+                with self.subTest(edits=edits), self.assertRaises(serving.SpecValidationError):
+                    resolve(selected, **edits)
+            if not isinstance(value, dict):
+                with self.subTest(value=value), self.assertRaises(serving.SpecValidationError):
+                    launch_review.resolved_profile(selected, dict(document(selected), settings=value), {})
+        for limit in ({"mode": "auto"}, cache(8192), {"mode": "context", "tokens": 8},
+                      {"mode": "shared_tokens"}, {"mode": "shared_tokens", "bytes": 1},
+                      {"mode": "concurrency", "schema_version": 1}, "memory", None):
+            with self.subTest(limit=limit), self.assertRaises(serving.SpecValidationError):
+                resolve(selected, kv_cache=limit)
+
+    def test_flare_cache_extension_has_one_canonical_spelling(self):
+        for limit in ({"mode": "memory", "schema_version": 1}, {"mode": "context"},
+                      {"mode": "context", "schema_version": True}, {"mode": "context", "schema_version": 2},
+                      {"mode": "context", "schema_version": 1, "tokens": 123}, {"schema_version": 1}, None):
+            source = inputs()
+            source[0]["recipe"]["engine"]["kv_cache_limit"] = limit
+            with self.subTest(limit=limit), self.assertRaises(serving.SpecValidationError):
+                flare.freeze(*source)
 
 
 if __name__ == "__main__":

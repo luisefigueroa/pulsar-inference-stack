@@ -134,10 +134,60 @@ def diagnostic_argv(plan, index, operation):
             "--publisher-keys", rank["model_path"] + "/" + flare.profile_name(core), "--core-cache", flare_plan.CORE_CACHE]
 
 
+def _inspection_facts(saved, index):
+    """Read only comparable fields from Flare 0.7.4's verified deployment (runtime_core/describe.rs)."""
+    def section(parent, name):
+        value = parent.get(name)
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError(f"rank {index} invalid Flare {name} report")
+        return value
+
+    facts = {}
+    frontend = section(saved, "frontend")
+    for name in ("prompt_encoder", "tools", "reasoning"):
+        value = frontend.get(name) if name == "prompt_encoder" else section(frontend, name).get("kind")
+        if value is None or value == "UNKNOWN":
+            continue
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"rank {index} invalid Flare {name} report")
+        facts[name] = value
+    for name in ("max_sequence_tokens", "prefill_chunk_size"):
+        value = saved["model"].get(name)
+        if value is not None:
+            facts[name] = serving.integer(value, f"rank {index} Flare {name}", 1)
+
+    # Range-free sampling parameters are fixed at their declared defaults.
+    sampling = section(saved, "sampling_defaults")
+    ranges = section(sampling, "ranges")
+    for name in ("temperature", "top_k", "top_p", "min_p", "repetition_penalty", "presence_penalty",
+                 "frequency_penalty"):
+        if ranges.get(name) is not None:
+            bounds = section(ranges, name)
+            limits = bounds.get("min"), bounds.get("max")
+        elif sampling.get(name) is not None:
+            limits = sampling[name], sampling[name]
+        else:
+            continue
+        types = (int,) if name == "top_k" else (int, float)
+        if (any(type(v) not in types or not -math.inf < v < math.inf for v in limits)
+                or limits[0] > limits[1]):
+            raise ValueError(f"rank {index} invalid Flare {name} limits")
+        facts[name] = limits
+        default = sampling.get(name)
+        if default is not None:
+            if type(default) not in types or not limits[0] <= default <= limits[1]:
+                raise ValueError(f"rank {index} invalid Flare {name} default")
+            facts[name + " default"] = default
+    return facts
+
+
 def verify_diagnostics(plan, directory, target):
     recipe = plan["spec"]["recipe"]
     platform = load_current_platform()
     gpu_ids = set()
+    observed = {}
     for row in target["ranks"]:
         index = row["rank"]
         doctor = serving.load_json(directory / f"doctor-{index}")
@@ -148,13 +198,20 @@ def verify_diagnostics(plan, directory, target):
         binding, _ = flare.inspection_binding(recipe, saved, recipe["package"]["publisher_name"])
         if binding != recipe["package"]:
             raise ValueError(f"rank {index} signed package differs from the frozen spec")
+        for name, value in _inspection_facts(saved, index).items():
+            if observed.setdefault(name, value) != value:
+                raise ValueError(f"rank {index} Flare {name} conflicts with another rank. Investigate before Start.")
     if len(gpu_ids) != 4:
         raise ValueError("Flare did not identify four distinct GPUs")
+    limit = flare.cache_setting(recipe["engine"])
+    chunk = observed.get("prefill_chunk_size")
+    if limit["mode"] == "shared_tokens" and chunk is not None and limit["tokens"] < chunk:
+        raise ValueError("Flare shared cache budget is below the signed prefill chunk size")
 
 
 def main(action, plan_file, topology, work, *args):
     plan = container_runtime.validate_plan(serving.load_json(plan_file))
-    if plan["schema_version"] != 7:
+    if not flare_runtime.is_flare_plan(plan):
         raise ValueError("expected a Flare launch plan")
     ring = serving.load_json(topology)
     directory = Path(work)
