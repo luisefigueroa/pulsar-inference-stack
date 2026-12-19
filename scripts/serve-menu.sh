@@ -319,15 +319,17 @@ read_cards() {
 choose_node() {
   local spec="$1" requested="${2:-}" kind first second title="" default="" start="" index
   local -a ids=() labels=() inventory=() eligibility=()
-  # Serve, Switch and Get a model ready offer the same machines: those that pass the Docker and
-  # cold-start memory checks, else those where a planned Stop could free memory. Switch also keeps
-  # the machine of the service it stops, to replace it in place. Restart asks no machine question:
-  # it keeps the node its service runs on, and Start checks memory itself.
+  # Serve and Switch offer the machines that pass the Docker and cold-start memory checks, else
+  # those where a planned Stop could free memory. Switch also keeps the machine of the service it
+  # stops, to replace it in place. Get a model ready starts nothing: it also offers machines without
+  # the memory to start now, for their files only. Restart asks no machine question: it keeps the
+  # node its service runs on, and Start checks memory itself.
   # What runs on each pair, from the capture the list used; nothing when it failed.
   [ -n "$INVENTORY_ERROR" ] || [ ! -s "$INVENTORY" ] || inventory=(--inventory "$INVENTORY")
   local rows probes node rc file
   eligibility=(--eligible --inventory-error "$INVENTORY_ERROR")
   [ -z "$SWITCH_FROM" ] || eligibility+=(--stop "$SWITCH_FROM")
+  [ "$MODE" != ready ] || eligibility+=(--ready-only)
   probes=$(printf '%s' "$CATALOG" | serve_plan nodes --spec-id "$spec" --probe-nodes "${inventory[@]}") || return $?
   while IFS=$'\t' read -r kind node; do
     [ "$kind" = probe ] || continue
