@@ -44,6 +44,13 @@ The repository's [optional Dockerfile](Dockerfile) accepts a caller-selected,
 digest-pinned base. It does not define an additional fixed catalog image;
 attribution for a resulting image depends on the base and changes actually used.
 
+## Standalone serving images
+
+The [Pulsar Flare Linux ARM64 image](docs/IMAGE_PROVENANCE_FLARE_0_7_4.md) uses manifest
+`sha256:6abe3c591dd89b3a56ce0fa95005e7e2a43ffff8c6cfd4515bdb5f6522cd17ce`.
+NVIDIA and community contributors developed Flare. Pulsar added image notices and source directions.
+This standalone packaging record does not add a catalog entry.
+
 ## Model weights
 
 Model checkpoints are obtained separately from the publisher and are not
