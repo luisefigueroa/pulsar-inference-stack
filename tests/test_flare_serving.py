@@ -771,6 +771,36 @@ container_launch_plan_field() {
         self.assertFalse(any(args[0] == "run" for _, args in self.cluster.calls()["docker"]))
         self.assertFalse(self.cluster.store.records("services"))
 
+    def test_unmanaged_peer_survives_start_and_stop(self):
+        peer = {"node": self.cluster.node_id(2), "id": "f" * 64, "name": "unrelated",
+                "labels": {}, "state": "running"}
+        self.cluster.containers = [peer]
+        self.cluster.write()
+        path = self.root / "host-data" / "host-2"
+        host_data = dict(json.loads(path.read_text()), running_containers=1)
+        path.write_text(json.dumps(host_data))
+        self.success(self.start("--dry-run", "--json"))
+        self.assertEqual(self.cluster.remaining(), [peer])
+        self.success(self.start("--json"))
+        self.assertIn(peer, self.cluster.remaining())
+        self.success(self.cluster.pulsar("stop", self.name, "--json"))
+        self.assertEqual(self.cluster.remaining(), [peer])
+        self.assertEqual(len(self.cluster.removed()), 4)
+
+    def test_unmanaged_peer_does_not_bypass_start_checks(self):
+        path = self.root / "host-data" / "host-2"
+        baseline = dict(json.loads(path.read_text()), running_containers=1)
+        for managed, processes, reason in [(1, 0, "service_absent"), (None, 0, "service_absent"),
+                                           (0, 1, "gpu_idle"), (0, None, "gpu_idle")]:
+            with self.subTest(managed=managed, processes=processes):
+                row = dict(baseline, managed_containers=managed,
+                           gpu=dict(baseline["gpu"], compute_processes=processes))
+                path.write_text(json.dumps(row))
+                result = self.start("--dry-run", "--json")
+                self.refused(result)
+                self.assertIn(f"rank 2 {reason}", json.loads(result.stdout)["error"]["details"][0]["message"])
+        self.assertFalse(any(args[0] == "run" for _, args in self.cluster.calls()["docker"]))
+
     def test_low_memory_on_one_peer_prevents_start(self):
         path = self.root / "host-data" / "host-2"
         changed = json.loads(path.read_text())

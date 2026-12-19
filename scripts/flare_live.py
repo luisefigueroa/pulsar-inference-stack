@@ -154,10 +154,10 @@ def _report(directory, plan, node, report, *, observations=None):
     count = facts["gpu"]["compute_processes"]
     if count is not None and (count > 0 or facts["gpu"]["count"] == 1):
         service["gpu_idle"] = count == 0
-    # A running unrelated container alone cannot identify a conflicting service.
+    # Only a complete Docker observation can establish absence. GPU activity is checked separately.
     if facts["managed_containers"]:
         service["service_absent"] = False
-    elif facts["running_containers"] == facts["managed_containers"] == 0:
+    elif facts["managed_containers"] == 0 and facts["running_containers"] is not None:
         service["service_absent"] = True
     if index:
         service["route_to_rank_zero"] = facts["route_to_rank_zero"]
