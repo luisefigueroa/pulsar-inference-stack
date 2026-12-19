@@ -36,24 +36,36 @@ to verify, serve, or accept these specs. Check the explicitly configured public
 executable and target catalog checkout; do not silently switch installations or
 rewrite a spec to null for compatibility.
 
-Run the catalog and publication-safety checks on the proposed checkout:
+Check the complete working catalog and the exact staged changes before commit.
 
 ```sh
 python3 scripts/check-catalog.py
+python3 scripts/check-new-specs.py --staged
+python3 scripts/check_publishable_privacy.py --staged
+git diff --cached --check
+```
+
+For a committed proposal, replace `TARGET_BRANCH` with the intended base reference.
+
+```sh
 python3 scripts/check-new-specs.py --base TARGET_BRANCH --merge-base
 python3 scripts/check_publishable_privacy.py
-git diff --check
+git diff --check TARGET_BRANCH...HEAD
 ```
 
 `check-catalog.py` checks the release-spec schema, regular-file layout, and the
 filename-to-`spec_id` binding. `check-new-specs.py` checks the catalog files the
-change adds, modifies, or deletes. The privacy scanner remains a separate
+change adds, modifies, or deletes. Respect `catalog-removals.json`. Remove
+associated results and mode reviews with a removal. Never restore a removed
+ID through a contribution. The privacy scanner remains a separate
 mandatory publication safeguard.
 
 ### Speculative mode reviews
 
-Publish the default recipe through ordinary catalog admission. A mode
-review is optional. Add it in a separate reviewed change to
+Publish the default recipe through ordinary catalog admission. No switch
+is available without a matching review. The current adapter offers reviewed
+switches only for vLLM. Operators can select On or Off. They cannot tune
+the method, draft model or token count. A mode review is optional. Add it in a separate reviewed change to
 [`policy/speculative-modes.json`](../policy/speculative-modes.json).
 Keep raw evidence and approvals outside the public repository. Contribution
 packages do not carry mode reviews.
@@ -86,6 +98,14 @@ The catalog checker, changed-file checker, `pulsar contribution verify` and
 identity checks. Freezing, spec verification and evidence verification stay
 independent of admission.
 
+Inspect `./pulsar contract --json` on the verifying installation and the
+target checkout. Read `result.catalog.admission_schema_version` (currently 1)
+and `result.catalog.required_checks`. Check the spec version against both
+`result.spec_schema_versions` and `result.serving_engines.<name>.spec_schema_versions`.
+Check `catalog_supported` for that engine. Run the target
+verifier on the exact package. Earlier installations can still require all
+three vLLM settings. Never insert flags or change the identity to pass a check.
+
 For vLLM, you can omit all three settings. Use either parser independently
 or combine them.
 
@@ -97,15 +117,14 @@ or combine them.
 - Omit the standalone `--` separator. It stops parsing before Stack's launch options.
 
 Stack leaves omitted settings unchanged. Check parser availability against
-the selected model and serving image separately.
+the selected model and serving image separately. Clients supply the available
+tools and request choices at request time. A parser interprets model output.
 
-The Flare prototype keeps its parser settings in the signed deployment.
-Its frozen specs can pass spec verification. Catalog publication remains
-unavailable until the operator workflow supports Flare.
-
-Check `catalog.admission_schema_version` and
-`serving_engines.<name>.catalog_supported` in `pulsar contract --json`.
-Earlier installations can still require all three vLLM settings.
+The [Flare prototype](CONTRACT.md#flare-serving-prototype) keeps its parsers
+in the signed deployment. Its schema-2 recipe uses `engine` and `package`.
+Do not add vLLM arguments. Flare advertises `catalog_supported: false`.
+A private candidate can pass spec verification. Both catalog admission and
+contribution verification still refuse that engine.
 
 Select additional tests for the changed behavior using
 [validation guidance](TESTING.md#select-checks-for-the-change). A catalog-only
@@ -117,6 +136,10 @@ and check the exact staged content and commit metadata before publishing.
 
 New publications support schema-2 and schema-3 specs. Historical files already in
 the catalog remain readable; CI rejects adding or editing schema-1 specs for new operations.
+A schema-2 contribution package can contain a schema-2 or schema-3 spec.
+Check the enclosed spec version separately. A spec-only package can pass
+technical checks without measurements. Maintainer acceptance still requires
+the [validation evidence](../CONTRIBUTING.md#propose-a-serving-spec).
 Use the public package verifier for an exported contribution. It checks the
 exact package's identities, paths, hashes, catalog engine policy, included
 evidence integrity, and publication privacy:

@@ -53,7 +53,10 @@ Optional [memory estimates](MEMORY_ESTIMATES.md) supply reviewed resident-weight
 inputs for an exact effective spec. They affect admission calculations and the
 recorded launch plan, not recipe identity or evidence of physical fit.
 
-An explicit multi-node `--placement-nodes NODE_ID,NODE_ID` is operational input,
+For Flare, keep all four confirmed members in verified saved ring order.
+Do not select a subset or reorder ranks. See [installation review](OPERATIONS.md#review-a-flare-installation).
+
+For vLLM, explicit multi-node `--placement-nodes NODE_ID,NODE_ID` is operational input,
 not recipe data. It selects ordered confirmed members for preparation, file and
 image checks, guarded dry-run/run, and pre-launch resource sampling. An
 ordinary `start` accepts it for a multi-node recipe whose named nodes are saved
@@ -281,12 +284,12 @@ Use [the offline planner](#offline-flare-plan) to work without node access.
 
 ### Check a frozen Flare spec
 
-Use the complete spec ID for JSON and private files. Select one source.
-A private candidate requires the matching spec ID and file.
-The public catalog still has no Flare entries.
+Set `SPEC` to the complete `spec_id` in [the frozen candidate](#freeze-a-candidate-offline).
+Keep the matching file with each command. The public catalog has no Flare entries.
+Use the second form to add the site metadata check.
 
 ```sh
-./pulsar flare check --spec "$SPEC" --json
+./pulsar flare check --spec "$SPEC" --spec-file candidate.json --json
 ./pulsar flare check --spec "$SPEC" --spec-file candidate.json --check-site --json
 ```
 
@@ -407,13 +410,14 @@ Recheck changing conditions before any later action. A saved report cannot estab
 
 #### From a frozen spec
 
-Use the full spec ID. Add `--spec-file candidate.json` to each command for a private candidate.
+Use the full selected spec ID and the private file together.
+Check `result.serving_engines.flare.image_stage` in `./pulsar contract --json`.
 Choose one preview. The default preview checks the local nodes for an exact registry pull.
 The export preview requires an existing rank-zero tag in the pinned repository.
 
 ```sh
-./pulsar image stage "$SPEC" --plan --json
-./pulsar image stage "$SPEC" --export-tag "$EXPORT_TAG" --plan --json
+./pulsar image stage "$SPEC" --spec-file candidate.json --plan --json
+./pulsar image stage "$SPEC" --spec-file candidate.json --export-tag "$EXPORT_TAG" --plan --json
 ```
 
 Read `target_ranks`, `image`, `mode` and `export_reference` before approval.
@@ -429,8 +433,8 @@ The staging ID also covers the transfer source, observed image identity and exac
 After explicit approval, use only the matching command.
 
 ```sh
-./pulsar image stage "$SPEC" --pull --plan-id "$STAGE_ID" --yes --json
-./pulsar image stage "$SPEC" --export-tag "$EXPORT_TAG" --plan-id "$STAGE_ID" --yes --json
+./pulsar image stage "$SPEC" --spec-file candidate.json --pull --plan-id "$STAGE_ID" --yes --json
+./pulsar image stage "$SPEC" --spec-file candidate.json --export-tag "$EXPORT_TAG" --plan-id "$STAGE_ID" --yes --json
 ```
 
 A pull uses the exact repository and digest on each missing node, including rank zero.
@@ -466,10 +470,26 @@ It cannot establish launch readiness.
 
 ## Flare serving prototype
 
-Check `serving_engines.flare` in `./pulsar contract --json` before use.
+Check `result.serving_engines.flare` in `./pulsar contract --json` before use.
+`catalog_supported: false` keeps [catalog admission](CONTRIBUTIONS.md#catalog-admission) closed.
+The draft preview and offline plan cannot establish eligibility to serve.
 This adapter targets Flare 0.7.4 on exactly four GB10 nodes in saved ring order.
 It uses one GPU per node, TP4, PP1, two rails per link and the CPU proxy relay.
 It supports private candidates only. It provides no qualification, catalog entry or publication approval.
+
+Follow the [installation review](OPERATIONS.md#review-a-flare-installation) in order.
+Use the frozen candidate for the [host check](#check-a-frozen-flare-spec).
+Configure [site files](#prepare-the-site-separately) independently.
+Review [image staging](#from-a-frozen-spec), [snapshot access](#prepare-flare-snapshot-access)
+and [Start](#check-start-and-recover) separately. Each review covers a different action.
+
+| Review | Use the value from that operation's preview | Apply option |
+| --- | --- | --- |
+| Frozen image staging | `result.plan_id` from `image stage --plan` | `--plan-id` |
+| Prepare with access grants | `result.review_token` from `model prepare --grant-flare-access --plan` | Optional `--review-token` to require that exact plan |
+| Start with a settings file | `result.settings_id` from `start --dry-run` | `--settings-id` even for explicit defaults |
+
+None of these values grants authority. Repeat the affected review after a mismatch.
 
 ### Freeze a candidate offline
 
@@ -541,7 +561,7 @@ This includes files that repeat defaults. Without a file, Start uses the selecte
 
 `serving_engines.flare.launch_plan_schema_versions` lists both readable formats.
 The singular `launch_plan_schema_version` describes the original format.
-Observation, connection instructions, logs and Stop use the recorded plan.
+Observation, logs and Stop use the recorded plan.
 Keep a checkout that reads both formats until you stop all schema-8 services.
 
 ### Prepare Flare snapshot access
@@ -555,6 +575,7 @@ Anyone who can act as that user can read the granted files through an accessible
 ./pulsar model prepare "$SPEC" --spec-file candidate.json --grant-flare-access --plan --json
 ```
 
+Check `result.serving_engines.flare.grant_review` for token support.
 Both previews leave model files unchanged. Inspect `result.eligible`, `blockers` and each action's `flare_access`.
 
 | Value | Meaning |
@@ -563,6 +584,14 @@ Both previews leave model files unchanged. Inspect `result.eligible`, `blockers`
 | `grant` | The serving copy needs access. This includes the home when it serves a rank. Without the option the plan is blocked. |
 | `blocked` | Stack cannot safely change access. Inspect that node's reported blocker before retrying. |
 
+The preview records no readiness. If the plan is eligible and all actions say `verify`,
+apply the approved plan without a grant option or token. Prepare rechecks the copies and records readiness.
+
+```sh
+./pulsar model prepare "$SPEC" --spec-file candidate.json --yes
+```
+
+If any action needs a grant, use the separate grant preview above.
 Each `grant` action includes `flare_grant` with the snapshot path, serving home flag, user ID and exact file and directory rights.
 Check each affected copy. An eligible grant preview returns `result.review_token`.
 Set `TOKEN` to that value to require the same files, nodes, routes and permissions at apply time.
@@ -573,7 +602,7 @@ Set `TOKEN` to that value to require the same files, nodes, routes and permissio
 
 A changed plan blocks the reviewed action before any copy or grant.
 Without a token, the existing `--grant-flare-access --yes` authorizes the current eligible plan.
-Serve asks separately and checks the reviewed plan under the storage lock.
+For a private file, use the CLI. The catalog Serve menu cannot select that file.
 If a new home needs access after acquisition or restore, review Prepare again.
 This option applies only to Flare Prepare. An adoption or a change of rank alone never authorizes a grant.
 The option gives user 10001 read access to files and read and search access to directories, including the mount root.
@@ -653,19 +682,33 @@ Only run Start with authority to execute the image and the signed package.
    It then verifies the authenticated model ID, root, concurrency and sampling metadata.
    One short completion must return nonempty text without overriding temperature. This check gives no quality or throughput result.
 
+Use the full selected ID for both plan formats, even if the effective ID changed.
+Keep all observations private.
+
 ```sh
 ./pulsar inventory --json
-./pulsar observe "$SPEC" --json
+./pulsar observe "$SPEC" --full --json
 ./pulsar status "$SPEC" --json
 ./pulsar logs "$SPEC"
+```
+
+Full observation includes `launch_plan_id` and per-rank `container_id`.
+Status checks health, authentication and model discovery without generating tokens.
+Require both `result.verified` and `result.healthy` to be true before sending a request.
+Inventory alone never authorizes a Flare key or health request.
+For a service outside the catalog, use the CLI for status and observation.
+The menu offers logs, refresh and eligible Stop actions. It withholds Connect,
+health, verification, Restart and Switch for that selection.
+
+For a private restart, retain the candidate and reviewed settings.
+Confirm ownership and obtain Stop approval before running the following command.
+
+```sh
 ./pulsar stop "$SPEC" --json
 ```
 
-Observe includes `launch_plan_id` and per-rank `container_id`. Status checks health and model discovery without generating tokens.
-Inventory alone never authorizes a Flare key or health request. Use `FLARE_API_KEY` for the Connect card's client example.
-The service menu uses the recorded rank-zero control address. Its separate health check calls public `/health` without credentials.
-Verification also matches the observed launch plan, endpoint and four container IDs to the selected service.
-Keep all observations private.
+Confirm removal. Review a fresh Start with the same file, placement and intended settings.
+Flare has no in-place replacement. A failed new Start cannot restore the previous service.
 
 A failed start rolls back the container IDs it received. An interrupt leaves the recorded service available for inspection and Stop.
 If cleanup is uncertain, check Inventory and retry Stop with the complete spec ID.
@@ -800,9 +843,10 @@ and model mounts when available.
 
 ### One-launch settings
 
-For a supported vLLM spec, read `serving_requirements.mutable_controls` and
-`constraints.settings` in `./pulsar models show "$SPEC" --json`. The integration
-contract advertises `serving_engines.vllm.launch_settings`. Each spec limits
+For a supported vLLM spec, inspect `entries[].serving_requirements` in
+`./pulsar models show "$SPEC" --json`. Read `mutable_controls` and
+`constraints.settings` there. The integration contract advertises
+`result.serving_engines.vllm.launch_settings`. Each spec limits
 the available fields. Guarded trials and historical specs have no editor.
 Flare has separate [preview controls](#preview-flare-launch-settings).
 
@@ -850,8 +894,10 @@ and leave `pending_checks`. Prerequisite failures after resolution include
 the review and checks in `error`. Correct the blockers and repeat the review.
 
 Repeating all defaults preserves the recipe ID, argument order and metadata.
-Changing execution settings derives a candidate with its own ID. Catalog
-measurements apply to the selected recipe.
+Changing execution settings derives a candidate with its own ID.
+Changing only the port or supported served name preserves that ID and
+changes the deployment. Neither change edits the selected catalog file.
+Use measurements only for the exact recipe and recorded conditions.
 
 The review ID binds the settings, selected source, policy, effective recipe,
 deployment, cluster and ordered nodes. It excludes key contents, timestamps
@@ -866,7 +912,8 @@ port or failed probe blocks removal. Review any separate Stop first.
 
 Speculative decoding proposes tokens for the main model to verify. For a
 reviewed vLLM pair, On uses the selected algorithm and all its parameters.
-Off removes only that speculative configuration. A named draft snapshot
+Off removes only that speculative configuration. The shipped policy
+currently lists no approved pairs. A named draft snapshot
 cannot be left unused. Recipes with no On configuration have no switch.
 The Flare adapter keeps speculative decoding fixed.
 

@@ -6,9 +6,9 @@ Pulsar manages model files, prepares them on the selected machines, checks the
 serving configuration, and starts or stops the service. Verified archives
 provide a separate recovery path.
 
-You select a **spec** from the catalog: a serving specification that fixes the
-model files, container image, execution settings, and required hardware together.
-Its **recipe** is the execution configuration. You can browse, restore, prepare,
+Select a **spec** from the catalog. It identifies the model files, pinned image,
+required hardware and a ready-to-serve default **recipe** (execution configuration).
+You can browse, restore, prepare,
 and serve published specs using this public repository alone. The separate
 private `pulsar-inference-workbench` owns model onboarding and experiments.
 
@@ -74,7 +74,7 @@ actions. The walkthrough below gives the corresponding direct commands.
 ## Serve a catalog recipe
 
 Run each step separately and inspect its result before continuing. These
-examples use a one-node recipe. For a multi-node recipe, keep `--node NODE`
+examples use a one-node vLLM recipe. For a multi-node recipe, keep `--node NODE`
 when choosing the source copy's location during acquisition or restoration,
 but omit it from preparation, image, start, status, and stop commands. Those
 commands use the recipe's node count and the confirmed topology.
@@ -97,6 +97,11 @@ Replace `NODE` with a confirmed hostname from `topology show`.
 Inspect the selected spec's image, node count, required snapshots, and any
 launch limitation. This walkthrough uses ordinary `start`. A recipe with a
 serving guard requires [bounded guarded serving](docs/GUARDED_SERVING.md).
+
+Use `./pulsar models show SPEC --json` to inspect each entry's
+`serving_requirements`. It lists defaults, limits and available controls
+before live checks. You can review supported [one-launch settings](docs/CONTRACT.md#one-launch-settings)
+without editing the catalog. Omit the settings file to use the defaults.
 
 ### 2. Obtain the model files
 
@@ -211,8 +216,14 @@ or that it can run on this installation.
 
 `./pulsar models results SPEC` shows historical published results for the exact
 recipe. Those results, saved file checks, and live service health are distinct.
-Changing execution settings with an override creates a modified recipe with its
-own identity. It does not inherit the selected recipe's measurements.
+Changing an execution setting, such as vLLM context length, gives the effective
+recipe its own ID. It inherits no measurements. Changing only the API port
+or a supported served name changes the deployment and preserves recipe identity.
+
+[Catalog admission](docs/CONTRIBUTIONS.md#catalog-admission) currently supports
+vLLM. The [Flare prototype](docs/CONTRACT.md#flare-serving-prototype) accepts
+private spec files only. See [its installation review](docs/OPERATIONS.md#review-a-flare-installation)
+for the four-node ring, image, file access and authentication requirements.
 
 New operations support spec schemas 2 and 3. Historical specs remain readable;
 code updates do not automatically restart existing services. Integrators can
