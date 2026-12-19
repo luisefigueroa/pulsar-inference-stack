@@ -193,7 +193,7 @@ def checks(plan, rank, node, platform, report):
     yield "memory", f"Available memory above {subtotal} bytes before dynamic allocations", (
         None if available is None else serving.integer(available, "node_report.mem_available_bytes") > subtotal)
     service = report["service"]
-    yield "service", "Idle GPU with no conflicting service", (
+    yield "service", "Idle GPU with no running Pulsar-managed container", (
         _all_true(service, "service_absent", "gpu_idle"))
     yield "tcp-bind", "Permission to bind a temporary TCP port on all IPv4 interfaces", (
         _all_true(service, "ephemeral_tcp_bind"))

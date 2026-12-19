@@ -565,6 +565,26 @@ class LiveFlare(unittest.TestCase):
         self.assertEqual(sum(tool == "ssh" and args[-1].startswith("python3 -I") for tool, args in calls), 1)
         self.assertNotIn("ping", [tool for tool, _ in calls])
 
+    def test_unmanaged_containers_need_known_counts_and_an_idle_gpu(self):
+        self.frozen(private=True)
+        self.save(0, dict(host(0), running_containers=3))
+        self.save(1, dict(host(1), running_containers=None))
+        self.save(2, dict(host(2), running_containers=1, managed_containers=None))
+        self.save(3, dict(host(3), running_containers=2, managed_containers=1))
+        result = self.cli()
+        self.assertEqual([r["service"]["service_absent"] for r in result["node_reports"]],
+                         [True, None, None, False])
+        self.assertEqual([outcomes(result)[i, "service"] for i in range(4)],
+                         ["pass", "not_run", "not_run", "fail"])
+
+        for rank, count in enumerate((0, 1, None, 0)):
+            row = dict(host(rank), running_containers=1)
+            row["gpu"]["compute_processes"] = count
+            self.save(rank, row)
+        result = self.cli()
+        self.assertEqual([outcomes(result)[i, "service"] for i in range(4)],
+                         ["pass", "fail", "not_run", "pass"])
+
     def test_conflicts_low_capacity_failed_fabric_and_unknowns(self):
         self.cluster.env["TOPOLOGY_PING_FAIL"] = self.cluster.topology["links"][0]["rails"][0]["a"]["ip"]
         row = host(0)

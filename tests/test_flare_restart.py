@@ -85,11 +85,13 @@ class FlareRestart(unittest.TestCase):
             path.write_text(json.dumps(host))
         if port.startswith("8123"):
             raw = files[2].read_text()
-            files[2].write_text(json.dumps(dict(json.loads(raw), running_containers=2, managed_containers=2)))
-            blocked = self.before_stop(SERVICE_BUSY_PORT=port)
-            self.f.refused(blocked)
-            self.assertIn("rank 2 expected only the recorded Flare container", blocked.stderr)
-            self.assertFalse(self.cluster.removed())
+            for managed in (1, 2):
+                with self.subTest(managed=managed):
+                    files[2].write_text(json.dumps(dict(json.loads(raw), running_containers=2, managed_containers=managed)))
+                    blocked = self.before_stop(SERVICE_BUSY_PORT=port)
+                    self.f.refused(blocked)
+                    self.assertIn("rank 2 expected only the recorded Flare container", blocked.stderr)
+                    self.assertFalse(self.cluster.removed())
             files[2].write_text(raw)
         self.f.success(self.before_stop(SERVICE_BUSY_PORT=port))
         for path, content in zip(files, baseline):

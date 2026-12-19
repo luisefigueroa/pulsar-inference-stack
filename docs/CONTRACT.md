@@ -263,7 +263,7 @@ Never put API key contents, credentials or private keys in a report.
 | `runtime` | Container user and group, both locked memory limits (`-1` for unlimited), driver and RDMA access, writable core cache and SHA-256 of the readable rank configuration. Include the filter digest, three `io_uring` results and a separate disk read. |
 | `trust` | Existing [trusted entry](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/flare/src/trust.rs#L637-L665) with name, namespace, fingerprint, hexadecimal public key and identity. Include store readability and prior acceptance of the terms. |
 | `mem_available_bytes` | Available unified memory in bytes on this node. |
-| `service` | Idle GPU, no conflicting service and permission to bind a dynamic TCP port. Rank zero needs free API and rendezvous ports and a readable, nonempty key file. Each peer needs a route to rank zero. |
+| `service` | Idle GPU, no running container with the Pulsar managed label and permission to bind a dynamic TCP port. Rank zero needs free API and rendezvous ports and a readable, nonempty key file. Each peer needs a route to rank zero. |
 
 Save each report as a separate JSON object. Repeat `--node-report FILE` on the original command for each rank.
 Duplicate ranks, stale plan IDs and conflicting node identities reject the input.
@@ -390,8 +390,11 @@ Both `launch_supported` and `offline_checks_passed` stay false for these host ob
   It uses the configured prepared-copy directory or its nearest existing parent. It neither reserves space nor verifies files.
   With a separate copy budget, a known shortfall fails. Otherwise the allowance remains unknown until `pulsar model budget` checks usage.
 - `gpu_architecture` checks for one GPU with compute capability 12.1. GPU activity counts visible compute processes.
-  A running container with the managed label blocks the service check. Unclassified containers leave service absence unknown.
-  Use `pulsar inventory` to verify ownership. The host check grants no authority to stop a service.
+  A running container with the Pulsar managed label sets `service_absent` to false.
+  Complete Docker counts with zero managed containers set it to true, even when other containers run.
+  Incomplete counts cannot establish absence. Start also requires a confirmed idle GPU on every rank.
+  These checks cannot exclude later GPU use by an idle container. Use `pulsar inventory` to review other workloads.
+  The host check grants no authority to stop a service.
 - `roce` checks the selected ConnectX-7 devices, their active ports, IPv4 addresses and host device files.
   The probe follows [Flare's address selection](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/helios/src/execution/roce_fabric.rs#L494-L541).
   It checks address index 3 first, then the lowest eligible index on each adapter.

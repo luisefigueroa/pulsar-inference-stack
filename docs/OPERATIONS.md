@@ -1214,6 +1214,9 @@ on the following image, model and Start commands.
    Follow [the settings review](#recipe-identity-and-deployment-settings) before Start.
 5. [Check and start](CONTRACT.md#check-start-and-recover) with the selected spec.
    A dry run checks site contents, prepared files, images and host memory.
+   Other containers can keep running if none has the Pulsar managed label and all serving GPUs are idle.
+   Check their resource needs first. An idle application can later claim GPU or host memory.
+   Menu Restart still requires only the recorded Flare container on each rank before Stop.
    Only an authorized Start runs container diagnostics and checks a completion.
    Start cannot grant access, pull an image, replace a service, bypass preflight or override memory checks.
 
