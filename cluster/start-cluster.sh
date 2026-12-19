@@ -108,12 +108,9 @@ acquire_model_library_lifecycle_lock shared
 SERVING_ENGINE=vllm
 load_conf "$MODEL_NAME"
 if [ "$SERVING_ENGINE" = flare ]; then
-  if [[ $DRY_RUN != 1 && ( -n ${_PULSAR_SETTINGS_JSON:-} || $FLARE_PREVIEW_ONLY = 1 ) ]]; then
-    usage_die "Flare settings are for preview only."
-  fi
   [[ "$REPLACE$SKIP_PREFLIGHT$SKIP_WARMUP" = 000 && "$SPEC_MODE" = auto &&
      -z "$MEMORY_ESTIMATE_FILE$MEMORY_ESTIMATE_FROZEN$MEMORY_ESTIMATE_ID" ]] \
-    || usage_die "Flare requires all checks, fixed settings and a separate stop."
+    || usage_die "Flare requires all checks, the signed decoding settings and a separate stop."
 fi
 if [ -n "$MEMORY_ESTIMATE_FILE$MEMORY_ESTIMATE_FROZEN$MEMORY_ESTIMATE_ID" ]; then
   select_memory_estimate "$MEMORY_ESTIMATE_FILE" "$MEMORY_ESTIMATE_FROZEN" "$MEMORY_ESTIMATE_ID"
@@ -235,7 +232,7 @@ write_launch_plan_file "$PLAN_FILE" "$([ "$DRY_RUN" = 1 ] && echo dry-run || ech
 build_docker_cmd() {
   local role_rank="${1:?rank required}"
   shift
-  load_docker_argv_from_plan "$PLAN_FILE" "$role_rank" _DOCKER_CMD 1
+  load_docker_argv_from_plan "$PLAN_FILE" "$role_rank" _DOCKER_CMD 1 "$DRY_RUN"
 }
 
 shell_join_q() {
@@ -327,9 +324,19 @@ cluster_failure() {
 # ", ", where this launch's container is not confirmed absent: still there,
 # or a node that could not be observed. Empty when every one is gone.
 launch_containers_left() {
-  local other host left=""
+  local other host index ids left=""
   for ((other = 0; other < NODES; other++)); do
     host=$(role_host "$other")
+    if [[ $SERVING_ENGINE = flare && -n ${SAVED_PLAN_ID:-} ]]; then
+      index=$(role_index "$other")
+      # A renamed container can still carry the original plan label.
+      if ! recorded_node_still "$index" "$(role_id "$other")" "$CLUSTER_TOPOLOGY_ID" ||
+          ! ids=$(recorded_service_containers "$index" "label=${PULSAR_MANAGED_LABEL%managed}launch-plan=$SAVED_PLAN_ID") ||
+          [ -n "$ids" ]; then
+        left+="${left:+, }$(role_name "$other") (rank $other)"
+        continue
+      fi
+    fi
     [ "$(container_state_exact "$CONTAINER" "$host")" = absent ] \
       || left+="${left:+, }$(role_name "$other") (rank $other)"
   done
@@ -418,7 +425,7 @@ refuse_recorded_elsewhere() {
   done <<<"$1"
   refuse_launch "a service of spec ${MODEL_NAME:0:12} is recorded on other nodes; a spec runs as one service, so nothing was started"
 }
-if [ "$REPLACE" = 1 ]; then
+if [[ $REPLACE = 1 || $SERVING_ENGINE = flare ]]; then
   # Saving this launch's record would refuse it if another service of the spec
   # is recorded: ask the records first, read-only, so nothing is removed for
   # a launch that cannot start. The save asks again.
@@ -428,8 +435,10 @@ if [ "$REPLACE" = 1 ]; then
   if [ "$check_rc" = 3 ]; then
     refuse_recorded_elsewhere "$elsewhere"
   elif [ "$check_rc" != 0 ]; then
-    die "the saved service records cannot be read; nothing was removed or started"
+    die "the saved service records prevent this launch; nothing was removed or started"
   fi
+fi
+if [ "$REPLACE" = 1 ]; then
   if [ -n "${_PULSAR_SETTINGS_JSON:-}" ]; then
     check_reviewed_replacement_ports "$(role_host 0)" "$PORT" "${MASTER_PORT:-29500}"
   fi
@@ -482,7 +491,7 @@ for cluster_port in "$PORT" "${FLARE_RENDEZVOUS_PORT:-${MASTER_PORT:-29500}}"; d
   port_free "$cluster_port" ${first_host:+"$first_host"} || port_rc=$?
   if [ "$port_rc" = 1 ]; then
     START_BLOCKER_SPEC="$MODEL_NAME" start_blocker port_in_use --node "$(role_name 0)" \
-      --node-id "$(role_id 0)" --detail "port $cluster_port"
+      --node-id "$(role_id 0)" --busy-port "$cluster_port" --detail "port $cluster_port"
     refuse_launch "port $cluster_port is unavailable on $(role_name 0) (rank 0); refusing launch"
   elif [ "$port_rc" != 0 ]; then
     START_BLOCKER_SPEC="$MODEL_NAME" start_blocker port_check_failed --node "$(role_name 0)" \

@@ -41,6 +41,18 @@ def _deployment(selected, changes, entry):
     return bound
 
 
+def _site_binding(selected, entry):
+    if "engine" not in selected["recipe"]:
+        return entry
+    # Only the digest leaves the controller. The key is never read here.
+    return {**entry, "flare_dir": flare_requirements.site_directory(os.environ.get("PULSAR_FLARE_DIR"))}
+
+
+def site_digest(selected, entry):
+    _deployment(selected, {}, entry)
+    return canonical_json_digest(_site_binding(selected, entry))
+
+
 def profile_id(selected, effective, entry):
     # Detect changes between shell profile loads, including a new image source
     # or an overlay masked by a one-launch edit.
@@ -85,13 +97,9 @@ def review_profile(selected, document, entry, topology_id, ordered_ids, master_p
             "speculative_decoding": "reviewed_pair" if digest else "locked",
             "mode_review_sha256": digest,
             "capacity": "unverified", "api_auth": api_auth}
-    if is_flare:
-        info["preview_only"] = True
-        # Bind the mount locations without publishing the private path.
-        entry = {**entry, "flare_dir": flare_requirements.site_directory(os.environ.get("PULSAR_FLARE_DIR"))}
     return effective, bound, {**info, "settings_id": canonical_json_digest({
         "review": info, "settings": document, "source": selected["source"],
-        "site": entry, "topology_id": topology_id, "ordered_ids": ordered_ids,
+        "site": _site_binding(selected, entry), "topology_id": topology_id, "ordered_ids": ordered_ids,
         "master_port": master_port, "mode_review": digest})}
 
 
@@ -116,8 +124,8 @@ def lines(result, *, brief=False):
     """Render the same units and edited choices on both review screens."""
     from scripts.settings_menu import LABELS, display, label
     modified = result["effective_spec_id"] != result["selected_spec_id"]
-    if result.get("preview_only"):
-        yield "Flare preview only. Start cannot apply these settings."
+    flare = "shared_tokens" in result["launch_controls"].get("kv_cache", {}).get("modes", ())
+    if flare:
         yield "The cache is shared across requests and includes draft storage. Per-request capacity is unverified."
     if brief:
         yield f"Effective spec {result['effective_spec_id'][:12]} · Review {result['settings_id'][:12]}"
@@ -137,13 +145,13 @@ def lines(result, *, brief=False):
             prior = display(name, result["launch_defaults"].get(name))
             current = f"{prior} → {current}"
         yield f"{label(name, result['resolved'][name])}  {current}"
-    if result.get("preview_only"):
+    if flare:
         yield "The package fixes the model name and parser settings. Speculative decoding is locked."
     elif result.get("mode_review_sha256"):
         yield "Speculative decoding uses reviewed settings. The algorithm is fixed."
     else:
         yield "Speculative decoding is locked. No paired review matches these settings."
-    if not result.get("preview_only"):
+    if not flare:
         yield "Cache capacity is unverified. Start checks memory again."
     if modified:
         yield "Catalog measurements describe the selected recipe only."

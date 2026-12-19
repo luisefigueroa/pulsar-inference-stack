@@ -10,7 +10,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from model_library.state import Store, checked_id
-from scripts.container_runtime import validate_plan, PLAN_LABEL, PREFIX, SELECTED_SPEC_LABEL, SPEC_LABEL
+from scripts.container_runtime import is_flare_plan, validate_plan, PLAN_LABEL, PREFIX, SELECTED_SPEC_LABEL, SPEC_LABEL
 from release_spec.serving import load_json
 
 
@@ -74,10 +74,35 @@ def _others(store, plan):
     return others
 
 
-def _validate_for_save(plan):
+def _service_index(plan):
+    return {'schema_version': 1, 'service_id': plan['service_id'],
+            'selected_spec_id': plan['selected_spec_id'], 'plan_id': plan['plan_id']}
+
+
+def _service_plan(plan):
     validate_plan(plan)
-    if plan["schema_version"] == 8:
-        raise ValueError("Cannot record a preview-only Flare plan as a service")
+    if is_flare_plan(plan) and plan["lifecycle_action"] != "start":
+        raise ValueError("Cannot use a Flare dry run as a service record")
+    return plan
+
+
+def recorded_plan(store, row):
+    """Only an exact active Flare record can establish ownership, even on the default placement."""
+    plan = _service_plan(store.get('service-plans', row['plan_id']))
+    if plan['service_id'] != row['service_id']:
+        raise ValueError('service index differs from saved plan')
+    if is_flare_plan(plan) and (type(row.get('schema_version')) is not int or row != _service_index(plan)
+                                or store.get('services', plan['service_id']) != row):
+        raise ValueError('Flare service index differs from saved plan')
+    return plan
+
+
+def _validate_for_save(store, plan):
+    _service_plan(plan)
+    # An interrupted Start may have left a partial service. Only a separate
+    # Stop or the original launcher's confirmed cleanup can clear its record.
+    if is_flare_plan(plan) and store.get('services', plan['service_id']) is not None:
+        raise ValueError("Stop the recorded Flare service before starting it again")
 
 
 def check_save(store, plan):
@@ -85,7 +110,7 @@ def check_save(store, plan):
     for a step that must not run when the save will refuse, such as --replace
     removing the old service."""
     with store.lock(name='services.lock'):
-        _validate_for_save(plan)
+        _validate_for_save(store, plan)
         others = _others(store, plan)
         if others:
             raise RecordedElsewhere(others)
@@ -95,7 +120,7 @@ def save(store, plan):
     # Callers may share the lifecycle lock; serialize index compare/write/remove
     # separately, without upgrading the lifecycle lock held by a foreground run.
     with store.lock(name='services.lock'):
-        _validate_for_save(plan)
+        _validate_for_save(store, plan)
         # One service per spec, decided here, under the lock every save and
         # retire takes, so two Starts of one spec at once cannot both record
         # one. A guarded trial and a one-node service keep their own rules.
@@ -108,13 +133,14 @@ def save(store, plan):
         if existing is None:
             store.put('service-plans', plan['plan_id'], plan, replace=False)
         # An index locates a service; its actual container labels identify the plan.
-        store.put('services', plan['service_id'], {'schema_version': 1,
-            'service_id': plan['service_id'], 'selected_spec_id': plan['selected_spec_id'], 'plan_id': plan['plan_id']})
+        store.put('services', plan['service_id'], _service_index(plan))
 
 
 def locate(store, *, service_id=None, selected_spec_id=None):
     if service_id:
         row = store.get('services', service_id)
+        if row and row['service_id'] != service_id:
+            raise ValueError('service index names another service')
         rows = [row] if row else []
     else:
         rows = [row for row in store.records('services') if row['selected_spec_id'] == selected_spec_id]
@@ -125,11 +151,7 @@ def locate(store, *, service_id=None, selected_spec_id=None):
         subject = 'with this service ID' if service_id else f'for spec {str(selected_spec_id)[:12]}'
         raise ValueError(f'no running service is recorded {subject} '
                          '(services started before launch records existed are found only by inventory)')
-    plan = store.get('service-plans', rows[0]['plan_id'])
-    validate_plan(plan)
-    if plan['service_id'] != rows[0]['service_id']:
-        raise ValueError('service index differs from saved plan')
-    return plan
+    return recorded_plan(store, rows[0])
 
 
 def retire(store, *, topology_id, node_ids, selected_spec_id=None):
@@ -149,10 +171,10 @@ def retire(store, *, topology_id, node_ids, selected_spec_id=None):
         for row in store.records('services'):
             if selected_spec_id is not None and row['selected_spec_id']!=selected_spec_id:
                 continue
-            plan=store.get('service-plans',row['plan_id'])
-            validate_plan(plan)
-            if plan['service_id']!=row['service_id']:
-                raise ValueError('service index differs from saved plan')
+            plan = recorded_plan(store, row)
+            if is_flare_plan(plan):
+                # A label sweep cannot prove Flare cleanup. Stop uses retire_plan.
+                continue
             recorded=[rank['node_id'] for rank in plan['ranks']]
             if (plan['topology_id']==topology_id and set(recorded)<=set(node_ids)
                     and not off_default_order(recorded,node_ids)):
@@ -163,7 +185,7 @@ def retire(store, *, topology_id, node_ids, selected_spec_id=None):
 
 def retire_plan(store, plan, *, require_matching=False, retirement_record=None):
     """Retire this plan after cleanup; reconciliation refuses a different locator."""
-    validate_plan(plan)
+    _service_plan(plan)
     with store.lock(name='services.lock'):
         row = store.get('services', plan['service_id'])
         if row is None:
@@ -175,10 +197,11 @@ def retire_plan(store, plan, *, require_matching=False, retirement_record=None):
             if require_matching:
                 raise ValueError('active service locator selects a different launch plan; preserved')
             return False
-        if require_matching and (type(row.get('schema_version')) is not int or row != {
-                'schema_version': 1, 'service_id': plan['service_id'],
-                'selected_spec_id': plan['selected_spec_id'], 'plan_id': plan['plan_id']}):
-            raise ValueError('active service locator differs from saved guarded plan; preserved')
+        if (require_matching or is_flare_plan(plan)) and (
+                type(row.get('schema_version')) is not int or row != _service_index(plan)):
+            if require_matching:
+                raise ValueError('active service locator differs from saved guarded plan; preserved')
+            raise ValueError('Flare service index differs from saved plan; preserved')
         saved = store.get('service-plans', plan['plan_id'])
         if saved != plan or row['service_id'] != plan['service_id']:
             raise ValueError('service index differs from saved plan')
@@ -194,10 +217,13 @@ def actual_plan(store, locator, containers):
     ids = {(container.get('Config', {}).get('Labels') or {}).get(PLAN_LABEL) for container in containers}
     if len(ids) != 1 or None in ids:
         raise ValueError('serving ranks do not share a recorded launch plan')
-    plan = store.get('service-plans', ids.pop())
-    validate_plan(plan)
-    if locator.get("schema_version") == 7 and plan["plan_id"] != locator["plan_id"]:
-        raise ValueError("Flare containers differ from the active service record")
+    plan_id = ids.pop()
+    if is_flare_plan(locator):
+        plan = locate(store, service_id=locator['service_id'])
+        if plan_id != locator["plan_id"] or plan != locator:
+            raise ValueError("Flare containers differ from the active service record")
+    else:
+        plan = validate_plan(store.get('service-plans', plan_id))
     if plan['service_id'] != locator['service_id'] or plan['ranks'] != locator['ranks']:
         raise ValueError('actual service location differs from the recorded selector')
     if len(containers) != len(plan['ranks']):
@@ -211,15 +237,8 @@ def binding(plan):
     return {'plan_id': plan['plan_id'], 'service_id': plan['service_id'],
             'selected_spec_id': plan['selected_spec_id'], 'spec_id': plan['spec_id'],
             'container_name': plan['container_name'], 'topology_id': plan['topology_id'],
+            **({'port': plan['port']} if is_flare_plan(plan) else {}),
             'guarded': bool(plan.get('guard_run_id')), 'node_ids': [rank['node_id'] for rank in plan['ranks']]}
-
-
-def _recorded(store, row):
-    plan = store.get('service-plans', row['plan_id'])
-    validate_plan(plan)
-    if plan['service_id'] != row['service_id']:
-        raise ValueError('service index differs from saved plan')
-    return binding(plan)
 
 
 def recorded_bindings(store, *, skip_invalid=False, selected_spec_id=None, observed_plan_ids=()):
@@ -236,7 +255,7 @@ def recorded_bindings(store, *, skip_invalid=False, selected_spec_id=None, obser
                 plan_id = checked_id(row['plan_id'])
                 if spec != selected_spec_id and plan_id not in observed_plan_ids:
                     continue
-            active = _recorded(store, row)
+            active = binding(recorded_plan(store, row))
             if selected_spec_id is not None and (active['selected_spec_id'] != spec or active['plan_id'] != plan_id):
                 raise ValueError('service index differs from saved plan')
             result.append(active)
@@ -251,7 +270,7 @@ def recorded_binding(store, plan_id):
     that record's plan is read, so another spec's record cannot block it."""
     for row in store.records('services'):
         if plan_id and row.get('plan_id') == plan_id:
-            return _recorded(store, row)
+            return binding(recorded_plan(store, row))
     return None
 
 

@@ -49,7 +49,7 @@ def targets(plan, ring):
             "runtime": {"api_port": plan["port"], "rendezvous_port": plan["master_port"], "stop_signal": "SIGTERM"}}
 
 
-def host_failures(plan, ring, directory, target, reserve_gib):
+def host_failures(plan, ring, directory, target, reserve_gib, *, before_stop=False):
     """Use fresh site observations only. The model library has already located every prepared copy."""
     platform = load_current_platform()
     memory = platform["memory"]
@@ -75,7 +75,16 @@ def host_failures(plan, ring, directory, target, reserve_gib):
         else:
             image_ids.add(report["image"]["Id"])
         service = report["service"]
+        if before_stop:
+            # Full observation proves the reviewed container on each rank.
+            # Refuse any other running container before giving up the service.
+            facts = observed["facts"]
+            if facts["running_containers"] != 1 or facts["managed_containers"] != 1:
+                failures.append(f"rank {index} expected only the recorded Flare container")
         for name in ("gpu_idle", "service_absent", "route_to_rank_zero", "api_port_free", "rendezvous_port_free"):
+            if before_stop and name != "route_to_rank_zero" and service.get(name) is False:
+                # Occupied resources need an unconditional recheck at Start.
+                continue
             if name in service and service[name] is not True:
                 failures.append(f"rank {index} {name}")
         raw = serving.load_json(directory / f"host-{index}")
@@ -94,8 +103,8 @@ def host_failures(plan, ring, directory, target, reserve_gib):
             failures.append(f"rank {index} snapshot_access (check user {requirements.UID} access to the snapshot "
                             "directory and model.safetensors)")
         available = report["mem_available_bytes"]
-        if available is None or available <= max(totals[index] + reserve,
-                                                  memory["hard_floor_available_gib"] * flare_plan.GIB):
+        floor = max(totals[index] + reserve, memory["hard_floor_available_gib"] * flare_plan.GIB)
+        if available is None or (not before_stop and available <= floor):
             failures.append(f"rank {index} available memory")
     if len(image_ids) > 1:
         failures.append("image IDs differ")
@@ -211,15 +220,15 @@ def verify_diagnostics(plan, directory, target):
 
 def main(action, plan_file, topology, work, *args):
     plan = container_runtime.validate_plan(serving.load_json(plan_file))
-    if not flare_runtime.is_flare_plan(plan):
+    if not container_runtime.is_flare_plan(plan):
         raise ValueError("expected a Flare launch plan")
     ring = serving.load_json(topology)
     directory = Path(work)
     target = targets(plan, ring)
     if action == "targets":
         flare_live.write_targets(directory, ring, target)
-    elif action == "hosts":
-        failures = host_failures(plan, ring, directory, target, float(args[0]))
+    elif action in ("hosts", "before-stop"):
+        failures = host_failures(plan, ring, directory, target, float(args[0]), before_stop=action == "before-stop")
         if failures:
             raise ValueError(", ".join(failures))
     elif plan["lifecycle_action"] != "start":

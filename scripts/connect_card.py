@@ -71,6 +71,10 @@ def card(result: dict) -> list[str]:
     base = api_url.rstrip("/") + "/v1"
     model = served_name(result)
     flare = result.get("engine") == "flare" or "engine" in result.get("effective_spec", {}).get("recipe", {})
+    # Flare always requires a key. Never suggest a request for an endpoint
+    # whose own result lacks that confirmation or contradicts the launch.
+    if flare and result.get("api_auth") is not True:
+        return []
     auth = result.get("api_auth") if type(result.get("api_auth")) is bool \
         else recorded_api_auth(result.get("service_id"))
     lines = ["Connect", f"  API:    {base}", f"  Model:  {model or 'not recorded; replace SERVED_MODEL in the request'}"]

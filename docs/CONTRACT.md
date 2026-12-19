@@ -490,14 +490,14 @@ The schema-2 recipe uses `engine` and `package` in place of vLLM arguments and e
 The spec ID covers the manifest, image digest, geometry, container settings and typed engine configuration.
 It also covers the publisher name, envelope digest, proxy ABI and four memory subtotals.
 The engine fixes the verified offline execution mode and the container policy below.
-Change a recipe by freezing a new candidate. Start refuses overrides, replacement, image pulls, memory overrides and skipped preflight.
-Keep the core model ID and original rank order. Start uses API port 8000.
+Start refuses arbitrary overrides, replacement, image pulls, memory overrides and skipped preflight.
+Keep the core model ID and original rank order. Start defaults to API port 8000.
 Use [Flare settings previews](#preview-flare-launch-settings) to check another port, concurrency or shared cache budget.
 
 ### Preview Flare launch settings
 
 Read `result.serving_engines.flare.launch_settings` in `./pulsar contract --json`.
-Require `preview_only: true` for this workflow. Use a frozen spec and its full ID.
+Require `preview_only: false` and `review_option: --settings-id` before starting an edited configuration. Use a frozen spec and its full ID.
 The following checks contact the selected hosts. Keep their results private.
 
 ```sh
@@ -528,13 +528,21 @@ Changing concurrency or cache changes the effective spec ID.
 The recipe keeps `engine.max_concurrency`. A nondefault cache adds `engine.kv_cache_limit`
 with `schema_version: 1` and the fields from `kv_cache`.
 Omit the extension for the original `memory` mode. Unchanged configurations keep their schema-7 plans.
-A changed port, effective recipe or nondefault cache produces a private schema-8 dry-run plan.
+A changed port, effective recipe or nondefault cache produces a private schema-8 plan.
 Stack reconstructs the permitted changes before it accepts that plan.
 
-Start refuses all Flare settings files outside a dry run, including files that repeat defaults.
-A nondefault site port or cache extension also prevents Start without a settings file.
-A successful preview returns `preview_only: true` in the Start result for these cases.
-Stack cannot save a schema-8 preview as a service.
+A dry run cannot create a service record or start a container.
+To start with a settings file, review the dry run and use its matching `settings_id`.
+This includes files that repeat defaults. Without a file, Start uses the selected recipe and site port.
+
+```sh
+./pulsar start "$SPEC" --spec-file candidate.json --settings-file settings.json --settings-id "$SETTINGS_ID" --json
+```
+
+`serving_engines.flare.launch_plan_schema_versions` lists both readable formats.
+The singular `launch_plan_schema_version` describes the original format.
+Observation, connection instructions, logs and Stop use the recorded plan.
+Keep a checkout that reads both formats until you stop all schema-8 services.
 
 ### Prepare Flare snapshot access
 
@@ -637,7 +645,7 @@ Only run Start with authority to execute the image and the signed package.
    Rank reports must match the signed package, devices and distinct GPUs.
    Stack compares reported parser kinds, prompt encoder, token limits and sampling details across ranks.
    Missing details remain unknown. Investigate conflicting values before retrying. Errors omit the raw reports.
-3. Stack saves a private schema-7 launch plan. Rank zero starts first, then the three peers join.
+3. Stack saves a private schema-7 or schema-8 launch plan. Rank zero starts first, then the three peers join.
    Each container uses `--prestaged --offline --verify-weights`, read-only inputs and root, unlimited locked memory and a 64 MiB writable [temporary cache](https://docs.docker.com/engine/storage/tmpfs/).
    Docker drops all capabilities and prevents privilege escalation. Only rank zero mounts the API key file.
 4. After public health responds, Start verifies the four container IDs, recorded plan, effective spec, mounts and runtime settings.
@@ -1345,7 +1353,7 @@ schema 1, existing fields, spec IDs and launch plans unchanged.
   limit. A spec without recorded context or parser information gives no
   assurance about those settings.
 - `mutable_controls` lists supported [one-launch settings](#one-launch-settings).
-  Flare lists its preview fields separately in `preview_controls` and leaves `mutable_controls` empty.
+  Flare lists the API port, concurrency and shared cache controls here.
   `constraints` lists limits, site settings, checks and unsupported actions. The object
   contains no site paths, machine identities, credentials or live observations.
 
@@ -1507,7 +1515,7 @@ before relying on a command or format.
 | `baseline_policies`, `baseline_policy_digest` | Supported baseline suites and their fixed policy digests. The legacy field names baseline-v1's digest. |
 | `catalog` | The maintainer decides membership (`authority`). Admission version 1 (`admission_schema_version`) adds `engine-policy` to `required_checks`. State, review, evidence and launch compatibility remain independent. |
 | `serving_engines.<name>.catalog_supported` | Whether the engine supports catalog publication. This is true for vLLM and false for the Flare prototype. |
-| `serving_engines.flare.launch_settings` | [Preview controls](#preview-flare-launch-settings), cache units, supported operations and preview plan schema. |
+| `serving_engines.flare.launch_settings` | [Launch controls](#preview-flare-launch-settings), cache units, review option and changed plan schema. |
 | `diagnostics` | Optional assessments; they never change catalog membership. |
 | `error_codes`, `exit_statuses` | The tables above. An `exit_status` is an integer, or the string `128+signal`. |
 | `start_blocker_codes` | The codes `start --json` reports in `error.details`, described below. |
@@ -1548,6 +1556,9 @@ code from `start_blocker_codes` in the contract), `stage`, `node` (hostname) and
   `./pulsar stop` and `note` names those nodes. `note` carries any
   explanation. Suggested start commands repeat the flags start was given, such
   as `--dry-run` or `--pull-image`, and add only the flag the fix is about.
+
+- `port_in_use` includes the integer `port` that failed the check. Earlier clients may omit this field.
+  Flare Restart requires this evidence before deferring an occupied port check.
 
 - `cleanup` is set on a failed multi-node launch's record: `removed` when every
   rank's container was observed absent afterwards, and `unconfirmed` when one

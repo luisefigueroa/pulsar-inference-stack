@@ -10,7 +10,7 @@ from pathlib import Path
 from model_library.node_names import NodeNames, topology_path
 from model_library.state import Store, checked_id
 from release_spec import serving
-from scripts.container_runtime import PLAN_LABEL, PREFIX, SELECTED_SPEC_LABEL, SPEC_LABEL, service_identifier
+from scripts.container_runtime import is_flare_plan, PLAN_LABEL, PREFIX, SELECTED_SPEC_LABEL, SPEC_LABEL, service_identifier
 from scripts.inventory_menu import rank_order
 from scripts.service_state import locate
 from scripts.service_status import StatusError, check_inventory, check_observation
@@ -64,6 +64,8 @@ def target(inventory, conf, topology_id, order, store):
         expected = {PLAN_LABEL: plan["plan_id"], SELECTED_SPEC_LABEL: conf, SPEC_LABEL: plan["spec_id"],
                     PREFIX + "managed": "true", PREFIX + "rank": role, PREFIX + "conf": conf,
                     PREFIX + "node-id": node, PREFIX + "topology": topology_id}
+        if is_flare_plan(plan):
+            expected.update({PREFIX + "engine": "flare", PREFIX + "world-size": "4"})
         labels = rank.get("labels") or {}
         cid = checked_id(rank["container_id"])
         containers = inventory["nodes"][rank["node"]]["containers"]
@@ -82,7 +84,7 @@ def target(inventory, conf, topology_id, order, store):
 def confirm(plan, result, containers=None):
     """Require the observation of the recorded recipe on every rank and snapshot."""
     check_observation(result, plan["selected_spec_id"])
-    if plan["schema_version"] == 7:
+    if is_flare_plan(plan):
         from scripts import flare_api
         if not containers or not flare_api.confirm(plan, result, containers):
             raise Unverified("The Flare observation differs from the selected launch, endpoint or containers.")

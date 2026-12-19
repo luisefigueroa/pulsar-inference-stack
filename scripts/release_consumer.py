@@ -321,8 +321,7 @@ def spec_shell_values(
         validate_api_port(port)
         if served_name != defaults["served_name"]["value"] or placement_node:
             fail("Flare requires its core model name and the saved ring order")
-        preview = port != defaults["port"]["value"] or "kv_cache_limit" in spec["recipe"]["engine"]
-        variables.update(SERVING_ENGINE="flare", FLARE_PREVIEW_ONLY="1" if preview else "0",
+        variables.update(SERVING_ENGINE="flare",
                          FLARE_RENDEZVOUS_PORT=str(requirements["constraints"]["rendezvous_port"]))
     if isinstance(cache_root, str) and cache_root:
         variables["HF_CACHE"] = cache_root

@@ -146,9 +146,6 @@ acquire_model_library_lifecycle_lock shared
 SERVING_ENGINE=vllm
 load_conf "$NAME"
 if [ "$SERVING_ENGINE" = flare ]; then
-  if [[ $DRY != 1 && ( -n $SETTINGS_FILE || $FLARE_PREVIEW_ONLY = 1 ) ]]; then
-    usage_die "Flare settings are for preview only. Use --dry-run or start the original configuration."
-  fi
   [[ "$REPLACE$PULL_IMG$ACCEPT_MEM$SKIP_PF" = 0000 && -z "$MEMORY_ESTIMATE_FILE$MEMORY_ESTIMATE_ID" ]] \
     || usage_die "Flare needs staged images and a separate stop. Its host and memory checks cannot be overridden."
 fi
@@ -523,7 +520,7 @@ check_start_ports() {
       status_line "FAIL  port      $checked_port is in use on $(human_node_name "$index")"
       start_check fail port "$checked_port is in use" --node "$(human_node_name "$index")"
       blocked port_in_use --node "$(human_node_name "$index")" --node-id "${CLUSTER_NODE_IDS[$index]:-}" \
-        --detail "port $checked_port"
+        --busy-port "$checked_port" --detail "port $checked_port"
     else
       # Unknown is not in use: the node did not answer the check.
       status_line "FAIL  port      $checked_port could not be checked on $(human_node_name "$index")"
@@ -597,6 +594,18 @@ if [ "${#existing_hosts[@]}" -gt 0 ]; then
     stop_if_blocked
   fi
 else
+  if [ "$SERVING_ENGINE" = flare ] && ! python3 -c '
+import sys
+from model_library.state import Store
+from scripts.container_runtime import service_identifier
+service = service_identifier(sys.argv[2], sys.argv[3], sys.argv[4:])
+sys.exit(int(Store(sys.argv[1]).get("services", service) is not None))
+' "$PULSAR_MODEL_LIBRARY_DIR" "$NAME" "$CLUSTER_TOPOLOGY_ID" "${SERVING_NODE_IDS[@]}" 2>/dev/null; then
+    start_check fail service "a Flare service record needs review"
+    blocked service_exists --detail "the Flare service record could not be confirmed absent" \
+      --note "Check Inventory. Use Stop to verify all four machines before retrying."
+    stop_if_blocked
+  fi
   start_check pass service "no container of this spec exists on its serving nodes"
 fi
 
@@ -825,9 +834,6 @@ if [ "$DRY" = 1 ]; then
       would_where+="${would_where:+, }$(human_node_name "${SERVING_NODE_INDEXES[$slot]:-$slot}") (rank $slot)"
     done
     would="start a $NODES-node service on $would_where"
-    if [[ $SERVING_ENGINE = flare && ( -n $SETTINGS_FILE || $FLARE_PREVIEW_ONLY = 1 ) ]]; then
-      would="preview only. This Stack cannot start the changed Flare configuration."
-    fi
   else
     would="start the service on ${SINGLE_NODE_HOSTNAME:-$(single_node_display)}"
   fi
@@ -990,10 +996,11 @@ else
 fi
 # The menu's Connect card reads this (scripts/connect_card.py).
 if [ -n "${PULSAR_SERVICE_RESULT_FILE:-}" ]; then
-  python3 -c 'import json,sys; plan=json.load(open(sys.argv[1]))
+  python3 -c 'import json,sys; from scripts.container_runtime import is_flare_plan
+plan=json.load(open(sys.argv[1]))
 open(sys.argv[2],"w").write(json.dumps(dict(state="running",service_id=plan["service_id"],api_url=sys.argv[3],
     served_name=plan.get("served_name"),api_auth=plan.get("api_auth"),
-    **({"engine":"flare"} if plan["schema_version"] == 7 else {}))))' \
+    **({"engine":"flare"} if is_flare_plan(plan) else {}))))' \
     "$PLAN_FILE" "$PULSAR_SERVICE_RESULT_FILE" "$SERVICE_API_BASE" || true
 fi
 

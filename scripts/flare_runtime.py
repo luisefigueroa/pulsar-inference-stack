@@ -18,11 +18,6 @@ CACHE_OPTIONS = f"rw,nosuid,nodev,noexec,uid={UID},gid={GID},mode=0700,size=6710
 NO_NEW_PRIVILEGES = "no-new-privileges=true"
 
 
-def is_flare_plan(plan):
-    """Identify the engine of an already validated launch plan."""
-    return plan["schema_version"] in (7, 8)
-
-
 def bind(plan, facts):
     """Only one Flare geometry and transport are supported by this adapter."""
     recipe = plan["spec"]["recipe"]
@@ -44,8 +39,6 @@ def bind(plan, facts):
         expected, _ = launch_settings.resolve_execution(selected, edits)
         if expected != plan["spec"]:
             raise ValueError("Flare settings cannot change the package, source or fixed recipe fields")
-        if plan["lifecycle_action"] != "dry-run":
-            raise ValueError("Changed Flare plans are for preview only")
         plan["flare_settings"] = {**values, "api_port": plan["port"]}
     root = site_directory(facts.get("flare_dir"))
     if plan["home_node_id"] not in {row["node_id"] for row in plan["ranks"]}:

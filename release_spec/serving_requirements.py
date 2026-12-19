@@ -25,8 +25,6 @@ def start_support(spec):
     """Ordinary Start support from the document alone, independent of readiness."""
     if spec.get("schema_version") not in (2, 3):
         return False, "historical_spec"
-    if "kv_cache_limit" in spec["recipe"].get("engine", {}):
-        return False, "flare_cache_preview"
     if "guard" in spec["recipe"]["container"]:
         return False, "guard_unsupported"
     return True, None
@@ -110,7 +108,7 @@ def serving_requirements(spec: dict) -> dict:
         editable = launch_settings.controls(spec)
         cache = flare.cache_setting(engine)
         result.update(
-            preview_controls=sorted(editable),
+            mutable_controls=sorted(editable),
             authentication="required_rank_zero", snapshot_access=dict(FLARE_ACCESS),
             defaults={"port": _declared(fixed.API_PORT), "served_name": _declared(core["model_id"]),
                       "concurrency": _declared(engine["max_concurrency"]),
@@ -119,7 +117,7 @@ def serving_requirements(spec: dict) -> dict:
                       "context_tokens": _unknown("runtime_limit_not_recorded"),
                       "tool_parser": _unknown("signed_deployment"), "reasoning_parser": _unknown("signed_deployment"),
                       "auto_tool_choice": _unknown("signed_deployment")},
-            constraints={"launch_controls": "preview_only", "settings": editable,
+            constraints={"launch_controls": "typed_settings", "settings": editable,
                          "cache_scope": "shared_tokens", "speculative_decoding": "locked",
                          "max_concurrency": core["max_concurrency"],
                          "context_ceiling_tokens": _unknown("package_limit_not_recorded"),

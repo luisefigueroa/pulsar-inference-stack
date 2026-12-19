@@ -157,9 +157,7 @@ def rows(plan, draft, page):
             elif DECODING not in controls:
                 hint = f"{changed} changed · {locked}" if changed else locked
             yield "open:advanced", "Advanced settings…", hint
-        elif plan.get("engine") == "flare":
-            review_hint = "preview only · no steps will run" if draft else "only recipe defaults can start"
-        else:
+        elif plan.get("engine") != "flare":
             review_hint = locked
         yield "reset", "Reset changes", ""
         yield "review", "Review launch", review_hint

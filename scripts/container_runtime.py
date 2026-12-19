@@ -24,6 +24,11 @@ PLAN_LABEL = "io.pulsar.gb10.launch-plan"
 PREFIX = "io.pulsar.gb10."
 
 
+def is_flare_plan(plan):
+    """Identify the engine of an already validated launch plan."""
+    return plan["schema_version"] in (7, 8)
+
+
 def fail(message):
     raise ValueError(message)
 
@@ -209,7 +214,7 @@ def validate_plan(plan):
         fail("unsupported launch-plan schema")
     spec = serving.verify_spec(plan["spec"])
     # The reconstruction below chooses the unique schema for these inputs.
-    # Flare retains schema 7 for original plans and 8 for edited previews.
+    # Flare retains schema 7 for original plans and 8 for edited launches.
     if plan.get("spec_id") != spec["spec_id"]:
         fail("launch plan spec identity differs")
     body = {key: value for key, value in plan.items() if key != "plan_id"}
@@ -252,7 +257,7 @@ def validate_plan(plan):
     if rebuilt["schema_version"] != plan["schema_version"]:
         fail("launch-plan schema differs from spec schema")
     # Python equality alone would allow true in a recorded setting that expects 1.
-    if rebuilt != body or (plan["schema_version"] == 8 and canonical_json_digest(rebuilt) != plan["plan_id"]):
+    if rebuilt != body or (is_flare_plan(plan) and canonical_json_digest(rebuilt) != plan["plan_id"]):
         fail("launch plan differs from its validated inputs")
     return plan
 
@@ -306,8 +311,8 @@ def environment(plan, rank):
 def docker_argv(plan, rank, *, detach=False, include_secrets=True):
     spec = rank_spec(plan, rank)
     if include_secrets:
-        if plan["schema_version"] == 8:
-            fail("Changed Flare plans are for preview only")
+        if is_flare_plan(plan) and plan["lifecycle_action"] != "start":
+            fail("A Flare dry run cannot start containers")
         review = check_launch_policy(plan["selected_spec"], plan["spec"])
         if review != plan.get("mode_review_sha256"):
             fail("speculative decoding review changed. Repeat the launch review.")
