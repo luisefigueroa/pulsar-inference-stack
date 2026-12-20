@@ -240,5 +240,63 @@ class ContainerRuntime(unittest.TestCase):
             runtime.build_plan(spec,spec['spec_id'],facts,prepared)
 
 
+def verified(prepared, files):
+    """PREPARED as storage reports it: the home and every rank also carry
+    per-file verification of FILES synthetic files."""
+    full = copy.deepcopy(prepared)
+
+    def record(node):
+        return dict(node_id=node, verified_at='2026-01-01T00:00:00Z', verification=dict(scheme='sha256', files=[
+            dict(path=f'model-{i:05d}.safetensors', sha256=f'{i:064x}', size=4_000_000_000 + i)
+            for i in range(files)]))
+    for member in (full['snapshots'].values() if full['schema_version'] == 2 else [full]):
+        member['home'] = record(member['home_node_id'])
+        for row in member['ranks']:
+            row.update(record(row['node_id']), pinned=True)
+    return full
+
+
+class LaunchBinding(unittest.TestCase):
+    CASES = (dict(nodes=1), dict(nodes=4), dict(nodes=4, speculative=True), dict(nodes=2, subdirectory='draft'))
+
+    def test_binding_keeps_placement_and_paths_only(self):
+        for case in self.CASES:
+            with self.subTest(**case):
+                spec, facts, prepared, plan, _, _ = fixture(**case)
+                few, many = (runtime.launch_binding(spec, verified(prepared, n), 'c'*64) for n in (3, 400))
+                # The fixture's records hold exactly the bound fields.
+                self.assertEqual(few, prepared)
+                self.assertEqual(many, prepared)
+                self.assertNotIn('verification', json.dumps(many))
+                with patch.dict('os.environ', {'API_KEY': '', 'VLLM_API_KEY': ''}):
+                    full = runtime.build_plan(spec, spec['spec_id'], facts, verified(prepared, 400))
+                    bound = runtime.build_plan(spec, spec['spec_id'], facts, many)
+                self.assertEqual(bound, full)
+                self.assertEqual(bound['plan_id'], plan['plan_id'])
+
+    def test_binding_rejects_records_the_plan_would_reject(self):
+        spec, _, prepared, _, _, _ = fixture(nodes=4, speculative=True)
+        changes = {
+            'missing snapshot': lambda p: p['snapshots'].pop('draft'),
+            'missing rank': lambda p: p['snapshots']['draft']['ranks'].pop(),
+            'repeated node': lambda p: p['snapshots']['target']['ranks'][1].update(node_id='node-0'),
+            'other placement': lambda p: p['snapshots']['draft']['ranks'][1].update(node_id='node-9'),
+            'other revision': lambda p: p['snapshots']['target'].update(revision='f'*40),
+            'other manifest': lambda p: p['snapshots']['target']['ranks'][0].update(snapshot_manifest_id='f'*64),
+            'path outside the hub': lambda p: p['snapshots']['target']['ranks'][0].update(path='/var/tmp/other'),
+            'no home': lambda p: p['snapshots']['target'].pop('home_node_id'),
+            'other topology': lambda p: p.update(topology_id='d'*64),
+            'not a record': lambda p: p['snapshots'].update(target=[]),
+        }
+        for name, change in changes.items():
+            with self.subTest(name):
+                record = verified(prepared, 3)
+                change(record)
+                with self.assertRaises(ValueError):
+                    runtime.launch_binding(spec, record, 'c'*64)
+        with self.assertRaises(ValueError):
+            runtime.launch_binding(spec, prepared, 'd'*64)
+
+
 if __name__=='__main__':
     unittest.main()

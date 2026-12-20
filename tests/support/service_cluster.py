@@ -517,9 +517,28 @@ log() {
   fi
 }
 # SERVICE_PLAN_WITHOUT_ID: the plan up.sh writes has no plan_id.
+# SERVICE_PLANNER_RECORD=truncated|empty: the verified model records reach the
+# planner cut in half or empty. SERVICE_PLANNER_SIZES: every python3 the
+# planner step starts appends its largest environment entry and the bytes of
+# its arguments, both counted as exec counts them, to planner-sizes.
 eval "_service_write_launch_plan_file() $(declare -f write_launch_plan_file | tail -n +2)"
 write_launch_plan_file() {
-  _service_write_launch_plan_file "$@" || return
+  local rc=0
+  case "${SERVICE_PLANNER_RECORD:-}" in
+    truncated) PULSAR_PREPARED_SET_JSON="${PULSAR_PREPARED_SET_JSON:0:$((${#PULSAR_PREPARED_SET_JSON} / 2))}" ;;
+    empty) PULSAR_PREPARED_SET_JSON= ;;
+  esac
+  if [ -n "${SERVICE_PLANNER_SIZES:-}" ]; then
+    python3() {
+      command python3 -c 'import os, sys
+entries = [len(k) + len(v) + 2 for k, v in os.environb.items()]
+print(max(entries), sum(len(a) + 1 for a in sys.argv[1:]))' "$@" >>"$SERVICE_FIXTURE/planner-sizes"
+      command python3 "$@"
+    }
+  fi
+  _service_write_launch_plan_file "$@" || rc=$?
+  unset -f python3
+  [ "$rc" = 0 ] || return "$rc"
   if [ -n "${SERVICE_PLAN_WITHOUT_ID:-}" ] && [ "${0##*/}" = up.sh ]; then
     python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); p.pop("plan_id"); json.dump(p, open(sys.argv[1], "w"))' "$1"
   fi
@@ -555,10 +574,22 @@ open(counter, "w").write(str(count))
 hub = "/var/tmp/fixture-moved" if os.environ.get("SERVICE_PREPARED_DRIFT") and count > 1 else "/var/tmp/fixture-hub"
 manifest = spec["recipe"]["model"]["snapshot_manifest"]["manifest_id"]
 commit = spec["recipe"]["model"]["model_commit"]
-print(json.dumps(dict(schema_version=1, kind="pulsar-prepared-set", spec_id=spec["spec_id"], topology_id=topology,
-                      snapshot_manifest_id=manifest, revision=commit, home_node_id=ids[0],
-                      ranks=[dict(rank=r, node_id=node, hub_path=f"{hub}-{r}",
-                                  path=f"{hub}-{r}/snapshots/{commit}") for r, node in enumerate(ids)])))
+prepared = dict(schema_version=1, kind="pulsar-prepared-set", spec_id=spec["spec_id"], topology_id=topology,
+                snapshot_manifest_id=manifest, revision=commit, home_node_id=ids[0],
+                ranks=[dict(rank=r, node_id=node, hub_path=f"{hub}-{r}",
+                            path=f"{hub}-{r}/snapshots/{commit}") for r, node in enumerate(ids)])
+# SERVICE_PREPARED_FILES=N: the home and every rank also carry per-file
+# verification of N files, as storage records it for a large model.
+files = int(os.environ.get("SERVICE_PREPARED_FILES") or 0)
+if files:
+    def verified(node):
+        return dict(node_id=node, verified_at="2026-01-01T00:00:00Z", verification=dict(scheme="sha256", files=[
+            dict(path=f"model-{i:05d}-of-{files:05d}.safetensors", sha256=f"{i:064x}", size=4_000_000_000 + i)
+            for i in range(files)]))
+    prepared["home"] = verified(ids[0])
+    for row in prepared["ranks"]:
+        row.update(verified(row["node_id"]), pinned=False)
+print(json.dumps(prepared))
 '''
 
 

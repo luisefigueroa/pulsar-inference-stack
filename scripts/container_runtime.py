@@ -92,6 +92,30 @@ def prepared_snapshots(spec, prepared, topology_id):
     return members
 
 
+_BINDING_FIELDS = ('schema_version', 'kind', 'spec_id', 'topology_id', 'snapshot_manifest_id', 'revision',
+                   'home_node_id')
+_RANK_BINDING_FIELDS = ('rank', 'node_id', 'hub_path', 'path', 'snapshot_manifest_id')
+
+
+def launch_binding(spec, prepared, topology_id):
+    """The part of a verified prepared set that a launch plan binds.
+
+    Storage verification has already checked every file; the plan needs only
+    each snapshot's identity, home and per-rank location. The result has the
+    shape validate_plan rebuilds, and its size does not grow with file count.
+    """
+    members = prepared_snapshots(spec, prepared, topology_id)
+
+    def bound(member):
+        return {**{key: member[key] for key in _BINDING_FIELDS},
+                'ranks': [{key: row[key] for key in _RANK_BINDING_FIELDS if key in row} for row in member['ranks']]}
+
+    if spec['schema_version'] == 2:
+        return bound(members['target'])
+    return {**{key: prepared[key] for key in ('schema_version', 'kind', 'spec_id', 'topology_id')},
+            'snapshots': {name: bound(member) for name, member in members.items()}}
+
+
 def check_launch_policy(selected, effective, catalog_root=None):
     """New launches check both catalogs, even when selected with --spec-file."""
     if selected["spec_id"] == effective["spec_id"]:
