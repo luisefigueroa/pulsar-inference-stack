@@ -56,14 +56,15 @@ class IntegrationContract(unittest.TestCase):
         self.assertEqual(engine['launch_settings'], {
             'kind': 'pulsar-launch-settings', 'schema_version': 1,
             'file_option': '--settings-file', 'preview_only': False,
-            'operations': ['flare.check', 'start'], 'review_option': '--settings-id',
+            'operations': ['flare.check', 'start', 'resources'], 'review_option': '--settings-id',
             'fields': ['api_port', 'kv_cache', 'max_concurrency'],
             'cache_modes': ['memory', 'context', 'concurrency', 'shared_tokens'], 'cache_scope': 'shared_tokens',
             'kv_cache_limit_schema_version': 1, 'changed_plan_schema_version': 8})
         self.assertEqual(engine['image_stage'], {
             'operation': 'image.stage', 'selector': 'SPEC', 'review_option': '--plan-id',
             'sources': ['--pull', '--export-tag']})
-        self.assertTrue({'flare.check', 'image.stage'} <= set(engine['operations']))
+        self.assertIn('resources', contract['serving_engines']['vllm']['launch_settings']['operations'])
+        self.assertTrue({'flare.check', 'image.stage', 'resources'} <= set(engine['operations']))
         requirements = engine['prerequisites']
         self.assertEqual(requirements, {
             'schema_version': 1, 'offline': 'spec.plan', 'host_inspection': 'flare.check',

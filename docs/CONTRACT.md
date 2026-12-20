@@ -1001,12 +1001,21 @@ Execution operations independently check their live prerequisites.
 | `logs SPEC [--node NODE \| --rank N] [--tail N] [--follow]` | Print recent output of an owned service's containers, including exited ones; human text only, no `--json`. Exits 1 when none exists and 3 when a node could not be observed |
 | `observe --service-id ID` | Verify all ranks and actual container configuration without mutation |
 | `resources --service-id ID --jsonl` | Stream private diagnostics for a recorded service |
-| `resources --spec-file FILE [--node NODE] [--override-file FILE] --jsonl` | Start node sampling before launch; attach only to the matching owned recipe |
+| `resources --spec-file FILE [--node NODE \| --placement-nodes LIST] [--override-file FILE \| --settings-file FILE --settings-id ID] --jsonl` | Start node sampling before launch; attach only to the matching owned recipe |
 | `policy show baseline-v1` / `policy show baseline-v2` | Read the selected fixed policy and digest; the human form explains each gate |
 | `evidence measurement/evaluate/verify/summary` | Construct and assess compact evidence, independently of catalog membership |
 | `contribution verify --package DIR` | Validate the exact package, identities, hashes, catalog engine policy and publication privacy |
 | `privacy check`, `privacy commits` | Check publication files or commit metadata |
 | `selftest` | Run deterministic repository checks |
+
+For edited prelaunch sampling, check that the engine's
+`launch_settings.operations` includes `resources`. Pass the selected spec,
+placement, settings file and `settings_id` from the Start dry run. Stack
+checks the review before emitting the stream header. The version 1 header
+adds `selected_spec_id` and `settings_id` for this mode. Its `spec_id` names
+the effective recipe. The `service_id` still identifies the selected spec on
+the ordered nodes. A matching label cannot prove the API port or live settings.
+Use `observe` after launch to verify the service.
 
 `model files --json` returns `kind: "pulsar-model-file-inventory"` and
 `schema_version: 1` inside the standard result envelope. It is read-only and

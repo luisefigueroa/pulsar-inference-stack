@@ -1515,8 +1515,11 @@ qualification or determine whether the serving runtime changed.
 ### Sample resources
 
 `pulsar resources --service-id ID --jsonl` samples private node/container metrics.
-To begin before launch, use `--spec-file FILE` and, for a one-node recipe,
-optional `--node NODE`; it never starts the model. Container metrics remain
+To sample before launch, pass the original `--spec-file FILE` and the same
+`--node NODE` or ordered `--placement-nodes LIST` as Start. For launch settings,
+also pass `--settings-file FILE --settings-id ID` from the Start dry run.
+Use legacy `--override-file FILE` separately. Repeat the dry run if the review
+changes. Sampling never starts the model. Container metrics remain
 unavailable until the matching owned recipe appears. Stop the stream to end
 sampling; model services are unaffected. Each node's sampler runs until then:
 if one ends on its own, such as when its SSH session drops, the stream writes
@@ -3298,7 +3301,7 @@ bold and the menu accent, menu choices in bold, [terms](#terms) in the accent,
 commands, options and paths in cyan, and placeholders such as `SPEC`
 underlined. Each command's `--help` styles its usage lines and option names
 the same way and leaves descriptions plain; help that Python's argparse
-formats, for `contract`, `resources` and contributor subcommands such as
+formats, for `contract` and contributor subcommands such as
 `evidence verify`, stays plain. Check results mark what needs attention:
 `warn` in yellow, `FAIL` and `NOT READY` in bold red, `READY` in bold green;
 `ok` stays plain. `./pulsar doctor` groups its checks under this node, cluster

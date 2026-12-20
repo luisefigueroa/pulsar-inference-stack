@@ -8,15 +8,16 @@ token="${4:?session token required}" relay_lock="${5:?relay lock required}"
 mapfile -t fields < <(python3 - "$context" "$rank" <<'PY'
 import json,sys
 value=json.load(open(sys.argv[1]));rank=value['ranks'][int(sys.argv[2])]
-for field in (rank['rank_label'],rank['node_id'],value['container_name'],value['spec_id'],value['topology_id']): print(field)
+for field in (rank['rank_label'],rank['node_id'],value['container_name'],value['spec_id'],value['topology_id'],value['selected_spec_id']): print(field)
 PY
 )
-[ "${#fields[@]}" = 5 ] || die 'invalid resource context'
+[ "${#fields[@]}" = 6 ] || die 'invalid resource context'
 load_cluster_topology || die 'confirmed topology required'
 [ "$CLUSTER_TOPOLOGY_ID" = "${fields[4]}" ] || die 'confirmed membership changed before resource sampling'
 index=$(model_physical_rank "${fields[1]}")
 args=(--rank-label "${fields[0]}" --node-id "${fields[1]}" --container-name "${fields[2]}"
-      --spec-id "${fields[3]}" --topology-id "${fields[4]}" --interval "$interval" --session-token "$token")
+      --spec-id "${fields[3]}" --topology-id "${fields[4]}" --selected-spec-id "${fields[5]}"
+      --interval "$interval" --session-token "$token")
 collect() {
   if [ "$index" = 0 ]; then
     python3 -u "$REPO_DIR/scripts/resource_sample.py" "${args[@]}"
