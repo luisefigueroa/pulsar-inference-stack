@@ -1873,14 +1873,23 @@ print(json.dumps(ranks))
 '
     fi
   )
+  # The verified model records travel on file descriptor 3 through a pipe:
+  # with per-file verification they exceed what Linux accepts in one
+  # environment entry (128 KiB). Standard input carries the program.
+  printf '%s' "$PULSAR_PREPARED_SET_JSON" |
   PULSAR_PLAN_ACTION="$action" PULSAR_PLAN_RANKS_JSON="$ranks_json" \
   CONF_PATH="$CONF_PATH" CONF_NAME="$CONF_NAME" PORT="$PORT" SERVED_NAME="$SERVED_NAME" \
-  CLUSTER_TOPOLOGY_ID="$CLUSTER_TOPOLOGY_ID" PULSAR_PREPARED_SET_JSON="$PULSAR_PREPARED_SET_JSON" \
+  CLUSTER_TOPOLOGY_ID="$CLUSTER_TOPOLOGY_ID" \
   MASTER_PORT="${FLARE_RENDEZVOUS_PORT:-${MASTER_PORT:-29500}}" PULSAR_FLARE_DIR="${PULSAR_FLARE_DIR:-}" \
-  python3 - "$dest" <<'PYCODE'
+  python3 - "$dest" 3<&0 <<'PYCODE'
 import json, os, pathlib, sys
 from release_spec.serving import load_spec, load_json, apply_overrides
 from scripts.container_runtime import build_plan
+try:
+    with os.fdopen(3, encoding='utf-8') as stream:
+        prepared=json.load(stream)
+except (OSError, ValueError) as exc:
+    raise SystemExit(f'verified model records could not be read for the launch plan: {exc}')
 spec=load_spec(os.environ['CONF_PATH'])
 selected_document=spec
 selected=spec['spec_id']
@@ -1908,7 +1917,7 @@ if 'engine' in spec['recipe'] and os.environ.get('PULSAR_FLARE_DIR'):
 if os.environ.get('PULSAR_MEMORY_ESTIMATE_JSON'):
     from release_spec.memory_estimate import parse, validate_frozen
     facts['memory_estimate']=validate_frozen(parse(os.environ['PULSAR_MEMORY_ESTIMATE_JSON'].encode()),spec)
-plan=build_plan(spec,selected,facts,json.loads(os.environ['PULSAR_PREPARED_SET_JSON']),selected_spec=selected_document)
+plan=build_plan(spec,selected,facts,prepared,selected_spec=selected_document)
 if plan.get('mode_review_sha256') != os.environ.get('_PULSAR_MODE_REVIEW'):
     raise SystemExit('speculative decoding review changed. Repeat the launch review.')
 pathlib.Path(sys.argv[1]).write_text(json.dumps(plan,sort_keys=True,indent=2)+'\n')
