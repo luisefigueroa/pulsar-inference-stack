@@ -1884,7 +1884,7 @@ print(json.dumps(ranks))
   python3 - "$dest" 3<&0 <<'PYCODE'
 import json, os, pathlib, sys
 from release_spec.serving import load_spec, load_json, apply_overrides
-from scripts.container_runtime import build_plan
+from scripts.container_runtime import build_plan, launch_binding
 try:
     with os.fdopen(3, encoding='utf-8') as stream:
         prepared=json.load(stream)
@@ -1917,7 +1917,8 @@ if 'engine' in spec['recipe'] and os.environ.get('PULSAR_FLARE_DIR'):
 if os.environ.get('PULSAR_MEMORY_ESTIMATE_JSON'):
     from release_spec.memory_estimate import parse, validate_frozen
     facts['memory_estimate']=validate_frozen(parse(os.environ['PULSAR_MEMORY_ESTIMATE_JSON'].encode()),spec)
-plan=build_plan(spec,selected,facts,prepared,selected_spec=selected_document)
+plan=build_plan(spec,selected,facts,launch_binding(selected_document,prepared,facts['topology_id']),
+               selected_spec=selected_document)
 if plan.get('mode_review_sha256') != os.environ.get('_PULSAR_MODE_REVIEW'):
     raise SystemExit('speculative decoding review changed. Repeat the launch review.')
 pathlib.Path(sys.argv[1]).write_text(json.dumps(plan,sort_keys=True,indent=2)+'\n')
