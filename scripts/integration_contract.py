@@ -79,6 +79,7 @@ def contract() -> dict:
                                      'launch_settings': {
                                          'schema_version': launch_settings.SCHEMA_VERSION, 'kind': launch_settings.KIND,
                                          'file_option': '--settings-file', 'review_option': '--settings-id',
+                                         'operations': ['start', 'resources'],
                                          'fields': sorted(set(launch_settings.FLAGS) | launch_settings.SITE
                                                           | {'speculative_decoding'}),
                                          'cache_modes': ['auto', 'bytes_per_gpu'],
@@ -90,14 +91,14 @@ def contract() -> dict:
                                       'launch_settings': {
                                           'kind': launch_settings.KIND, 'schema_version': launch_settings.SCHEMA_VERSION,
                                           'file_option': '--settings-file', 'preview_only': False,
-                                          'operations': ['flare.check', 'start'], 'review_option': '--settings-id',
+                                          'operations': ['flare.check', 'start', 'resources'], 'review_option': '--settings-id',
                                           'fields': ['api_port', 'kv_cache', 'max_concurrency'],
                                           'cache_modes': list(flare.CACHE_MODES), 'cache_scope': 'shared_tokens',
                                           'kv_cache_limit_schema_version': flare.CACHE_SCHEMA_VERSION,
                                           'changed_plan_schema_version': 8},
                                       'freeze_options': ['--engine', '--draft', '--manifest', '--publisher', '--inspection'],
                                       'geometry': dict(flare.GEOMETRY), 'placement': 'saved-ring',
-                                      'operations': ['spec.freeze', 'start', 'observe', 'inventory', 'status', 'logs', 'stop',
+                                      'operations': ['spec.freeze', 'start', 'observe', 'inventory', 'status', 'logs', 'stop', 'resources',
                                                      'model.prepare', 'model.info', 'model.check', 'flare.check', 'image.stage'],
                                       'spec_check': {'operation': 'flare.check', 'selector': '--spec',
                                                      'spec_file_option': '--spec-file', 'kind': flare.SPEC_CHECK_KIND,
