@@ -238,27 +238,39 @@ def _renameat2_no_replace(src_fd: int, src_name: bytes, dest_fd: int, dest_name:
     raise StorageError(f"cannot publish snapshot without replacement: {os.strerror(code)}")
 
 
-def _move_tree_without_replacement(source_fd: int, destination_fd: int) -> None:
-    """Move one owned tree using exclusive mkdir/link operations only."""
+def _move_tree_without_replacement(source_fd: int, destination_fd: int, *,
+                                   before_manifest=None) -> None:
+    """Move an owned tree's entries into a directory this publication reserved.
+
+    Directories move by rename, so each one and everything below it keep their
+    inodes and change times: a verification stamp of the staged tree still
+    matches after publication. Files move by exclusive link.
+
+    No content is replaced: the destination was just created exclusively and
+    owner-only, each name is checked absent first, and a rename onto a
+    non-empty directory fails. Without RENAME_NOREPLACE no rename is atomic
+    against replacement, so one limit remains: a process running as the same
+    user that creates an empty directory of the same name inside the
+    reservation, between the check and the rename, has that empty directory
+    replaced.
+
+    ``before_manifest`` runs after every other entry has moved and before
+    ``manifest.json``, which makes the destination look published.
+    """
     names = sorted(os.listdir(source_fd), key=lambda name: (name == 'manifest.json', name))
     for name in names:
+        if name == 'manifest.json' and before_manifest is not None:
+            before_manifest()
+            before_manifest = None
         observed = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
         if stat.S_ISDIR(observed.st_mode):
-            os.mkdir(name, stat.S_IMODE(observed.st_mode), dir_fd=destination_fd)
-            child_source = os.open(
-                name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                dir_fd=source_fd,
-            )
-            child_destination = os.open(
-                name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                dir_fd=destination_fd,
-            )
             try:
-                _move_tree_without_replacement(child_source, child_destination)
-            finally:
-                os.close(child_destination)
-                os.close(child_source)
-            os.rmdir(name, dir_fd=source_fd)
+                os.stat(name, dir_fd=destination_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise StorageError("cannot publish snapshot without replacement: File exists")
+            os.rename(name, name, src_dir_fd=source_fd, dst_dir_fd=destination_fd)
         elif stat.S_ISREG(observed.st_mode):
             os.link(
                 name, name, src_dir_fd=source_fd, dst_dir_fd=destination_fd,
@@ -269,6 +281,8 @@ def _move_tree_without_replacement(source_fd: int, destination_fd: int) -> None:
             raise StorageError(f"staging contains a link or special file: {name}")
         os.fsync(destination_fd)
         os.fsync(source_fd)
+    if before_manifest is not None:
+        before_manifest()
 
 
 def _publish_reserved_destination(src_fd: int, src_name: str, dest_fd: int, dest_name: str) -> None:
@@ -285,7 +299,10 @@ def _publish_reserved_destination(src_fd: int, src_name: str, dest_fd: int, dest
     try:
         mode = stat.S_IMODE(os.fstat(source).st_mode)
         try:
-            os.mkdir(dest_name, mode, dir_fd=dest_fd)
+            # Owner-only while directories move in: other users cannot create
+            # names inside the reservation meanwhile. The staged mode returns
+            # before manifest.json makes the destination look published.
+            os.mkdir(dest_name, 0o700, dir_fd=dest_fd)
         except FileExistsError as exc:
             raise StorageError(
                 "cannot publish snapshot without replacement: File exists"
@@ -294,8 +311,11 @@ def _publish_reserved_destination(src_fd: int, src_name: str, dest_fd: int, dest
             dest_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
             dir_fd=dest_fd,
         )
+        def restore_mode():
+            os.fchmod(destination, mode)
+            os.fsync(destination)
         try:
-            _move_tree_without_replacement(source, destination)
+            _move_tree_without_replacement(source, destination, before_manifest=restore_mode)
         finally:
             os.close(destination)
         os.rmdir(src_name, dir_fd=src_fd)
@@ -314,8 +334,9 @@ def rename_no_replace(source: Path, destination: Path) -> None:
 
     Prefer Linux renameat2(RENAME_NOREPLACE). Filesystems that reject that
     flag (NFSv3 EINVAL) fall back to an exclusive destination reservation and
-    per-entry no-replace moves. The manifest moves last, so incomplete reserved
-    destinations never look published.
+    per-entry no-replace moves that keep the staged directories' identity. The
+    manifest moves last, so incomplete reserved destinations never look
+    published.
     """
     with directory(source.parent) as src, directory(destination.parent) as dest:
         if _renameat2_no_replace(src, os.fsencode(source.name), dest, os.fsencode(destination.name)):

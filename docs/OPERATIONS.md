@@ -3266,8 +3266,12 @@ invalidate that proof. Each new prepared copy is fully hashed before accepting
 staging; planning, source checks, the final rename and all-rank readiness can
 reuse valid results. Changed metadata triggers full hashing; corruption fails
 verification. Reuse preserves the timestamp of the last actual full hash. The
-temporary preparation cache is removed on exit. A publication fallback that
-changes directory identity also requires another full scan. Metadata reuse
+temporary preparation cache is removed on exit. On a filesystem without an
+atomic no-replace rename, such as NFSv3, publication reserves the destination
+and renames the staged directories into it, which keeps their identity, so
+reuse still applies. Any change of directory identity requires another full
+scan. A new archive is hashed in full before publication; the check after it
+reuses that result while the files are unchanged. Metadata reuse
 does not detect silent corruption that leaves metadata unchanged; use
 `./pulsar model info <spec-id> --full` for a full content audit.
 

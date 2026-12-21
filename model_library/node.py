@@ -467,8 +467,8 @@ def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path)
         return {'stage':str(stage),'destination':str(dest),'path':str(payload(stage,manifest))}
     if op == 'publish-archive':
         dest=location(request['archive_root'],manifest,archive=True)
-        # Publication has already hashed the archive; reuse that result.
-        stamp=finish_staging(Path(request['stage']),dest,manifest,archive=True)
+        # Publication hashes the archive before the rename and confirms it after.
+        stamp=finish_staging(Path(request['stage']),dest,manifest,archive=True,reuse_verification=True)
         return verify_archive(request['archive_root'],manifest,stamp=stamp)
     if op == 'archive':
         root = Path(request['archive_root'])

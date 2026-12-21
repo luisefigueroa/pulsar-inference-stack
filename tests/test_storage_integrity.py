@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 import time
 import unittest
@@ -13,6 +14,13 @@ from model_library.integrity import StorageError, atomic_json, read_json, verify
 from model_library.local import (begin_staging, copy_files, copy_snapshot, finish_staging,
                                  location, payload, restore, verify_archive)
 from model_library.state import Store, ensure_directory
+
+
+
+def renameat2_rejected(rejected):
+    """Run publication as on a filesystem without RENAME_NOREPLACE, such as NFSv3."""
+    return (patch('model_library.integrity._renameat2_no_replace', return_value=False)
+            if rejected else contextlib.nullcontext())
 
 
 class IntegrityTests(unittest.TestCase):
@@ -53,10 +61,10 @@ class IntegrityTests(unittest.TestCase):
     def test_staging_mutation_or_replacement_during_rename_is_rejected(self):
         from model_library.integrity import rename_no_replace
         import shutil
-        for replace in (False, True):
-            with self.subTest(replace=replace):
+        for replace, fallback in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(replace=replace, fallback=fallback), renameat2_rejected(fallback):
                 stage, destination = self.staging()
-                destination = destination.with_name('replace' if replace else 'modify')
+                destination = destination.with_name(f"{'replace' if replace else 'modify'}-{fallback}")
 
                 def changed_rename(source, target):
                     rename_no_replace(source, target)
@@ -73,11 +81,43 @@ class IntegrityTests(unittest.TestCase):
                     with self.assertRaisesRegex(StorageError, 'SHA-256'):
                         finish_staging(stage, destination, self.manifest, reuse_verification=True)
 
-    def test_staging_fallback_rehashes_changed_directory_identity(self):
+    def test_staging_fallback_keeps_the_verified_tree_identity(self):
         stage, destination = self.staging()
+        staged = os.stat(payload(stage, self.manifest))
         with patch('model_library.integrity._renameat2_no_replace', return_value=False):
             checked = finish_staging(stage, destination, self.manifest, reuse_verification=True)
-        self.assertEqual(checked['method'], 'sha256')
+        published = os.stat(payload(destination, self.manifest))
+        self.assertEqual((published.st_ino, published.st_ctime_ns), (staged.st_ino, staged.st_ctime_ns))
+        self.assertEqual(checked['method'], 'metadata')
+        self.assertFalse(stage.exists())
+        self.assertEqual(read_json(destination / 'manifest.json'), self.manifest)
+
+    def test_archive_copy_reuses_the_staged_hash_after_publication(self):
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback), renameat2_rejected(fallback):
+                _, stamp = copy_snapshot(self.source, self.base/f'archive-{fallback}', self.manifest, archive=True)
+                self.assertEqual(stamp['method'], 'metadata')
+        _, stamp = copy_snapshot(self.source, self.base/'home', self.manifest)
+        self.assertEqual(stamp['method'], 'sha256')
+
+    def test_publish_archive_reuses_the_staged_hash_after_publication(self):
+        from model_library import integrity, node
+        archive = self.base/'archive'
+        archive.mkdir()
+        request = dict(manifest=self.manifest, home_root=str(self.base/'home'),
+                       view_root=str(self.base/'views'), archive_root=str(archive))
+        stage = node.run({**request, 'operation': 'begin-archive'})
+        copy_files(self.source, Path(stage['path']), self.manifest, archive=True)
+        methods = []
+
+        def verify(*args, **kwargs):
+            result = integrity.verify_tree(*args, **kwargs)
+            methods.append(result['method'])
+            return result
+        with patch('model_library.integrity._renameat2_no_replace', return_value=False), \
+                patch('model_library.local.verify_tree', new=verify):
+            self.assertTrue(node.run({**request, 'operation': 'publish-archive', 'stage': stage['stage']})['verified'])
+        self.assertEqual(methods[:2], ['sha256', 'metadata'])
 
     def test_full_audit_reads_again_despite_valid_stamp(self):
         stamp = verify_tree(self.source, self.manifest)
@@ -227,6 +267,98 @@ class IntegrityTests(unittest.TestCase):
         self.assertTrue(stage.is_dir())
         self.assertEqual((dest / 'keep').read_bytes(), b'original')
 
+    def test_rename_no_replace_fallback_never_replaces_a_directory_inside_the_reservation(self):
+        from model_library import integrity
+        for content in (False, True):
+            with self.subTest(content=content):
+                parent = self.base / f'intruder-{content}'
+                parent.mkdir()
+                stage = parent / '.pending-stage'
+                dest = parent / 'published'
+                (stage / 'snapshots').mkdir(parents=True)
+                (stage / 'snapshots' / 'payload').write_bytes(b'candidate')
+                real_mkdir = os.mkdir
+
+                def intruding_mkdir(name, mode=0o777, *, dir_fd=None):
+                    real_mkdir(name, mode, dir_fd=dir_fd)
+                    if name == dest.name:
+                        # Another writer creates the same subdirectory inside the reservation.
+                        (dest / 'snapshots').mkdir()
+                        if content:
+                            (dest / 'snapshots' / 'keep').write_bytes(b'intruder')
+
+                with patch.object(integrity, '_renameat2_no_replace', return_value=False), \
+                        patch.object(integrity.os, 'mkdir', side_effect=intruding_mkdir):
+                    with self.assertRaisesRegex(StorageError, 'without replacement'):
+                        integrity.rename_no_replace(stage, dest)
+                self.assertEqual((stage / 'snapshots' / 'payload').read_bytes(), b'candidate')
+                self.assertEqual(sorted(p.name for p in (dest / 'snapshots').iterdir()),
+                                 ['keep'] if content else [])
+
+    def test_rename_no_replace_fallback_keeps_a_directory_created_after_the_check(self):
+        from model_library import integrity
+        parent = self.base / 'late-intruder'
+        parent.mkdir()
+        stage = parent / '.pending-stage'
+        dest = parent / 'published'
+        (stage / 'snapshots').mkdir(parents=True)
+        (stage / 'snapshots' / 'payload').write_bytes(b'candidate')
+        os.chmod(stage, 0o755)
+        real_rename = os.rename
+        modes = []
+
+        def late_rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+            # Another writer fills the name after the absence check.
+            modes.append(stat.S_IMODE(os.stat(dest).st_mode))
+            (dest / 'snapshots').mkdir()
+            (dest / 'snapshots' / 'keep').write_bytes(b'intruder')
+            return real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+        with patch.object(integrity, '_renameat2_no_replace', return_value=False), \
+                patch.object(integrity.os, 'rename', side_effect=late_rename):
+            with self.assertRaisesRegex(StorageError, 'without replacement'):
+                integrity.rename_no_replace(stage, dest)
+        self.assertEqual(modes, [0o700])
+        self.assertEqual((dest / 'snapshots' / 'keep').read_bytes(), b'intruder')
+        self.assertEqual((stage / 'snapshots' / 'payload').read_bytes(), b'candidate')
+
+    def test_rename_no_replace_fallback_restores_the_staged_mode_before_the_manifest(self):
+        from model_library import integrity
+        parent = self.base / 'mode'
+        parent.mkdir()
+        stage = parent / '.pending-stage'
+        dest = parent / 'published'
+        (stage / 'snapshots').mkdir(parents=True)
+        (stage / 'manifest.json').write_bytes(b'{}')
+        os.chmod(stage, 0o775)
+        real_link = os.link
+        modes = {}
+
+        def recording_link(src, dst, **kwargs):
+            modes[dst] = stat.S_IMODE(os.stat(dest).st_mode)
+            return real_link(src, dst, **kwargs)
+        with patch.object(integrity, '_renameat2_no_replace', return_value=False), \
+                patch.object(integrity.os, 'link', side_effect=recording_link):
+            integrity.rename_no_replace(stage, dest)
+        self.assertEqual(modes, {'manifest.json': 0o775})
+        self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o775)
+        self.assertTrue((dest / 'snapshots').is_dir())
+
+    def test_rename_no_replace_fallback_without_the_staged_mode_never_looks_published(self):
+        from model_library import integrity
+        parent = self.base / 'mode-failure'
+        parent.mkdir()
+        stage = parent / '.pending-stage'
+        dest = parent / 'published'
+        (stage / 'snapshots').mkdir(parents=True)
+        (stage / 'manifest.json').write_bytes(b'{}')
+        with patch.object(integrity, '_renameat2_no_replace', return_value=False), \
+                patch.object(integrity.os, 'fchmod', side_effect=PermissionError(1, 'Operation not permitted')):
+            with self.assertRaisesRegex(StorageError, 'without replacement'):
+                integrity.rename_no_replace(stage, dest)
+        self.assertFalse((dest / 'manifest.json').exists())
+        self.assertEqual((stage / 'manifest.json').read_bytes(), b'{}')
+
     def test_rename_no_replace_fallback_refuses_concurrent_destination(self):
         from unittest.mock import patch
         from model_library import integrity
@@ -280,8 +412,8 @@ def record_hashes(*modules):
 
 
 class ArchiveHashPasses(unittest.TestCase):
-    """Publishing an archive hashes the destination tree once before and once after
-    the rename; the archive verification result reuses the second hash."""
+    """Publishing an archive hashes the destination tree in full once, before the
+    rename; the check after it and the archive verification result reuse it."""
 
     def request(self, operation, **extra):
         return dict(operation=operation, manifest=self.manifest, home_root=str(self.base/'home'),
@@ -317,7 +449,7 @@ class ArchiveHashPasses(unittest.TestCase):
                 with (patch('model_library.integrity._renameat2_no_replace', return_value=False)
                       if fallback else contextlib.nullcontext()):
                     result, methods = self.run_counted(self.request('archive', path=str(self.source)))
-                self.assertEqual(methods, ['sha256', 'sha256', 'metadata'])
+                self.assertEqual(methods, ['sha256', 'metadata', 'metadata'])
                 self.check_result(result)
                 self.assertEqual(result['hub_path'], str(location(self.archive, self.manifest, archive=True)))
 
@@ -338,7 +470,7 @@ class ArchiveHashPasses(unittest.TestCase):
                 with (patch('model_library.integrity._renameat2_no_replace', return_value=False)
                       if fallback else contextlib.nullcontext()):
                     result, methods = self.run_counted(self.request('publish-archive', stage=stage['stage']))
-                self.assertEqual(methods, ['sha256', 'sha256', 'metadata'])
+                self.assertEqual(methods, ['sha256', 'metadata', 'metadata'])
                 self.check_result(result)
 
     def test_archive_check_without_a_stamp_is_a_full_audit(self):
