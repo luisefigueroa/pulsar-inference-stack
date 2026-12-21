@@ -112,7 +112,7 @@ if sys.argv[0] == "-m" or sys.argv[0].endswith("service_status.py"):
 '''
 
 
-def install(cluster):
+def install(cluster, *, version="0.7.4"):
     root = cluster.root
     stack = cluster.install()
     # Use actual all-rank readback. Only collection of host facts is replaced.
@@ -129,11 +129,11 @@ def install(cluster):
     cluster.env.update(SERVICE_FLARE="1", SERVICE_HEALTHY=cluster.nodes[0]["control"]["ip"],
                        SERVICE_STACK=str(stack), PULSAR_FLARE_DIR=str(site), PYTHONPATH=str(doubles),
                        VLLM_API_KEY="vllm-private", API_KEY="site-private")
-    data = inputs(sharded=True)
+    data = inputs(sharded=True, version=version)
     spec = flare.freeze(*data)
     (root / "spec.json").write_text(json.dumps(spec))
     plan = flare_plan.assess(*data, ring=cluster.topology)
-    image = image_inspection()
+    image = image_inspection(spec["recipe"]["image_digest"])
     image["Id"] = "sha256:" + "e" * 64
     image["Config"]["Env"] = []
     (root / "flare-image.json").write_text(json.dumps(image))
@@ -162,12 +162,12 @@ def install(cluster):
 
 
 class FlareServing(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, *, version="0.7.4"):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
         self.cluster = ServiceCluster(self.root)
-        self.spec = install(self.cluster)
+        self.spec = install(self.cluster, version=version)
         self.name = self.spec["spec_id"]
 
     def start(self, *args, **env):
@@ -235,6 +235,9 @@ class FlareServing(unittest.TestCase):
                 self.assertFalse(any(cmd[0] == "run" for _, cmd in self.cluster.calls()["docker"]))
 
     def test_edited_dry_run_uses_the_reviewed_ports_and_never_writes_a_service(self):
+        self.check_edited_preview()
+
+    def check_edited_preview(self):
         from tests.test_launch_settings import document
         from scripts import launch_review
         path = self.root / "settings.json"
@@ -328,6 +331,9 @@ class FlareServing(unittest.TestCase):
         self.assertEqual(self.cluster.store.records("service-plans")[0]["schema_version"], 8)
 
     def test_start_observe_status_and_stop(self):
+        self.check_lifecycle()
+
+    def check_lifecycle(self):
         receipt = self.root / "started.ids"
         result = self.start("--json", _PULSAR_START_IDS_OUT=str(receipt))
         self.success(result)
@@ -772,6 +778,9 @@ container_launch_plan_field() {
         self.assertFalse(self.cluster.store.records("services"))
 
     def test_unmanaged_peer_survives_start_and_stop(self):
+        self.check_unmanaged_peer()
+
+    def check_unmanaged_peer(self):
         peer = {"node": self.cluster.node_id(2), "id": "f" * 64, "name": "unrelated",
                 "labels": {}, "state": "running"}
         self.cluster.containers = [peer]
@@ -822,3 +831,35 @@ container_launch_plan_field() {
         self.assertIn("rank 3 snapshot_access", details[0]["message"])
         self.assertIn("model.safetensors", details[0]["message"])
         self.assertFalse(any(args[0] == "run" for _, args in self.cluster.calls()["docker"]))
+
+
+class FlareServing077(unittest.TestCase):
+    """Repeat the CLI and ownership checks with an independent 0.7.7 installation."""
+
+    def setUp(self):
+        self.fixture = FlareServing()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.setUp(version="0.7.7")
+        self.assertEqual(self.fixture.spec["recipe"]["engine"]["version"], "0.7.7")
+
+    def test_edited_preview(self):
+        self.fixture.check_edited_preview()
+
+    def test_lifecycle(self):
+        self.fixture.check_lifecycle()
+
+    def test_unmanaged_peer(self):
+        self.fixture.check_unmanaged_peer()
+
+    def test_warning_blocks_start_without_disclosing_report(self):
+        f = self.fixture
+        path = f.root / f"doctor-{f.cluster.node_id(3)}.json"
+        report = json.loads(path.read_text())
+        report["all_verified"] = False
+        report["checks"].append({"status": "warn", "actual": "private-marker"})
+        path.write_text(json.dumps(report))
+        result = f.start("--json")
+        f.refused(result)
+        self.assertIn("doctor reported a warning", result.stderr)
+        self.assertNotIn("private-marker", result.stdout + result.stderr)
+        self.assertFalse(f.cluster.calls()["runs"])

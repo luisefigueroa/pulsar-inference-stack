@@ -103,6 +103,9 @@ Generate a preview draft. The command prints the draft directly without `--json`
 
 Save the draft as `draft.json`. Fill in its empty fields.
 
+- Set `recipe.engine.version` to a value in `engine_previews.flare.supported_versions`.
+  The example and the contract's `version` field keep the 0.7.4 default.
+  For older contracts without the list, use only the advertised `version`.
 - Use the prepared Flare repository and its full commit for `recipe.model`.
   The snapshot manifest must describe that package, including the public profile.
 - Leave `source.image_repository` and `recipe.image_digest` null to check
@@ -111,11 +114,16 @@ Save the draft as `draft.json`. Fill in its empty fields.
 - Copy the core ID, deployment ID, model ID, publisher namespace and public key
   fingerprint from a trusted [Flare inspection](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/docs/cli-design.md#53-flare-inspect).
   The fingerprint is the SHA-256 digest of the raw 32-byte public key.
+  Keep the signed `recipe.engine.core.model_id` exactly as reported, including any `owner/` prefix.
+  Stack accepts `name` or `owner/name` up to 256 characters in total. Each part starts with an ASCII letter or digit.
+  Subsequent characters can also include dots, underscores and hyphens. Stack serves this name unchanged.
   Set the layer count, embedding table count and core concurrency limit.
 - List the supported multi-token prediction (MTP) draft depths in increasing
   order. Include zero only for a core with a plain decode graph.
-  Choose one listed depth. Use a positive decimal string without trailing
-  fractional zeros for adaptive verification. Use `null` at depth zero.
+  Choose one listed depth. At depth zero, set `adaptive_verification_alpha` to `null`.
+  At positive depths, 0.7.4 requires a positive decimal string without trailing fractional zeros.
+  Flare 0.7.7 [removed the alpha option](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.7/flare-cli/src/cli.rs).
+  Use `null` at all depths for 0.7.7. Positive depths still enable adaptive verification.
   The draft defaults are examples. Check them against the selected package.
 
 Use the original public profile bytes. Development packages use
@@ -126,7 +134,7 @@ Use the original public profile bytes. Development packages use
   --publisher publisher.json --json
 ```
 
-The preview supports [Flare 0.7.4 prestaged cores](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/docs/multi-host.md#prestaged-cores)
+The preview supports [prestaged cores](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/docs/multi-host.md#prestaged-cores)
 on four GB10 nodes with tensor parallelism 4 and pipeline parallelism 1.
 Each rank needs a complete read-only snapshot. The directory check covers
 rank files, layers and whole or sharded embedding tables. The template uses
@@ -239,7 +247,9 @@ The response contains the following information.
   The check creates no preparation record and cannot satisfy any rank's snapshot check.
 
 The storage total covers four complete copies before caches and overhead.
-The memory subtotal sums device allocations, mapped host allocations, whole-table scales and the configured row cache.
+The memory subtotal sums device allocations, mapped host allocations, whole-table scales and the configured embedding cache.
+With [Flare 0.7.7 disk storage](https://github.com/NVIDIA/hyperflare-inference/pull/1147), complete tables may occupy part of this cache.
+Count the budget once. The `row_cache_bytes` field records that budget. It cannot predict which tables fit.
 [All-rank inspections](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/helios/src/runtime_core/describe.rs#L800-L835)
 sum scale bytes across shards. The planner excludes those scales and marks `excludes_sharded_scales` on each affected rank.
 Available memory and any nonzero container limit must exceed the known subtotal.
@@ -258,7 +268,7 @@ Never put API key contents, credentials or private keys in a report.
 | --- | --- |
 | `probe` | Stack node probe, schema 1 or 2. Node identity, control interface, hardware, Docker and the four planned links must match. |
 | `image` | Saved Docker inspection on this node. The reference image alone cannot confirm local presence. |
-| `doctor` | Saved [Flare 0.7.4 diagnostics](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/docs/cli-design.md#54-flare-doctor) for GPU 0 with the rank configuration. Require distinct GPU IDs and a passing `spark.cx7` check covering the planned links. |
+| `doctor` | Saved [Flare diagnostics](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/docs/cli-design.md#54-flare-doctor) for GPU 0 with the rank configuration. Require distinct GPU IDs and a passing `spark.cx7` check covering the planned links. |
 | `snapshot` | Complete local manifest ID, model commit, file count, total bytes, `verification` set to `sha256` after full hashing, filesystem type and readability by user 10001. Include the verified envelope digest and signature result. |
 | `runtime` | Container user and group, both locked memory limits (`-1` for unlimited), driver and RDMA access, writable core cache and SHA-256 of the readable rank configuration. Include the filter digest, three `io_uring` results and a separate disk read. |
 | `trust` | Existing [trusted entry](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/flare/src/trust.rs#L637-L665) with name, namespace, fingerprint, hexadecimal public key and identity. Include store readability and prior acceptance of the terms. |
@@ -476,8 +486,15 @@ It cannot establish launch readiness.
 Check `result.serving_engines.flare` in `./pulsar contract --json` before use.
 `catalog_supported: false` keeps [catalog admission](CONTRIBUTIONS.md#catalog-admission) closed.
 The draft preview and offline plan cannot establish eligibility to serve.
-This adapter targets Flare 0.7.4 on exactly four GB10 nodes in saved ring order.
-It uses one GPU per node, TP4, PP1, two rails per link and the CPU proxy relay.
+This adapter targets Flare 0.7.4 and 0.7.7 on exactly four GB10 nodes in saved ring order.
+Check `serving_engines.flare.supported_versions` before freezing a candidate.
+Use a separate image digest for each runtime. Review its build provenance before use.
+Stack rejects the [known 0.7.4 image and parent](IMAGE_PROVENANCE_FLARE_0_7_4.md) for 0.7.7.
+A digest alone cannot establish the runtime version of another image.
+The 0.7.7 template disables persistent scheduler history to keep the home directory read-only.
+Both versions use the same [system call filter](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.7/selene-manager/deploy/seccomp-io-uring.json).
+Both require complete per-rank TP4 layer files. Packages with shared TP3 and TP4 shards remain unsupported.
+The adapter uses one GPU per node, TP4, PP1, two rails per link and the CPU proxy relay.
 It supports private candidates only. It provides no qualification, catalog entry or publication approval.
 
 Follow the [installation review](OPERATIONS.md#review-a-flare-installation) in order.

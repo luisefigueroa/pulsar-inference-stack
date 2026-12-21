@@ -192,6 +192,22 @@ class FlareRecipe(unittest.TestCase):
                 with self.assertRaises(ReleaseSpecError):
                     flare.compile_recipe(draft, snapshot(files), altered)
 
+    def test_signed_model_name_keeps_portable_components_and_total_length_limit(self):
+        draft, manifest, profile = package()
+        core = draft["recipe"]["engine"]["core"]
+        for name in ("m" * 256, "a/" + "m" * 254):
+            core["model_id"] = name
+            flare.compile_recipe(draft, manifest, profile)
+        for name in ("a/" + "m" * 255, "m" * 257, "/name", "owner/", "a//b", "a/b/c",
+                     "../name", "owner/..", "owner/.", "owner/-arg", "-flag/name", "owner/a b",
+                     "owner/a:b", "owner/a@b", "owner/a%2Fb", "owner/a\\b", "owner/a\nb"):
+            core["model_id"] = name
+            with self.subTest(name=name), self.assertRaisesRegex(ReleaseSpecError, "core.model_id"):
+                flare.compile_recipe(draft, manifest, profile)
+        core.update(model_id="owner/name", deployment_id="owner/name")
+        with self.assertRaisesRegex(ReleaseSpecError, "core.deployment_id"):
+            flare.compile_recipe(draft, manifest, profile)
+
     def test_closed_inputs_exclude_vllm_options_site_bindings_and_unsupported_geometry(self):
         for key, value in [
             ("engine_args", ["--rank", "3"]), ("container_env", ["NCCL_IB_DISABLE=1"]),

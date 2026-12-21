@@ -86,6 +86,9 @@ class FlareRuntime(unittest.TestCase):
         contract = json.loads(self.cluster.run("contract", "--json").stdout)["result"]
         self.assertFalse(contract["engine_previews"]["flare"]["launch_supported"])
         adapter = contract["serving_engines"]["flare"]
+        for entry in (adapter, contract["engine_previews"]["flare"]):
+            self.assertEqual(entry["version"], "0.7.4")
+            self.assertEqual(entry["supported_versions"], ["0.7.4", "0.7.7"])
         self.assertEqual((adapter["version"], adapter["launch_plan_schema_version"]), ("0.7.4", 7))
         self.assertEqual(adapter["snapshot_access"], {
             "prepare_option": "--grant-flare-access", "uid": flare_node.CONTAINER_UID,
@@ -280,6 +283,29 @@ class FlareRuntime(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release_consumer.spec_shell_values(self.spec, {**overlay, **alternate}, "example/vllm")
 
+    def test_signed_model_name_preserves_one_optional_owner(self):
+        for version in flare.SUPPORTED_VERSIONS:
+            data = inputs(sharded=True, version=version)
+            original = flare.freeze(*data)
+            name = "example-team/Model_v1.2"
+            data[0]["recipe"]["engine"]["core"]["model_id"] = name
+            with self.subTest(version=version), self.assertRaisesRegex(ReleaseSpecError, "inspection.model.model_id"):
+                flare.freeze(*data)
+            data[3]["model"]["model_id"] = name
+            spec = flare.freeze(*data)
+            self.assertNotEqual(spec["spec_id"], original["spec_id"])
+            self.assertEqual(spec["recipe"]["model"]["model_id"], "example/prepared")
+            plan = runtime.build_plan(spec, spec["spec_id"], *plan_inputs(spec, self.ring))
+            self.assertEqual(plan["served_name"], name)
+            args = runtime.docker_argv(plan, 0, include_secrets=False)
+            self.assertEqual(args[args.index("--served-model-name") + 1], name)
+            sample = responses()
+            card = sample["models"]["body"]["data"][0]
+            card.update(id=name, root=name)
+            self.assertTrue(flare_preview.preview(*data[:3], responses=sample)["api_sample"]["matches"])
+            card["root"] = "Model_v1.2"
+            self.assertIn("model_mismatch", flare_preview.preview(*data[:3], responses=sample)["api_sample"]["failures"])
+
     def test_command_matches_the_plan_without_secrets_or_trust_flags(self):
         with patch.dict(os.environ, {"VLLM_API_KEY": "vllm-marker", "HF_TOKEN": "hf-marker", "API_KEY": "marker"}):
             for sharded in (False, True):
@@ -434,12 +460,15 @@ class FlareRuntime(unittest.TestCase):
             (self.root / f"inspect-{rank}").write_text(json.dumps(self.inputs[-1]))
         flare_admission.verify_diagnostics(self.plan, self.root, target)
         peer = reports[-1]["doctor"]
-        for field, value, expected in (("all_verified", False, "rank 3"),
+        warning = {"status": "warn", "actual": "private-marker"}
+        for field, value, expected in (("checks", [*peer["checks"], warning], "rank 3.*warning"),
+                                       ("all_verified", False, "rank 3"),
                                        ("gpus", reports[1]["doctor"]["gpus"], "distinct GPUs")):
             with self.subTest(field=field):
                 (self.root / "doctor-3").write_text(json.dumps({**peer, field: value}))
-                with self.assertRaisesRegex(ValueError, expected):
+                with self.assertRaisesRegex(ValueError, expected) as error:
                     flare_admission.verify_diagnostics(self.plan, self.root, target)
+                self.assertNotIn("private-marker", str(error.exception))
 
     def test_readback_refuses_user_security_filter_and_writable_cache_changes(self):
         image = image_inspection()

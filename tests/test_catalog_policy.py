@@ -115,11 +115,13 @@ class CatalogPolicy(unittest.TestCase):
                 self.check_paths(spec, reason)
 
     def test_flare_requires_catalog_support_but_no_vllm_flags(self):
-        spec = flare.freeze(*inputs())
-        self.assertNotIn('engine_args', spec['recipe'])
-        self.check_paths(spec, 'Flare catalog publication is unavailable')
-        with patch.dict(catalog_policy.CATALOG_SUPPORTED, flare=True):
-            self.check_paths(spec)
+        for version in flare.SUPPORTED_VERSIONS:
+            with self.subTest(version=version):
+                spec = flare.freeze(*inputs(version=version))
+                self.assertNotIn('engine_args', spec['recipe'])
+                self.check_paths(spec, 'Flare catalog publication is unavailable')
+                with patch.dict(catalog_policy.CATALOG_SUPPORTED, flare=True):
+                    self.check_paths(spec)
 
     def test_mixed_unknown_and_forged_flare_recipes_fail_before_admission(self):
         original = flare.freeze(*inputs())
