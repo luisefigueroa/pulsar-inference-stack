@@ -70,6 +70,7 @@ count="$CLUSTER_TOPOLOGY_COUNT"
 [ "$count" -gt 0 ] || count=1
 found=() unobserved=()
 refused=0
+record_refused=0
 for ((index = 0; index < count; index++)); do
   [ -z "$node_index" ] || [ "$index" = "$node_index" ] || continue
   placement=$(single_node_key_for_index "$index")
@@ -86,8 +87,22 @@ for ((index = 0; index < count; index++)); do
       unobserved+=("$index")
       break
     fi
-    IFS=$'\t' read -r _ _ _ have_conf rank < <(container_ownership_fields "$meta")
+    IFS=$'\t' read -r observed_id _ _ have_conf rank < <(container_ownership_fields "$meta")
     [ "$have_conf" = "$SPEC" ] || continue
+    # A one-node service's container is labelled rank "single"; it is rank 0.
+    number="$rank"
+    [ "$number" != single ] || number=0
+    [ -z "$RANK" ] || [ "$number" = "$RANK" ] || continue
+    # A menu can select a captured service or a failed attempt.
+    # A later launch of the same recipe has different containers.
+    if [ -n "${_PULSAR_LOG_CONTAINERS:-}" ]; then
+      if [[ ! $observed_id =~ ^[a-f0-9]{64}$ || ,$_PULSAR_LOG_CONTAINERS, != *",$observed_id,"* ]]; then
+        warn "skipping a different container on $(human_node_name "$index"). Check Running services."
+        refused=$((refused + 1))
+        continue
+      fi
+      id=$observed_id
+    fi
     reason=""
     if ! container_ownership_is_proven "$meta" "$SPEC"; then
       reason=$(container_ownership_refuse_reason "$meta" "$SPEC")
@@ -95,16 +110,20 @@ for ((index = 0; index < count; index++)); do
       reason="its rank label '$rank' is not a rank"
     elif ! container_single_node_identity_is_proven "$meta" "$placement"; then
       reason=$(container_single_node_identity_refuse_reason "$meta" "$placement")
+    elif [[ $meta = *flare-cluster-* || $meta = *'"io.pulsar.gb10.engine"'* ]]; then
+      verdict=$(recorded_service_ownership "$meta" "$placement") || exit $?
+      if [[ $verdict != owned || ! $observed_id =~ ^[a-f0-9]{64}$ ]]; then
+        reason="Flare requires the matching active service record"
+        record_refused=1
+      else
+        id=$observed_id
+      fi
     fi
     if [ -n "$reason" ]; then
       warn "not reading container ${id:0:12} on $(human_node_name "$index"): $reason"
       refused=$((refused + 1))
       continue
     fi
-    # A one-node service's container is labelled rank "single"; it is rank 0.
-    number="$rank"
-    [ "$number" != single ] || number=0
-    [ -z "$RANK" ] || [ "$number" = "$RANK" ] || continue
     found+=("$number"$'\t'"$index"$'\t'"$id")
   done
 done
@@ -149,6 +168,14 @@ trap 'rm -rf "$work"' EXIT
 log_args=(--tail "$TAIL")
 [ "$FOLLOW" = 0 ] || log_args+=(--follow)
 status=0 first=1
+[ "$record_refused" = 0 ] || status=3
+if [ -n "${_PULSAR_LOG_CONTAINERS:-}" ]; then
+  IFS=, read -r -a expected <<<"$_PULSAR_LOG_CONTAINERS"
+  if [ "${#found[@]}" != "${#expected[@]}" ]; then
+    warn "Some selected containers were not seen. Refresh service information."
+    status=3
+  fi
+fi
 for entry in "${found[@]}"; do
   IFS=$'\t' read -r number index id <<<"$entry"
   where="$(human_node_name "$index") (rank $number)"

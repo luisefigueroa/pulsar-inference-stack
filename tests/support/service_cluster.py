@@ -60,6 +60,19 @@ if node in os.environ.get("SERVICE_DOCKER_DOWN", "").split(","):
 state = os.path.join(root, "containers.json")
 everything = json.load(open(state)) if os.path.exists(state) else []
 here = [c for c in everything if c["node"] == node]
+if node == os.environ.get("SERVICE_FAIL_NODE"):
+    # The sweep lists twice. Interrupt either the first check or the sweep.
+    operation = args[0]
+    if operation == "ps" and os.environ.get("SERVICE_FAIL_AT") == "sweep":
+        mark = os.path.join(root, "listed")
+        if os.path.exists(mark):
+            operation = "sweep"
+        else:
+            open(mark, "w").close()
+    if operation == "container" and not here:
+        operation = "absence"
+    if operation == os.environ.get("SERVICE_FAIL_AT"):
+        sys.exit(int(os.environ.get("SERVICE_FAIL_STATUS", "130")))
 def find(ref):
     for c in here:
         if c["id"] == ref or c["name"] == ref:
@@ -73,12 +86,25 @@ if args == ["info"]:
     sys.exit(0)
 if args[:3] == ["ps", "-a", "--format"]:
     trace("docker ps names")
+    if os.environ.get("SERVICE_NAMES_FAIL") == node:
+        sys.exit(1)
     for c in here:
         print(c["name"])
     sys.exit(0)
 IMAGE_ID = "sha256:" + "e" * 64
+flare = os.environ.get("SERVICE_FLARE")
+if flare and args[:2] == ["run", "--rm"]:
+    operation = args[args.index("/run/pulsar/flare.toml") + 1]
+    trace("diagnostic " + operation)
+    if operation not in ("inspect", "doctor") or any("api-key" in arg for arg in args):
+        sys.exit(97)
+    print(open(os.path.join(root, f"{operation}-{node}.json")).read())
+    sys.exit(0)
 if args[:2] == ["image", "inspect"]:
     trace("docker image inspect")
+    if flare:
+        print(open(os.path.join(root, "flare-image.json")).read())
+        sys.exit(0)
     if args[2:4] == ["--format", "{{json .}}"]:
         # The pinned image, as an observation reads it.
         print(json.dumps({"Id": IMAGE_ID, "RepoDigests": ["example/image@sha256:" + "d" * 64],
@@ -92,11 +118,17 @@ if args[:2] == ["ps", "-aq"]:
     sys.exit(0)
 if args[:4] == ["container", "ls", "-aq", "--no-trunc"]:
     filters = [args[i + 1] for i in range(4, len(args), 2)]
+    # Replace a reviewed container after the locked inventory but before stopping by ID.
+    if node == os.environ.get("SERVICE_CHANGE_AT_LOOKUP") and filters[0].startswith("name="):
+        here[0]["id"] = "b" * 64
+        json.dump(everything, open(state, "w"))
     swap = os.environ.get("SERVICE_SWAP_AFTER_PROBE")
     for c in here:
         ok = True
         for f in filters:
             key, _, value = f.partition("=")
+            if key == "id" and not c["id"].startswith(value):
+                ok = False
             if key == "name" and value != "^/" + c["name"] + "$":
                 ok = False
             if key == "label" and not labelled(c, value):
@@ -118,7 +150,8 @@ if args[:2] == ["inspect", "--format"]:
         # it: labels, environment, mounts and command read back from its run
         # command, and the host settings every multi-node example recipe asks for.
         argv, env, mounts, entrypoint, i = c["argv"], [], [], None, 1
-        image = next(index for index, word in enumerate(argv) if word.startswith("example/image@sha256:"))
+        image = next(index for index, word in enumerate(argv) if word.startswith(
+            "example/flare@sha256:" if flare else "example/image@sha256:"))
         while i < image:
             word, value = argv[i], argv[i + 1] if i + 1 < len(argv) else ""
             if word == "-e":
@@ -139,9 +172,31 @@ if args[:2] == ["inspect", "--format"]:
                 "DeviceRequests": [{"Driver": "", "Count": -1, "DeviceIDs": None, "Capabilities": [["gpu"]]}],
                 "Devices": [{"PathOnHost": "/dev/infiniband/uverbs0", "PathInContainer": "/dev/infiniband/uverbs0",
                              "CgroupPermissions": "rwm"}], "PortBindings": {}}
+        extra = {}
+        security_labels = {}
+        if flare:
+            cache, opts = argv[argv.index("--tmpfs") + 1].split(":")
+            options = [argv[k+1] if arg == "--security-opt" else arg.removeprefix("--security-opt=")
+                       for k, arg in enumerate(argv[:image]) if arg.partition("=")[0] == "--security-opt"]
+            host.update(IpcMode=argv[argv.index("--ipc") + 1],
+                        ReadonlyRootfs="--read-only" in argv, Tmpfs={cache: opts},
+                        CapDrop=[argv[argv.index("--cap-drop") + 1]],
+                        SecurityOpt=["seccomp={}" if sec.startswith("seccomp=") else sec for sec in options])
+            # Docker can add a label option when reporting a host IPC container.
+            # Select the daemon response per node without changing the launch.
+            label = json.loads(os.environ.get("SERVICE_FLARE_LABELS", "{}")).get(node)
+            if label is not None:
+                host["SecurityOpt"].append("label=" + label)
+                security_labels = {"ProcessLabel": "", "MountLabel": ""}
+                trace(f"docker reports label={label}")
+            entrypoint = ["/usr/local/bin/flare"]
+            extra = dict(Image=argv[image], User=argv[argv.index("--user") + 1],
+                         StopSignal=argv[argv.index("--stop-signal") + 1], StopTimeout=int(argv[argv.index("--stop-timeout") + 1]))
+            if os.environ.get("SERVICE_FLARE_DRIFT") == node:
+                host.update(ReadonlyRootfs=False)
         print(json.dumps({"Id": c["id"], "Name": "/" + c["name"], "Image": IMAGE_ID, "Mounts": mounts,
-                          "HostConfig": host,
-                          "Config": {"Labels": c["labels"], "Env": env, "Entrypoint": entrypoint,
+                          "HostConfig": host, **security_labels,
+                          "Config": {**extra, "Labels": c["labels"], "Env": env, "Entrypoint": entrypoint,
                                      "Cmd": argv[image + 1:], "Healthcheck": {"Test": ["NONE"]}},
                           "State": {"Running": c["state"] == "running", "Status": c["state"],
                                     "StartedAt": "2026-01-01T00:00:00Z"}}))
@@ -188,6 +243,9 @@ if args[:1] == ["run"]:
                        "state": "exited" if exits else "running",
                        "image": "example/image@sha256:" + "d" * 64, "cmd": args[args.index("--model"):]
                        if "--model" in args else [], "argv": args})
+    if flare:
+        everything[-1].update(image=next(a for a in args if a.startswith("example/flare@sha256:")),
+                              cmd=args[args.index("--config"):])
     json.dump(everything, open(state, "w"))
     with open(os.path.join(root, "runs.jsonl"), "a") as stream:
         stream.write(json.dumps([node, args]) + "\n")
@@ -222,6 +280,18 @@ if args[:1] == ["top"]:
     for pid in pids:
         print(pid)
     sys.exit(0)
+if flare and args[:3] == ["stop", "--time", "60"]:
+    trace("docker stop by id")
+    c = find(args[3])
+    if len(args[3]) != 64 or node == os.environ.get("SERVICE_STOP_FAILS"):
+        sys.exit(1)
+    c["state"] = "exited"
+    json.dump(everything, open(state, "w"))
+    sys.exit(0)
+if flare and args[:1] == ["rm"] and len(args) == 2:
+    if find(args[1])["state"] != "exited":
+        sys.exit(1)
+    args = ["rm", "-f", args[1]]
 if args[:2] == ["rm", "-f"]:
     trace("docker rm " + ("by id" if len(args[2]) == 64 else "by name"))
     c = find(args[2])
@@ -392,7 +462,17 @@ START_ENV = r'''
 . "$SERVICE_STACK/scripts/lib.sh"
 library_hot_info_for_profile() {
   local -a ids=()
-  if [ -n "${SERVING_NODE_IDS[*]:-}" ]; then ids=("${SERVING_NODE_IDS[@]}"); else ids=("${CLUSTER_NODE_IDS[@]:0:$NODES}"); fi
+  if [ -n "${SERVICE_FLARE:-}" ] && [ "${PULSAR_OBSERVE_FULL:-}" = 1 ]; then
+    printf 'verify all snapshot bytes\n' >>"$SERVICE_FIXTURE/trace.log"
+    [ -z "${SERVICE_FULL_VERIFY_FAILS:-}" ] || return 2
+  fi
+  if [ "$NODES" = 1 ] && [ -n "${SINGLE_NODE_ID:-}" ]; then
+    ids=("$SINGLE_NODE_ID")
+  elif [ -n "${SERVING_NODE_IDS[*]:-}" ]; then
+    ids=("${SERVING_NODE_IDS[@]}")
+  else
+    ids=("${CLUSTER_NODE_IDS[@]:0:$NODES}")
+  fi
   printf '%s\n' "prepared ${ids[*]}" >>"$SERVICE_FIXTURE/checks.log"
   python3 "$SERVICE_FIXTURE/prepared.py" "$CONF_PATH" "$CLUSTER_TOPOLOGY_ID" "${ids[@]}"
 }
@@ -437,9 +517,28 @@ log() {
   fi
 }
 # SERVICE_PLAN_WITHOUT_ID: the plan up.sh writes has no plan_id.
+# SERVICE_PLANNER_RECORD=truncated|empty: the verified model records reach the
+# planner cut in half or empty. SERVICE_PLANNER_SIZES: every python3 the
+# planner step starts appends its largest environment entry and the bytes of
+# its arguments, both counted as exec counts them, to planner-sizes.
 eval "_service_write_launch_plan_file() $(declare -f write_launch_plan_file | tail -n +2)"
 write_launch_plan_file() {
-  _service_write_launch_plan_file "$@" || return
+  local rc=0
+  case "${SERVICE_PLANNER_RECORD:-}" in
+    truncated) PULSAR_PREPARED_SET_JSON="${PULSAR_PREPARED_SET_JSON:0:$((${#PULSAR_PREPARED_SET_JSON} / 2))}" ;;
+    empty) PULSAR_PREPARED_SET_JSON= ;;
+  esac
+  if [ -n "${SERVICE_PLANNER_SIZES:-}" ]; then
+    python3() {
+      command python3 -c 'import os, sys
+entries = [len(k) + len(v) + 2 for k, v in os.environb.items()]
+print(max(entries), sum(len(a) + 1 for a in sys.argv[1:]))' "$@" >>"$SERVICE_FIXTURE/planner-sizes"
+      command python3 "$@"
+    }
+  fi
+  _service_write_launch_plan_file "$@" || rc=$?
+  unset -f python3
+  [ "$rc" = 0 ] || return "$rc"
   if [ -n "${SERVICE_PLAN_WITHOUT_ID:-}" ] && [ "${0##*/}" = up.sh ]; then
     python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); p.pop("plan_id"); json.dump(p, open(sys.argv[1], "w"))' "$1"
   fi
@@ -457,6 +556,9 @@ api_auth_curl_args() {
 port_free() {
   printf '%s\n' "port $1 ${2:-local}" >>"$SERVICE_FIXTURE/checks.log"
   printf '%s\n' "port $1 on ${2:-local}" >>"$SERVICE_FIXTURE/trace.log"
+  if [ "$1:${2:-local}" = "${SERVICE_HELD_PORT:-}" ] && ! grep -q 'node-0 docker rm by id' "$SERVICE_FIXTURE/trace.log"; then
+    return 1
+  fi
   [ "$1:${2:-local}" != "${SERVICE_BUSY_PORT:-}" ]
 }
 '''
@@ -472,10 +574,22 @@ open(counter, "w").write(str(count))
 hub = "/var/tmp/fixture-moved" if os.environ.get("SERVICE_PREPARED_DRIFT") and count > 1 else "/var/tmp/fixture-hub"
 manifest = spec["recipe"]["model"]["snapshot_manifest"]["manifest_id"]
 commit = spec["recipe"]["model"]["model_commit"]
-print(json.dumps(dict(schema_version=1, kind="pulsar-prepared-set", spec_id=spec["spec_id"], topology_id=topology,
-                      snapshot_manifest_id=manifest, revision=commit, home_node_id=ids[0],
-                      ranks=[dict(rank=r, node_id=node, hub_path=f"{hub}-{r}",
-                                  path=f"{hub}-{r}/snapshots/{commit}") for r, node in enumerate(ids)])))
+prepared = dict(schema_version=1, kind="pulsar-prepared-set", spec_id=spec["spec_id"], topology_id=topology,
+                snapshot_manifest_id=manifest, revision=commit, home_node_id=ids[0],
+                ranks=[dict(rank=r, node_id=node, hub_path=f"{hub}-{r}",
+                            path=f"{hub}-{r}/snapshots/{commit}") for r, node in enumerate(ids)])
+# SERVICE_PREPARED_FILES=N: the home and every rank also carry per-file
+# verification of N files, as storage records it for a large model.
+files = int(os.environ.get("SERVICE_PREPARED_FILES") or 0)
+if files:
+    def verified(node):
+        return dict(node_id=node, verified_at="2026-01-01T00:00:00Z", verification=dict(scheme="sha256", files=[
+            dict(path=f"model-{i:05d}-of-{files:05d}.safetensors", sha256=f"{i:064x}", size=4_000_000_000 + i)
+            for i in range(files)]))
+    prepared["home"] = verified(ids[0])
+    for row in prepared["ranks"]:
+        row.update(verified(row["node_id"]), pinned=False)
+print(json.dumps(prepared))
 '''
 
 

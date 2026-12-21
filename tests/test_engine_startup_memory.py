@@ -40,12 +40,17 @@ mem_total_gib_local() { echo 121.69; }
 mem_total_gib_remote() { echo 121.69; }
 """)
 
-    def recipe(self, utilization):
+    def recipe(self, utilization, kv_bytes=None):
         """The base three-node spec at UTILIZATION, with a small weight estimate so
         that only the engine's startup check decides."""
         spec = copy.deepcopy(self.base.spec)
         args = spec["recipe"]["engine_args"]
         args[args.index("--gpu-memory-utilization") + 1] = utilization
+        if "--kv-cache-memory-bytes" in args:
+            index = args.index("--kv-cache-memory-bytes")
+            del args[index:index + 2]
+        if kv_bytes is not None:
+            args.extend(["--kv-cache-memory-bytes", str(kv_bytes)])
         spec["spec_id"] = serving.spec_id(spec["recipe"])
         spec = serving.verify_spec(spec)
         self.base.path.write_text(json.dumps(spec))
@@ -57,6 +62,36 @@ mem_total_gib_remote() { echo 121.69; }
             self.spec["spec_id"], "--memory-estimate-file", str(self.root / "estimate.json"), "--json"],
             extra={f"TEST_MEM_{rank}": str(value) for rank, value in memory.items()})
         return result, json.loads(result.stdout)
+
+    def test_configured_cache_estimate_takes_precedence_over_the_byte_flag(self):
+        self.spec = self.recipe("0.8", 2 * GIB)
+        with Path(self.base.env["BASH_ENV"]).open("a") as out:
+            out.write('\neval "$(declare -f load_conf | sed 1s/load_conf/catalog_load_conf/)"\n'
+                      'load_conf() { catalog_load_conf "$@" && KV_GIB=3; }\n')
+        result, value = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((value["kv_basis"], value["kv_gib"], value["kv_fixed"]), ("profile_estimate", 3, False))
+        self.assertNotIn("3 GiB/rank", value["note"])
+
+    def test_cache_basis_and_cold_start_target(self):
+        for cache_bytes, basis in ((None, "weight_heuristic"), (2 * GIB, "kv_cache_memory_bytes")):
+            with self.subTest(basis=basis):
+                self.spec = self.recipe("0.8", cache_bytes)
+                result, value = self.check(**{"0": 50})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(value["kv_basis"], basis)
+                self.assertEqual(value["kv_fixed"], cache_bytes is not None)
+                for row in value["rank_available_gib"]:
+                    self.assertEqual(row["cold_start_target_gib"], 97.36)
+                if cache_bytes is not None:
+                    self.assertEqual(value["kv_gib"], 2)
+
+    def test_estimate_dominated_target_passes_the_buffer_check(self):
+        (self.root / "estimate.json").write_text(json.dumps(document(self.spec, [90.125, 92.375, 89.875])))
+        _, value = self.check()
+        targets = {str(i): row["cold_start_target_gib"] for i, row in enumerate(value["rank_available_gib"])}
+        result, value = self.check(**targets)
+        self.assertEqual(result.returncode, 0, value["reason"])
 
     def test_below_the_engines_need_is_a_failure(self):
         result, value = self.check(**{"0": 90.74})
@@ -115,6 +150,7 @@ mem_total_gib_remote() { [ "$1" != alias-1 ] && echo 121.69; }
         rows = value["rank_available_gib"]
         self.assertEqual([row["total_gib"] for row in rows], [121.69, None, 121.69])
         self.assertEqual([row["engine_startup_need_gib"] for row in rows], [91.27, None, 91.27])
+        self.assertIsNone(rows[1]["cold_start_target_gib"])
         self.assertIsNone(value["engine_startup_info"])
 
     def test_a_lower_utilization_needs_less(self):
@@ -155,6 +191,7 @@ port_free() { return 0; }
         text = " ".join((result.stdout + result.stderr).split())
         self.assertIn("PASS memory", text)
         self.assertIn("INFO engine", text)
+        self.assertIn("weight-based estimate", text)
         self.assertNotIn("WARN accepted for dry-run", text)
         blocked = [row["blocker"] for row in start_blockers.read(blockers)] if blockers.exists() else []
         self.assertFalse([code for code in blocked if code.startswith("memory")], text)

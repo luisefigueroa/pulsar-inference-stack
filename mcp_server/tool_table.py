@@ -298,6 +298,9 @@ VERIFICATION_RECORDS = "saved model-file verification records"
 
 # Each advertised CLI operation must have a tool or a documented exclusion.
 EXCLUDED_OPERATIONS = {
+    "spec.preview": "The experimental Flare preview is available only through the local CLI.",
+    "spec.plan": "Flare planning reads private node reports through the local CLI only.",
+    "flare.check": "Live Flare observations use confirmed SSH access through the local CLI only.",
     "evidence.measurement": "Writes a measurement to the file named by --out.",
     "evidence.evaluate": "Writes a run record to the file named by --out.",
     "selftest": "Runs a repository developer check, not an operator inspection.",
@@ -433,7 +436,7 @@ TOOLS = (
          "May save the controller's storage budget observation.", saves="a storage budget observation"),
     read("model.files", "Lists managed model-file locations and container references on all confirmed nodes. "
          "Does not hash model files or save records."),
-    read("inventory", "Inspects service containers and memory on all confirmed nodes. "
+    read("inventory", "Lists all Docker containers, service details, and memory on confirmed nodes. "
          "Saves the inventory on the controller.", form="document", saves="the controller inventory"),
     read("doctor", "Checks this machine, confirmed nodes and the catalog. May contact the local serving API "
          "and the Hugging Face Hub for diagnostics. Saves nothing.", form="document"),

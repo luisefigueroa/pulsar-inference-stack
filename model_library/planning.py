@@ -32,7 +32,12 @@ eligible.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
+from release_spec.flare_requirements import UID as FLARE_UID
+from release_spec.serving_requirements import FLARE_ACCESS
 from .integrity import StorageError
+from .local import payload
 from .node import UNRECORDED_DESTINATION_FIX, UNRECORDED_MISMATCH_FIX
 from .state import checked_id, validate_home, validate_view, view_record_key, copy_references
 
@@ -40,13 +45,23 @@ from .state import checked_id, validate_home, validate_view, view_record_key, co
 from release_spec.serving import identity_fields, required_snapshots
 
 
+def storage_reserve(total: int, reserve=None) -> int:
+    """Disk reserve for a new copy, independent of the existing prepared file inventory."""
+    if type(total) is not int or total < 0:
+        raise StorageError('storage usage is not observable')
+    value = int(reserve) if reserve not in (None, '') else max(64 * 1024**3, total * 5 // 100)
+    if value < 0:
+        raise StorageError('storage reserve and copy budget must be nonnegative')
+    return value
+
+
 def storage_budget(space: dict, reserve=None, limit=None, *, path: str | None = None) -> dict:
     """Apply the existing prepared-copy allowance to an observed filesystem."""
     if any(type(space.get(key)) is not int or space[key] < 0 for key in ('available', 'used', 'total')):
         raise StorageError('storage usage is not observable')
-    reserve = int(reserve) if reserve not in (None, '') else max(64 * 1024**3, space['total'] * 5 // 100)
+    reserve = storage_reserve(space['total'], reserve)
     limit = int(limit) if limit not in (None, '') else max(0, space['available'] + space['used'] - reserve)
-    if reserve < 0 or limit < 0:
+    if limit < 0:
         raise StorageError('storage reserve and copy budget must be nonnegative')
     return {**space, 'reserve': reserve, 'limit': limit, **({'path': path} if path else {})}
 
@@ -129,8 +144,12 @@ def with_copy_routes(plan: dict, routes: list[dict]) -> dict:
         if route.get('refusal'):
             blockers.append(f"{action['node_id']}: {route['refusal']}")
             details.append(detail('copy-route', blockers[-1], COPY_ROUTE_FIX, action['node_id']))
-    return {**plan, 'actions': actions, 'eligible': not blockers, 'blockers': blockers,
-            'blocker_details': details}
+    result = {**plan, 'actions': actions, 'eligible': not blockers, 'blockers': blockers,
+              'blocker_details': details}
+    if result['eligible'] and any(item.get('flare_access') == 'grant' for item in actions):
+        from .menu_review import fingerprint
+        result['review_token'] = fingerprint('prepare', result['spec_id'], result)
+    return result
 
 
 def with_copy_route(plan: dict, node_id: str, passes_through: list, refusal: str = '') -> dict:
@@ -246,9 +265,50 @@ def preparation_candidates(*, spec: dict, home: dict, node_id: str, views: list[
     return result
 
 
+def flare_grant(path: str, is_home_view: bool) -> dict:
+    """The exact snapshot mount and named-user rights, including the root directory."""
+    return {'path': path, 'is_home_view': is_home_view,
+            **{key: FLARE_ACCESS[key] for key in ('uid', 'files', 'directories')}}
+
+
+def _flare_action(action, spec, record, views, observed, checked, destination, allow_grant):
+    """A storage action and a permission change are separate decisions."""
+    if action == 'copy':
+        # A matching interrupted transfer reserves its missing destination.
+        # The node reports retained_bytes only after validating that transaction.
+        if (destination.get('state') != 'missing'
+                or (destination.get('recorded') and 'retained_bytes' not in destination)):
+            return 'blocked', 'Could not confirm an unused destination for the Flare copy'
+        needed = True
+    elif action == 'adopt':
+        needed = destination.get('needs_grant')
+    else:
+        access = observed.get('flare_access') or {}
+        if access.get('error'):
+            return 'blocked', access['error']
+        needed = access.get('needs_grant')
+    if needed is False:
+        return 'verify', None
+    if needed is not True:
+        return 'blocked', 'Could not check Flare snapshot permissions'
+    if record is None:
+        path = destination.get('path')
+        if not isinstance(path, str) or not path.startswith('/'):
+            return 'blocked', 'Could not check the Flare copy destination'
+        record = {'node_id': observed['node_id'], 'hub_path': path, 'path': path}
+    elif any(v['spec_id'] != spec['spec_id'] for v in copy_references(record, views)):
+        return 'blocked', 'Flare cannot change a snapshot shared by another recipe'
+    if container_references(record, checked):
+        return 'blocked', 'A container mounts the snapshot that needs Flare access'
+    if not allow_grant:
+        return 'grant', f'Flare user {FLARE_UID} needs read access. Preview again with --grant-flare-access.'
+    return 'grant', None
+
+
 def preparation_plan(*, spec: dict, home: dict, node_ids: list[str], topology_id: str,
                      observations: list[dict], views: list[dict], budgets: dict[str, dict], snapshot: str = "target",
-                     confirmed_node_ids: list[str] | None = None, adopt_unrecorded: bool = False) -> dict:
+                     confirmed_node_ids: list[str] | None = None, adopt_unrecorded: bool = False,
+                     grant_flare_access: bool = False) -> dict:
     from release_spec import verify_spec
     spec = verify_spec(spec)
     validate_home(home)
@@ -336,18 +396,41 @@ def preparation_plan(*, spec: dict, home: dict, node_ids: list[str], topology_id
                                       f'It cannot be taken over: {mismatch}. {UNRECORDED_MISMATCH_FIX}'
                                       if mismatch else UNRECORDED_DESTINATION_FIX, node_id, path=path))
         budget = budgets.get(node_id)
+        destination = destination or {}
+        retained = destination.get('retained_bytes', 0)
+        if type(retained) is not int or not 0 <= retained <= manifest['total_bytes']:
+            raise StorageError('invalid retained byte count')
+        needed = manifest['total_bytes'] - retained
+        replace_size = destination.get('replace_size', 0)
+        replace_allocated = destination.get('replace_allocated', 0)
+        if any(type(n) is not int or not 0 <= n <= needed for n in (replace_size, replace_allocated)):
+            raise StorageError('invalid size of incomplete staged files')
         if action == 'copy':
             if not isinstance(budget, dict) or any(not isinstance(budget.get(k), int) or isinstance(budget[k], bool) or budget[k] < 0 for k in ('available', 'reserve', 'used', 'limit')):
                 raise StorageError('every copy target requires an observable storage budget')
-            if budget['available'] - budget['reserve'] < manifest['total_bytes'] or budget['used'] + manifest['total_bytes'] > budget['limit']:
+            if budget['available'] - budget['reserve'] < needed - replace_allocated or budget['used'] + needed - replace_size > budget['limit']:
                 blockers.append(f'{node_id}: insufficient copy budget or disk space')
                 details.append(detail('insufficient-space', blockers[-1],
                                       'free space or purge unused prepared copies on this node', node_id))
         actions.append({'rank': rank, 'node_id': node_id, 'action': action,
+                        **({'remaining_bytes': needed, 'replace_size': replace_size, 'replace_allocated': replace_allocated}
+                           if action == 'copy' and (retained or replace_size or replace_allocated) else {}),
                         **({'source_view':candidate} if action == 'bind' else {}),
                         **({'path': destination['path']} if action == 'adopt' else {}),
                         **({'previous': {'topology_id': old['topology_id'], 'rank': old['rank']}}
                            if action == 'rebind' else {})})
+        if spec['recipe'].get('engine', {}).get('name') == 'flare':
+            record = {**home, 'is_home_view': True} if node_id == home['node_id'] else old or candidate
+            access, problem = _flare_action(action, spec, record, views, obs, checked, destination,
+                                            grant_flare_access)
+            actions[-1]['flare_access'] = access
+            if access == 'grant':
+                path = record['path'] if record else str(payload(Path(destination['path']), manifest))
+                actions[-1]['flare_grant'] = flare_grant(path, node_id == home['node_id'])
+            if problem:
+                blockers.append(f'{node_id}: {problem}')
+                details.append(detail('flare-access', blockers[-1],
+                                      'Review the Flare snapshot permissions on this node before preparing.', node_id))
     return {'kind': 'pulsar-preparation-plan', 'spec_id': spec['spec_id'],
             'snapshot_manifest_id': manifest['manifest_id'], 'topology_id': topology_id,
             'eligible': not blockers, 'blockers': blockers, 'blocker_details': details, 'actions': actions,
@@ -382,11 +465,14 @@ def preparation_set_plan(spec: dict, plans: list[dict]) -> dict:
             key = (node, plan['snapshot_manifest_id'])
             if action['action'] == 'copy' and key not in counted:
                 counted.add(key)
-                totals[node] = totals.get(node, 0) + plan['total_bytes']
+                needed, replace_size, replace_allocated = totals.get(node, (0, 0, 0))
+                totals[node] = (needed + action.get('remaining_bytes', plan['total_bytes']),
+                                replace_size + action.get('replace_size', 0),
+                                replace_allocated + action.get('replace_allocated', 0))
     for plan in plans:
-        for node, needed in totals.items():
+        for node, (needed, replace_size, replace_allocated) in totals.items():
             budget = plan['budgets'][node]
-            if budget['available'] - budget['reserve'] < needed or budget['used'] + needed > budget['limit']:
+            if budget['available'] - budget['reserve'] < needed - replace_allocated or budget['used'] + needed - replace_size > budget['limit']:
                 message = f'{node}: insufficient combined snapshot copy budget or disk space'
                 if message not in blockers:
                     details.append(detail('insufficient-space', message,

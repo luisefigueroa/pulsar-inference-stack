@@ -7,6 +7,7 @@ import sys
 from typing import Any
 
 from scripts.terminal_format import TerminalWriter
+from release_spec.flare_requirements import UID as FLARE_UID
 from .node_names import NodeNames
 
 
@@ -58,12 +59,12 @@ def _headroom(budgets: list[dict]) -> tuple[int | None, int | None]:
     return _minimum_headroom(budgets, 'available', 'reserve'), _minimum_headroom(budgets, 'limit', 'used')
 
 
-def projected_headroom(budgets: list[dict], new_copy: int | None) -> int | None:
+def projected_headroom(budgets: list[dict], new_copy: int | None, *, replace_size=0, replace_allocated=0) -> int | None:
     """Headroom left after the planned copies, from the tighter of disk and allowance."""
     disk, allowance = _headroom(budgets)
     if disk is None or allowance is None or new_copy is None:
         return None
-    return min(disk, allowance) - new_copy
+    return min(disk + replace_allocated, allowance + replace_size) - new_copy
 
 
 def can_still_copy(budget: dict) -> int | None:
@@ -120,7 +121,7 @@ def budget_table(budgets: list[dict], names: NodeNames, width: int) -> list[str]
 
 
 def _budget_context(out: TerminalWriter, budgets: list[dict], *, new_copy: int | None = None,
-                    project: bool = False) -> None:
+                    project: bool = False, replace_size=0, replace_allocated=0) -> None:
     distinct = []
     for budget in budgets:
         if budget not in distinct:
@@ -142,7 +143,7 @@ def _budget_context(out: TerminalWriter, budgets: list[dict], *, new_copy: int |
     out.field('Disk after reserve', _headroom_text(disk))
     out.field('Copy allowance left', _headroom_text(allowance))
     if project:
-        out.field('After planned copies', _headroom_text(projected_headroom(budgets, new_copy)))
+        out.field('After planned copies', _headroom_text(projected_headroom(budgets, new_copy, replace_size=replace_size, replace_allocated=replace_allocated)))
 
 
 def preparation_estimate(plans: list[dict]) -> tuple[int | None, dict[str, dict]]:
@@ -153,6 +154,7 @@ def preparation_estimate(plans: list[dict]) -> tuple[int | None, dict[str, dict]
     every action there is a known kind. Unknown sizes stay None.
     """
     sizes = {}
+    copy_costs = {}
     placements: dict[str, dict[Any, set[str]]] = {}
     for index, plan in enumerate(plans):
         identity = plan.get('snapshot_manifest_id') or ('unknown', index)
@@ -160,19 +162,29 @@ def preparation_estimate(plans: list[dict]) -> tuple[int | None, dict[str, dict]
         size = size if _known_bytes(size) else None
         sizes[identity] = size if identity not in sizes or sizes[identity] == size else None
         for action in plan.get('actions') or []:
-            placements.setdefault(action.get('node_id', 'unknown'), {}).setdefault(identity, set()).add(action.get('action'))
+            node = action.get('node_id', 'unknown')
+            placements.setdefault(node, {}).setdefault(identity, set()).add(action.get('action'))
+            if action.get('action') == 'copy':
+                copy_costs.setdefault((node, identity), (action.get('remaining_bytes', size),
+                    action.get('replace_size', 0), action.get('replace_allocated', 0)))
     total = sum(sizes.values()) if sizes and all(size is not None for size in sizes.values()) else None
     nodes = {}
     for node, groups in placements.items():
         copy_sizes, existing_sizes = [], []
+        replace_size = replace_allocated = 0
         for identity, actions in groups.items():
             if not actions <= {'copy', 'reuse', 'home-view', 'bind', 'rebind', 'adopt'}:
                 copy_sizes.append(None); existing_sizes.append(None)
             elif 'copy' in actions:
-                copy_sizes.append(sizes[identity])
+                remaining, logical, allocated = copy_costs[node, identity]
+                copy_sizes.append(remaining if sizes[identity] is not None else None)
+                existing_sizes.append(sizes[identity] - remaining if sizes[identity] is not None and _known_bytes(remaining) else None)
+                replace_size += logical
+                replace_allocated += allocated
             else:
                 existing_sizes.append(sizes[identity])
         nodes[node] = {
+            'replace_size': replace_size, 'replace_allocated': replace_allocated,
             'new_copy': sum(copy_sizes) if all(size is not None for size in copy_sizes) else None,
             'existing': sum(existing_sizes) if all(size is not None for size in existing_sizes) else None,
             'copies': any('copy' in actions for actions in groups.values()),
@@ -190,7 +202,8 @@ def _preparation_capacity(out: TerminalWriter, plans: list[dict], names: NodeNam
         out.field('Node', names(node))
         out.field('New copy', bytes_text(estimate['new_copy']))
         out.field('Existing files used', bytes_text(estimate['existing']))
-        _budget_context(out, estimate['budgets'], new_copy=estimate['new_copy'], project=True)
+        _budget_context(out, estimate['budgets'], new_copy=estimate['new_copy'], project=True,
+                        replace_size=estimate['replace_size'], replace_allocated=estimate['replace_allocated'])
     out.emit('Estimates exclude filesystem overhead and do not reserve space; preparation rechecks its budgets.')
 
 
@@ -436,6 +449,15 @@ def _plan(out: TerminalWriter, document: dict, operation: str, names: NodeNames,
                      'nothing is copied or deleted')
         out.field(f'Rank {item.get("rank", "?")}',
                   f'{names(item["node_id"]) if item.get("node_id") else "unknown node"}: {words}')
+        if item.get('flare_access') == 'grant':
+            out.field('Access', f'Let user {FLARE_UID} read files and list and enter directories.',
+                      indent=2, label_width=8)
+            if grant := item.get('flare_grant'):
+                out.field('Home' if grant['is_home_view'] else 'Copy', grant['path'], indent=2, label_width=8)
+                out.field('Rights', f"Files {grant['files']}, directories including the root {grant['directories']}.",
+                          indent=2, label_width=8)
+        elif item.get('flare_access') == 'verify':
+            out.field('Access', f'Verify existing Flare access for user {FLARE_UID}.', indent=2, label_width=8)
         for line in copy_route_lines({'passes_through': item.get('passes_through')}, names):
             out.field('Route', line, indent=2, label_width=8)
     views = document.get('views')
@@ -445,6 +467,9 @@ def _plan(out: TerminalWriter, document: dict, operation: str, names: NodeNames,
             _copy(out, view, names)
     for spec_id in document.get('dependent_spec_ids') or []:
         out.field('Depends on', spec_id)
+    if operation == 'prepare' and document.get('review_token'):
+        out.field('Review token', document['review_token'])
+        out.emit('Use --review-token with --grant-flare-access and --yes to require this exact plan.')
     if capacity and document.get('kind') == 'pulsar-preparation-plan':
         _preparation_capacity(out, [document], names)
     elif capacity and document.get('kind') == 'pulsar-restore-plan':
@@ -490,6 +515,40 @@ def render(document: Any, *, operation: str, archive_action: str = '',
     out = writer or TerminalWriter()
     names = names or NodeNames()
     kind = str(document.get('kind') or '')
+    if kind in ("pulsar-acquisition-recovery-plan", "pulsar-acquisition-record-cleanup-plan",
+                "pulsar-acquisition-discarded"):
+        discarded = kind == "pulsar-acquisition-discarded"
+        record_only = document.get("cleanup_scope") == "record_only"
+        if record_only:
+            out.emit("Acquisition record removed" if discarded else "Finish cleanup", role="heading")
+            if discarded:
+                out.emit("No model files changed.")
+            else:
+                out.emit("The staging directory is absent. Remove only the acquisition record. "
+                         "No model files will change.")
+        else:
+            out.emit("Unfinished download discarded" if discarded else "Unfinished download review")
+        _identity(out, document)
+        out.field("Node", names(document["selected_node"]))
+        out.emit("Acquisition ID")
+        out.emit(document["acquisition_id"])
+        if not discarded:
+            if not record_only:
+                out.emit("Permanently delete this stage and its private download cache."
+                         if document["action"] == "discard" else
+                         "Keep verified files. Replace invalid files and fetch missing files.")
+            for label, key in (("Verified files", "verified_files"), ("Missing files", "missing_files"),
+                               ("Invalid files", "invalid_files")):
+                out.field(label, document[key])
+            for label, key in (("Verified", "verified_bytes"), ("Download", "download_bytes"),
+                               ("Available", "available_bytes"), ("Reserve", "reserve_bytes")):
+                out.field(label, bytes_text(document[key]))
+            if document.get("reclaimable_bytes"):
+                out.field("Cleanup estimate", bytes_text(document["reclaimable_bytes"]))
+            _blockers(out, document, names)
+            out.emit("Review token")
+            print(document["review_token"], file=out.stream)
+        return
     if operation == 'files':
         from .file_inventory import render as render_files
         render_files(document, writer=out)

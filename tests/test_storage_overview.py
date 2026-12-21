@@ -18,7 +18,65 @@ import unittest
 from unittest.mock import Mock, patch
 
 from scripts import menu_session, storage_overview as so
-from tests.test_models_page import budget, files, node
+from tests.test_models_page import G, T, budget, cluster, files, node
+
+
+class StorageLanding(unittest.TestCase):
+    def test_usage_keeps_disk_and_copy_bytes_separate_and_labels_the_tight_limit(self):
+        report = budget(short={"n1"})
+        report["nodes"][0].update(available=T, used=300 * G, limit=250 * G)
+        current = cluster([], files([]), report)
+        table = [" ".join(line.split()) for line in so.disk_usage(current, 80)]
+        self.assertEqual(table[0], "Machine Used or reserved Available Reserve Copy limit")
+        self.assertEqual(table[1], "spark-1 3.00 TiB 1.00 TiB OK Over")
+        self.assertTrue(table[2].endswith("Below OK"), table)
+        details = "\n".join(so.disk_usage(current, 80, detail=True))
+        self.assertIn("Capacity 4.00 TiB · Used or reserved 3.00 TiB · Available 1.00 TiB", details)
+        self.assertIn("Reserve 200 GiB (OK) · Copy files 300 GiB · Limit 250 GiB (Over)", details)
+        self.assertIn("Original files at /fixture/homes", details)
+        self.assertIn("Serving copies at /fixture/views", details)
+        self.assertIn("reserve Below", so.disk_usage(current, 31)[1])
+
+    def test_unknown_unavailable_and_zero_are_distinct(self):
+        current = cluster([], files([], nodes=[node("n0", "fast"), node("n1", "offline", unread=True),
+                                              node("n3", "no-budget")]))
+        current.budget["n0"].update(available=0, used=0)
+        table = [" ".join(line.split()) for line in so.disk_usage(current, 100)]
+        self.assertIn("0 bytes Below", table[1])
+        self.assertIn("offline Unavailable", table[2])
+        self.assertIn("offline · unavailable", so.disk_usage(current, 31))
+        self.assertIn("no-budget unknown", table[3])
+        self.assertIsNone(so._occupied(1, 5))
+        self.assertIsNone(so._occupied(1, None))
+        self.assertEqual(so._occupied(1, 1), 0)
+
+    def test_choices_identify_the_action_when_unregistered_files_appear(self):
+        from tests.test_cluster_menu import FORBIDDEN
+        empty = cluster([], files([]))
+        found = cluster([], files([], nodes=[node("n0", "worker", unfinished=[{"kind": "incomplete"}])]))
+        normal = ["disk", "files", "free", "move", "archives", "again", "back"]
+        for state in (None, empty, found):
+            choices = so.storage_choices(state)
+            expected = [*normal[:-2], "find", *normal[-2:]] if state is found else normal
+            self.assertEqual([key for key, _ in choices], expected)
+            for _, label in choices:
+                self.assertIsNone(FORBIDDEN.search(label), label)
+                self.assertLessEqual(len(label) + 2, 31)
+
+    def test_all_actions_remain_reachable_by_arrow_on_short_screens(self):
+        screen = Mock()
+        screen.getmaxyx.return_value = (7, 32)
+        records = ({"data": files([]), "entries": [], "checked": time.time()}, {"error": "unknown"})
+        for index, expected in enumerate(("files", "free", "move", "archives", "again", 0), start=1):
+            with self.subTest(action=expected):
+                screen.getch.side_effect = [so.curses.KEY_DOWN] * index + [13]
+                self.assertEqual(so.view(screen, None, direct=records), expected)
+
+    def test_old_content_is_marked_after_a_failed_check(self):
+        records = ({"data": files([]), "entries": [], "error": "unavailable"}, {"error": "unavailable"})
+        content, choices = so.screen_rows(records, width=80, detail=False)
+        self.assertIn("Previous results only", content[0])
+        self.assertNotIn("find", dict(choices))
 
 
 class StorageOverview(unittest.TestCase):
@@ -72,7 +130,25 @@ class StorageOverview(unittest.TestCase):
         self.assertIn("unknown now", so.status("Files", failed, self.cache.generation("files"), time.time()))
         self.assertEqual(self.cache.record("files", "other"), {})
 
-    def test_controls_join_a_refresh_that_already_holds_the_lock(self):
+    def test_interrupted_background_check_preserves_the_previous_result_until_retry(self):
+        with patch.object(so, "probe", side_effect=[{"entries": []}, files([])]):
+            so.try_refresh(self.cache, "files", self.scope)
+        for rc in (130, -signal.SIGINT):
+            with self.subTest(rc=rc):
+                previous = self.cache.record("files", self.scope)
+                (self.cache.directory / "service").touch()
+                with patch.object(so.subprocess, "run", return_value=Mock(returncode=rc)):
+                    self.assertTrue(so.try_refresh(self.cache, "files", self.scope))
+                failed = self.cache.record("files", self.scope)
+                self.assertEqual(failed["error"], "check interrupted")
+                self.assertEqual(failed["data"], previous["data"])
+                self.assertEqual(failed["checked"], previous["checked"])
+                with patch.object(so.time, "time", return_value=failed["attempt"] + so.RETRY), \
+                        patch.object(so, "probe", side_effect=[{"entries": []}, files([])]):
+                    self.assertTrue(so.try_refresh(self.cache, "files", self.scope))
+                self.assertIsNone(self.cache.record("files", self.scope)["error"])
+
+    def capture_during_refresh(self, *, force=False):
         started = threading.Event()
         joined = threading.Event()
         calls = []
@@ -97,14 +173,22 @@ class StorageOverview(unittest.TestCase):
             worker.start()
             try:
                 self.assertTrue(started.wait(5))
-                self.assertEqual(so.capture_for_menu(self.cache, self.root, since=time.time()), 0)
+                self.assertEqual(so.capture_for_menu(self.cache, self.root, since=time.time(), force=force), 0)
             finally:
                 joined.set()
                 worker.join(5)
             self.assertFalse(worker.is_alive())
             self.assertEqual(so.capture_for_menu(self.cache, self.root), 0)
-        self.assertEqual(calls, [("models", "list"), ("model", "files"), ("model", "budget")])
         self.assertEqual(so.read_json(self.root / "files.json")["nodes"], files([])["nodes"])
+        return calls
+
+    def test_controls_join_a_refresh_that_already_holds_the_lock(self):
+        calls = self.capture_during_refresh()
+        self.assertEqual(calls, [("models", "list"), ("model", "files"), ("model", "budget")])
+
+    def test_after_a_change_the_menu_waits_for_the_lock_then_collects_new_observations(self):
+        calls = self.capture_during_refresh(force=True)
+        self.assertEqual(calls, [("models", "list"), ("model", "files")] * 2 + [("model", "budget")])
 
     def test_controls_do_not_export_a_previous_success_when_the_new_probe_failed(self):
         with patch.object(so, "probe", side_effect=[{"entries": []}, files([]), budget()]):
@@ -195,6 +279,7 @@ class StorageMenuSession(unittest.TestCase):
                     patch.object(menu_session.signal, "signal"), patch.object(menu_session, "time", timer):
                 self.assertEqual(menu_session.session(), 0)
             self.assertEqual(starts, [0, 12])
+            self.assertTrue((Path(tmp) / "storage-unavailable-1").is_file())
 
     def test_unavailable_cache_keeps_direct_checks_without_requesting_a_collector(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -203,16 +288,34 @@ class StorageMenuSession(unittest.TestCase):
             unavailable.touch()
             screen = Mock()
             screen.getmaxyx.return_value = (24, 80)
-            screen.getch.return_value = ord("m")
+            screen.getch.return_value = ord("q")
             with patch.dict(os.environ, PULSAR_MODEL_LIBRARY_DIR=str(unavailable)):
                 self.assertEqual(so.view(screen, root), 10)
                 self.assertFalse((root / "storage-request").exists())
                 worker = subprocess.run([sys.executable, str(so.ROOT / "scripts/storage_overview.py"), "collect"],
                                         capture_output=True, timeout=5)
                 self.assertEqual(worker.returncode, 10, worker.stderr)
-            with patch.dict(os.environ, PULSAR_MODEL_LIBRARY_DIR=str(root / "library")):
-                self.assertEqual(so.view(screen, root), 10)
+            topology = root / "topology.json"
+            topology.write_text("{}")
+            with patch.dict(os.environ, PULSAR_MODEL_LIBRARY_DIR=str(root / "library"),
+                            CLUSTER_TOPOLOGY_FILE=str(topology)):
+                self.assertEqual(so.view(screen, root), 0)
                 self.assertTrue((root / "storage-request").is_file())
+
+    def test_an_unusable_refresh_lock_cannot_leave_the_landing_page_waiting_forever(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            topology = root / "topology.json"
+            topology.write_text("{}")
+            (root / "lib" / ".storage-overview" / "refresh.lock").mkdir(parents=True)
+            screen = Mock()
+            screen.getmaxyx.return_value = (24, 80)
+            screen.getch.return_value = ord("q")
+            with patch.dict(os.environ, PULSAR_MODEL_LIBRARY_DIR=str(root / "lib"),
+                            CLUSTER_TOPOLOGY_FILE=str(topology)):
+                self.assertEqual(so.view(screen, root), 10)
+                self.assertFalse((root / "storage-request").exists())
+                screen.getch.assert_not_called()
 
     def test_interactive_entry_starts_one_requested_collector_and_reaps_it_on_exit(self):
         for args in ([], ["gum"]):

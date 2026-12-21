@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# Start an exact N-node vLLM spec: remote headless ranks first,
-# then local rank 0 with the API. Every active rank is one GB10.
+# Start an exact multi-node spec. Flare starts rank 0 first for rendezvous.
+# vLLM starts its headless ranks first. Every active rank is one GB10.
 #
 #   cluster/start-cluster.sh SPEC_ID [--spec-decode|--no-spec-decode]
 #                            [--skip-preflight] [--skip-warmup] [--dry-run]
 #
-# Backend: vLLM native --nnodes/--node-rank with the mp executor over RoCE.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -60,12 +59,16 @@ done
 # stop removes a service after probing every rank. scripts/up.sh leaves the
 # report to this script while it runs.
 CLUSTER_PHASE=preparing LAUNCHING_RANK=0 CLUSTER_INTERRUPTED=0
+HEALTH_INTERRUPT_HANDLER=cluster_interrupted
+HEALTH_WAIT_STARTING=0 HEALTH_WAIT_SIGNAL="" HEALTH_WAIT_RESULT="" HEALTH_WAIT_PID=""
 cluster_interrupted() {
+  if [ "${HEALTH_WAIT_STARTING:-0}" = 1 ]; then HEALTH_WAIT_SIGNAL=$1; return; fi
   local detail=""
   local -a where=() noted=()
   # Read by the EXIT trap: an interruption reports and removes nothing.
   CLUSTER_INTERRUPTED=1
   trap - INT TERM HUP
+  if [ -n "${HEALTH_WAIT_RESULT:-}" ]; then cancel_health_wait; fi
   load_progress_end
   case "$CLUSTER_PHASE" in
     preparing)
@@ -102,7 +105,13 @@ trap 'cluster_interrupted 15' TERM
 trap 'cluster_interrupted 1' HUP
 
 acquire_model_library_lifecycle_lock shared
+SERVING_ENGINE=vllm
 load_conf "$MODEL_NAME"
+if [ "$SERVING_ENGINE" = flare ]; then
+  [[ "$REPLACE$SKIP_PREFLIGHT$SKIP_WARMUP" = 000 && "$SPEC_MODE" = auto &&
+     -z "$MEMORY_ESTIMATE_FILE$MEMORY_ESTIMATE_FROZEN$MEMORY_ESTIMATE_ID" ]] \
+    || usage_die "Flare requires all checks, the signed decoding settings and a separate stop."
+fi
 if [ -n "$MEMORY_ESTIMATE_FILE$MEMORY_ESTIMATE_FROZEN$MEMORY_ESTIMATE_ID" ]; then
   select_memory_estimate "$MEMORY_ESTIMATE_FILE" "$MEMORY_ESTIMATE_FROZEN" "$MEMORY_ESTIMATE_ID"
 fi
@@ -172,8 +181,11 @@ runtime_model="$LIBRARY_VIEW_CONTAINER_MODEL_PATH"
 log "exact spec: ${MODEL_NAME:0:12} · $NODES nodes · topology ${CLUSTER_TOPOLOGY_ID:0:12}"
 log "model files: prepared copies · home=${WEIGHT_OWNER_ID:0:12} · identity=$LIBRARY_VIEW_IDENTITY_STATUS · revision=${LIBRARY_VIEW_REVISION:0:12}"
 log "recipe is fixed by the selected spec"
-if [ "$SKIP_PREFLIGHT" = 0 ]; then
-  cluster/preflight.sh "$MODEL_NAME" ${PLACEMENT_NODES:+--placement-nodes "$PLACEMENT_NODES"} || {
+if [ "$SKIP_PREFLIGHT" = 0 ] && [ "$SERVING_ENGINE" != flare ]; then
+  preflight_flags=()
+  [ -z "$PLACEMENT_NODES" ] || preflight_flags+=(--placement-nodes "$PLACEMENT_NODES")
+  [ "$REPLACE" != 1 ] || preflight_flags+=(--replace)
+  cluster/preflight.sh "$MODEL_NAME" "${preflight_flags[@]}" || {
     error_line "preflight failed — not starting (--skip-preflight overrides at your own risk)"
     exit 1
   }
@@ -188,11 +200,15 @@ PLAN_FILE=$(mktemp "${TMPDIR:-/tmp}/pulsar-launch-plan.XXXXXX")
 # already remove what this launch started removes it now: no rank is left
 # running with nothing said.
 CLUSTER_ABORTED=0
+observation=""
 # shellcheck disable=SC2317 # run by the EXIT trap
 launch_exit() {
   local rc=$?
   rm -f "${PLAN_FILE:-}"
+  [ -z "$observation" ] || rm -f -- "$observation"
   if [ "$rc" -ne 0 ] && [ "$CLUSTER_INTERRUPTED" = 0 ] && [ "$CLUSTER_ABORTED" = 0 ]; then
+    # A failed Flare readiness check must also roll back an unexpected exit.
+    if [ "$SERVING_ENGINE" = flare ] && [ "$CLUSTER_PHASE" = verifying ]; then CLUSTER_PHASE=loading; fi
     case "$CLUSTER_PHASE" in
       launching|loading)
         cluster_abort "the launch stopped unexpectedly (exit $rc)"
@@ -216,7 +232,7 @@ write_launch_plan_file "$PLAN_FILE" "$([ "$DRY_RUN" = 1 ] && echo dry-run || ech
 build_docker_cmd() {
   local role_rank="${1:?rank required}"
   shift
-  load_docker_argv_from_plan "$PLAN_FILE" "$role_rank" _DOCKER_CMD 1
+  load_docker_argv_from_plan "$PLAN_FILE" "$role_rank" _DOCKER_CMD 1 "$DRY_RUN"
 }
 
 shell_join_q() {
@@ -255,7 +271,9 @@ if [ "$DRY_RUN" = 1 ]; then
     echo "  rank 0 · local · ${CLUSTER_NODE_HOSTNAMES[$(role_index 0)]}"
   fi
   echo "    $(shell_join_q_redacted "${HEAD_CMD[@]}")"
-  if [ -n "$_api_key" ]; then
+  if [ "$SERVING_ENGINE" = flare ]; then
+    log "Flare requires an API key file on rank 0."
+  elif [ -n "$_api_key" ]; then
     log "API key auth enabled on rank 0 (secret redacted)"
   else
     log "API open on rank 0 (no VLLM_API_KEY) — trusted lab network only"
@@ -306,9 +324,19 @@ cluster_failure() {
 # ", ", where this launch's container is not confirmed absent: still there,
 # or a node that could not be observed. Empty when every one is gone.
 launch_containers_left() {
-  local other host left=""
+  local other host index ids left=""
   for ((other = 0; other < NODES; other++)); do
     host=$(role_host "$other")
+    if [[ $SERVING_ENGINE = flare && -n ${SAVED_PLAN_ID:-} ]]; then
+      index=$(role_index "$other")
+      # A renamed container can still carry the original plan label.
+      if ! recorded_node_still "$index" "$(role_id "$other")" "$CLUSTER_TOPOLOGY_ID" ||
+          ! ids=$(recorded_service_containers "$index" "label=${PULSAR_MANAGED_LABEL%managed}launch-plan=$SAVED_PLAN_ID") ||
+          [ -n "$ids" ]; then
+        left+="${left:+, }$(role_name "$other") (rank $other)"
+        continue
+      fi
+    fi
     [ "$(container_state_exact "$CONTAINER" "$host")" = absent ] \
       || left+="${left:+, }$(role_name "$other") (rank $other)"
   done
@@ -379,9 +407,14 @@ for rank in $(seq 1 $((NODES - 1))) 0; do
   esac
 done
 if [ "$existing" = 1 ] && [ "$REPLACE" != 1 ]; then
-  where=$(printf '%s, ' "${existing_nodes[@]}"); where="${where%, }"
-  START_BLOCKER_SPEC="$MODEL_NAME" start_blocker service_exists --detail "container $CONTAINER on $where"
-  die "service $CONTAINER already exists on $where; inspect every rank, then pass --replace only with explicit replacement approval"
+  existing_hosts=$(printf '%s, ' "${existing_nodes[@]}"); existing_hosts="${existing_hosts%, }"
+  if [ "$SERVING_ENGINE" = flare ]; then
+    START_BLOCKER_SPEC="$MODEL_NAME" start_blocker service_exists --detail "container $CONTAINER on $existing_hosts" \
+      --note "Stop the recorded Flare service before restarting."
+    die "Flare cannot replace an existing service."
+  fi
+  START_BLOCKER_SPEC="$MODEL_NAME" start_blocker service_exists --detail "container $CONTAINER on $existing_hosts"
+  die "service $CONTAINER already exists on $existing_hosts; inspect every rank, then pass --replace only with explicit replacement approval"
 fi
 # refuse_recorded_elsewhere HOSTS — one service_recorded_elsewhere blocker per
 # line of HOSTS (another service of this spec), then the launch is refused.
@@ -392,7 +425,7 @@ refuse_recorded_elsewhere() {
   done <<<"$1"
   refuse_launch "a service of spec ${MODEL_NAME:0:12} is recorded on other nodes; a spec runs as one service, so nothing was started"
 }
-if [ "$REPLACE" = 1 ]; then
+if [[ $REPLACE = 1 || $SERVING_ENGINE = flare ]]; then
   # Saving this launch's record would refuse it if another service of the spec
   # is recorded: ask the records first, read-only, so nothing is removed for
   # a launch that cannot start. The save asks again.
@@ -402,7 +435,12 @@ if [ "$REPLACE" = 1 ]; then
   if [ "$check_rc" = 3 ]; then
     refuse_recorded_elsewhere "$elsewhere"
   elif [ "$check_rc" != 0 ]; then
-    die "the saved service records cannot be read; nothing was removed or started"
+    die "the saved service records prevent this launch; nothing was removed or started"
+  fi
+fi
+if [ "$REPLACE" = 1 ]; then
+  if [ -n "${_PULSAR_SETTINGS_JSON:-}" ]; then
+    check_reviewed_replacement_ports "$(role_host 0)" "$PORT" "${MASTER_PORT:-29500}"
   fi
   log "removing existing stack-managed ranks (ownership required)"
   stale_rc=0
@@ -424,10 +462,22 @@ if [ "$REPLACE" = 1 ]; then
   [ "$existing" != 1 ] || LAUNCH_AFTER_REPLACE=1
 fi
 
-require_launch_memory_check
+if [ "$SERVING_ENGINE" = flare ]; then
+  # Force full SHA-256 verification of every prepared copy under the library
+  # locks. Snapshot bytes divided by world size cannot estimate Flare's memory.
+  PULSAR_OBSERVE_FULL=1 resolve_library_hot_for_profile "$MODEL_NAME"
+else
+  require_launch_memory_check
+fi
 # Rebuild from immediately rechecked files.
 write_launch_plan_file "$PLAN_FILE" "$LAUNCH_ACTION"
 require_expected_plan
+if [ "$SERVING_ENGINE" = flare ]; then
+  if ! bash "$REPO_DIR/scripts/flare-preflight.sh" "$PLAN_FILE" launch; then
+    START_BLOCKER_SPEC="$MODEL_NAME" start_blocker preflight_failed --detail "Flare rank or package checks failed"
+    die "Flare preflight failed. No service started."
+  fi
+fi
 SERVICE_ID=$(launch_plan_service_id "$PLAN_FILE")
 for ((rank = 1; rank < NODES; rank++)); do
   build_docker_cmd "$rank"
@@ -436,12 +486,12 @@ done
 build_docker_cmd 0
 HEAD_CMD=("${_DOCKER_CMD[@]}")
 first_host=$(role_host 0)
-for cluster_port in "$PORT" "${MASTER_PORT:-29500}"; do
+for cluster_port in "$PORT" "${FLARE_RENDEZVOUS_PORT:-${MASTER_PORT:-29500}}"; do
   port_rc=0
   port_free "$cluster_port" ${first_host:+"$first_host"} || port_rc=$?
   if [ "$port_rc" = 1 ]; then
     START_BLOCKER_SPEC="$MODEL_NAME" start_blocker port_in_use --node "$(role_name 0)" \
-      --node-id "$(role_id 0)" --detail "port $cluster_port"
+      --node-id "$(role_id 0)" --busy-port "$cluster_port" --detail "port $cluster_port"
     refuse_launch "port $cluster_port is unavailable on $(role_name 0) (rank 0); refusing launch"
   elif [ "$port_rc" != 0 ]; then
     START_BLOCKER_SPEC="$MODEL_NAME" start_blocker port_check_failed --node "$(role_name 0)" \
@@ -509,32 +559,63 @@ launch_role() {
   fi
   log "rank $role id=${TRACKED_CIDS[$role]:0:12}"
 }
-# The other ranks first; rank 0, which serves the API, last.
+# Flare peers retry while rank zero binds its rendezvous listener. Never probe
+# that port with an extra connection. It expects the Flare join protocol.
+if [ "$SERVING_ENGINE" = flare ]; then launch_role 0; fi
 for ((rank = 1; rank < NODES; rank++)); do
   launch_role "$rank"
 done
-launch_role 0
+if [ "$SERVING_ENGINE" != flare ]; then launch_role 0; fi
+if [ -n "${_PULSAR_START_IDS_OUT:-}" ]; then
+  # TRACKED_CIDS is associative. Its iteration order is not the placement.
+  ordered_ids=()
+  for ((rank=0; rank<NODES; rank++)); do ordered_ids+=("${TRACKED_CIDS[$rank]}"); done
+  record_started_containers "${ordered_ids[@]}"
+fi
 CLUSTER_PHASE=loading
 # Every rank's container exists; its references protect its files from here.
 release_model_library_locks
 
-WAIT_LIMIT="${WAIT_ATTEMPTS:-$((START_HEALTH_WAIT_SECONDS / 10))}" WAIT_STARTED=$SECONDS
+WAIT_LIMIT="${WAIT_ATTEMPTS:-$((START_HEALTH_WAIT_SECONDS / 10))}"
 # Health comes from the first node's own address: the loopback address only
 # when that node is this machine, so another service listening here on the
 # same port can never answer for it.
-if [ -n "$(role_host 0)" ]; then
+if [ "$SERVING_ENGINE" = flare ] || [ -n "$(role_host 0)" ]; then
   HEALTH_BASE="http://$(url_host "${CLUSTER_NODE_CONTROL_IPS[$(role_index 0)]}"):${PORT}"
 else
   HEALTH_BASE="http://127.0.0.1:${PORT}"
 fi
 log "waiting for ${HEALTH_BASE}/health (cold load can take ~10 min;" \
   "up to $WAIT_LIMIT health checks, ${WAIT_SECONDS:-10} s apart)"
-API_AUTH_ARGS=()
-api_auth_curl_args API_AUTH_ARGS
-for _attempt in $(seq 1 "$WAIT_LIMIT"); do
-  if curl -fsS --max-time 3 "${API_AUTH_ARGS[@]}" \
-      "${HEALTH_BASE}/health" >/dev/null 2>&1; then
-    load_progress_end
+HEALTH_HOSTS=()
+for ((rank=0; rank<NODES; rank++)); do HEALTH_HOSTS+=("$(role_host "$rank")"); done
+wait_for_start_health "$HEALTH_BASE" "$WAIT_LIMIT" "${WAIT_SECONDS:-10}" cluster "${HEALTH_HOSTS[@]}" || {
+  probe_status=$?
+  cluster_abort "the launch stopped unexpectedly (health probe exit $probe_status)"
+  cluster_failure health_probe_failed 0 --detail "probe exit $probe_status" --no-command --note "The cluster's containers were removed."
+  exit 1
+}
+case "$HEALTH_OUTCOME" in
+  healthy)
+    CLUSTER_PHASE=verifying
+    if [ "$SERVING_ENGINE" = flare ]; then
+      # Verify the four containers before using the key. A busy or failed
+      # observation cannot establish ownership.
+      # Stop can interrupt loading. Reacquire the shared lifecycle lock for
+      # the interval between observing these exact IDs and making the request.
+      acquire_model_library_lifecycle_lock shared
+      observation=$(mktemp "${TMPDIR:-/tmp}/pulsar-flare-observation.XXXXXXXX")
+      if ! PULSAR_STATUS_CHECK=0 "$REPO_DIR/scripts/observe-serving.sh" "$MODEL_NAME" --json >"$observation" ||
+          ! python3 -m scripts.flare_api "$PLAN_FILE" "$observation" \
+              "${TRACKED_CIDS[0]}" "${TRACKED_CIDS[1]}" "${TRACKED_CIDS[2]}" "${TRACKED_CIDS[3]}"; then
+        cluster_abort "Flare did not pass all-rank verification and API readiness"
+        cluster_failure flare_readiness_failed 0 --no-command \
+          --note "The tracked containers were removed."
+        exit 1
+      fi
+      log "Flare verified all ranks, API authentication, the model and a test completion."
+      exit 0
+    fi
     STARTUP_HEALTHY_NS=$(date +%s%N)
     STARTUP_HEALTHY_AT=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)
     STARTUP_ELAPSED=$(
@@ -543,7 +624,6 @@ for _attempt in $(seq 1 "$WAIT_LIMIT"); do
         "$STARTUP_STARTED_NS" "$STARTUP_HEALTHY_NS"
     )
     log "healthy · first-health=${STARTUP_ELAPSED}s."
-    CLUSTER_PHASE=verifying
     # Qualification/warmup belongs to the workbench; serving checks health only.
     # A busy model library defers this verification; it never aborts a healthy
     # cluster. PULSAR_LOCK_BUSY_EXIT marks that case apart from a mismatch.
@@ -566,42 +646,43 @@ for _attempt in $(seq 1 "$WAIT_LIMIT"); do
         ;;
     esac
     rm -f "$verify_err"
-    exit 0
-  fi
+    exit 0 ;;
+  exited)
+    rank=$HEALTH_RANK
+    if [ "$SERVING_ENGINE" = flare ]; then
+      cluster_abort "Flare rank $rank exited before readiness"
+      cluster_failure container_exited "$rank" --no-command --note "The tracked containers were removed."
+      exit 1
+    fi
+    error_line "the rank $rank container on $(role_name "$rank") exited before the service became healthy; last logs:"
+    # Read once, before the clean-up removes the container, deep enough to
+    # reach the engine's error above the API server's own traceback; the
+    # last 80 lines are shown, as before.
+    rank_log=$(mktemp "${TMPDIR:-/tmp}/pulsar-rank-log.XXXXXX")
+    docker_for_role "$rank" logs --tail "${ENGINE_LOG_LINES:-400}" "$CONTAINER" >"$rank_log" 2>&1 || true
+    tail -n 80 "$rank_log" >&2
+    cluster_abort "rank $rank exited during health wait"
+    cluster_failure container_exited "$rank" --no-command --note "The cluster's containers were removed; the logs are shown above."
+    engine_memory_refusal "$(role_name "$rank") (rank $rank)" "$rank_log" || true
+    rm -f "$rank_log"
+    exit 1
+    ;;
+  absent)
+    rank=$HEALTH_RANK
+    error_line "the rank $rank container on $(role_name "$rank") was removed before the service became healthy"
+    cluster_abort "rank $rank was removed during health wait"
+    cluster_failure service_stopped "$rank"
+    exit 1
+    ;;
+  timeout) ;;
+  *) die "health probe returned an unknown outcome" ;;
+esac
 
-  RANK_STATES=()
-  for ((rank = 0; rank < NODES; rank++)); do
-    rank_host=$(role_host "$rank")
-    RANK_STATES[rank]=$(container_state_exact "$CONTAINER" "$rank_host")
-    case "${RANK_STATES[rank]}" in exited|absent) load_progress_end ;; esac
-    case "${RANK_STATES[rank]}" in
-      exited)
-        error_line "the rank $rank container on $(role_name "$rank") exited before the service became healthy; last logs:"
-        # Read once, before the clean-up removes the container, deep enough to
-        # reach the engine's error above the API server's own traceback; the
-        # last 80 lines are shown, as before.
-        rank_log=$(mktemp "${TMPDIR:-/tmp}/pulsar-rank-log.XXXXXX")
-        docker_for_role "$rank" logs --tail "${ENGINE_LOG_LINES:-400}" "$CONTAINER" >"$rank_log" 2>&1 || true
-        tail -n 80 "$rank_log" >&2
-        cluster_abort "rank $rank exited during health wait"
-        cluster_failure container_exited "$rank" --no-command --note "The cluster's containers were removed; the logs are shown above."
-        engine_memory_refusal "$(role_name "$rank") (rank $rank)" "$rank_log" || true
-        rm -f "$rank_log"
-        exit 1
-        ;;
-      absent)
-        error_line "the rank $rank container on $(role_name "$rank") was removed before the service became healthy"
-        cluster_abort "rank $rank was removed during health wait"
-        cluster_failure service_stopped "$rank"
-        exit 1
-        ;;
-    esac
-  done
-  load_progress "$WAIT_STARTED" "$_attempt" "$WAIT_LIMIT" "$(rank_states_text "${RANK_STATES[@]}")"
-  sleep "${WAIT_SECONDS:-10}"
-done
-
-load_progress_end
+if [ "$SERVING_ENGINE" = flare ]; then
+  cluster_abort "Flare timed out waiting for readiness"
+  cluster_failure health_timeout 0 --no-command --note "The tracked containers were removed."
+  exit 1
+fi
 error_line "timed out waiting for health. Rank 0 logs:"
 # Each rank's log is read once, before the clean-up removes its container.
 declare -a rank_logs=()

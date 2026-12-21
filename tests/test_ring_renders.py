@@ -1,6 +1,6 @@
 """Every screen this ring work changed, rendered at 80 and 60 columns under
 doubles: plain text through the renderers and commands, and the Cluster menu
-and Review what changed… with the bundled Gum. Nothing here contacts a node."""
+and Review detected changes… with the bundled Gum. Nothing here contacts a node."""
 import json
 import os
 from pathlib import Path
@@ -92,7 +92,7 @@ class Renders(unittest.TestCase):
                 scenario = pages.dead_cable(self)
                 scenario.detect()
                 self.fits(cluster_status.review(scenario.records(), width=width)[0], width,
-                          'Start over: forget this cluster…')
+                          'Forget this cluster…')
 
     def test_why_will_it_not_start_and_the_serve_list(self):
         fixture = readers.ring_fixture(self)
@@ -159,7 +159,7 @@ class Dump(unittest.TestCase):
 @unittest.skipUnless(platform.system() == 'Linux' and platform.machine() == 'aarch64',
                      'the bundled Gum requires Linux arm64')
 class BundledGumRing(test_ui_confirm.BundledGum):
-    """The Cluster menu and Review what changed… with real Gum over a ring's records; Esc only."""
+    """The Cluster menu and Review detected changes… with real Gum over a ring's records; Esc only."""
 
     def exports(self, scenario):
         fixture = scenario.fixture
@@ -176,10 +176,10 @@ class BundledGumRing(test_ui_confirm.BundledGum):
                 scenario = pages.healthy_ring(self)
                 scenario.detect()
                 code, output = self.drive(self.exports(scenario) + 'exec "$REPO_DIR/scripts/cluster-menu.sh"\n',
-                                          b'\x1b', ready=b'Start over: forget this cluster', columns=columns)
+                                          b'\x1b', ready=b'Forget this cluster', columns=columns)
                 self.assertEqual(code, 0, output)
                 plain = flat(ANSI.sub('', output))
-                for text in ('Nodes 4 · ring · fixture-ring-dorado →', 'Check the cluster now', 'Back'):
+                for text in ('Nodes 4 · ring · fixture-ring-dorado →', 'Check cluster health', 'Back'):
                     self.assertIn(text, plain)
 
     def test_review_what_changed_draws_a_mesh_that_became_a_ring(self):

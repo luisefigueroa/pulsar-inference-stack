@@ -1,33 +1,20 @@
-"""Engine arguments every new or modified catalog spec must declare.
+"""Publication policy for verified current serving specs.
 
-Catalog specs serve OpenAI-compatible clients that use tool calls and separate
-reasoning output. Admission therefore requires the recipe's engine arguments to
-enable automatic tool choice and to name a tool-call parser and a reasoning
-parser. Only presence is checked: parser names are model-specific, and whether
-the serving image provides a named parser is checked elsewhere.
-
-The rule applies to current (schema-2 and schema-3) specs at publication: to
-catalog entries added or modified by a change and to contribution
-verification. Schema verification at freeze does not apply it, so experimental
-drafts without parsers remain valid. Historical schema-1 records cannot be
-added or modified and are not checked.
+Callers check the schema and canonical identity first. Keep the inspection
+read-only so admission cannot change a frozen recipe or its spec ID.
 """
 from __future__ import annotations
 
 import re
 from typing import Any
 
-from .schema import FLAG_ASSIGNMENT_RE
-
-# Flag -> whether it takes a non-empty value.
-REQUIRED_ENGINE_ARGS = {
-    '--enable-auto-tool-choice': False,
-    '--tool-call-parser': True,
-    '--reasoning-parser': True,
-}
-
-
-# A long or short command-line option, as opposed to a value such as "false" or "-1".
+CATALOG_SUPPORTED = {'vllm': True, 'flare': False}
+# Each reviewed entry binds runtime version, public repository and image digest.
+# A serving adapter or a registry tag alone cannot authorize publication.
+FLARE_CATALOG_IMAGES: frozenset[tuple[str, str, str]] = frozenset()
+PARSERS = {'--tool-call-parser', '--reasoning-parser'}
+AUTO = '--enable-auto-tool-choice'
+AUTO_SWITCHES = {AUTO, '--disable-auto-tool-choice', '--no-enable-auto-tool-choice'}
 OPTION = re.compile(r'^(--|-[A-Za-z])')
 
 
@@ -35,42 +22,62 @@ class CatalogPolicyError(ValueError):
     pass
 
 
-def _split_assignments(engine_args: list[str]) -> list[str]:
-    tokens = []
-    for token in engine_args:
-        match = FLAG_ASSIGNMENT_RE.match(token)
-        tokens.extend(match.groups() if match else (token,))
-    return tokens
-
-
-def missing_required_engine_args(spec: dict[str, Any]) -> list[str]:
-    """Return required flags absent from ``recipe.engine_args`` or lacking a value."""
-    engine_args = spec.get('recipe', {}).get('engine_args')
-    if not isinstance(engine_args, list) or not all(isinstance(token, str) for token in engine_args):
-        raise CatalogPolicyError('recipe.engine_args must be a token list')
-    tokens = _split_assignments(engine_args)
-    missing = []
-    for flag, takes_value in REQUIRED_ENGINE_ARGS.items():
-        if flag not in tokens:
-            missing.append(flag)
+def _validate_vllm(args: list[str], label: str) -> None:
+    # The launcher appends its own options after the recipe tokens.
+    if '--' in args:
+        raise CatalogPolicyError(f'{label}: remove the standalone -- from engine arguments')
+    seen = set()
+    for index, token in enumerate(args):
+        if not token.startswith('--'):
             continue
-        index = tokens.index(flag) + 1
-        value = tokens[index] if index < len(tokens) else ''
-        if takes_value:
-            if not value.strip() or value.startswith('--'):
-                missing.append(flag + ' value')
-        elif (value and not OPTION.match(value)) or any(token.startswith(flag + '=') for token in engine_args):
-            # A switch takes no value; vLLM would reject the stray token. The
-            # next option, long or short (such as -q), is not a value.
-            missing.append(flag + ' as a switch without a value')
-    return missing
+        # vLLM accepts underscores in option names. Canonical recipes can
+        # still contain an inline assignment for those spellings.
+        name, equals, inline = token.partition('=')
+        flag = name.replace('_', '-')
+        if flag not in PARSERS and flag not in AUTO_SWITCHES:
+            continue
+        if flag in seen:
+            raise CatalogPolicyError(f'{label}: duplicate option {flag}')
+        following = args[index + 1] if index + 1 < len(args) else None
+        if flag in PARSERS:
+            value = inline if equals else following
+            if not value or not value.strip() or value.startswith('-'):
+                raise CatalogPolicyError(f'{label}: {flag} requires a nonempty parser name')
+        else:
+            if seen & AUTO_SWITCHES:
+                raise CatalogPolicyError(f'{label}: specify only one automatic tool choice switch')
+            if equals or (following is not None and not OPTION.match(following)):
+                raise CatalogPolicyError(f'{label}: {flag} takes no value')
+        seen.add(flag)
+    if AUTO in seen and '--tool-call-parser' not in seen:
+        raise CatalogPolicyError(f'{label}: {AUTO} requires --tool-call-parser NAME')
 
 
-def check_required_engine_args(spec: dict[str, Any], *, label: str) -> None:
-    """Raise ``CatalogPolicyError`` naming every missing required engine argument."""
-    missing = missing_required_engine_args(spec)
-    if missing:
+def _validate_flare(spec: dict[str, Any], label: str) -> None:
+    recipe = spec['recipe']
+    engine = recipe['engine']
+    if engine['core']['publisher_namespace'] == 'local-development':
+        raise CatalogPolicyError(f'{label}: Flare catalog publication requires a non-development publisher')
+    image = (engine['version'], spec['source']['image_repository'], recipe['image_digest'])
+    if image not in FLARE_CATALOG_IMAGES:
         raise CatalogPolicyError(
-            f'{label}: catalog specs require engine arguments '
-            '--enable-auto-tool-choice, --tool-call-parser NAME and --reasoning-parser NAME; '
-            f'missing: {", ".join(missing)}')
+            f'{label}: unreviewed Flare version, image repository or digest for catalog publication')
+
+
+def validate_catalog_spec(spec: dict[str, Any], *, label: str) -> None:
+    """Apply the selected engine's policy after serving spec verification."""
+    recipe = spec['recipe']
+    if 'engine' in recipe:
+        # The closed Flare schema already checks the engine, package and
+        # geometry. Its deployment owns parser settings.
+        engine = recipe['engine']['name']
+        if engine != 'flare':
+            raise CatalogPolicyError(f'{label}: unsupported catalog engine')
+    else:
+        engine = 'vllm'
+        _validate_vllm(recipe['engine_args'], label)
+    if not CATALOG_SUPPORTED[engine]:
+        raise CatalogPolicyError(
+            f'{label}: Flare catalog publication is unavailable until operator support is complete')
+    if engine == 'flare':
+        _validate_flare(spec, label)

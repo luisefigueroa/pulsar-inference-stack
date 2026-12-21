@@ -1,0 +1,30 @@
+name: Branch privacy
+on:
+  push:
+    branches: ['**']
+permissions:
+  contents: read
+jobs:
+  privacy:
+    if: github.event.deleted != true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the tip and each introduced commit
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          args=(--head "$AFTER")
+          if [[ "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]]; then
+            if git show-ref --verify --quiet "refs/remotes/origin/$DEFAULT_BRANCH"; then
+              args+=(--base "refs/remotes/origin/$DEFAULT_BRANCH")
+            fi
+          elif git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            args+=(--base "$BEFORE")
+          fi
+          python3 scripts/check_branch_privacy.py "${args[@]}"

@@ -1,5 +1,5 @@
-"""Cluster…: the frame from saved records, Check the cluster now, Review what
-changed…, Settings… and Start over, driven with doubles; nothing probes a node."""
+"""Cluster…: the frame from saved records, Check cluster health, Review detected
+changes…, Settings… and Forget this cluster, driven with doubles. No machine probes."""
 from datetime import datetime, timedelta, timezone
 import io
 import json
@@ -19,8 +19,15 @@ from tests.test_inventory_menu import snapshot  # noqa: E402
 
 # Words a choice outside Advanced must not use (design rule 1): the operator
 # chooses by what they want; low-level nouns appear only in consequence lines.
-FORBIDDEN = re.compile(r"\bhomes?\b|\bpin|\bpurge|prepared cop|\branks?\b|\bsnapshots?\b|\benrol|[0-9a-f]{12,}",
-                       re.IGNORECASE)
+# Keep the original check for standalone command menus. Home also replaces
+# vague action names and the implementation terms in the navigation guide.
+STANDALONE_FORBIDDEN = re.compile(
+    r"\bhomes?\b|\bpin|\bpurge|prepared cop|\branks?\b|\bsnapshots?\b|\benrol|[0-9a-f]{12,}", re.IGNORECASE)
+OLD_LABELS = re.compile(
+    r"\b(?:nodes?|topology|fabric|acquire|unpin|observe)\b"
+    r"|\b(?:go ahead|look again|check it now|stop keeping|check the archives? of|what the (?:words|labels) mean)\b",
+    re.IGNORECASE)
+FORBIDDEN = re.compile(STANDALONE_FORBIDDEN.pattern + "|" + OLD_LABELS.pattern, re.IGNORECASE)
 
 
 def utc(moment):
@@ -44,8 +51,8 @@ def saved_inventory():
     return json.dumps(document)
 
 
-CLUSTER =["Cluster", "Check the cluster now", "Settings… (archive location, API key)",
-           "Start over: forget this cluster…", "Back"]
+CLUSTER =["Cluster", "Check cluster health", "Settings… (archive location, API key)",
+           "Forget this cluster…", "Back"]
 NOW = datetime.now(timezone.utc)
 
 
@@ -189,53 +196,53 @@ class ClusterMenu(Harness):
 
     def test_before_any_check_the_frame_says_so(self):
         result = self.run_script("cluster-menu.sh", ["Back"])
-        self.assertIn("Checked    not checked yet; Check the cluster now looks", result.stdout)
+        self.assertIn("Checked    not checked yet; Check cluster health looks", result.stdout)
         self.assertNotIn("Changes", result.stdout)
 
     def test_a_change_offers_review_and_the_frame_names_it_with_its_age(self):
         self.save(body(missing=MISSING))
-        result = self.run_script("cluster-menu.sh", ["Review what changed…", "Back", "Back"])
+        result = self.run_script("cluster-menu.sh", ["Review detected changes…", "Back", "Back"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.menus()[0], CLUSTER[:2] + ["Review what changed…"] + CLUSTER[2:])
+        self.assertEqual(self.menus()[0], CLUSTER[:2] + ["Review detected changes…"] + CLUSTER[2:])
         self.assertIn("Changes    fixture-rank-2 did not answer (2 minutes ago)", result.stdout)
         self.assertIn("Checked    2 of 3 answered 2 minutes ago", result.stdout)
-        self.assertEqual(self.menus()[1][0], "Review what changed")
+        self.assertEqual(self.menus()[1][0], "Review detected changes")
 
     def test_check_the_cluster_now_runs_the_check_and_the_frame_redraws_only_on_change(self):
         self.save(body())
-        unchanged = self.run_script("cluster-menu.sh", ["Check the cluster now", "Back"])
+        unchanged = self.run_script("cluster-menu.sh", ["Check cluster health", "Back"])
         self.assertEqual(self.commands(), ["cluster check"])
         self.assertEqual(unchanged.stdout.count("END FRAME"), 1)
         self.log.unlink()
         after = self.root / "after.json"
         saved.save_changes(body(missing=MISSING), after)
-        changed = self.run_script("cluster-menu.sh", ["Check the cluster now", "Back"], CHANGES_AFTER=str(after))
+        changed = self.run_script("cluster-menu.sh", ["Check cluster health", "Back"], CHANGES_AFTER=str(after))
         self.assertEqual(changed.stdout.count("END FRAME"), 2)
-        self.assertEqual(self.menus()[1][2], "Review what changed…")
+        self.assertEqual(self.menus()[1][2], "Review detected changes…")
 
     def test_settings_open_the_archive_menu_and_say_where_an_api_key_is_set(self):
         result = self.run_script("cluster-menu.sh", ["Settings… (archive location, API key)", "Archive location…",
-                                                     "API key", "Back", "Back"])
+                                                     "API key information", "Back", "Back"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.menus()[1], ["Settings", "Archive location…", "API key", "Back"])
+        self.assertEqual(self.menus()[1], ["Settings", "Archive location…", "API key information", "Back"])
         self.assertEqual(self.commands(), ["configure archive-root menu"])
         text = " ".join(result.stdout.split())
         self.assertIn("API key not configured: the API accepts requests without a key. To require one, set "
                       "VLLM_API_KEY in this checkout's .env file", text)
-        result = self.run_script("cluster-menu.sh", ["1", "API key", "Back", "Back"], VLLM_API_KEY="fixture-secret")
+        result = self.run_script("cluster-menu.sh", ["1", "API key information", "Back", "Back"], VLLM_API_KEY="fixture-secret")
         text = " ".join(result.stdout.split())
         self.assertIn("API key configured: VLLM_API_KEY is set in the environment that started Pulsar.", text)
         self.assertNotIn("fixture-secret", result.stdout + result.stderr)
 
     def test_start_over_forgets_then_returns_home(self):
-        result = self.run_script("cluster-menu.sh", ["Start over: forget this cluster…"])
+        result = self.run_script("cluster-menu.sh", ["Forget this cluster…"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.commands(), ["topology forget"])
         # Membership is gone, so no menu is drawn again: home offers setup.
         self.assertEqual(len(self.menus()), 1)
         self.topology.write_text(json.dumps(three_nodes()))
         self.log.unlink()
-        declined = self.run_script("cluster-menu.sh", ["Start over: forget this cluster…", "Back"],
+        declined = self.run_script("cluster-menu.sh", ["Forget this cluster…", "Back"],
                                    KEEP_MEMBERSHIP="1")
         self.assertEqual(declined.returncode, 0, declined.stderr)
         self.assertEqual([menu[0] for menu in self.menus()], ["Cluster", "Cluster"])
@@ -246,6 +253,15 @@ class ClusterMenu(Harness):
         self.assertEqual(self.run_script("cluster-menu.sh", ["0"], CHECK_RC="130").returncode, 130)
         self.assertEqual(self.run_script("cluster-menu.sh", ["1", "ctrl-c"]).returncode, 130)
 
+    def test_an_interrupted_cluster_frame_exits_without_a_choice_or_probe(self):
+        wrapper = self.root / "bin/python3"
+        wrapper.write_text('#!/bin/bash\n[[ $3 != frame ]] || exit 130\nexec "$PYTHON" "$@"\n')
+        wrapper.chmod(0o755)
+        result = self.run_script("cluster-menu.sh", [], PYTHON=sys.executable, PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(self.commands(), [])
+        self.assertEqual(self.menus(), [])
+
     def test_without_membership_the_menu_returns_home(self):
         self.topology.unlink()
         result = self.run_script("cluster-menu.sh", [])
@@ -254,6 +270,51 @@ class ClusterMenu(Harness):
 
 
 class Review(Harness):
+    def test_back_from_a_review_returns_to_its_existing_check(self):
+        self.save(body(found=FOUND))
+        for answer, status in (("Back", 11), ("esc", 11), ("ctrl-c", 130)):
+            with self.subTest(answer=answer):
+                result = self.run_script("cluster-review.sh", [answer], PULSAR_MENU_PARENT="Home › Cluster › Check cluster health",
+                                         _PULSAR_REVIEW_FROM_CHECK="1")
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(self.commands(), [])
+
+    def test_declined_save_does_not_enroll_membership_saved_by_another_writer(self):
+        self.save(body(found=FOUND))
+        new = self.root / "other-topology.json"
+        new.write_text(json.dumps(three_nodes("c" * 64)))
+        launcher = self.root / "pulsar"
+        launcher.write_text(launcher.read_text().replace('exit "${rc:-0}"', '''
+if [[ $1 = topology && ${_PULSAR_SETUP_CONFIGURE:-} = 1 ]]; then exit 125; fi
+exit "${rc:-0}"'''))
+        result = self.run_script("cluster-review.sh", ["Save the cluster as it is now", "Continue"],
+                                 PULSAR_MENU_PARENT="Home › Cluster", SAVED_TOPOLOGY=str(new))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.topology.read_bytes(), new.read_bytes())
+        self.assertEqual(self.commands(), ["topology configure"])
+        self.assertIn("Save cancelled", result.stdout)
+
+    def test_interrupted_review_reads_cannot_dispatch_another_action(self):
+        self.save(body(found=FOUND))
+        new = self.root / "saved-topology.json"
+        new.write_text(json.dumps(three_nodes("c" * 64)))
+        python = self.root / "bin/python3"
+        python.write_text('''#!/usr/bin/env bash
+if [[ $1 = -m && $2 = scripts.cluster_status && $3 = "$INTERRUPT" ]]; then
+    "$TEST_PYTHON" "$@"
+    exit 130
+fi
+exec "$TEST_PYTHON" "$@"
+''')
+        python.chmod(0o755)
+        for command in ("review", "saved-id", "node-count"):
+            with self.subTest(command=command):
+                result = self.run_script("cluster-review.sh", ["Save the cluster as it is now", "Continue"],
+                                         TEST_PYTHON=sys.executable, INTERRUPT=command, SAVED_TOPOLOGY=str(new))
+                self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+                self.assertEqual(self.commands(), ["topology configure"] if command == "node-count" else [])
+                self.assertNotIn("Cluster saved", [menu[0] for menu in self.menus()])
+
     def test_a_new_machine_is_saved_then_identities_are_recorded_with_their_own_question(self):
         self.save(body(found=FOUND))
         new = self.root / "saved-topology.json"
@@ -261,7 +322,7 @@ class Review(Harness):
         result = self.run_script("cluster-review.sh", ["Save the cluster as it is now", "Continue"],
                                  SAVED_TOPOLOGY=str(new))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.menus()[0], ["Review what changed", "Save the cluster as it is now", "Back"])
+        self.assertEqual(self.menus()[0], ["Review detected changes", "Save the cluster as it is now", "Back"])
         # The menu's choice leads to configure's own question; it asks nothing itself.
         self.assertEqual(self.commands(), ["topology configure", "ssh-trust enroll"])
         text = " ".join(result.stdout.split())
@@ -284,7 +345,7 @@ class Review(Harness):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(pages.exists(), paged)
                 # Either way the screen is shown once, before its choices.
-                self.assertEqual(result.stdout.count("Review what changed"), 1)
+                self.assertEqual(result.stdout.count("Review detected changes"), 1)
                 self.assertIn("New machine", result.stdout)
 
     def test_a_declined_or_failed_save_changes_nothing_and_records_no_identities(self):
@@ -299,11 +360,62 @@ class Review(Harness):
         self.assertIn("✗ The cluster was not saved; the reason is above. Nothing changed.", failed.stdout)
         self.assertEqual(self.menus()[1], ["Cluster not saved", "Continue"])
 
+    def test_another_discovery_cannot_supply_the_report_for_existing_choices(self):
+        self.save(body(missing=MISSING))
+        discovery = self.root / "next.json"
+        saved.save_changes(body(found=FOUND), discovery)
+        python = self.root / "bin/python3"
+        python.write_text('''#!/usr/bin/env bash
+if [[ $1 = -m && $2 = scripts.cluster_status && $3 = review && $4 = --choices ]]; then
+    "$TEST_PYTHON" "$@" || exit $?
+    cp "$DISCOVERY" "$PULSAR_CLUSTER_CHANGES_FILE"
+    exit
+fi
+exec "$TEST_PYTHON" "$@"
+''')
+        python.chmod(0o755)
+        result = self.run_script("cluster-review.sh", ["Back"], TEST_PYTHON=sys.executable, DISCOVERY=str(discovery))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("Review the machines again", result.stderr)
+        self.assertEqual(self.menus(), [])
+        self.assertEqual(self.commands(), [])
+        self.assertEqual(self.changes.read_bytes(), discovery.read_bytes())
+
+    def test_keep_applies_only_to_the_reviewed_discovery(self):
+        # Replace the record just before its writer runs, after the last menu read.
+        python = self.root / "bin/python3"
+        python.write_text('''#!/usr/bin/env bash
+if [[ $1 = -m && $2 = scripts.saved_observations && $3 = keep-cluster-changes ]]; then
+    cp "$DISCOVERY" "$PULSAR_CLUSTER_CHANGES_FILE"
+fi
+exec "$TEST_PYTHON" "$@"
+''')
+        python.chmod(0o755)
+        other = [dict(MISSING[0], hostname="fixture-rank-1", node_id="node-1", position=1)]
+        discovery = self.root / "discovery.json"
+        for later, allowed in ((body(missing=other), False),
+                               (body(missing=MISSING, found=FOUND), False),
+                               (body("c" * 64, missing=MISSING), False),
+                               (body(missing=MISSING), True)):
+            with self.subTest(later=later):
+                self.save(body(missing=MISSING))
+                saved.save_changes(later, discovery)
+                result = self.run_script("cluster-review.sh", ["Keep fixture-rank-2; it is only down"],
+                                         TEST_PYTHON=sys.executable, DISCOVERY=str(discovery))
+                self.assertEqual(result.returncode, 0 if allowed else 1, result.stderr)
+                self.assertEqual("Kept as a member" in result.stdout, allowed)
+                if allowed:
+                    self.assertEqual(saved.load_changes(self.changes)["kept"]["missing"], ["node-2"])
+                else:
+                    self.assertIn("Review the machines again", result.stderr)
+                    self.assertEqual(self.changes.read_bytes(), discovery.read_bytes())
+                self.assertEqual(self.commands(), [])
+
     def test_a_node_that_did_not_answer_can_be_kept_or_left_out(self):
         self.save(body(missing=MISSING))
         result = self.run_script("cluster-review.sh", ["Keep fixture-rank-2; it is only down"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.menus()[0], ["Review what changed", "Keep fixture-rank-2; it is only down",
+        self.assertEqual(self.menus()[0], ["Review detected changes", "Keep fixture-rank-2; it is only down",
                                            "Save the cluster without fixture-rank-2", "Back"])
         self.assertEqual(self.commands(), [])
         self.assertEqual(saved.load_changes(self.changes)["kept"]["missing"], ["node-2"])
@@ -313,7 +425,7 @@ class Review(Harness):
         new.write_text(json.dumps(enrolled_two_node("d" * 64)))
         result = self.run_script("cluster-review.sh", ["Save the cluster without fixture-rank-2", "Continue"],
                                  SAVED_TOPOLOGY=str(new))
-        self.assertEqual(self.menus()[0], ["Review what changed", "Save the cluster without fixture-rank-2", "Back"])
+        self.assertEqual(self.menus()[0], ["Review detected changes", "Save the cluster without fixture-rank-2", "Back"])
         self.assertIn("You kept it as only down", " ".join(result.stdout.split()))
         self.assertEqual(self.commands(), ["topology configure --remove-missing", "ssh-trust enroll"])
         text = " ".join(result.stdout.split())
@@ -333,13 +445,13 @@ class Review(Harness):
     def test_a_running_service_refuses_the_save_and_names_how_to_stop_it(self):
         self.save(body(missing=MISSING))
         self.inventory.write_text(saved_inventory())
-        result = self.run_script("cluster-review.sh", ["Check the cluster now"])
-        self.assertEqual(self.menus()[0], ["Review what changed", "Keep fixture-rank-2; it is only down",
-                                           "Check the cluster now", "Back"])
+        result = self.run_script("cluster-review.sh", ["Check cluster health"])
+        self.assertEqual(self.menus()[0], ["Review detected changes", "Keep fixture-rank-2; it is only down",
+                                           "Check cluster health", "Back"])
         text = " ".join(result.stdout.split())
         self.assertIn("Refused Saving is refused while a Pulsar service runs:", text)
         self.assertIn("running on fixture-remote", text)
-        self.assertIn("Stop it under Running services… (same as: ./pulsar stop SPEC), then Check the cluster now.",
+        self.assertIn("Stop it under Running services… (same as: ./pulsar stop SPEC), then Check cluster health.",
                       text)
         self.assertEqual(self.commands(), ["cluster check"])
 
@@ -350,14 +462,14 @@ class Review(Harness):
         document["services"][0]["state"] = "stale"
         self.inventory.write_text(json.dumps(document))
         result = self.run_script("cluster-review.sh", ["Back"])
-        self.assertEqual(self.menus()[0], ["Review what changed", "Save the cluster as it is now", "Back"])
+        self.assertEqual(self.menus()[0], ["Review detected changes", "Save the cluster as it is now", "Back"])
         self.assertNotIn("Refused", result.stdout)
 
     def test_a_member_that_answered_but_cannot_be_a_member_is_never_left_out(self):
         rejected = [{**MISSING[0], "answered": True, "reasons": ["Docker NVIDIA runtime missing"]}]
         self.save(body(missing=rejected))
         result = self.run_script("cluster-review.sh", ["Back"])
-        self.assertEqual(self.menus()[0], ["Review what changed", "Check the cluster now", "Back"])
+        self.assertEqual(self.menus()[0], ["Review detected changes", "Check cluster health", "Back"])
         self.assertIn("Pulsar never leaves out a node that answered", " ".join(result.stdout.split()))
 
     def test_without_a_current_record_review_offers_the_check(self):
@@ -367,21 +479,37 @@ class Review(Harness):
                 if record:
                     self.save(record)
                 self.log.unlink(missing_ok=True)
-                result = self.run_script("cluster-review.sh", ["Check the cluster now"])
-                self.assertEqual(self.menus()[0], ["Review what changed", "Check the cluster now", "Back"])
+                result = self.run_script("cluster-review.sh", ["Check cluster health"])
+                self.assertEqual(self.menus()[0], ["Review detected changes", "Check cluster health", "Back"])
                 expected = "not checked since membership was saved" if record else "not checked yet"
                 self.assertIn(expected, result.stdout)
                 self.assertEqual(self.commands(), ["cluster check"])
         # Inside the check, the check runs again there.
-        result = self.run_script("cluster-review.sh", ["Check the cluster now"], _PULSAR_REVIEW_FROM_CHECK="1")
+        result = self.run_script("cluster-review.sh", ["Check cluster health"], _PULSAR_REVIEW_FROM_CHECK="1")
         self.assertEqual(result.returncode, 10)
 
 
 class Vocabulary(Harness):
+    def test_cluster_tasks_from_home_probe_only_the_chosen_action(self):
+        ui = self.root / "scripts/ui.sh"
+        ui.write_text((ROOT / "scripts/ui.sh").read_text() + ui.read_text())
+        self.save(body(missing=MISSING))
+        result = self.run_script("cluster-menu.sh", ["Run diagnostics", "Review detected changes…", "Back", "Back"],
+                                 PULSAR_MENU_PARENT="Home")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        labels = ["Cluster", "Check cluster health", "Run diagnostics", "Review detected changes…",
+                  "Manage machines…", "Settings…", "Forget this cluster…", "Back"]
+        self.assertEqual(self.menus()[0], labels)
+        self.assertEqual(self.menus()[-1], labels)
+        self.assertEqual(self.commands(), ["doctor"])
+        for label in labels:
+            self.assertIsNone(FORBIDDEN.search(label))
+
+
     def test_no_choice_in_the_cluster_area_uses_a_low_level_term(self):
         labels = []
         for record, answers, script in (
-                (body(missing=MISSING, found=FOUND), ["Review what changed…", "Back", "2", "Back", "Back"],
+                (body(missing=MISSING, found=FOUND), ["Review detected changes…", "Back", "2", "Back", "Back"],
                  "cluster-menu.sh"),
                 (body(missing=MISSING), ["Back"], "cluster-review.sh"),
                 (body(found=FOUND), ["Back"], "cluster-review.sh")):
@@ -396,65 +524,82 @@ class Vocabulary(Harness):
         self.assertEqual([label for label in words if FORBIDDEN.search(label)], [])
 
 
-# Every menu in scripts/, by its script and the title its choose_index call is
-# given as written. ADVANCED: a menu kept unchanged under Help and
-# troubleshooting… → Advanced: single operations… (D11), where operation names
-# stay. Every other menu names the tests that check its labels against FORBIDDEN.
+# Every menu in scripts/, by its script and the title its menu or plan call is
+# given as written. Check Home routes against FORBIDDEN. Mark the remaining
+# standalone and advanced operations explicitly.
 ADVANCED = "advanced"
 MENUS = {
     ("home.sh", '"Pulsar Inference Stack"'): ["tests.test_home_menu.Vocabulary"],
+    ("home.sh", '"Home › Models"'): ["tests.test_home_menu.Vocabulary"],
     ("home.sh", '"Help and troubleshooting"'): ["tests.test_home_menu.Vocabulary"],
-    ("home.sh", '"Advanced: single operations"'): ADVANCED,
     ("cluster-menu.sh", '"Cluster"'): ["tests.test_cluster_menu.Vocabulary"],
     ("cluster-menu.sh", '"Settings"'): ["tests.test_cluster_menu.EveryMenu"],
     ("cluster-overview.sh", '"Cluster check"'): ["tests.test_cluster_overview"],
-    ("cluster-review.sh", '"Review what changed"'): ["tests.test_cluster_menu.Vocabulary"],
+    ("cluster-review.sh", '"Review detected changes"'): ["tests.test_cluster_menu.Vocabulary"],
     # Cluster… → Settings… → Archive location…: its labels are literals, checked below.
     ("configure-archive.sh", '"Archive storage"'): ["tests.test_cluster_menu.EveryMenu"],
     ("serve-menu.sh", '"$TITLE"'): ["tests.test_serve_menu", "tests.test_serve_plan"],
     # The machine question of a one-node recipe, and the pair question of a two-node recipe on a ring.
     ("serve-menu.sh", '"$title"'): ["tests.test_serve_menu", "tests.test_serve_pair_question"],
     ("serve-menu.sh", '"Stop, save, then continue"'): ["tests.test_serve_menu"],
+    ("serve-menu.sh", '"Review Flare permissions"'): ["tests.test_serving_requirements.Requirements"],
     ("serve-menu.sh", '"Change the plan"'): ["tests.test_serve_menu"],
-    ("serve-menu.sh", '"Which node should keep the files?"'): ["tests.test_serve_menu"],
+    ("serve-menu.sh", '"Which machine should keep the files?"'): ["tests.test_serve_menu"],
     ("serve-menu.sh", '"Compare with another recipe"'): ["tests.test_serve_menu"],
     ("serve-menu.sh", '"Details"'): ["tests.test_serve_menu"],
+    ("serve-menu.sh", '"Started"'): ["tests.test_serve_menu", "tests.test_services_menu.FromHome"],
     ("services-menu.sh", '"Running services"'): ["tests.test_services_menu"],
+    ("models-menu.sh", '"Archives"'): ["tests.test_cluster_menu.EveryMenu"],
+    ("models-menu.sh", '"Set archive location"'): ["tests.test_models_menu.LocalModels"],
+    ("models-menu.sh", '"Restore inspection"'): ["tests.test_models_menu.Restore"],
+    ("models-menu.sh", '"Storage"'): ["tests.test_cluster_menu.EveryMenu"],
+    ("models-menu.sh", '"Models on this cluster"'): ["tests.test_models_menu.LocalModels"],
+    ("models-menu.sh", '"Manage model"'): ["tests.test_models_menu.LocalModels"],
     ("models-menu.sh", '"Models and disk space"'): ["tests.test_models_page", "tests.test_models_menu"],
     ("models-menu.sh", '"$title"'): ["tests.test_models_page", "tests.test_models_menu"],
-    ("models-menu.sh", '"Which node should keep the files?"'): ["tests.test_models_menu"],
+    ("models-menu.sh", '"Which machine should keep the files?"'): ["tests.test_models_menu"],
+    ("models-menu.sh", '"Destination machine"'): ["tests.test_models_menu.DownloadWithoutARecipe"],
+    ("models-menu.sh", '"Download complete"'): ["tests.test_models_menu.DownloadWithoutARecipe"],
+    ("models-menu.sh", '"Download recovery"'): ["tests.test_models_menu.DownloadWithoutARecipe"],
+    ("models-menu.sh", '"Register files for which recipe?"'): ["tests.test_models_menu.LookForFiles"],
+    ("models-menu.sh", '"Registration complete"'): ["tests.test_models_menu.LookForFiles"],
+    ("models-menu.sh", '"Review registered files"'): ["tests.test_models_menu.LookForFiles"],
+    ("models-menu.sh", '"Which recipe should move the files?"'): ["tests.test_models_menu.FreeUpSpace"],
     ("why-not-start.sh", '"$title"'): ["tests.test_why_not_start"],
     ("why-not-start.sh", '"$TITLE"'): ["tests.test_why_not_start"],
     # Set up this cluster…'s review of the machines found (topology setup).
     ("topology.sh", '"Review discovered machines"'): ["tests.test_topology_commands"],
+    ("topology.sh", '"Setup complete"'): ["tests.test_topology_commands"],
     ("topology.sh", '"Remove which added address?"'): ["tests.test_topology_commands"],
+    ("topology.sh", '"Manage machines"'): ["tests.test_topology_commands"],
     ("topology.sh", '"Cluster topology"'): ADVANCED,
     ("topology.sh", '"Change membership"'): ADVANCED,
-    ("inventory-menu.sh", '"$title"'): ADVANCED,
-    ("inventory-menu.sh", '"Select a service"'): ADVANCED,
-    # The catalog menu. Before setup, home's Browse the catalog (read-only) opens
-    # it read-only, so its cards, which begin with a spec's 12-character prefix,
-    # are reached outside Advanced too, where FORBIDDEN would refuse the prefix; it is today's
-    # menu, unchanged (D11), and not checked here.
-    **{("model-storage.sh", title): ADVANCED for title in (
-        '"$title"', '"Stage the serving image (exact digest)"', '"Blocked plan"', '"Select a required snapshot"',
-        '"Compare the selected spec with another catalog spec"', '"Launch options for the selected catalog spec"',
-        '"Storage and archive"', '"Free disk space from this spec"', '"Clean up through which spec?"',
-        '"Model files and disk space"')},
+    ("inventory-menu.sh", '"$title"'): ["tests.test_inventory_menu.Navigation"],
+    ("inventory-menu.sh", '"Select a service"'): ["tests.test_inventory_menu.Navigation"],
+    # The published menu and the configured recipe share action IDs.
+    # The dynamic checks cover Home choices and omit recipe and machine data.
+    **{("model-storage.sh", title): ["tests.test_catalog.Catalog"] for title in (
+        '"$title"', '"$caption_title"', '"$selector"', '"Compare the selected spec with another catalog spec"')},
+    ("model-storage.sh", '"Blocked plan"'): ["tests.test_catalog.Catalog"],
+    ("model-storage.sh", '"Free disk space from this spec"'): ["tests.test_catalog.Catalog"],
 }
-CALL = re.compile(r'choose_index\s+("(?:[^"\\]|\\.)*"|\S+)((?:\\\n|[^\n])*)')
+CALL = re.compile(r'(?:choose_index|choose_recipe_index|review_plan)\s+("(?:[^"\\]|\\.)*"|\S+)((?:\\\n|[^\n])*)')
 
 
 def menu_calls():
-    """(script, title as written, the literal labels on its line) for every choose_index call."""
+    """(script, title as written, its literal labels) for every menu or plan selection."""
     found = []
     for path in sorted((ROOT / "scripts").glob("*.sh")):
         if path.name == "ui.sh":
             continue
-        for match in CALL.finditer(path.read_text(encoding="utf-8")):
+        source = path.read_text(encoding="utf-8")
+        for match in CALL.finditer(source):
             # with_effect "LABEL" "EFFECT": the label is its first argument.
             rest = re.sub(r'with_effect\s+("(?:[^"\\]|\\.)*")\s+"(?:[^"\\]|\\.)*"', r"\1", match.group(2))
             literals = [text for text in re.findall(r'"((?:[^"\\]|\\.)*)"', rest) if "$" not in text]
+            # Home adds each label alongside its action before calling choose_index.
+            if path.name == "home.sh" and '"${home_labels[@]}"' in rest:
+                literals.extend(re.findall(r'^[ \t]*home_choice \w+ "([^"$]+)"', source, re.MULTILINE))
             found.append((path.name, match.group(1), literals))
     return found
 
@@ -484,21 +629,62 @@ class EveryMenu(unittest.TestCase):
         for script, title, literals in menu_calls():
             if MENUS.get((script, title)) == ADVANCED:
                 continue
+            # Only the standalone models command draws this entry screen.
+            standalone = (script, title) == ("models-menu.sh", '"Models and disk space"')
+            rule = STANDALONE_FORBIDDEN if standalone else FORBIDDEN
+            if not standalone:
+                self.assertNotRegex(title, OLD_LABELS)
             for label in literals:
                 checked.append(label)
-                self.assertIsNone(FORBIDDEN.search(label), f"{script}: {label}")
+                self.assertIsNone(rule.search(label), f"{script}: {label}")
         # Settings and the archive location menu have only literal labels.
-        for label in ("Archive location…", "API key", "Set archive location", "Disable archives",
-                      "Serve a model…", "Help and troubleshooting…", "Recipe details"):
+        for label in ("Archive location…", "API key information", "Set archive location", "Disable archives",
+                      "Serve a model…", "Help and troubleshooting…", "Recipe details", "Cancel"):
             self.assertIn(label, checked)
+        self.assertNotIn("Go ahead", checked)
+
+    def test_archive_operations_use_plain_words(self):
+        source = (ROOT / "scripts/models-menu.sh").read_text().split("\nstorage_archives() {", 1)[1].split("\n}", 1)[0]
+        choices = source.split("local -a labels=(", 1)[1].split(")", 1)[0]
+        labels = re.findall(r'"([^"]+)"', choices)
+        self.assertIn("Back up a model…", labels)
+        self.assertIn("Verify backups…", labels)
+        self.assertIn("Restore a model…", labels)
+        for label in labels:
+            self.assertIsNone(FORBIDDEN.search(label), label)
+
+    def test_shared_recipe_filters_use_plain_words(self):
+        source = (ROOT / "scripts/ui.sh").read_text().split("\nchoose_recipe_index() {", 1)[1].split("\n}", 1)[0]
+        for label in ("Search by model name…", "Filter by machine count…", "Clear filters", "Any machine count"):
+            self.assertIn(label, source)
+        for label in re.findall(r'"([^"\n]+)"', source):
+            self.assertIsNone(FORBIDDEN.search(label), label)
 
     def test_the_rule_catches_each_forbidden_term(self):
         for label in ("Enroll SSH trust", "Remove home", "Purge prepared copies", "Pin prepared copies",
-                      "rank 1", "Select a required snapshot", "Show 5e5e5e5e5e5e"):
+                      "rank 1", "Select a required snapshot", "Show 5e5e5e5e5e5e", "Node", "2 nodes",
+                      "Topology", "Check fabric", "Acquire", "Unpin", "Observe", "Go ahead", "Look again",
+                      "Check it now", "What the words mean", "What the labels mean"):
             self.assertRegex(label, FORBIDDEN)
 
 
 class ApiKey(unittest.TestCase):
+    def test_settings_distinguish_future_launches_from_running_services_at_each_width(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            for line in ("", "API_KEY=fixture-secret", "VLLM_API_KEY=$OTHER"):
+                (repo / ".env").write_text(line + "\n")
+                for width in (32, 44, 80, 120):
+                    with self.subTest(width=width, line=line):
+                        text = cluster_status.api_key_text(repo, width=width, environ={})
+                        self.assertTrue(all(len(row) <= width for row in text.splitlines()))
+                        flat = " ".join(text.split())
+                        self.assertIn("API key for future launches", flat)
+                        self.assertIn("Running services keep the authentication they used at launch", flat)
+                        self.assertIn("How to connect", flat)
+                        self.assertNotIn("fixture-secret", text)
+                        self.assertNotIn("$OTHER", text)
+
     def test_where_a_key_is_set_is_said_and_the_key_never_is(self):
         with tempfile.TemporaryDirectory() as temporary:
             repo = Path(temporary)
@@ -564,6 +750,71 @@ class Screens(unittest.TestCase):
         if inventory:
             (temporary / "inventory.json").write_text(inventory)
         return cluster_status.Records(temporary, environ={"PULSAR_COLD_ROOT": ""})
+
+    def test_saved_launches_of_one_recipe_only_block_membership_while_running(self):
+        from scripts import serve_plan
+
+        document = snapshot(state="degraded")
+        document["generated_at"] = utc(NOW - timedelta(hours=6))
+        service = document["services"][0]
+        service.update(served_name="served-model", expected_nodes=1)
+        service["ranks"].append({"rank": "single", "node": "head"})
+        document["nodes"]["third"] = {**node(2, "fixture-rank-2", "node-2"), "confirmed": True,
+                                      "probe_status": "ok"}
+        records = self.records(body(found=FOUND), json.dumps(document))
+        records.now = NOW
+        for flags in ((False, False), (True, False), (True, True), (False, None)):
+            for rank, running in zip(records.inventory["services"][0]["ranks"], flags):
+                if running is None:
+                    rank.pop("running", None)
+                else:
+                    rank["running"] = running
+            active = flags != (False, False)
+            for published in (True, False):
+                with self.subTest(flags=flags, published=published):
+                    entry = {"spec_id": service["conf"] if published else "b" * 64,
+                             "model_id": "example/model", "geometry": {"nodes": 1}}
+                    full = " ".join(cluster_status.home_block(records, [entry], width=80).split())
+                    compact = " ".join(cluster_status.home_block(records, [entry], width=44, max_lines=3).split())
+                    self.assertIn("degraded on" if active else "none running · exited containers", full)
+                    self.assertEqual("outside the catalog" in full, not published)
+                    self.assertIn("seen 6 hours ago", full)
+                    self.assertIn("issues" if active else "none running, containers remain", compact)
+                    self.assertIn("6 hr ago", compact)
+                    stops, refused = serve_plan.running_services(records.inventory, [entry])
+                    self.assertEqual(bool(stops or refused), active)
+                    self.assertEqual(records.inventory["services"][0]["state"], "degraded")
+            for serve in (True, False):
+                with self.subTest(flags=flags, serve=serve):
+                    text, choices = cluster_status.review(records, serve=serve)
+                    actions = dict(choices)
+                    self.assertEqual("Refused" in text, active)
+                    self.assertEqual("save" in actions, not active)
+                    self.assertEqual("stop-save" in actions, active and serve)
+
+    def test_exited_api_role_has_no_port_even_with_a_running_worker(self):
+        from scripts.inventory_menu import project_others
+
+        document = snapshot(count=2, state="partial")
+        service = document["services"][0]
+        service["ranks"].pop()
+        service["ranks"][0].update(running=False, observed_api_port=8000)
+        # The inventory predates the third machine. Its state stays unknown.
+        records = self.records(body(missing=MISSING), json.dumps(document))
+        full = " ".join(cluster_status.home_block(records, [], width=44).split())
+        self.assertIn("exited containers", full)
+        self.assertIn("others unknown", full)
+        self.assertNotIn("none running", full)
+        self.assertNotIn("port 8000", full)
+        self.assertIn("drop", dict(cluster_status.review(records, serve=True)[1]))
+        service = records.inventory["services"][0]
+        service["state"] = "degraded"
+        service["ranks"].append({"rank": "1", "node": "worker", "running": True})
+        self.assertIsNone(project_others(records.inventory, [])[service["conf"]]["port"])
+        full = " ".join(cluster_status.home_block(records, [], width=44).split())
+        self.assertIn("degraded on", full)
+        self.assertNotIn("port 8000", full)
+        self.assertIn("stop-save", dict(cluster_status.review(records, serve=True)[1]))
 
     def test_every_screen_fits_the_width(self):
         import unittest.mock  # noqa: F401

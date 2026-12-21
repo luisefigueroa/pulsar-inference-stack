@@ -213,10 +213,8 @@ class UiFrame(unittest.TestCase):
         self.assertEqual(given.read_text(), "\x1e".join([
             "\x1b[1morg/model\x1b[0m\n    abababababab · 3 nodes\t1",
             "  cdcdcdcdcdcd · 1 node\n\t2", "  x\n\t3", "  x (2)\n\t4", "Back\t5"]))
-        choose = self.gum_calls()[0]
-        self.assertIn("--input-delimiter=\x1e --no-strip-ansi --label-delimiter=\t --height=5 ", choose)
-        # No card caller passes a default, and Gum cannot select a card by its text.
-        self.assertNotIn("--selected=", choose)
+        self.assertIn("--input-delimiter=\x1e --no-strip-ansi --label-delimiter=\t --height=5 ", self.gum_log.read_text())
+        self.assertIn("--selected=  cdcdcdcdcdcd · 1 node", self.gum_log.read_text())
 
     def test_a_card_menu_pages_by_lines_so_the_title_stays(self):
         cards = " ".join(f"$'  org/model-{number:02d}\\n    {number:012d} · 3 nodes\\n'" for number in range(13))
@@ -265,6 +263,20 @@ class UiFrame(unittest.TestCase):
         self.pager_input.unlink(missing_ok=True)
         return self.run_ui(f'rc=0; page_output "{title}" "{self.emit}" {lines} {status} || rc=$?; echo "rc=$rc"',
                            GUM_PAGER_INPUT=str(self.pager_input), **extra)
+
+    def test_selected_service_log_options_end_with_the_log_viewer(self):
+        stub = self.root / "pulsar"
+        stub.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "${_PULSAR_LOG_CONTAINERS:-all}"\n')
+        stub.chmod(0o700)
+        result = self.run_ui("""
+unset _PULSAR_LOG_CONTAINERS
+selected_service_logs "" first "$SELECTED" || exit $?
+page_output "Other service" "$REPO_DIR/pulsar" logs second || exit $?
+echo "in place $PAGE_OUTPUT_IN_PLACE"
+""", REPO_DIR=str(self.root), SELECTED="a" * 64, GUM_PAGER_INPUT=str(self.pager_input))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.pager_input.read_text(), "a" * 64 + "\n")
+        self.assertEqual(result.stdout, "all\nin place 1\n")
 
     def test_short_output_prints_in_place_with_its_status(self):
         for status in (0, 3):

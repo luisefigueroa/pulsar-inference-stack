@@ -521,6 +521,14 @@ def run_batch(tasks, directory, *, jobs=3, owners=(), keep_going=False):
         os.close(report_fd)
 
 
+def run_download_adapter(lock_fd, arguments, paths):
+    """Keep the fixed Bash adapter in the supervised worker group and inherit its stage lock."""
+    from importlib.resources import files
+    adapter = files("model_library").joinpath("acquire-files.sh").read_text(encoding="utf-8")
+    return subprocess.run(["bash", "-c", adapter, "acquire-files", *arguments],
+                          input=paths, pass_fds=(lock_fd,)).returncode
+
+
 def run_command(command, *, env=None, cwd=None):
     """Public-envelope child ownership; never invokes a service-stop command."""
     own_descendants()

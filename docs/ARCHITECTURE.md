@@ -87,6 +87,24 @@ spec exists, acquisition additionally compares against its expected manifest.
 Downloads remain in private same-filesystem staging until verification and
 atomic publication without replacement complete.
 
+The node stores one private acquisition record under `.pulsar-acquisitions` beside `pulsar-homes`.
+It binds the node, stage and snapshot directories, pinned inventory and any expected manifest.
+The node locks the stage during transfer, review, discard and publication.
+The downloader inherits that lock. The controller checks placement and archive conflicts before resuming and again before publication.
+The node rechecks the reviewed files and action under lock.
+A fresh transfer generation prevents an earlier publication request from committing a later retry.
+Successful publication removes the record. Registration can reuse a published home after an interrupted response.
+Legacy directories without records have no recovery action.
+
+Discard records the `discarding` phase before deleting reviewed files.
+The node locks the private acquisition directory while it removes the empty stage and its record.
+This lock survives stage removal. File hashing and payload deletion use only the stage lock.
+If the record remains, inventory checks the expected stage under the observed home folder.
+Only confirmed absence during `discarding` permits a new review for record removal.
+The review token binds this scope, the record and its generation, the node and the storage directories.
+The node checks them again under the same lock before it removes the record.
+A missing stage during publication or any other phase leaves the record available for investigation.
+
 An explicit home record says where a snapshot lives. A verification stamp
 records metadata associated with a successful check. Neither record invents
 file identity; the manifest supplies it. Prepared copies are associated with

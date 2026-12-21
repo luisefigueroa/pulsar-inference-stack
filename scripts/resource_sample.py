@@ -18,6 +18,8 @@ SAFE_RANK_RE=re.compile(r'^(?:single|0|[1-9][0-9]*)$')
 SESSION_TOKEN_RE=re.compile(r'^[0-9a-f]{32}$')
 STOP=False
 EXPECTED_SPEC_ID=None
+EXPECTED_SELECTED_SPEC_ID=None
+EXPECTED_RANK=None
 EXPECTED_NODE_ID=None
 EXPECTED_TOPOLOGY_ID=None
 class ResourceMonitorError(ValueError):
@@ -130,6 +132,8 @@ def cgroup_for_container(container_name: str, *, proc_root=Path('/proc'), cgroup
         document=json.loads(result.stdout)
         labels=document.get('Config',{}).get('Labels') or {}
         if (not EXPECTED_SPEC_ID or labels.get('io.pulsar.gb10.managed')!='true'
+                or not EXPECTED_SELECTED_SPEC_ID or labels.get('io.pulsar.gb10.selected-spec-id')!=EXPECTED_SELECTED_SPEC_ID
+                or not EXPECTED_RANK or labels.get('io.pulsar.gb10.rank')!=EXPECTED_RANK
                 or labels.get('io.pulsar.gb10.spec-id')!=EXPECTED_SPEC_ID
                 or labels.get('io.pulsar.gb10.node-id')!=EXPECTED_NODE_ID
                 or labels.get('io.pulsar.gb10.topology')!=EXPECTED_TOPOLOGY_ID):
@@ -230,16 +234,21 @@ def collect(
 
 
 def main():
-    global EXPECTED_SPEC_ID, EXPECTED_NODE_ID, EXPECTED_TOPOLOGY_ID
+    global EXPECTED_SELECTED_SPEC_ID, EXPECTED_RANK, EXPECTED_SPEC_ID, EXPECTED_NODE_ID, EXPECTED_TOPOLOGY_ID
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--rank-label',required=True)
     parser.add_argument('--container-name',required=True)
     parser.add_argument('--spec-id',required=True)
+    parser.add_argument('--selected-spec-id',required=True)
     parser.add_argument('--node-id',required=True)
     parser.add_argument('--topology-id',required=True)
     parser.add_argument('--interval',type=float,default=0.25)
     parser.add_argument('--session-token',required=True)
     args=parser.parse_args()
+    EXPECTED_SELECTED_SPEC_ID=args.selected_spec_id
+    EXPECTED_RANK=args.rank_label
+    if not re.fullmatch(r'[0-9a-f]{64}', EXPECTED_SELECTED_SPEC_ID):
+        parser.error('selected spec ID must be a complete digest')
     EXPECTED_SPEC_ID=args.spec_id;EXPECTED_NODE_ID=args.node_id;EXPECTED_TOPOLOGY_ID=args.topology_id
     if not re.fullmatch(r'[0-9a-f]{64}',EXPECTED_SPEC_ID) or not re.fullmatch(r'[0-9a-f]{64}',EXPECTED_TOPOLOGY_ID):
         parser.error('spec and topology IDs must be complete digests')

@@ -128,6 +128,17 @@ class Projection(unittest.TestCase):
 
 
     # TUI-77: the age, the nodes in rank order, and what each row runs on.
+    def test_distinct_machines_remain_visible_when_their_names_match(self):
+        catalog = [{**CATALOG[0], "nodes": 2}]
+        live = snapshot(count=2)
+        live["nodes"]["head"]["hostname"] = live["nodes"]["worker"]["hostname"] = "same"
+        live["services"].append(outside())
+        managed(live)
+        self.assertEqual(inventory_menu.project(live, catalog)[SPEC]["hosts"], ["same [node-0]", "same [node-1]"])
+        self.assertEqual(inventory_menu.project_others(live, catalog)[OUTSIDE]["hosts"], ["same [node-0]"])
+        question = inventory_menu.stop_all_question(live, {SPEC: catalog[0]})
+        self.assertIn("same [node-0], same [node-1]", question)
+
     def test_observed_age_and_nodes_in_rank_order(self):
         catalog = [{**CATALOG[0], "nodes": 2}]
         data = snapshot(count=2)
@@ -156,6 +167,55 @@ class Projection(unittest.TestCase):
         # Narrow terminals keep the model's name before the details.
         self.assertEqual(labels(data, CATALOG, 50), [f"RUNNING [{SPEC[:12]}] example/model · 1 node"])
         self.assertEqual(labels(data, CATALOG, 44), [f"RUNNING [{SPEC[:12]}] example/model"])
+
+    def assert_home_port(self, data, expected):
+        rows = inventory_menu.view(data, CATALOG, width=120, from_home=True)
+        row = next(line for line in rows if line.startswith(("service\t", "other\t")))
+        _, spec, label, selection = row.split("\t")
+        details = "\n".join(inventory_menu.view(data, CATALOG, spec, selected=selection, width=120))
+        if expected is None:
+            self.assertNotIn(" · port ", label)
+            self.assertNotIn("API port", details)
+        else:
+            self.assertIn(f" · port {expected}", label)
+            self.assertIn(f"API port  {expected}\n", details)
+
+    def test_home_inventory_never_substitutes_the_configured_port(self):
+        for spec in (SPEC, OUTSIDE):
+            with self.subTest(spec=spec):
+                data = snapshot(spec)
+                service = data["services"][0]
+                service["api_port"] = 9123
+                self.assert_home_port(data, None)
+                service["ranks"][0]["observed_api_port"] = 8123
+                self.assert_home_port(data, 8123)
+
+    def test_home_inventory_requires_one_observed_api_role(self):
+        data = snapshot(count=2)
+        service = data["services"][0]
+        first, second = service["ranks"]
+        first["observed_api_port"] = 8123
+        second["observed_api_port"] = 8234
+        service["ranks"].reverse()
+        self.assert_home_port(data, 8123)
+        with self.subTest("missing API rank"):
+            service["ranks"] = [second]
+            self.assert_home_port(data, None)
+        with self.subTest("independent launches"):
+            service["ranks"] = [first, second]
+            first["rank"] = second["rank"] = "single"
+            self.assert_home_port(data, None)
+
+    def test_home_inventory_omits_invalid_ports_and_exited_api_containers(self):
+        data = snapshot()
+        rank = data["services"][0]["ranks"][0]
+        for port in (True, -1, 65536, "8123"):
+            with self.subTest(port=port):
+                rank["observed_api_port"] = port
+                self.assert_home_port(data, None)
+        rank.update(observed_api_port=8123, running=False)
+        data["services"][0]["state"] = "stale"
+        self.assert_home_port(data, None)
 
     # R4: the header names only what the menu cannot act on, by what it serves and its state.
     def test_containers_pulsar_cannot_stop_each_get_a_read_only_line(self):
@@ -271,6 +331,19 @@ class Projection(unittest.TestCase):
                    if line.startswith("service\t"))
         self.assertEqual(row, f"RUNNING [{SPEC[:12]}] nvidia/Nemotron-Super-C... · 1 node")
 
+    def test_failed_worker_check_blocks_standalone_stop_for_all_service_types(self):
+        data = snapshot()
+        data["services"].append(outside())
+        managed(data)
+        data["worker"]["status"] = "unreachable"
+        for spec in (None, SPEC, OUTSIDE):
+            with self.subTest(spec=spec):
+                rows = inventory_menu.view(data, CATALOG, spec)
+                self.assertFalse(any(row.startswith(("stopall\t", "stop\t", "confirm\t")) for row in rows))
+                if spec:
+                    self.assertIn(f"logs\t{spec}", rows)
+                self.assertIn("Refresh", " ".join(rows))
+
     # TUI-78: stop --all names every service with the Pulsar-managed label.
     def test_stop_all_question_names_every_managed_service(self):
         data = managed(snapshot())
@@ -329,11 +402,15 @@ elif sys.argv[1] == "inventory": print("Full inventory fixture")
 elif sys.argv[1:] == ["models", "menu"]:
     # Record what the catalog menu would open, and the inventory it was given.
     captured = os.environ.get("PULSAR_CATALOG_INVENTORY")
+    if os.environ.get("PULSAR_CATALOG_BROWSE"):
+        (root / "browse").write_text(os.environ["PULSAR_CATALOG_BROWSE"] + " " + os.environ["PULSAR_MENU_PARENT"])
     (root / "opened.json").write_text(json.dumps({
         "spec": os.environ.get("PULSAR_CATALOG_OPEN_SPEC"),
         "inventory": json.loads(pathlib.Path(captured).read_text()) if captured else None}))
     sys.exit(config.get("catalog_rc", 0))
 elif sys.argv[1] in ("status", "stop", "logs"):
+    if sys.argv[1] == "logs":
+        (root / "log-ids").write_text(os.environ.get("_PULSAR_LOG_CONTAINERS", ""))
     rc = config.get(sys.argv[1] + "_rc", 0)
     print("Existing command " + sys.argv[1] + (" refused" if rc else " completed"))
     sys.exit(rc)
@@ -341,13 +418,17 @@ else: sys.exit(99)
 ''')
         pulsar.chmod(0o755)
 
-    def run_menu(self, answers, *, snapshots=None, confirms=(), continue_rc=0, **config):
+    def run_menu(self, answers, *, snapshots=None, confirms=(), continue_rc=0, parent="", **config):
         if snapshots is None:
             snapshots = [snapshot(self.spec["spec_id"])]
         (self.root / "fixture.json").write_text(json.dumps({"snapshots": snapshots, **config}))
         (self.root / "answers").write_text("\n".join(answers) + "\n")
         (self.root / "confirms").write_text("\n".join(confirms) + "\n")
         env = {key: value for key, value in os.environ.items() if not key.startswith(("PULSAR_", "CLUSTER_"))}
+        if parent:
+            # Keep the real cursor lookup while driving choices from the fixture.
+            env["PULSAR_MENU_PARENT"] = parent
+            (self.root / "scripts/ui.sh").write_text((ROOT / "scripts/ui.sh").read_text() + catalog_tests.Catalog.UI)
         env.update(PYTHONPATH=str(ROOT), PYTHONDONTWRITEBYTECODE="1", COLUMNS="44",
                    INVENTORY_MENU_FIXTURE=str(self.root), MENU_ANSWERS=str(self.root / "answers"),
                    MENU_CONFIRMS=str(self.root / "confirms"), CHOICES_LOG=str(self.root / "choices"),
@@ -399,6 +480,23 @@ else: sys.exit(99)
                 else:
                     self.assertIn(expected.format(id=self.spec["spec_id"][:12]), outcome)
                     self.assertIn(f"exit {rc} after", outcome)
+
+    def test_from_home_only_the_selected_service_has_a_stop_here(self):
+        log = catalog_tests.stop_runner(self.root)
+        spec = self.spec["spec_id"]
+        empty = snapshot(spec)
+        empty["services"] = []
+        result, calls, choices, questions = self.run_menu(
+            ["#0", "Stop service", "Back"], snapshots=[snapshot(spec), empty], confirms=["yes"],
+            parent="Home › Running services")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Stop every Pulsar service", choices)
+        self.assertIn("machine-0", questions)
+        reviews = [json.loads(line) for line in log.read_text().splitlines()]
+        args = ["--reference", reviews[0][2], "stop", spec]
+        self.assertEqual(reviews, [["preview", *args], ["apply", "0" * 64, *args]])
+        self.assertEqual(json.loads((self.root / "stop-selection.json").read_text()), snapshot(spec))
+        self.assertEqual(calls, [["inventory", "--json"]] * 3)
 
     def test_stop_refreshes_scope_then_confirms_the_existing_command(self):
         first = snapshot(self.spec["spec_id"])
@@ -507,10 +605,110 @@ else: sys.exit(99)
         self.assertEqual([call for call in calls if call[0] != "inventory"], [["models", "menu"]])
         opened = json.loads((self.root / "opened.json").read_text())
         self.assertEqual(opened, {"spec": self.spec["spec_id"], "inventory": first})
+        self.assertFalse((self.root / "browse").exists())
         # Back from the catalog returns to the same service with a fresh
         # inventory; the service list refreshes again after that.
         self.assertEqual(calls.count(["inventory", "--json"]), 3)
         self.assertEqual(choices.count("Selected catalog service\n"), 2)
+
+    def test_detailed_inventory_opens_the_shared_recipe_and_keeps_the_capture_on_back(self):
+        spec = self.spec["spec_id"]
+        first = snapshot(spec)
+        result, calls, choices, questions = self.run_menu(
+            ["#0", "Open in catalog…", "<enter>", "Back", "Back"],
+            snapshots=[first, snapshot(spec, safe=False)], parent="Home › Running services")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, [["inventory", "--json"], ["models", "menu"], ["models", "menu"], ["inventory", "--json"]])
+        self.assertEqual((self.root / "browse").read_text(),
+                         f"1 Home › Running services › Detailed inventory › example/model [{spec[:12]}]")
+        self.assertEqual(json.loads((self.root / "opened.json").read_text()), {"spec": spec, "inventory": first})
+        self.assertEqual(choices.count("Selected catalog service\n"), 3)
+        self.assertEqual(questions, "")
+
+    def test_detailed_inventory_keeps_stop_below_inspection_and_uses_plain_actions(self):
+        from tests.test_cluster_menu import FORBIDDEN
+        data = self.with_outside()
+        data["services"][0]["ranks"][0]["container_id"] = "b" * 64
+        result, calls, choices, questions = self.run_menu(
+            ["#0", "View logs", "Back", "#1", "Back", "Back"],
+            snapshots=[data], parent="Home › Running services")
+        self.assertEqual((self.root / "log-ids").read_text(), "b" * 64)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([c for c in calls if c[0] != "inventory"], [["logs", self.spec["spec_id"]]])
+        self.assertEqual(questions, "")
+        self.assertNotIn("Stop every", choices)
+        for title, actions in (
+            ("Selected catalog service", ["Detailed status", "View logs", "Open in catalog…"]),
+            ("Selected service outside the catalog", ["View logs"]),
+        ):
+            block = choices.split(title + "\n", 1)[1].split("\nBack\n", 1)[0].splitlines()
+            self.assertEqual([s for s in block if s], [*actions, "Refresh inventory", "Stop service"])
+            for label in block:
+                self.assertIsNone(FORBIDDEN.search(label), label)
+        for label in ("Refresh inventory", "Show full inventory", "Back"):
+            self.assertIn("\n" + label + "\n", choices)
+            self.assertIsNone(FORBIDDEN.search(label))
+
+    def test_detailed_inventory_withholds_targeted_actions_when_the_selected_id_conflicts(self):
+        first = snapshot(self.spec["spec_id"])
+        first["services"][0].update(selected_spec_id=OUTSIDE, spec_id=self.spec["spec_id"])
+        result, calls, choices, questions = self.run_menu(
+            ["#0", "Back", "Back"], snapshots=[first], parent="Home › Running services")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("conflicts with the inventory", " ".join(result.stdout.split()))
+        self.assertIn("Selected catalog service\nRefresh inventory\nBack\n", choices)
+        self.assertEqual(calls, [["inventory", "--json"]] * 2)
+        self.assertEqual(questions, "")
+
+    def test_effective_spec_changes_mark_the_selected_recipe_as_modified_without_a_match_flag(self):
+        first = snapshot()
+        first["services"][0].update(selected_spec_id=SPEC, spec_id=OUTSIDE)
+        service = inventory_menu.project(first, CATALOG)[SPEC]
+        self.assertFalse(service["catalog_conflict"])
+        self.assertTrue(service["modified"])
+
+    def test_view_logs_cannot_reopen_a_replacement_service_with_the_same_spec(self):
+        first = snapshot(self.spec["spec_id"])
+        first["services"][0]["ranks"][0]["container_id"] = "b" * 64
+        replacement = copy.deepcopy(first)
+        replacement["services"][0]["ranks"][0]["container_id"] = "c" * 64
+        result, _, choices, questions = self.run_menu(
+            ["#0", "View logs", "Back"], snapshots=[first, replacement], parent="Home › Running services")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("service changed", result.stdout + result.stderr)
+        self.assertEqual(choices.count("Selected catalog service\n"), 1)
+        self.assertEqual((self.root / "log-ids").read_text(), "b" * 64)
+        self.assertEqual(questions, "")
+
+    def test_detailed_inventory_reports_a_service_lost_during_a_catalog_operation(self):
+        first = snapshot(self.spec["spec_id"])
+        gone = {**first, "services": []}
+        result, calls, choices, questions = self.run_menu(
+            ["#0", "Open in catalog…", "Back"], snapshots=[first, gone], catalog_rc=4,
+            parent="Home › Running services")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("no longer observed", result.stdout + result.stderr)
+        self.assertEqual(choices.count("Selected catalog service\n"), 1)
+        self.assertEqual(calls, [["inventory", "--json"], ["models", "menu"]] + [["inventory", "--json"]] * 2)
+        self.assertEqual(questions, "")
+
+    def test_catalog_focus_follows_the_action_when_stop_is_no_longer_offered(self):
+        spec = self.spec["spec_id"]
+        result, calls, _, questions = self.run_menu(
+            ["#0", "Open in catalog…", "<enter>", "Back", "Back"], catalog_rc=4,
+            snapshots=[snapshot(spec), snapshot(spec, safe=False)], parent="Home › Running services")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([call for call in calls if call[0] != "inventory"], [["models", "menu"]] * 2)
+        defaults = (self.root / "choices.defaults").read_text().splitlines()
+        self.assertIn("Selected catalog service\t2", defaults)
+        self.assertEqual(questions, "")
+
+    def test_home_in_the_opened_catalog_skips_the_inventory_refresh(self):
+        result, calls, _, questions = self.run_menu(["#0", "Open in catalog…"], catalog_rc=90,
+                                                    parent="Home › Running services")
+        self.assertEqual(result.returncode, 90, result.stderr)
+        self.assertEqual(calls, [["inventory", "--json"], ["models", "menu"]])
+        self.assertEqual(questions, "")
 
     def test_ctrl_c_in_the_opened_catalog_exits_the_inventory_menu(self):
         result, calls, _, _ = self.run_menu(["#0", "Open in catalog"], catalog_rc=130)
@@ -535,6 +733,22 @@ else: sys.exit(99)
         self.assertIn("[continue]", choices)
         # The menu after the stop offers no stop --all, since nothing carries the label.
         self.assertTrue(choices.endswith("Refresh inventory\nShow full inventory\nBack\n\n"), choices)
+
+    def test_failed_worker_check_before_confirmation_blocks_both_standalone_stops(self):
+        spec = self.spec["spec_id"]
+        after = managed(snapshot(spec))
+        after["worker"]["status"] = "docker-error"
+        for answers in (["#0", "Stop service", "Back", "Back"], ["Stop every Pulsar service…", "Back"]):
+            with self.subTest(answers=answers):
+                self.setUp()
+                result, calls, choices, questions = self.run_menu(
+                    answers, snapshots=[managed(snapshot(spec)), after], confirms=["yes"])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(questions, "")
+                self.assertFalse(any(call[0] == "stop" for call in calls))
+                self.assertNotIn("No Pulsar service was observed", result.stdout)
+                self.assertIn("Refresh the inventory", " ".join(result.stdout.split()))
+                self.assertEqual(choices.count("Stop every Pulsar service…"), 1)
 
     def test_declined_or_vanished_stop_all_stops_nothing(self):
         spec = self.spec["spec_id"]
@@ -574,8 +788,19 @@ else: sys.exit(99)
                       "This service was started outside this catalog.", " ".join(questions.split()))
         outcome = " ".join(result.stdout.split())
         self.assertRegex(outcome, rf"✓ Stop finished for experiment-model \[{OUTSIDE[:12]}\] in \d+s ")
-        self.assertIn(f"Same as: ./pulsar stop {OUTSIDE[:12]}", outcome)
+        command = " ".join(result.stdout.replace("\\\n", "").split())
+        self.assertIn(f"Same as: ./pulsar stop {OUTSIDE}", command)
         self.assertIn("[continue]", choices)
+
+    def test_view_logs_can_read_an_observed_container_outside_the_catalog(self):
+        data = self.with_outside()
+        data["services"][1]["ranks"][0]["container_id"] = "d" * 64
+        result, calls, _, questions = self.run_menu(
+            ["#1", "View logs", "Back", "Back"], snapshots=[data], parent="Home › Running services")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "log-ids").read_text(), "d" * 64)
+        self.assertEqual([c for c in calls if c[0] != "inventory"], [["logs", OUTSIDE]])
+        self.assertEqual(questions, "")
 
     def test_service_outside_the_catalog_reads_logs_and_declines_stop(self):
         result, calls, choices, questions = self.run_menu(

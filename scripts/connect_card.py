@@ -6,7 +6,7 @@ those commands write when PULSAR_SERVICE_RESULT_FILE is set: the API URL
 (without /v1), the served model name and, when known, whether the service was
 started with an API key. A result that does not name a running service's API
 prints nothing. The card never prints the key: the request reads it from the
-client's VLLM_API_KEY.
+client's VLLM_API_KEY or FLARE_API_KEY.
 """
 from __future__ import annotations
 
@@ -70,10 +70,17 @@ def card(result: dict) -> list[str]:
         return []
     base = api_url.rstrip("/") + "/v1"
     model = served_name(result)
+    flare = result.get("engine") == "flare" or "engine" in result.get("effective_spec", {}).get("recipe", {})
+    # Flare always requires a key. Never suggest a request for an endpoint
+    # whose own result lacks that confirmation or contradicts the launch.
+    if flare and result.get("api_auth") is not True:
+        return []
     auth = result.get("api_auth") if type(result.get("api_auth")) is bool \
         else recorded_api_auth(result.get("service_id"))
     lines = ["Connect", f"  API:    {base}", f"  Model:  {model or 'not recorded; replace SERVED_MODEL in the request'}"]
-    lines.append({True: "  Auth:   API key required; the request reads it from VLLM_API_KEY",
+    auth_hint = ("  Auth:   Use the Flare API key in FLARE_API_KEY." if flare else
+                 "  Auth:   API key required; the request reads it from VLLM_API_KEY")
+    lines.append({True: auth_hint,
                   False: "  Auth:   none; the API accepts requests without a key",
                   None: "  Auth:   not recorded; add the key header if the service was started with one"}[auth])
     if any(f"//{host}" in base for host in LOOPBACK):
@@ -81,9 +88,17 @@ def card(result: dict) -> list[str]:
         lines.append("  use an address that reaches that node.")
     body = json.dumps({"model": model or "SERVED_MODEL", "prompt": "Write one sentence about the Moon.",
                        "max_tokens": 32}, separators=(",", ":"))
-    request = ["", "First request:", f"curl --fail-with-body --silent --show-error {shlex.quote(base + '/completions')} \\",
-               "  -H 'Content-Type: application/json' \\"]
-    if auth is not False:
+    request = ["", "First request:"]
+    url = shlex.quote(base + '/completions')
+    if flare:
+        # Pass the bearer header on stdin so curl's argument list contains no secret.
+        request.append("printf 'Authorization: Bearer %s\\n' "
+                       '"${FLARE_API_KEY:?Set the Flare API key in this shell}" | \\')
+        request.append(f"  curl --disable --noproxy '*' --fail-with-body --silent --show-error -H @- {url} \\")
+    else:
+        request.append(f"curl --fail-with-body --silent --show-error {url} \\")
+    request.append("  -H 'Content-Type: application/json' \\")
+    if not flare and auth is not False:
         request.append('  -H "Authorization: Bearer ${VLLM_API_KEY:?Set the service API key in this shell}" \\')
     request.append(f"  -d {shlex.quote(body)}")
     return lines + request
@@ -97,6 +112,11 @@ def main(argv: list[str] | None = None) -> int:
         result = json.loads(Path(args.result).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return 0  # no card; the command's own output stands
+    return display(result)
+
+
+def display(result: dict) -> int:
+    """Render a first request without reflowing its shell arguments."""
     lines = card(result) if isinstance(result, dict) else []
     if lines:
         # Printed as is: wrapping would break the copyable request. On a

@@ -42,61 +42,6 @@ sys.stdout.buffer.write(pretty_json_bytes(value))
 ' "$model" "$expected"
 }
 
-source_download_on_rank() {
-  local rank="${1:?physical rank required}" stage="${2:?owned staging path required}"
-  local source_json="${3:?validated source JSON required}" request prepared command
-  local -a values=()
-  request=$(printf '%s' "$source_json" | python3 -c '
-import json,sys
-print(json.dumps({"operation":"source-prepare","stage":sys.argv[1],"source":json.load(sys.stdin)}))
-' "$stage") || return 2
-  prepared=$(model_node "$rank" "$request") || return $?
-  mapfile -d '' -t values < <(printf '%s' "$prepared" | python3 -c '
-import json,sys
-d=json.load(sys.stdin)
-for key in ("snapshot_path","cache_root"):sys.stdout.write(d[key]+"\0")
-')
-  [ "${#values[@]}" -eq 2 ] || return 2
-  local snapshot="${values[0]}" cache="${values[1]}"
-  values=()
-  mapfile -d '' -t values < <(printf '%s' "$source_json" | python3 -c '
-import json,sys
-d=json.load(sys.stdin)
-for key in ("model_id","snapshot_revision"):sys.stdout.write(d[key]+"\0")
-')
-  [ "${#values[@]}" -eq 2 ] || return 2
-  local model="${values[0]}" revision="${values[1]}"
-  [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || return 2
-  # Preserve the selected user's authentication location. Confine model data,
-  # transient object caches and temporary downloads to this private stage.
-  command=$(cat <<'SH'
-set -eu
-cli=$(command -v hf || true)
-if [ -z "$cli" ] && [ -x "$HOME/.hf-cli/venv/bin/hf" ]; then cli="$HOME/.hf-cli/venv/bin/hf"; fi
-[ -n "$cli" ] || { echo 'modern hf CLI is required on selected node' >&2; exit 64; }
-SH
-  ) || return 2
-  command+=$'\n'
-  command+="export HF_HUB_OFFLINE=0 PYTHONDONTWRITEBYTECODE=1; "
-  command+="export HF_HUB_CACHE=$(printf '%q' "$cache/hub") HF_XET_CACHE=$(printf '%q' "$cache/xet"); "
-  command+="export HF_ASSETS_CACHE=$(printf '%q' "$cache/assets") TMPDIR=$(printf '%q' "$cache/tmp"); "
-  command+='exec "$cli" '
-  # hf treats local-dir and cache-dir as mutually exclusive. The environment
-  # above still confines auxiliary caches without changing authentication.
-  command+="$(shell_join_q download "$model" --revision "$revision" --local-dir "$snapshot" --quiet)"
-  if [ "$rank" -eq 0 ]; then
-    bash -c "$command" >&2 || return $?
-  else
-    require_topology_ssh_trust >/dev/null || return 2
-    ssh_node "$rank" "$command" >&2 || return $?
-  fi
-  request=$(printf '%s' "$source_json" | python3 -c '
-import json,sys
-print(json.dumps({"operation":"source-clean","stage":sys.argv[1],"source":json.load(sys.stdin)}))
-' "$stage") || return 2
-  model_node "$rank" "$request" >/dev/null
-}
-
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   set -euo pipefail
   acquire_script_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

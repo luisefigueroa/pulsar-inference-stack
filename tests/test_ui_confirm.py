@@ -30,6 +30,7 @@ class BundledGum(unittest.TestCase):
 
         THEN is further (ready, keys) stages, each sent once its READY is drawn
         after the previous send: Gum reads a whole burst of input at once.
+        A (rows, columns) pair in place of keys resizes the terminal.
         """
         stages = [(ready, keys), *then]
         self.assertTrue(GUM.is_file() and os.access(GUM, os.X_OK), "bundled Gum is unavailable")
@@ -77,7 +78,14 @@ class BundledGum(unittest.TestCase):
                         pending = pending.replace(query, b"")
                 pending = pending[-64:]
                 if sent < len(stages) and stages[sent][0] in output[since:]:
-                    os.write(master, stages[sent][1])
+                    keys = stages[sent][1]
+                    if isinstance(keys, tuple):
+                        # This PTY is not the child's controlling terminal.
+                        # Deliver the resize notification to its session too.
+                        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", *keys, 0, 0))
+                        os.killpg(process.pid, signal.SIGWINCH)
+                    else:
+                        os.write(master, keys)
                     sent += 1
                     since = len(output)
             text = output.decode(errors="replace")
@@ -120,6 +128,63 @@ fi
         code, output = self.confirm(keys, default)
         self.assertEqual(code, expected, output)
         self.assertEqual("ACTION_CONFIRMED" in output, expected == 0, output)
+
+    def stop_review(self, keys, *, apply=(0,), preview=0, ready=b"machine-0", then=(), machines=()):
+        from tests.test_catalog import stop_runner
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        log = stop_runner(root, apply=apply, preview=preview, machines=machines)
+        code, output = self.drive('''
+. "$REPO_DIR/scripts/ui.sh"
+REPO_DIR="$1"
+reviewed_stop stop "$2"
+''', keys, ready=ready, args=[str(root), "a" * 64], rows=12, columns=44, then=then)
+        return code, output, [json.loads(line) for line in log.read_text().splitlines()]
+
+    def test_the_machine_picker_and_the_stop_question_both_default_to_cancellation(self):
+        machines = ("machine-one", "machine-two")
+        for key, status in ((b"\r", 1), (b"\x1b", 1), (b"\x03", 130)):
+            code, output, calls = self.stop_review(key, machines=machines, ready=b"machine-two")
+            self.assertEqual(code, status, output)
+            self.assertEqual(calls, [["preview", "stop", "a" * 64]])
+        for key, status in ((b"\r", 1), (b"y", 0)):
+            code, output, calls = self.stop_review(b"\x1b[A\r", machines=machines, ready=b"machine-two",
+                                                   then=[(b"Stop on machine-two?", key)])
+            self.assertEqual(code, status, output)
+            self.assertEqual(calls[1:], [] if status else [["apply", "0" * 63 + "2", "stop", "a" * 64]])
+        code, output, calls = self.stop_review(b"", machines=machines[:1], ready=b"could not be reviewed")
+        self.assertEqual(code, 3, output)
+        self.assertEqual(calls, [["preview", "stop", "a" * 64]])
+
+    def test_a_changed_stop_requires_a_new_decision_on_the_new_machine(self):
+        code, output, calls = self.stop_review(b"y", apply=(3, 0), then=[(b"machine-1", b"\r")])
+        self.assertEqual(code, 1, output)
+        self.assertEqual(calls, [["preview", "stop", "a" * 64], ["apply", "0" * 64, "stop", "a" * 64],
+                                 ["preview", "stop", "a" * 64]])
+        code, output, calls = self.stop_review(b"y", apply=(3, 0), then=[(b"machine-1", b"y")])
+        self.assertEqual(code, 0, output)
+        self.assertEqual(calls[-1], ["apply", "0" * 63 + "1", "stop", "a" * 64])
+
+    def test_an_incomplete_stop_preview_and_interrupts_never_apply(self):
+        for keys, status in ((b"\r", 1), (b"\x1b", 1), (b"\x03", 130)):
+            with self.subTest(keys=keys):
+                code, output, calls = self.stop_review(keys)
+                self.assertEqual(code, status, output)
+                self.assertEqual(calls, [["preview", "stop", "a" * 64]])
+        code, output, calls = self.stop_review(b"", preview=3, ready=b"could not be reviewed")
+        self.assertEqual(code, 3, output)
+        self.assertEqual(calls, [["preview", "stop", "a" * 64]])
+        self.assertNotIn("Stop the service", output)
+
+    def test_a_busy_lifecycle_lock_precedes_any_removal_and_never_retries(self):
+        code, output, calls = self.stop_review(b"y", apply=(75,))
+        self.assertEqual(code, 3, output)
+        self.assertIn("Nothing was stopped.", output)
+        self.assertEqual([c[0] for c in calls], ["preview", "apply"])
+
+    def test_a_partial_stop_is_not_retried(self):
+        code, output, calls = self.stop_review(b"y", apply=(1,))
+        self.assertEqual(code, 2, output)
+        self.assertEqual([c[0] for c in calls], ["preview", "apply"])
 
     def test_enter_declines_by_default(self):
         self.assert_confirmation(b"\r", 1)
@@ -194,6 +259,55 @@ fi
                         self.assertNotRegex(output, r"\x1b\[[0-9;]*(3[0-9]|4[0-9]|9[0-7])[0-9;]*m")
                         self.assertNotIn("not submitted", views(output, 24, columns)[-1])
 
+    def test_a_short_window_drops_the_hint_before_the_scope_or_the_safe_answer(self):
+        script = '. "$REPO_DIR/scripts/ui.sh"\nconfirm "$1" no'
+        lines = ["Remove fixture/model from spark-2?", *["More detail"] * 6, "Keep originals and backup."]
+        for color in (False, True):
+            with self.subTest(color=color):
+                setting = "unset NO_COLOR; export PULSAR_COLOR=always\n" if color else ""
+                code, output = self.drive(setting + script, b"\r", ready=b"Yes", args=["\n".join(lines)],
+                                          rows=12, columns=80)
+                self.assertEqual(code, 1, output)
+                screen = "\n".join(views(output, 12, 80)[0])
+                for text in (lines[0], lines[-1], "Yes", "No"):
+                    self.assertIn(text, screen)
+                self.assertNotIn("y yes", screen)
+                # Removing the top and bottom padding buys another two rows.
+                full = [*lines, "Retain copies on spark-3.", "Recreate removed copies before Start."]
+                code, output = self.drive(setting + script, b"\r", ready=b"Yes", args=["\n".join(full)], rows=12)
+                self.assertEqual(code, 1, output)
+                screen = "\n".join(views(output, 12, 80)[0])
+                for text in (full[0], full[-1], "Yes", "No"):
+                    self.assertIn(text, screen)
+                code, output = self.drive(setting + script, b"", ready=b"Approval unavailable",
+                                          args=["\n".join(full + ["One more consequence."])], rows=12)
+                self.assertEqual(code, 1, output)
+                self.assertNotIn("Yes", output)
+
+    def test_a_question_with_a_terminal_control_cannot_approve_or_rewrite_the_screen(self):
+        script = '. "$REPO_DIR/scripts/ui.sh"\nconfirm "$1" no'
+        code, output = self.drive(script, b"", ready=b"Approval unavailable", args=["Erase \x1b[2J this?"])
+        self.assertEqual(code, 1, output)
+        self.assertNotIn("\x1b[2J", output)
+        self.assertNotIn("Yes", output)
+
+    def test_a_terminal_without_a_size_cannot_approve_a_decision(self):
+        script = '. "$REPO_DIR/scripts/ui.sh"\nconfirm "Delete the fixture?" no'
+        code, output = self.drive(script, b"", ready=b"Approval unavailable", columns=0, rows=0)
+        self.assertEqual(code, 1, output)
+        self.assertNotIn("Yes", output)
+
+    def test_a_long_identifier_keeps_its_ending_and_a_resize_clears_yes(self):
+        script = '. "$REPO_DIR/scripts/ui.sh"\nbefore=$(stty -g)\nrc=0\nconfirm "$1" no || rc=$?\n' \
+                 'test "$before" = "$(stty -g)" || exit 2\nexit "$rc"'
+        question = "Stop org/" + "a" * 48 + "-two on spark-3?"
+        # Moving left unmarks No. Enter only after the redraw unmarks Yes.
+        code, output = self.drive(script, b"\x1b[D", ready=b"y yes",
+                                  args=[question], then=[(b" No ", (24, 32)), (b"    Yes ", b"\r")])
+        self.assertEqual(code, 1, output)
+        screen = " ".join("\n".join(views(output.rsplit("\x1b[?25l", 1)[-1], 24, 32)[0]).split())
+        self.assertIn("-two on spark-3?", screen)
+
     def test_answer_shortcuts_override_default(self):
         for keys, expected, default in ((b"y", 0, "no"), (b"n", 1, "yes")):
             with self.subTest(keys=keys):
@@ -212,6 +326,21 @@ fi
                     code, output = self.confirm(keys, primitive=primitive)
                     self.assertEqual(code, expected, output)
                     self.assertNotIn("ACTION_CONFIRMED", output)
+
+    def test_editable_field_preserves_prior_text_and_distinguishes_empty_from_escape(self):
+        script = ('{setting}\n. "$REPO_DIR/scripts/ui.sh"\nrc=0\n'
+                  'out=$(PULSAR_INPUT_ESC=back prompt_input "Revision" "main" "$START") || rc=$?\n'
+                  'printf "\\nRC=%s OUT=[%s]\\n" "$rc" "$out"\n')
+        for setting in ("", "unset NO_COLOR; export PULSAR_COLOR=always"):
+            for start, keys, expected in (("stable", b"\r", "RC=0 OUT=[stable]"),
+                                          ("", b"\r", "RC=0 OUT=[]"),
+                                          ("stable", b"\x1b", "RC=1 OUT=[]"),
+                                          ("stable", b"\x03", "RC=130 OUT=[]")):
+                with self.subTest(setting=setting, start=start, keys=keys):
+                    code, output = self.drive(script.format(setting=f"{setting}\nSTART={start}"), keys,
+                                              ready=b"esc back", columns=32)
+                    self.assertEqual(code, 0, output)
+                    self.assertIn(expected, output)
 
     def test_input_keeps_the_submitted_value(self):
         code, output = self.confirm(b"fixture-value\r", primitive="input")
@@ -250,6 +379,50 @@ if index=$(choose_index "Pick fixture option" "$@"); then printf '\\nPICKED=%s\\
                 code, output = self.choose([label, "Back"], b"\x1b", ready=label, columns=columns)
                 self.assertEqual(code, 1, output)
 
+    def test_narrow_actions_remain_distinct_and_selectable_in_one_move(self):
+        options = ["Download a model without a recipe…", "Register existing model files…", "Back"]
+        code, output = self.choose(options, b"\x1b[B\r", columns=32)
+        self.assertEqual(code, 0, output)
+        first = " ".join("\n".join(views(output, 24, 32)[0]).split())
+        self.assertIn("> Download a model without a recipe… Register existing model files… Back", first)
+        self.assertIn("PICKED=1", output)
+
+    def test_wrapping_a_plain_label_does_not_enable_colour_on_the_others(self):
+        options = ["Download a model without a recipe…", "\x1b[35mKeep me plain\x1b[0m", "Back"]
+        code, output = self.choose(options, b"\x1b[B\r", columns=32)
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("\x1b[35m", output)
+        self.assertIn("Keep me plain", output)
+        self.assertIn("PICKED=1", output)
+
+    def test_long_shared_prefixes_and_repeated_labels_keep_distinct_endings(self):
+        first = "org/" + "a" * 40 + "-one"
+        second = "org/" + "a" * 40 + "-two"
+        options = [first, second, second, "Back"]
+        for default, suffix in enumerate(("-one", "-two", "-two (2)")):
+            with self.subTest(default=default):
+                code, output = self.choose(options, b"\r", columns=32, default=default)
+                self.assertEqual(code, 0, output)
+                screen = views(output, 24, 32)[-2]
+                endings = [line.strip() for line in screen if line.strip().endswith(("-one", "-two", "-two (2)"))]
+                self.assertEqual(len(endings), 3, screen)
+                self.assertTrue(endings[default].endswith(suffix), screen)
+                self.assertIn(f"PICKED={default}", output)
+
+    def test_a_choice_taller_than_a_page_keeps_its_action_and_distinguishing_end(self):
+        prefix = "Remove " + "a" * 550
+        options = [prefix + "-one", prefix + "-two", "Back"]
+        for index, ending in enumerate(("-one", "-two")):
+            with self.subTest(index=index):
+                code, output = self.choose(options, b"\r", columns=80, rows=12, default=index)
+                self.assertEqual(code, 0, output)
+                screen = views(output, 12, 80)[-2]
+                self.assertIn("Pick fixture option", screen)
+                self.assertIn("> Remove", screen)
+                self.assertIn("  …", screen)
+                self.assertTrue(any(row.endswith(ending) for row in screen), screen)
+                self.assertIn(f"PICKED={index}", output)
+
     def test_the_key_hint_names_esc(self):
         code, output = self.choose(["one", "two"], b"\x1b", ready="esc back")
         self.assertEqual(code, 1, output)
@@ -258,6 +431,12 @@ if index=$(choose_index "Pick fixture option" "$@"); then printf '\\nPICKED=%s\\
 
     def test_default_label_with_a_comma_is_selected(self):
         code, output = self.choose(["C", "A, B", "A"], b"\r", default=1)
+        self.assertEqual(code, 0, output)
+        self.assertIn("PICKED=1", output)
+
+    def test_wrapped_machine_default_is_selected_on_enter(self):
+        options = ["spark-1 · occupied\n  available", "spark-2 · idle\n  recommended", "Back"]
+        code, output = self.choose(options, b"\r", ready="recommended", default=1, columns=44)
         self.assertEqual(code, 0, output)
         self.assertIn("PICKED=1", output)
 
@@ -289,6 +468,25 @@ if index=$(choose_index "$TITLE" "$@"); then printf '\\nPICKED=%s\\n' "$index"; 
         start = next(index for index, line in enumerate(screen) if line.startswith("Which two"))
         end = next(index for index, line in enumerate(screen) if line.startswith("↑/↓ move"))
         return screen[start:end], screen[end]
+
+    def test_only_deep_paths_offer_home_and_keep_the_selected_model(self):
+        for path, result in (("", 0), ("Home › Models › Browse catalog", 0),
+                             (f"Home › Models › Browse catalog › {self.MODEL}", 90),
+                             (f"Home › Models › Browse catalog › {self.MODEL} › Compare catalog specs", 90)):
+            with self.subTest(path=path):
+                script = (f'export TITLE=Catalog _UI_MENU_PATH={shlex.quote(path)} _UI_KEEP_PARENT=1\n'
+                          + self.SCRIPT)
+                code, output = self.drive(script, b"\x1b[A\r", ready=b"esc back",
+                                          args=("Show details", "Back"), columns=32)
+                self.assertEqual(code, result, output)
+                first = views(output, 24, 32)[0]
+                if result == 90:
+                    self.assertIn("  Home", first)
+                    self.assertIn(self.MODEL, "".join(line.strip() for line in first))
+                    self.assertNotIn("PICKED=", output)
+                else:
+                    self.assertNotIn("  Home", first)
+                    self.assertIn("PICKED=1", output)
 
     def test_raw_gum_cuts_a_header_wider_than_the_terminal(self):
         # The cause, with Gum alone: the header's end is lost at the terminal's edge.
@@ -764,6 +962,16 @@ exit "$rc"
         self.assertEqual((code, previews), (0, 0), output)
         self.assertIn("REVIEWED=0", output)
 
+    def test_catalog_from_home_keeps_no_selected_after_showing_the_full_plan(self):
+        log = Path(self.enterContext(tempfile.TemporaryDirectory())) / "preview.log"
+        script = f"export PREVIEW_LOG={log} PULSAR_MENU_PARENT='Home › Models'" + self.SCRIPT
+        code, output = self.drive(script, b"\x1b[A\r", ready=b"Show full plan",
+                                  then=[(b"full preview line 1", b"q"), (b"No, change nothing", b"\r")])
+        self.assertEqual(code, 1, output)
+        self.assertEqual(log.read_text().splitlines(), ["PREVIEW_RAN"])
+        self.assertGreaterEqual(output.count("Show full plan"), 2)
+        self.assertIn("REVIEWED=1", output)
+
     def test_show_full_preview_opens_the_pager_and_asks_again(self):
         code, output, previews = self.review(b"\x1b[A\r", then=[(b"full preview line 1", b"q"),
                                                                     (b"No, change nothing", b"\x1b")])
@@ -775,6 +983,56 @@ exit "$rc"
                                                                     (b"No, change nothing", b"\x1b[A\x1b[A\r")])
         self.assertEqual((code, previews), (0, 1), output)
 
+    def test_the_full_decision_and_no_are_visible_again_after_the_pager_or_an_inline_preview(self):
+        question = ("Remove serving copies of fixture/model on spark-2? Recover 85 GiB. "
+                    "Keep the original files and backup. Backup verified yesterday.")
+        for rows, columns in ((12, 80), (24, 32)):
+            for page in (False, True):
+                with self.subTest(rows=rows, columns=columns, page=page):
+                    log = Path(self.enterContext(tempfile.TemporaryDirectory())) / "preview.log"
+                    script = f"export PREVIEW_LOG={log}" + self.SCRIPT.replace(
+                        "Purge fixture/model: delete 1 prepared copy?", question)
+                    if not page:
+                        script = script.replace("seq 1 40", "seq 1 8")
+                    stages = [(b"full preview line 1", b"q")] if page else []
+                    code, output = self.drive(script, b"\x1b[A\r", ready=b"No, change nothing",
+                                              then=[*stages, (b"No, change nothing", b"\r")], rows=rows, columns=columns)
+                    self.assertEqual(code, 1, output)
+                    self.assertEqual(log.read_text().splitlines(), ["PREVIEW_RAN"])
+                    self.assertEqual("\x1b[?1049h" in output, page)
+                    # Read only what is visible after the preview has closed.
+                    drawn = output.rsplit("\x1b[?1049l" if page else "full preview line 8", 1)[-1]
+                    screen = " ".join("\n".join(views(drawn, rows, columns)[-2]).split())
+                    self.assertIn(question, screen)
+                    self.assertIn("> No, change nothing", screen)
+
+    def test_a_resize_after_selecting_yes_redraws_the_scope_on_no(self):
+        code, output, previews = self.review(b"\x1b[A\x1b[A", then=[
+            (b"> Yes,", (12, 80)), (b"> No, change nothing", b"\r")])
+        self.assertEqual((code, previews), (1, 0), output)
+        self.assertGreaterEqual(output.count("Purge fixture/model:"), 2)
+        self.assertIn("> No, change nothing", views(output, 12, 80)[-2])
+
+    def test_enter_queued_before_the_new_choices_cannot_move_the_default_to_yes(self):
+        # A line feed received before Gum starts can otherwise act as Down.
+        code, output, previews = self.review(b"\x1b[A\x1b[A", then=[
+            (b"> Yes,", (12, 80)), (b"Purge fixture/model:", b"\r"), (b"No, change nothing", b"\r")])
+        self.assertEqual((code, previews), (1, 0), output)
+        self.assertIn("> No, change nothing", views(output, 12, 80)[-2])
+
+    def test_an_oversized_scope_withholds_yes_but_keeps_the_preview_and_cancel(self):
+        log = Path(self.enterContext(tempfile.TemporaryDirectory())) / "preview.log"
+        script = f"export PREVIEW_LOG={log}" + self.SCRIPT.replace("Purge fixture/model:",
+                                                                  "Long consequence\n" * 8 + "Purge fixture/model:")
+        code, output = self.drive(script, b"\x1b[A\r", ready=b"No, change nothing", rows=12,
+                                  then=[(b"full preview line 1", b"q"), (b"No, change nothing", b"\r")])
+        self.assertEqual(code, 1, output)
+        self.assertEqual(log.read_text().splitlines(), ["PREVIEW_RAN"])
+        self.assertNotIn("Yes, purge", output)
+        screen = "\n".join(views(output.rsplit("\x1b[?1049l", 1)[1], 12, 80)[-2])
+        self.assertIn("Approval unavailable", screen)
+        self.assertIn("> No, change nothing", screen)
+
     def test_ctrl_c_in_the_full_preview_returns_130(self):
         code, output, previews = self.review(b"\x1b[A\r", then=[(b"full preview line 1", b"\x03")])
         self.assertEqual((code, previews), (130, 1), output)
@@ -785,17 +1043,15 @@ exit "$rc"
 @unittest.skipUnless(platform.system() == "Linux" and platform.machine() == "aarch64",
                      "the bundled Gum requires Linux arm64")
 class BundledGumIntentHome(BundledGum):
-    """The intent home and the Cluster menu with real Gum over fixture records; Esc only, nothing runs."""
+    """Home and the Cluster menu with real Gum over saved fixture records."""
 
     def fixture(self):
         from datetime import datetime, timezone
+        from tests.test_setup_status import schema2_enrolled
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        nodes = [{"rank": index, "hostname": f"fixture-node-{index + 1}", "node_id": f"node-{index}"}
-                 for index in range(3)]
-        topology_id = "a" * 64
-        (root / "topology.json").write_text(json.dumps({
-            "schema_version": 2, "topology_id": topology_id, "nodes": nodes,
-            "validation": {"ssh_identity_enrolled": True}}))
+        topology = schema2_enrolled(3, hostnames=[f"fixture-node-{index + 1}" for index in range(3)])
+        topology_id = topology["topology_id"]
+        (root / "topology.json").write_text(json.dumps(topology))
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         (root / "changes.json").write_text(json.dumps({
             "schema_version": 1, "kind": "pulsar-cluster-changes", "topology_id": topology_id,
@@ -807,45 +1063,406 @@ class BundledGumIntentHome(BundledGum):
                 f'PULSAR_SERVICE_INVENTORY_FILE={root}/inventory.json PULSAR_STORAGE_BUDGET_FILE={root}/budget.json '
                 f'PULSAR_MODEL_LIBRARY_DIR={root}/model-library PULSAR_COLD_ROOT=\n')
 
-    def test_the_home_draws_its_status_above_the_six_choices_at_80_by_24(self):
+    def before_setup(self, document):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "topology.json"
+        path.write_text(json.dumps(document))
+        return (f'export PULSAR_FORCE_MENU=1 CLUSTER_TOPOLOGY_FILE={shlex.quote(str(path))} PULSAR_COLD_ROOT=\n'
+                'exec "$REPO_DIR/scripts/home.sh"\n')
+
+    def test_before_setup_the_primary_choice_fits_at_44_columns(self):
+        from tests.test_setup_status import schema1
+        for document, label, show_saved in ((schema1(2), "Complete SSH setup…", True),
+                                            ({}, "Forget invalid cluster configuration…", False)):
+            with self.subTest(label=label):
+                code, output = self.drive(self.before_setup(document), b"\x1b",
+                                          ready=b"Help and troubleshooting", columns=44)
+                self.assertEqual(code, 0, output)
+                _, title, menu = ANSI_TEXT.sub("", output).partition("Pulsar Inference Stack")
+                self.assertTrue(title, output)
+                self.assertIn(label, menu)
+                self.assertIn("Browse catalog (read-only)…", menu)
+                self.assertEqual("View saved cluster information" in menu, show_saved)
+
+    def test_failed_setup_stays_visible_above_home_on_short_terminals(self):
+        from tests.test_setup_status import schema1
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "scripts").symlink_to(ROOT / "scripts")
+        pulsar = root / "pulsar"
+        pulsar.write_text('#!/bin/sh\n[ "$*" = "topology setup" ] || exit 130\nexit 1\n')
+        pulsar.chmod(0o755)
+        topology = root / "topology.json"
+        topology.write_text(json.dumps(schema1(2)))
+        script = ('export PYTHONPATH="$REPO_DIR" PULSAR_COLD_ROOT=\n'
+                  f'export CLUSTER_TOPOLOGY_FILE={shlex.quote(str(topology))}\n'
+                  f'exec {shlex.quote(str(root / "scripts/home.sh"))}\n')
+        for columns in (80, 44, 32):
+            with self.subTest(columns=columns):
+                code, output = self.drive(script, b"\r", ready=b"esc exit", columns=columns, rows=12,
+                                          then=[(b"esc exit", b"\x1b")])
+                self.assertEqual(code, 0, output)
+                screen = " ".join("\n".join(views(output, 12, columns)[-2]).split())
+                self.assertIn("✗ Setup step did not complete; details above", screen)
+                self.assertIn("Membership saved · SSH setup incomplete", screen)
+                self.assertIn("> Complete SSH setup…", screen)
+                self.assertEqual(output.count("Setup step did not complete"), 1)
+
+    def test_one_saved_machine_stays_visible_on_a_short_terminal(self):
+        from tests.test_setup_status import schema1
+        fixture = self.fixture()
+        path = Path(re.search(r"CLUSTER_TOPOLOGY_FILE=([^ ]+)", fixture)[1])
+        path.write_text(json.dumps(schema1(1)))
+        before = path.read_bytes()
+        down = b"\x1b[B"
+        code, output = self.drive(fixture + 'exec "$REPO_DIR/scripts/home.sh"\n', down * 4 + b"\r",
+                                  ready=b"esc exit", rows=12, then=[
+                                      (b"Run diagnostics", down * 2 + b"\r"),
+                                      (b"Show saved machines", b"\r"),
+                                      (b"Control: 192.0.2.10", b"q"),
+                                      (b"Show saved machines", b"\x1b"),
+                                      (b"Run diagnostics", b"\x1b"),
+                                      (b"esc exit", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        self.assertIn("> Serve a model…", output)
+        self.assertNotIn("Complete SSH setup…", output)
+        self.assertEqual(before, path.read_bytes())
+        _, opened, page = output.partition("\x1b[?1049h")
+        self.assertTrue(opened, output)
+        report = ANSI_TEXT.sub("", page.split("\x1b[?1049l", 1)[0])
+        self.assertIn("rank-0 (position 0)", report)
+        self.assertIn("Control: 192.0.2.10", report)
+
+    def test_saved_machines_stay_visible_before_ssh_setup_on_a_short_terminal(self):
+        from tests.test_setup_status import schema1
+        code, output = self.drive(self.before_setup(schema1(2)), b"\x1b[B\x1b[B\r",
+                                  ready=b"View saved cluster information", rows=12,
+                                  then=[(b"Control: 192.0.2.10", b"q"),
+                                        (b"View saved cluster information", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        _, opened, page = output.partition("\x1b[?1049h")
+        self.assertTrue(opened, output)
+        report = ANSI_TEXT.sub("", page.split("\x1b[?1049l", 1)[0])
+        self.assertIn("rank-0 (position 0)", report)
+        self.assertIn("Control: 192.0.2.10", report)
+
+    def test_saved_cluster_pager_esc_returns_home_and_ctrl_c_exits(self):
+        from tests.test_setup_status import schema1
+        for key, expected in ((b"\x1b", 0), (b"\x03", 130)):
+            with self.subTest(key=key):
+                then = [(b"Cluster topology: saved", key)]
+                if expected == 0:
+                    then.append((b"View saved cluster information", b"\x1b"))
+                code, output = self.drive(self.before_setup(schema1(3)), b"\x1b[B\x1b[B\r",
+                                          ready=b"View saved cluster information", columns=44, then=then)
+                self.assertEqual(code, expected, output)
+                self.assertIn("\x1b[?1049h", output)
+                plain = ANSI_TEXT.sub("", output)
+                self.assertIn("rank-2 (position 2)", plain)
+                if expected == 0:
+                    self.assertIn("> View saved cluster information", plain.rsplit("Pulsar Inference Stack", 1)[1])
+
+    def test_home_draws_its_status_above_the_six_destinations_and_exit(self):
         for columns in (80, 60):
             with self.subTest(columns=columns):
                 code, output = self.drive(self.fixture() + 'exec "$REPO_DIR/scripts/home.sh"\n', b"\x1b",
                                           ready=b"Help and troubleshooting", columns=columns)
                 self.assertEqual(code, 0, output)
                 plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", output)
-                for text in ("Cluster    3 nodes · 2 of 3 answered", "Serving", "Disk", "Attention",
+                for text in ("Cluster    3 machines · 2 of 3 answered", "Services", "Storage", "Attention",
                              "fixture-node-3 did not answer", "Pulsar Inference Stack", "esc exit",
-                             "Serve a model…", "Running services…", "Models and disk space…", "Cluster…", "Exit"):
+                             "Serve a model…", "Running services…", "Models…", "Storage…", "Cluster…", "Exit"):
                     self.assertIn(text, plain)
 
+    def test_home_groups_choices_without_extra_cursor_stops_and_returns_to_models(self):
+        session = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        script = (self.fixture() + f'export PULSAR_MENU_SESSION={shlex.quote(str(session))}\n'
+                  'exec "$REPO_DIR/scripts/home.sh"\n')
+        code, output = self.drive(script, b"\x1b[B\x1b[B\r", ready=b"esc exit",
+                                  then=[(b"Checks files and disk space", b"\r"),
+                                        ("Home › Models › Browse catalog".encode(), b"\x1b"),
+                                        (b"Checks files and disk space", b"\x1b"),
+                                        (b"esc exit", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        screens = ["\n".join(screen) for screen in views(output, 24, 80)]
+        self.assertIn("> Serve a model…\n  Running services…\n\n  Models…\n  Storage…\n\n"
+                      "  Cluster…\n\n  Help and troubleshooting…\n\n  Exit", screens[0])
+        models = [screen for screen in screens if "Home › Models" in screen]
+        self.assertGreaterEqual(len(models), 2)
+        for screen in (models[0], models[-1]):
+            self.assertIn("> Browse catalog…\n  Models on this cluster…\n  Checks files and disk space", screen)
+        self.assertIn("> Models…", screens[-2])
+        self.assertFalse((session / "storage-request").exists())
+
+    def test_home_from_a_recipe_skips_the_catalog_and_models_even_on_a_narrow_screen(self):
+        for columns in (80, 32):
+            with self.subTest(columns=columns):
+                script = self.fixture() + 'exec "$REPO_DIR/scripts/home.sh"\n'
+                code, output = self.drive(script, b"\x1b[B" * 2 + b"\r", ready=b"esc exit",
+                                          columns=columns, rows=32, then=[
+                    (b"Checks files", b"\r"), (b"Browse catalog", b"\x1b[B\r"),
+                    (b"Compare recipes", b"\x1b[A" * 3 + b"\r"), (b"esc exit", b"\x1b")])
+                self.assertEqual(code, 0, output)
+                screens = ["\n".join(screen) for screen in views(output, 32, columns)]
+                recipe = next(view for view in screens if "> View recipe" in view)
+                self.assertIn("  Back\n  Home", recipe)
+                self.assertIn("Home › Models › Browse catalog › " if columns == 80 else "… › ", recipe)
+                self.assertIn("Serve model…", recipe)
+                self.assertIn("Prepare without starting…", recipe)
+                self.assertIn("Diagnose startup problems…", recipe)
+                self.assertIn("Verify files…", recipe)
+                self.assertIn("Advanced operations…", recipe)
+                self.assertNotIn("(read-only)", recipe)
+                self.assertEqual(output.count("Checks files"), 1)
+                self.assertEqual(sum("> View recipe" in view for view in screens), 1)
+                self.assertIn("> Models…", screens[-2])
+
+    def test_recipe_groups_keep_the_selected_spec_and_a_local_default(self):
+        script = (self.fixture() + 'export PULSAR_MENU_PARENT="Home › Models" PULSAR_CATALOG_BROWSE=1\n'
+                  'exec "$REPO_DIR/pulsar" models menu\n')
+        code, output = self.drive(script, b"\r", ready=b"esc back", columns=80, rows=24,
+                                  then=[(b"View recipe", b"\x1b"), (b"esc back", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        frames = ["\n".join(view) for view in views(output, 24, 80)]
+        catalog = next(frame for frame in frames if "Search by model name" in frame)
+        self.assertIn("Showing all catalog specs\nFile information from saved observations", catalog)
+        recipe = next(frame for frame in frames if "> View recipe" in frame)
+        self.assertIn("Selected spec [", recipe)
+        self.assertIn("esc back", recipe)
+        self.assertIn("Prepare without starting…\n\n> View recipe", recipe)
+        self.assertIn("Verify files…\n\n  Diagnose startup problems…", recipe)
+        self.assertIn("Advanced operations…\n\n  Back\n  Home", recipe)
+
+    def test_a_wrapped_recipe_title_keeps_the_spec_visible_before_and_after_moving(self):
+        from tests.test_catalog_menu import row
+
+        selected = row(model_id="org/" + "long-model-" * 5 + "release")
+        # Only the saved catalog read is a double. Draw the real frame and menu.
+        script = self.fixture() + r"""
+export PULSAR_MENU_PARENT="Home › Models › Browse catalog" PULSAR_CATALOG_BROWSE=1
+export PULSAR_CATALOG_OPEN_SPEC="$1" CATALOG_DOCUMENT="$2"
+python3() {
+  if [[ "$*" == "-m model_library.catalog show "* ]]; then
+    printf '%s\n' "$CATALOG_DOCUMENT"
+  else
+    command python3 "$@"
+  fi
+}
+export -f python3
+exec bash scripts/model-storage.sh menu
+"""
+        for columns, rows in ((44, 24), (44, 21), (80, 18)):
+            with self.subTest(columns=columns, rows=rows):
+                code, output = self.drive(script, b"\x1b[B", ready=b"View recipe", columns=columns, rows=rows,
+                                          args=(selected["spec_id"], json.dumps({"entries": [selected]})),
+                                          then=[(b"> Published results", b"\x03")])
+                self.assertEqual(code, 130, output)
+                screens = ["\n".join(view) for view in views(output, rows, columns)]
+                for choice in ("> View recipe", "> Published results"):
+                    screen = next(view for view in screens if choice in view)
+                    self.assertIn(f"Selected spec [{selected['spec_id'][:12]}]", screen)
+                    self.assertIn("esc back", screen)
+                    self.assertNotIn("Prepare without starting…\n\n", screen)
+                if rows == 24:
+                    self.assertIn("  Back\n  Home", screen)
+
+    def test_a_short_or_narrow_recipe_keeps_the_spec_id_on_screen(self):
+        for columns, rows in ((80, 12), (32, 24)):
+            with self.subTest(columns=columns):
+                script = (self.fixture() + 'export PULSAR_MENU_PARENT="Home › Models" PULSAR_CATALOG_BROWSE=1\n'
+                          'exec "$REPO_DIR/pulsar" models menu\n')
+                code, output = self.drive(script, b"\r", ready=b"esc back", columns=columns,
+                                          rows=rows, then=[(b"View recipe", b"\x03")])
+                self.assertEqual(code, 130, output)
+                screen = "\n".join(views(output, rows, columns)[-1])
+                self.assertRegex(screen, r"Selected spec \[[0-9a-f]{12}\]")
+                self.assertIn("> View recipe", screen)
+                self.assertNotIn("╭", screen)
+
+    def test_short_catalog_reports_wait_for_dismissal_before_redrawing_the_recipe(self):
+        import shutil
+        from release_spec import serving
+        from release_spec.tests.test_serving_guard import FIXTURES
+
+        # Keep both reports below the normal eight-line pager threshold.
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "scripts").mkdir()
+        (root / "releases").mkdir()
+        for name in ("pulsar", "scripts/model-storage.sh", "scripts/ui.sh", "scripts/document_cli.py"):
+            shutil.copy2(ROOT / name, root / name)
+        (root / "scripts/lib.sh").write_text(":\n")
+        shutil.copytree(ROOT / "model_library", root / "model_library", ignore=shutil.ignore_patterns("__pycache__"))
+        base = json.loads((FIXTURES / "spec.json").read_text())
+        other = serving.apply_overrides(base, {"container": {"memory_limit_bytes": 1073741824}})
+        for spec in (base, other):
+            (root / "releases" / f"{spec['spec_id']}.json").write_text(json.dumps(spec))
+        first, second = sorted((base["spec_id"], other["spec_id"]))
+        script = ('export PYTHONPATH="$REPO_DIR" PULSAR_MENU_PARENT=Home PULSAR_COLD_ROOT=\n'
+                  'export PULSAR_MODEL_LIBRARY_DIR="$1/state" CLUSTER_TOPOLOGY_FILE="$1/no-topology"\n'
+                  'cd "$1" && exec bash scripts/model-storage.sh menu --read-only\n')
+        for rows, choice, action in ((24, 2, b"Compare recipes"), (12, 1, b"Published results")):
+            with self.subTest(rows=rows):
+                stages = [(b"> View recipe", b"\x1b[B" * choice + b"\r")]
+                if choice == 2:
+                    stages.append((b"esc back", b"\r"))
+                stages += [(b"navigate", b"q"), (b"> " + action, b"\x1b[B" * (3 - choice) + b"\r"),
+                           (b"esc back", b"\x1b")]
+                code, output = self.drive(script, b"\r", ready=b"esc back", rows=rows, args=(root,), then=stages)
+                self.assertEqual(code, 0, output)
+                report, returned = output.split("\x1b[?1049h", 1)[1].split("\x1b[?1049l", 1)
+                if choice == 2:
+                    # The pager wraps the last three characters of each full ID at 80 columns.
+                    text = "".join(line.strip(" │") for line in report.splitlines())
+                    self.assertIn(f"Selected spec: {first}", text)
+                    self.assertIn(f"Compared with: {second}", text)
+                    self.assertIn("recipe.container.memory_limit_bytes", report)
+                else:
+                    self.assertIn("None supplied.", report)
+                self.assertIn(f"Selected spec [{first[:12]}]", returned)
+                self.assertIn("Browse catalog (read-only)", returned)
+
+    def test_a_narrow_comparison_keeps_the_model_and_returns_to_its_recipe(self):
+        script = self.fixture() + 'exec "$REPO_DIR/scripts/home.sh"\n'
+        code, output = self.drive(script, b"\x1b[B" * 2 + b"\r", ready=b"esc exit", columns=32, rows=32, then=[
+            (b"Checks files", b"\r"), (b"Browse catalog", b"\r"),
+            (b"Compare recipes", b"\x1b[B" * 2 + b"\r"),
+            (b"Compare recipes", b"\x1b"), (b"> Compare recipes", b"\x1b"),
+            (b"Browse catalog", b"\x1b"), (b"Checks files", b"\x1b"), (b"esc exit", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        screens = [" ".join("\n".join(screen).split()) for screen in views(output, 32, 32)]
+        recipe = next(view for view in screens if "> View recipe" in view)
+        model = recipe.split("… › ")[-1].split(" ↑")[0]
+        self.assertIn("/", model)
+        self.assertTrue(any(f"{model} › Compare recipes" in view for view in screens), screens)
+        self.assertTrue(any("> Compare recipes" in view for view in screens))
+
+    def test_home_from_advanced_operations_skips_the_recipe_catalog_and_models(self):
+        script = self.fixture() + 'exec "$REPO_DIR/scripts/home.sh"\n'
+        code, output = self.drive(script, b"\x1b[B" * 2 + b"\r", ready=b"esc exit", rows=32, then=[
+            (b"Checks files", b"\r"), (b"Browse catalog", b"\r"),
+            (b"Compare recipes", b"\x1b[A" * 5 + b"\r"), (b"Launch options", b"\x1b[A\r"),
+            (b"esc exit", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        self.assertIn("Home › Models › Browse catalog", output)
+        self.assertIn("› Advanced operations", output)
+        self.assertEqual(output.count("Checks files"), 1)
+        self.assertEqual(output.count("Compare recipes"), 1)
+        self.assertIn("> Models…", views(output, 32, 80)[-2])
+
+    def test_ctrl_c_in_a_nested_catalog_exits_the_session(self):
+        script = self.fixture() + 'exec "$REPO_DIR/scripts/home.sh"\n'
+        code, output = self.drive(script, b"\x1b[B" * 2 + b"\r", ready=b"esc exit", then=[
+            (b"Checks files", b"\r"), (b"Browse catalog", b"\r"),
+            (b"Compare recipes", b"\x03")])
+        self.assertEqual(code, 130, output)
+        self.assertEqual(output.count("esc exit"), 1)
+
+    def test_long_setup_action_wraps_above_the_catalog_at_32_columns(self):
+        code, output = self.drive(self.before_setup({}), b"\x1b", ready=b"esc exit", columns=32)
+        self.assertEqual(code, 0, output)
+        screen = " ".join("\n".join(views(output, 24, 32)[-2]).split())
+        self.assertIn("> Forget invalid cluster configuration… Browse catalog (read-only)…", screen)
+        self.assertIn("Help and troubleshooting… Exit", screen)
+
+    def test_home_summary_stays_visible_as_the_choices_page_on_a_short_terminal(self):
+        for color in ("unset NO_COLOR", "export NO_COLOR=1"):
+            with self.subTest(color=color):
+                script = self.fixture() + color + '\nexec "$REPO_DIR/scripts/home.sh"\n'
+                code, output = self.drive(script, b"\x1b[A", ready=b"Serve a model", rows=12,
+                                          then=[(b"Exit", b"\r")])
+                self.assertEqual(code, 0, output)
+                screens = views(output, 12, 80)
+                for screen, choice in ((screens[0], "> Serve a model…"), (screens[-2], "> Exit")):
+                    text = "\n".join(screen)
+                    for word in ("Cluster    2/3 answered", "ago", "Services   Not checked → Running services…",
+                                 "Storage    Not checked → Storage…", "Pulsar Inference Stack", "esc exit", choice):
+                        self.assertIn(word, text)
+
+    def test_narrow_home_preserves_the_summary_and_exit_hint(self):
+        code, output = self.drive(self.fixture() + 'exec "$REPO_DIR/scripts/home.sh"\n', b"\x1b",
+                                  ready=b"Help and troubleshooting", columns=32)
+        self.assertEqual(code, 0, output)
+        screen = "\n".join(views(output, 24, 32)[-2])
+        for word in ("Cluster    2/3 answered", "Services   ", "Storage    ", "Review detected changes…",
+                     "Pulsar Inference Stack", "esc exit", "> Serve a model…", "  Exit"):
+            self.assertIn(word, screen)
+
     def test_esc_from_a_submenu_and_home_leaves_the_status_and_frame_and_no_gum_line(self):
-        # Home → Cluster… → Esc back home → Esc out; the status and the frame stay on screen.
+        # The updated summary follows the cluster report, even when nothing changed.
         for columns in (80, 60):
             with self.subTest(columns=columns):
                 code, output = self.drive(self.fixture() + '"$REPO_DIR/scripts/home.sh"; echo "HOME rc=$?"\n',
-                                          b"\x1b[B\x1b[B\x1b[B\r", ready=b"Help and troubleshooting",
+                                          b"\x1b[B" * 4 + b"\r", ready=b"Help and troubleshooting",
                                           columns=columns, rows=60,
-                                          then=[(b"Start over: forget this cluster", b"\x1b"),
+                                          then=[(b"Forget this cluster", b"\x1b"),
                                                 (b"Help and troubleshooting", b"\x1b")])
                 self.assertEqual(code, 0, output)
                 self.assertEqual(output.count("nothing selected"), 2, output)
                 lines = views(output, 60, columns)[-1]
                 screen = "\n".join(lines)
                 self.assertNotIn("nothing selected", screen)
-                for text in ("Cluster    3 nodes · 2 of 3 answered", "Attention",
-                             "Nodes      3 · fixture-node-1", "Changes    fixture-node-3 did not answer"):
+                for text in ("Cluster    3 machines · 2 of 3 answered", "Attention",
+                             "Nodes      3 · full mesh · fixture-node-1", "Changes    fixture-node-3 did not answer"):
                     self.assertIn(text, screen)
+                self.assertEqual(screen.count("Cluster    3 machines"), 2)
+                self.assertGreater(screen.rindex("Cluster    3 machines"), screen.index("Changes    fixture-node-3"))
                 # Nothing extra after the last Esc: the next line is the shell's own.
                 self.assertEqual([line for line in lines if line][-1], "HOME rc=0")
 
+    def test_api_key_information_stays_readable_and_returns_to_settings(self):
+        import shutil
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "scripts").mkdir()
+        for name in ("ui.sh", "cluster-menu.sh", "menu-settings.sh"):
+            shutil.copy2(ROOT / "scripts" / name, root / "scripts" / name)
+        script = (self.fixture() + f'export PYTHONPATH={shlex.quote(str(ROOT))} PULSAR_MENU_PARENT=Home '
+                  f'VLLM_API_KEY=fixture-redacted REPO_DIR={root}\nexec "$REPO_DIR/scripts/cluster-menu.sh"\n')
+        for columns, rows in ((44, 24), (80, 12)):
+            with self.subTest(columns=columns):
+                code, output = self.drive(script, b"\x1b[B" * 4 + b"\r", ready=b"Run diagnostics",
+                                          columns=columns, rows=rows, then=[
+                                              (b"Archive location", b"\x1b[B\r"), (b"navigate", b"q"),
+                                              (b"> API key information", b"\x03")])
+                self.assertEqual(code, 130, output)
+                report = output.split("\x1b[?1049h", 1)[1].split("\x1b[?1049l", 1)[0]
+                self.assertIn("API key for future launches", report)
+                self.assertIn("VLLM_API_KEY", report)
+                self.assertNotIn("fixture-redacted", output)
+                self.assertFalse((root / ".env").exists())
+
+    def test_archive_settings_return_to_their_caller_or_go_home_without_writing(self):
+        import shutil
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "scripts").mkdir()
+        for name in ("ui.sh", "cluster-menu.sh", "menu-settings.sh", "configure-archive.sh"):
+            shutil.copy2(ROOT / "scripts" / name, root / "scripts" / name)
+        pulsar = root / "pulsar"
+        pulsar.write_text('#!/usr/bin/env bash\necho "$*" >> "$REPO_DIR/log"\n'
+                          '[ "$*" = "configure archive-root menu" ] || exit 3\n'
+                          'exec "$REPO_DIR/scripts/configure-archive.sh" menu\n')
+        pulsar.chmod(0o755)
+        script = (self.fixture() + f'export PYTHONPATH={shlex.quote(str(ROOT))} PULSAR_MENU_PARENT=Home '
+                  f'REPO_DIR={root} PULSAR_SETUP_ROOT={root}\nexec "$REPO_DIR/scripts/cluster-menu.sh"\n')
+        for home in (False, True):
+            with self.subTest(home=home):
+                then = [(b"> Archive location", b"\r"), (b"> Set archive location", b"\x1b[A\r" if home else b"\x1b")]
+                if not home:
+                    then += [(b"> Archive location", b"\x1b"), (b"Forget this cluster", b"\x03")]
+                code, output = self.drive(script, b"\x1b[B" * 4 + b"\r", ready=b"Forget this cluster",
+                                          columns=110, rows=32, then=then)
+                self.assertEqual(code, 90 if home else 130, output)
+                self.assertIn("Home › Cluster › Settings › Archive storage", output)
+                if not home:
+                    self.assertIn("> Settings…", views(output, 32, 110)[-1])
+                self.assertFalse((root / ".env").exists())
+        self.assertEqual((root / "log").read_text().splitlines(), ["configure archive-root menu"] * 2)
+
     def test_the_cluster_menu_draws_its_frame_and_offers_review(self):
         code, output = self.drive(self.fixture() + 'exec "$REPO_DIR/scripts/cluster-menu.sh"\n', b"\x1b",
-                                  ready=b"Start over: forget this cluster")
+                                  ready=b"Forget this cluster")
         self.assertEqual(code, 0, output)
         plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", output)
-        for text in ("Nodes      3 · fixture-node-1, fixture-node-2, fixture-node-3",
-                     "Changes    fixture-node-3 did not answer", "Check the cluster now", "Review what changed…",
+        for text in ("Nodes      3 · full mesh · fixture-node-1, fixture-node-2, fixture-node-3",
+                     "Changes    fixture-node-3 did not answer", "Check cluster health", "Review detected changes…",
                      "Settings… (archive location, API key)", "Back"):
             self.assertIn(text, plain)
 
@@ -855,21 +1472,21 @@ class BundledGumIntentHome(BundledGum):
 class BundledGumServe(BundledGum):
     """Serve a model… with real Gum in a scratch checkout of doubles (tests/test_serve_menu.build_root):
     every command the menu runs is the ./pulsar double over fixture records. Enter opens a fixture
-    recipe's plan; Esc leaves every screen, so nothing is approved."""
+    recipe's plan. All service commands run against the double."""
 
     def fixture(self):
         import shlex
         from tests.test_serve_menu import (OTHER_RUNNING, build_root, changes, root_environment,  # noqa: PLC0415
-                                           NOW, utc)
+                                           NOW, catalog_document, utc)
         from tests.test_serve_plan import OTHER, envelope, image_plan, prepare_plan, start_blocked  # noqa: PLC0415
         from tests.test_catalog_menu import HOME, checked  # noqa: PLC0415
         from scripts import saved_observations as saved  # noqa: PLC0415
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        build_root(root, gum=True)
+        build_root(root, ("serve-menu.sh", "cluster-review.sh", "services-menu.sh", "why-not-start.sh"), gum=True)
         fixtures = root / "fixtures"
-        (root / "catalog.json").write_text(json.dumps({"entries": [
+        (root / "catalog.json").write_text(json.dumps(catalog_document(
             checked(home=HOME, local_state="ready"),
-            checked(spec_id=OTHER, model_id="org/other", home=HOME, local_state="ready")]}))
+            checked(spec_id=OTHER, model_id="org/other", home=HOME, local_state="ready"))))
         saved.save_changes(changes()[0], root / "cluster-changes.json", clock=lambda: utc(NOW))
         for key, document in (("inventory", OTHER_RUNNING),
                               ("prepare-plan", envelope(prepare_plan(("n0", "reuse"), ("n1", "reuse"),
@@ -881,6 +1498,52 @@ class BundledGumServe(BundledGum):
         exports = "".join(f"export {key}={shlex.quote(value)}\n" for key, value in root_environment(root).items())
         return root, exports + f'exec bash {shlex.quote(str(root / "scripts/serve-menu.sh"))}\n'
 
+    def test_enter_from_a_selected_recipe_cancels_without_opening_a_picker_or_changing_services(self):
+        from tests.test_serve_plan import SPEC
+        for mode in ("", " --ready"):
+            with self.subTest(mode=mode):
+                root, script = self.fixture()
+                script = ('export PULSAR_MENU_PARENT="Home › Models › Browse catalog › org/model"\n'
+                          + script.rstrip() + f"{mode} --selected-spec {SPEC}\n")
+                code, output = self.drive(script, b"\r", ready=b"Cancel", columns=100, rows=36)
+                self.assertEqual(code, 0, output)
+                screen = views(output, 36, 100)[-2]
+                self.assertIn("> Cancel", screen)
+                self.assertNotIn("Search by model name", output)
+                commands = (root / "pulsar.log").read_text().splitlines()
+                self.assertTrue(all("--json" in line for line in commands), commands)
+                self.assertEqual(f"start {SPEC} --dry-run --json" in commands, not mode)
+                self.assertFalse(any(line.startswith("stop ") for line in commands))
+
+    def test_enter_from_a_refused_start_never_retries_or_restarts_a_previous_service(self):
+        from tests.test_serve_menu import NOTHING_RUNNING
+        from tests.test_serve_plan import OTHER, SPEC, envelope
+        for stopped in (False, True):
+            with self.subTest(stopped=stopped):
+                root, script = self.fixture()
+                fixtures = root / "fixtures"
+                if stopped:
+                    (fixtures / "stop.inventory").write_text(json.dumps(NOTHING_RUNNING))
+                else:
+                    (fixtures / "inventory.json").write_text(json.dumps(NOTHING_RUNNING))
+                    (fixtures / "start-plan.json").write_text(json.dumps(envelope({"checks": []})))
+                    (fixtures / "start-plan.rc").write_text("0")
+                (fixtures / "start.1.rc").write_text("1")
+                (fixtures / "start.1.blockers").write_text(json.dumps({
+                    "blocker": "memory_warning", "stage": "check", "message": "memory warning",
+                    "detail": "spark-2 has 9 GiB free"}) + "\n")
+                # The first two selections approve only the original plan in the fixture.
+                code, output = self.drive(script, b"\r", ready=b"org/other",
+                                          then=[(b"Go ahead", b"\x1b[B\r"), (b"with less free memory", b"\r")])
+                self.assertEqual(code, 0, output)
+                screen = views(output, 24, 80)[-2]
+                self.assertIn("> Back", screen)
+                self.assertIn("  Start org/model with less free memory than recommended", screen)
+                self.assertEqual("  Start org/other again" in screen, stopped)
+                commands = (root / "pulsar.log").read_text().splitlines()
+                expected = [f"stop {OTHER}"] if stopped else []
+                self.assertEqual([line for line in commands if "--json" not in line], [*expected, f"start {SPEC}"])
+
     def test_the_serve_list_draws_its_cards_at_80_by_24(self):
         root, script = self.fixture()
         code, output = self.drive(script, b"\x1b", ready=b"running on spark-1")
@@ -889,12 +1552,312 @@ class BundledGumServe(BundledGum):
         self.assertIn("Serve a model", screen)
         self.assertIn("↑/↓ move · enter choose · esc back", screen)
         self.assertIn("> org/model", screen)
-        self.assertIn("    3 nodes · ready to start (checked 2 hours ago)", screen)
+        self.assertIn("    3 machines · ready to start (checked 2 hours ago)", screen)
         self.assertIn("  org/other", screen)
-        self.assertIn("    3 nodes · running on spark-1, spark-2, spark-3", screen)
+        self.assertIn("    3 machines · running on spark-1, spark-2, spark-3", screen)
         self.assertTrue(all(len(line) <= 80 for line in screen))
         # Only the inventory ran; nothing was approved.
         self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
+
+    def test_filter_editing_reuses_inventory_and_preserves_the_selected_spec(self):
+        from tests.test_serve_plan import OTHER
+        root, script = self.fixture()
+        code, output = self.drive("export PULSAR_MENU_PARENT=Home\n" + script,
+                                  b"\x1b[A" * 3 + b"\r", ready=b"running on spark-1", columns=100, rows=36, then=[
+            (b"esc cancel", b"OTHER\r"), (b"running on spark-1", b"\x1b[A" * 2 + b"\r"),
+            (b"Any machine count", b"\x1b[B\r"), (b"running on spark-1", b"\r"), (b"> Cancel", b"\x1b"),
+            (b"running on spark-1", b"\x1b[A\r"), (b"running on spark-1", b"\x03")])
+        self.assertEqual(code, 130, output)
+        screens = views(output, 36, 100)
+        filtered = [screen for screen in screens if "  Filter by machine count… (3)" in screen]
+        self.assertEqual(len(filtered), 2)
+        for screen in filtered:
+            self.assertIn("  Search by model name… (OTHER)", screen)
+            self.assertIn("> org/other", screen)
+            self.assertNotIn("  org/model", screen)
+        self.assertIn("  org/model", screens[-1])
+        self.assertIn("> org/other", screens[-1])
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), [
+            "inventory --json", f"model prepare {OTHER} --plan --json", f"image stage {OTHER} --plan --json",
+            f"start {OTHER} --dry-run --json"])
+
+    def test_an_empty_search_can_be_cleared_and_interrupted_without_a_plan(self):
+        root, script = self.fixture()
+        code, output = self.drive("export PULSAR_MENU_PARENT=Home\n" + script,
+                                  b"\x1b[A" * 3 + b"\r", ready=b"ready to start", rows=12, then=[
+            (b"esc cancel", b"--none\r"), (b"no matching recipes", b"\r"),
+            (b"ready to start", b"\x1b[A" * 3 + b"\r"), (b"esc cancel", b"\x03")])
+        self.assertEqual(code, 130, output)
+        self.assertIn("↑ to filters", output)
+        self.assertIn("> Clear filters — no matching recipes", output)
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
+
+    def test_diagnosis_wraps_words_inside_the_pager_at_32_columns(self):
+        from tests.test_serve_plan import SPEC, start_blocked
+        for style in ("never", "always"):
+            with self.subTest(style=style):
+                root, script = self.fixture()
+                (root / "fixtures/start-plan.json").write_text(json.dumps(start_blocked("node_unreachable")))
+                script = (f'unset NO_COLOR; export PULSAR_COLOR={style} PULSAR_MENU_PARENT="Home › Models"\n'
+                          + script.replace("/serve-menu.sh", "/why-not-start.sh").rstrip() + f" --selected-spec {SPEC}\n")
+                code, output = self.drive(script, b"q", ready=b"navigate", columns=32, rows=24,
+                                          then=[(b"esc back", b"\r")])
+                self.assertEqual(code, 0, output)
+                page = " ".join(ANSI_TEXT.sub("", output).replace("│", " ").split())
+                self.assertIn("did not answer over SSH", page)
+                self.assertIn("Check SSH identities compares the recorded identities with the machines that answer", page)
+                self.assertEqual((root / "pulsar.log").read_text().splitlines(), [f"start {SPEC} --dry-run --json"])
+
+    def test_a_short_diagnosis_opens_before_the_recovery_menu_on_a_short_terminal(self):
+        from tests.test_serve_plan import SPEC, start_blocked
+        root, script = self.fixture()
+        (root / "fixtures/start-plan.json").write_text(json.dumps(start_blocked("node_unreachable")))
+        script = ('export PULSAR_MENU_PARENT="Home › Models"\n'
+                  + script.replace("/serve-menu.sh", "/why-not-start.sh").rstrip() + f" --selected-spec {SPEC}\n")
+        code, output = self.drive(script, b"q", ready=b"navigate", columns=80, rows=12, then=[(b"> Back", b"\r")])
+        self.assertEqual(code, 0, output)
+        self.assertIn("did not answer over SSH", ANSI_TEXT.sub("", output))
+        self.assertIn("Check SSH identities", output)
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), [f"start {SPEC} --dry-run --json"])
+
+    def test_diagnosis_reviews_its_exact_recipe_then_returns_to_the_same_card(self):
+        from tests.test_serve_plan import OTHER
+        root, script = self.fixture()
+        script = ('export PULSAR_MENU_PARENT="Home › Help and troubleshooting"\n'
+                  + script.replace("/serve-menu.sh", "/why-not-start.sh"))
+        code, output = self.drive(script, b"\x1b[B\r", ready=b"3 machines", columns=110, rows=40, then=[
+            (b"> Back", b"\x1b[A" * 2 + b"\r"), (b"> Cancel", b"\x1b"),
+            (b"> Back", b"\x1b[A\r"), (b"> Back", b"\r"), (b"3 machines", b"\x03")])
+        self.assertEqual(code, 130, output)
+        self.assertIn("Home › Help and troubleshooting › Diagnose startup problems › org/other › Serve model", output)
+        self.assertIn("Previous result. Choose Check again", ANSI_TEXT.sub("", output))
+        self.assertEqual([line for screen in views(output, 40, 110) for line in screen if line.startswith("> ")],
+                         ["> org/model", "> Back", "> Cancel", "> Back", "> Back", "> org/other"])
+        dry_run = f"start {OTHER} --dry-run --json"
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), [
+            dry_run, "inventory --json", f"model prepare {OTHER} --plan --json",
+            f"image stage {OTHER} --plan --json", dry_run, dry_run])
+        self.assertNotIn("  Home", next(frame for frame in views(output, 40, 110) if "> Cancel" in frame))
+
+    def test_comparison_returns_to_details_then_cancel_then_the_selected_recipe(self):
+        root, script = self.fixture()
+        code, output = self.drive("export PULSAR_MENU_PARENT=Home\n" + script,
+                                  b"\x1b[B\r", ready=b"running on spark-1", columns=100, rows=36, then=[
+            (b"> Cancel", b"\x1b[A" * 2 + b"\r"), (b"> Recipe details", b"\x1b[B" * 2 + b"\r"),
+            (b"3 machines", b"\x1b"), (b"> Compare with another recipe", b"\x1b"),
+            (b"> Cancel", b"\x1b"), (b"running on spark-1", b"\x03")])
+        self.assertEqual(code, 130, output)
+        screens = views(output, 36, 100)
+        self.assertIn("Home › Serve a model › org/other › Details › Compare with another recipe", output)
+        # Ctrl+C leaves the last menu visible. Esc would erase it.
+        self.assertEqual([line for screen in screens for line in screen if line.startswith("> ")],
+                         ["> org/model", "> Cancel", "> Recipe details", "> org/model",
+                          "> Compare with another recipe", "> Cancel", "> org/other"])
+        for screen in screens:
+            if "> Cancel" in screen:
+                self.assertNotIn("  Home", screen)
+        commands = (root / "pulsar.log").read_text().splitlines()
+        self.assertTrue(all("--json" in line for line in commands), commands)
+        self.assertEqual(commands.count("inventory --json"), 1)
+
+    def test_home_from_an_unavailable_inventory_never_requests_a_retry(self):
+        root, script = self.fixture()
+        (root / "fixtures/inventory.json").write_text("null")
+        (root / "fixtures/inventory.rc").write_text("1")
+        script = ('export PULSAR_MENU_PARENT="Home › Help and troubleshooting › Diagnosis"\n'
+                  + script.replace("/serve-menu.sh", "/services-menu.sh"))
+        code, output = self.drive(script, b"\x1b[B\r", ready=b"> Back")
+        self.assertEqual(code, 90, output)
+        self.assertIn("  Home", views(output, 24, 80)[0])
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
+
+    def test_enter_declines_individual_and_global_stops_from_the_list(self):
+        from tests.test_catalog import stop_runner
+        from tests.test_services_menu import inventory, service, SPEC
+        for all_services in (False, True):
+            with self.subTest(all_services=all_services):
+                root, script = self.fixture()
+                log = stop_runner(root)
+                (root / "fixtures/inventory.json").write_text(json.dumps(inventory(service(SPEC))))
+                script = "export PULSAR_MENU_PARENT=Home\n" + script.replace("/serve-menu.sh", "/services-menu.sh")
+                stop = b"\x1b[A" * 2 + b"\r"
+                then = [] if all_services else [(b"Stop service", stop)]
+                then.append((b"machine-0", b"\r"))
+                if not all_services:
+                    then.append((b"> Stop service", b"\x1b"))
+                then.append((b"Stop all services", b"\x03"))
+                code, output = self.drive(script, stop if all_services else b"\r", ready=b"Stop all services",
+                                          columns=80, rows=24, then=then)
+                self.assertEqual(code, 130, output)
+                self.assertIn("> org/model running on", output)
+                preview = json.loads(log.read_text())
+                if all_services:
+                    self.assertEqual(preview, ["preview", "stop-all"])
+                else:
+                    self.assertEqual(preview, ["preview", "--reference", preview[2], "stop", SPEC])
+                    self.assertEqual(json.loads((root / "stop-selection.json").read_text()),
+                                     json.loads((root / "fixtures/inventory.json").read_text()))
+                self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
+
+    def test_one_line_of_logs_stays_visible_until_the_operator_returns(self):
+        from tests.test_services_menu import inventory, service
+        from tests.test_serve_plan import SPEC
+        root, script = self.fixture()
+        selected = service(SPEC, keys=("head",))
+        selected["ranks"][0].update(rank="single", container_id="d" * 64)
+        (root / "fixtures/inventory.json").write_text(json.dumps(inventory(selected)))
+        (root / "fixtures/logs.json").write_text("One line of output\n")
+        script = "export PULSAR_MENU_PARENT=Home\n" + script.replace("/serve-menu.sh", "/services-menu.sh")
+        code, out = self.drive(script, b"\r", ready=b"esc back", columns=80, rows=12, then=[
+            (b"esc back", b"\r"), (b"navigate", b"q"), (b"esc back", b"\x03")])
+        self.assertEqual(code, 130, out)
+        self.assertIn("One line of output", ANSI_TEXT.sub("", out))
+        self.assertIn("> View logs", views(out, 12, 80)[-1])
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json", f"logs {SPEC}"])
+
+    def test_a_short_service_screen_keeps_both_recipe_ids_and_can_reopen_the_report(self):
+        from tests.test_services_menu import inventory, service
+        from tests.test_serve_plan import SPEC
+        effective = "e" * 64
+        for columns, rows in ((80, 12), (32, 24)):
+            with self.subTest(columns=columns, rows=rows):
+                root, script = self.fixture()
+                document = inventory(dict(service(SPEC, matches=False), selected_spec_id=SPEC, spec_id=effective))
+                (root / "fixtures/inventory.json").write_text(json.dumps(document))
+                script = "export PULSAR_MENU_PARENT=Home\n" + script.replace("/serve-menu.sh", "/services-menu.sh")
+                code, out = self.drive(script, b"\r", ready=b"esc back", columns=columns, rows=rows, then=[
+                    (b"esc back", b"\x1b[A\r"), (b"navigate", b"q"), (b"esc back", b"\x1b"), (b"esc back", b"\x03")])
+                self.assertEqual(code, 130, out)
+                screen = " ".join(" ".join(views(out, rows, columns)[1]).split())
+                self.assertIn(f"Modified recipe · selected [{SPEC[:12]}] · effective [{effective[:12]}]", screen)
+                self.assertIn("Show report again", screen)
+                self.assertIn("> View logs", screen)
+                self.assertIn("Published", out)
+                self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
+
+    def test_switch_returns_to_the_same_service_then_the_same_list_item(self):
+        from tests.test_services_menu import inventory, service
+        from tests.test_serve_plan import SPEC, OTHER
+        root, script = self.fixture()
+        (root / "fixtures/inventory.json").write_text(json.dumps(inventory(service(SPEC), service(OTHER, port=8010))))
+        script = "export PULSAR_MENU_PARENT=Home\n" + script.replace("/serve-menu.sh", "/services-menu.sh")
+        code, output = self.drive(script, b"\x1b[B\r", ready=b"Stop all services", columns=100, rows=36, then=[
+            (b"> View logs", b"\x1b[B" * 5 + b"\r"), (b"3 machines", b"\x1b"),
+            (b"> Switch to another model", b"\x1b"), (b"Stop all services", b"\x03")])
+        self.assertEqual(code, 130, output)
+        self.assertIn("Home › Running services › org/other › Switch to another model", output)
+        screens = views(output, 36, 100)
+        self.assertIn("> Switch to another model…", screens[-2])
+        self.assertIn("> org/other running on spark-1, spark-2, spark-3 · port 8010", screens[-1])
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"])
+
+    def test_plan_approval_cannot_also_approve_the_stop(self):
+        from tests.test_catalog import stop_runner
+        from tests.test_serve_plan import OTHER
+        for action in ("switch", "restart"):
+            with self.subTest(action=action):
+                root, script = self.fixture()
+                log = stop_runner(root)
+                option = "--switch-from" if action == "switch" else "--restart"
+                script = f"export PULSAR_MENU_PARENT=Home\n{script.rstrip()} {option} {OTHER}\n"
+                steps = [(b"running on spark-1", b"\r")] if action == "switch" else []
+                label = b"Switch model" if action == "switch" else b"Restart service"
+                steps.extend([(label, b"\x1b[B\r"), (b"machine-0", b"\r"), (b"> Back", b"\r")])
+                code, output = self.drive(script, steps[0][1], ready=steps[0][0], then=steps[1:],
+                                          columns=120, rows=40)
+                self.assertEqual(code, 0, output)
+                self.assertIn("Stop cancelled.", output)
+                call = json.loads(log.read_text())
+                self.assertEqual(call[:2], ["preview", "--reference"])
+                self.assertEqual(call[-2:], [action, OTHER])
+                self.assertTrue(all("--json" in cmd for cmd in (root / "pulsar.log").read_text().splitlines()))
+
+    def test_a_short_switch_keeps_both_services_after_each_review_and_enter_cancels(self):
+        root, script = self.fixture()
+        code, output = self.drive(script, b"\r", ready=b"running on spark-1", rows=12, then=[
+            (b"Pulsar will:", b"q"), (b"> Cancel", b"\x1b[A\r"),
+            (b"Pulsar will:", b"q"), (b"> Cancel", b"\r"), (b"running on spark-1", b"\x03")])
+        self.assertEqual(code, 130, output)
+        decisions = output.split("\x1b[?1049l")[1:]
+        self.assertEqual(len(decisions), 2)
+        for decision in decisions:
+            screen = " ".join("\n".join(views(decision, 12, 80)[0]).split())
+            for label in ("Serve org/model on spark-1, spark-2 and spark-3",
+                          "Stop org/other on spark-1, spark-2 and spark-3", "model files are kept",
+                          "Start the service", "without a key", "stopped services stay down",
+                          "Step 2 is an estimate", "> Cancel", "Go ahead", "Show full plan"):
+                self.assertIn(label, screen)
+        commands = (root / "pulsar.log").read_text().splitlines()
+        self.assertTrue(all("--json" in line for line in commands), commands)
+        self.assertEqual(sum(line.startswith("start ") for line in commands), 1)
+
+    def test_shrinking_on_go_ahead_keeps_details_instead_of_approving_a_switch(self):
+        root, script = self.fixture()
+        code, output = self.drive(script, b"\r", ready=b"running on spark-1", rows=12, then=[
+            (b"Pulsar will:", b"q"), (b"> Cancel", b"\x1b[B"), (b"> Go ahead", (12, 44)),
+            (b"Approval unavailable", b""), (b"> Cancel", b"\x1b[B\r"),
+            (b"Recipe details", b"\x1b"), (b"Pulsar will:", b"q"),
+            (b"Approval unavailable", b""), (b"> Cancel", b"\x03")])
+        self.assertEqual(code, 130, output)
+        self.assertIn("Recipe details", output)
+        screen = "\n".join(views(output.rsplit("\x1b[?1049l", 1)[1], 12, 44)[0])
+        for label in ("Approval unavailable", "> Cancel", "Details", "Show full plan"):
+            self.assertIn(label, screen)
+        self.assertNotIn("Go ahead", screen)
+        commands = (root / "pulsar.log").read_text().splitlines()
+        self.assertTrue(all("--json" in line for line in commands), commands)
+        self.assertEqual(sum(line.startswith("start ") for line in commands), 1)
+
+    def test_a_short_blocked_plan_preserves_the_reason_and_details(self):
+        from tests.test_serve_plan import start_blocked
+        root, script = self.fixture()
+        (root / "fixtures" / "start-plan.json").write_text(json.dumps(start_blocked("prerequisite_failed")))
+        code, output = self.drive(script, b"\r", ready=b"running on spark-1", rows=12, then=[
+            (b"Planned steps:", b"q"), (b"> Cancel", b"\x1b[B\r"), (b"Recipe details", b"\x03")])
+        self.assertEqual(code, 130, output)
+        self.assertNotIn("Pulsar will:", output)
+        screen = "\n".join(views(output.rsplit("\x1b[?1049l", 1)[1], 12, 80)[0])
+        for label in ("Serve org/model", "Blocked: prerequisite_failed found.", "> Cancel", "Details", "Show full plan"):
+            self.assertIn(label, screen)
+        self.assertNotIn("Go ahead", screen)
+        commands = (root / "pulsar.log").read_text().splitlines()
+        self.assertTrue(all("--json" in line for line in commands), commands)
+
+    def test_a_long_plan_keeps_change_and_details_and_withholds_both_ways_to_run(self):
+        from tests.test_serve_menu import NeedsEverything, root_environment
+        harness = NeedsEverything()
+        self.addCleanup(harness.doCleanups)
+        harness.setUp()
+        root = harness.root
+        (root / "scripts" / "ui.sh").write_text((ROOT / "scripts" / "ui.sh").read_text())
+        exports = "".join(f"export {key}={shlex.quote(value)}\n" for key, value in root_environment(root).items())
+        script = exports + f'exec bash {shlex.quote(str(root / "scripts/serve-menu.sh"))}\n'
+        code, output = self.drive(script, b"\r", ready=b"running on spark-1", rows=12, then=[
+            (b"Pulsar will:", b"q"), (b"> Cancel", b"\x1b[B\r"), (b"Change the plan", b"\x03")])
+        self.assertEqual(code, 130, output)
+        screen = "\n".join(views(output.rsplit("\x1b[?1049l", 1)[1], 12, 80)[0])
+        for label in ("Approval unavailable", "> Cancel", "Change…", "Details", "Show full plan"):
+            self.assertIn(label, screen)
+        self.assertNotIn("Go ahead", screen)
+        self.assertNotIn("Get it ready", screen)
+        self.assertEqual(harness.ran(), [])
+
+    def test_the_stop_before_a_cluster_change_keeps_the_service_visible_at_cancel(self):
+        from scripts import saved_observations as saved
+        from tests.test_serve_menu import OTHER_RUNNING, changes, NOW, utc
+        root, script = self.fixture()
+        saved.save_changes(changes(missing=["n2"])[0], root / "cluster-changes.json", clock=lambda: utc(NOW))
+        (root / "service-inventory.json").write_text(json.dumps({**OTHER_RUNNING, "generated_at": utc(NOW)}))
+        code, output = self.drive(script, b"q", ready=b"navigate", rows=12, then=[
+            (b"Stop the running", b"\x1b[A\r"), (b"Pulsar will:", b"q"), (b"> Cancel", b"\r")])
+        self.assertEqual(code, 0, output)
+        screen = "\n".join(views(output.rsplit("\x1b[?1049l", 1)[1], 12, 80)[0])
+        for label in ("Stop org/other on spark-1, spark-2, spark-3", "model files are kept",
+                      "without the missing machines", "SSH fingerprints", "Stopped services stay down",
+                      "> Cancel", "Show full plan"):
+            self.assertIn(label, screen)
+        commands = (root / "pulsar.log").read_text().splitlines()
+        self.assertTrue(all("--json" in line for line in commands), commands)
 
     def test_a_plan_prints_above_its_choices_with_the_cursor_on_cancel_at_80_by_24(self):
         root, script = self.fixture()
@@ -913,6 +1876,30 @@ class BundledGumServe(BundledGum):
         self.assertTrue(all(len(line) <= 80 for line in plan))
         commands = (root / "pulsar.log").read_text().splitlines()
         self.assertFalse([line for line in commands if "--json" not in line], commands)
+
+    def test_how_to_connect_keeps_the_request_copyable_on_a_narrow_screen(self):
+        from scripts import connect_card
+        from tests.test_catalog_menu import checked
+        from tests.test_service_verification import Scenario, inventory
+        case = Scenario()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        cluster = case.cluster
+        spec, plan, _ = case.service(1, [0])
+        entry = checked(spec_id=spec["spec_id"], geometry={"nodes": 1, "tp": 1, "pp": 1})
+        root, script = self.fixture()
+        (root / "catalog.json").write_text(json.dumps({"entries": [entry]}))
+        (root / "fixtures/inventory.json").write_text(json.dumps(inventory(cluster)))
+        (root / "topology.json").write_text(json.dumps(cluster.topology))
+        before = "export PULSAR_MENU_PARENT=Home PULSAR_MODEL_LIBRARY_DIR=" + shlex.quote(str(cluster.store.root))
+        script = script.replace("/serve-menu.sh", "/services-menu.sh").replace("exec bash ", before + "\nexec bash ")
+        code, output = self.drive(script, b"\r", ready=b"esc back", columns=44, rows=24, then=[
+            (b"esc back", b"\x1b[B\r"), (b"Continue", b"\r"), (b"esc back", b"\x03")])
+        self.assertEqual(code, 130, output)
+        card = connect_card.card(dict(plan, api_url=f"http://127.0.0.1:{plan['port']}"))
+        request = "\n".join(card[card.index("First request:"):])
+        self.assertIn(request, ANSI_TEXT.sub("", output).replace("\r", ""))
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["inventory --json"] * 2)
 
     def test_running_services_draws_its_card_above_its_choices_at_80_by_24(self):
         import shlex
@@ -952,25 +1939,137 @@ class BundledGumModels(BundledGum):
     """Models and disk space… with real Gum over fixture records and the ./pulsar double: Esc leaves
     every screen, so nothing is approved."""
 
-    def fixture(self):
-        import shlex
-        from tests.test_models_page import budget, files, ready_model, recipe  # noqa: PLC0415
+    def fixture(self, *, session=False):
+        from tests.test_models_page import budget, files, purge_preview, ready_model, recipe  # noqa: PLC0415
         from model_library.state import now
         from tests.test_serve_menu import build_root, root_environment  # noqa: PLC0415
         from tests.test_serve_plan import envelope  # noqa: PLC0415
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        build_root(root, ("models-menu.sh", "serve-menu.sh"), gum=True)
+        menus = ("models-menu.sh", "serve-menu.sh")
+        if session:
+            menus += ("home.sh", "storage_overview.py", "menu_session.py", "setup_status.py")
+        build_root(root, menus, gum=True)
         (root / "catalog.json").write_text(json.dumps({"entries": [recipe()]}))
         current_files = dict(files([ready_model()]), observed_at=now())
         for key, document in (("files", envelope(current_files)), ("budget", envelope(budget())),
-                              ("purge-plan", envelope({"plan": {
-                                  "kind": "pulsar-purge-plan", "eligible": True, "blockers": [], "views": [],
-                                  "actions": [{"node_id": "n1", "action": "remove-copy"},
-                                              {"node_id": "n2", "action": "remove-copy"}]},
-                                  "incomplete_preparations": []}))):
+                              ("purge-plan", purge_preview(("n0", "release-binding"), ("n1", "remove-copy"),
+                                                           ("n2", "remove-copy")))):
             (root / "fixtures" / f"{key}.json").write_text(json.dumps(document))
         exports = "".join(f"export {key}={shlex.quote(value)}\n" for key, value in root_environment(root).items())
+        if session:
+            from tests.test_setup_status import schema2_enrolled
+            topology = schema2_enrolled(3, hostnames=["spark-1", "spark-2", "spark-3"])
+            (root / "topology.json").write_text(json.dumps(topology))
+            return root, exports + f'exec python3 {shlex.quote(str(root / "scripts/menu_session.py"))}\n'
         return root, exports + f'exec bash {shlex.quote(str(root / "scripts/models-menu.sh"))}\n'
+
+    def test_storage_arrows_open_actions_and_return_without_any_management_key_or_new_scan(self):
+        for down in (b"\x1bOB", b"\x1b[B"):
+            with self.subTest(down=down):
+                root, script = self.fixture(session=True)
+                code, output = self.drive(script, b"\x1b[B" * 3 + b"\r", ready=b"esc exit", columns=120, rows=40, then=[
+                    (b"Disk usage by machine", down * 2 + b"\r"), (b"> Remove org/model", b"\x1b"),
+                    (b"> Free up space", b"q"), (b"esc exit", b"\x1b")])
+                self.assertEqual(code, 0, output)
+                titles = [line[line.index("Home › Storage"):].strip() for line in ANSI_TEXT.sub("", output).splitlines()
+                          if "Home › Storage" in line]
+                self.assertEqual(titles, ["Home › Storage", "Home › Storage › Free up space", "Home › Storage"])
+                self.assertIn("> Storage…", ANSI_TEXT.sub("", output).rsplit("Pulsar Inference Stack", 1)[1])
+                self.assertEqual((root / "pulsar.log").read_text().splitlines(),
+                                 ["model files --json", "model budget --json"])
+                self.assertEqual(list(root.glob("pulsar-menu-*")), [])
+
+    def test_browsing_in_a_new_session_and_after_storage_never_adds_a_machine_request(self):
+        for prior in (False, True):
+            with self.subTest(storage=prior):
+                root, script = self.fixture(session=True)
+                (root / "scripts/model-storage.sh").write_text((ROOT / "scripts/model-storage.sh").read_text())
+                (root / "scripts/lib.sh").write_text(":\n")
+                # One fixture entry serves both list and show. Use the real catalog menu with the command double.
+                python = root / "bin/python3"
+                python.write_text(python.read_text().replace("list) exec cat", "list|show) exec cat"))
+                pulsar = root / "pulsar"
+                pulsar.write_text(pulsar.read_text().replace(
+                    '  "models list"|', '  "models menu") PULSAR_CATALOG_READ=pulsar exec bash '
+                    '"$(dirname "$0")/scripts/model-storage.sh" menu ;;\n  "models list"|'))
+                stages = [(b"esc exit", b"\x1b[B" * 3 + b"\r"), (b"Disk usage by machine", b"\r"),
+                          (b"Capacity", b"q"), (b"File inventory", b"q")] if prior else []
+                stages += [(b"esc exit", (b"\x1b[A" if prior else b"\x1b[B" * 2) + b"\r"),
+                           (b"Checks files", b"\r"), (b"Search by model name", b"\r"),
+                           (b"> View recipe", b"\x1b"), (b"Check running services", b"\x1b"),
+                           (b"Checks files", b"\x1b"), (b"esc exit", b"\x1b")]
+                code, output = self.drive(script, stages[0][1], ready=stages[0][0], then=stages[1:], columns=110, rows=42)
+                self.assertEqual(code, 0, output)
+                log = root / "pulsar.log"
+                self.assertEqual(log.read_text().splitlines() if log.exists() else [],
+                                 ["model files --json", "model budget --json"] if prior else [])
+                self.assertEqual(list(root.glob("pulsar-menu-*")), [])
+
+    def test_storage_details_and_back_when_the_shared_cache_is_unavailable(self):
+        root, script = self.fixture(session=True)
+        unusable = root / "no-cache"
+        unusable.touch()
+        script = script.replace("exec python3", f"export PULSAR_MODEL_LIBRARY_DIR={shlex.quote(str(unusable))}\nexec python3")
+        code, output = self.drive(script, b"\x1b[B" * 3 + b"\r", ready=b"esc exit", columns=80, rows=24, then=[
+            (b"Disk usage by machine", b"\r"), (b"Capacity", b"q"), (b"File inventory", b"q"), (b"esc exit", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        self.assertIn("Direct check", output)
+        self.assertIn("Used or reserved", output)
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["model files --json", "model budget --json"])
+        self.assertEqual(list(root.glob("pulsar-menu-*")), [])
+
+    def test_storage_falls_back_if_the_collector_can_open_the_lock_but_cannot_publish(self):
+        root, script = self.fixture(session=True)
+        overview = root / "scripts/storage_overview.py"
+        overview.write_text(overview.read_text().replace("        atomic_json(cache.directory /",
+                                                       '        raise OSError("cannot publish")\n'
+                                                       '        atomic_json(cache.directory /'))
+        code, output = self.drive(script, b"\x1b[B" * 3 + b"\r", ready=b"esc exit", columns=80, rows=24, then=[
+            (b"Direct check", b"\r"), (b"Capacity", b"q"), (b"File inventory", b"q"), (b"esc exit", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(),
+                         ["model files --json", "model files --json", "model budget --json"])
+        self.assertEqual(list(root.glob("pulsar-menu-*")), [])
+
+    def test_archives_without_a_location_default_to_back_and_preserve_the_storage_selection(self):
+        root, script = self.fixture(session=True)
+        code, output = self.drive(script, b"\x1b[B" * 3 + b"\r", ready=b"esc exit", columns=120, rows=40, then=[
+            (b"Disk usage by machine", b"\x1b[B" * 4 + b"\r"),
+            (b"Set archive location", b"\r"), (b"Disk usage by machine", b"q"), (b"esc exit", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        plain = ANSI_TEXT.sub("", output)
+        self.assertIn("> Back", plain)
+        self.assertIn("> Archives", plain)
+        self.assertNotIn("Verify backups", plain)
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["model files --json", "model budget --json"])
+        self.assertFalse((root / ".env").exists())
+
+    def test_home_from_archive_verification_skips_archives_and_the_overview(self):
+        root, script = self.fixture(session=True)
+        archive = root / "archive"
+        archive.mkdir()
+        script = script.replace("exec python3 ", f"export PULSAR_COLD_ROOT={shlex.quote(str(archive))}\nexec python3 ")
+        code, output = self.drive(script, b"\x1b[B" * 3 + b"\r", ready=b"esc exit", columns=120, rows=40, then=[
+            (b"Disk usage by machine", b"\x1b[B" * 4 + b"\r"),
+            (b"Verify backups", b"\x1b[B" * 2 + b"\r"), (b"> Back", b"\x1b[A\r"), (b"esc exit", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        after = ANSI_TEXT.sub("", output).split("Home › Storage › Archives › Verify backups", 1)[1]
+        self.assertNotIn("Home › Storage", after)
+        self.assertIn("> Storage…", after)
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(), ["model files --json", "model budget --json"])
+        self.assertEqual(list(root.glob("pulsar-menu-*")), [])
+
+    def test_cancel_restores_the_serving_copies_then_free_up_space(self):
+        from tests.test_serve_plan import SPEC
+        root, script = self.fixture()
+        script = 'export PULSAR_MENU_PARENT="Home › Models"\n' + script
+        code, output = self.drive(script, b"\x1b[B" * 4 + b"\r", ready=b"Look again", rows=32, then=[
+            (b"> Remove org/model", b"\x1b[B\r"), (b"> Cancel", b"\x1b"),
+            (b"> Remove org/model from spark-2 and spark-3", b"\x1b"), (b"> Free up space", b"\x1b")])
+        self.assertEqual(code, 0, output)
+        self.assertIn("Home › Models › Models and disk space › Free up space", output)
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(),
+                         ["model files --json", "model budget --json", f"model purge {SPEC} --plan --json"])
 
     def test_the_page_draws_room_and_models_above_its_choices_on_a_short_terminal(self):
         root, script = self.fixture()
@@ -1052,13 +2151,14 @@ class BundledGumModels(BundledGum):
             ready_model(), entry(OTHER_FILES, "org/other", [home("n0")], 60 * G, specs=[OTHER])]))))
         (root / "fixtures" / "move-plan.json").write_text(json.dumps(envelope({
             "kind": "pulsar-home-move-plan", "source_node": "n0", "destination_node": "n1",
+            "snapshot_manifest_id": OTHER_FILES,
             "transfer_route": "direct-ssh-roce"})))
         for columns in (80, 60):
             with self.subTest(columns=columns):
                 (root / "pulsar.log").unlink(missing_ok=True)
                 code, output = self.drive(script, b"\x1b[B\x1b[B\r", ready=b"Look again", columns=columns, rows=30,
                                           then=[(b"> Move org/other from spark-1", b"\r"),
-                                                (b"Which node should keep the files?", b"\r"),
+                                                (b"Which machine should keep the files?", b"\r"),
                                                 (b"> Cancel", b"\x1b"), (b"> Move org/other from spark-1", b"\x1b"),
                                                 (b"Look again", b"\x1b")])
                 self.assertEqual(code, 0, output)
@@ -1067,7 +2167,7 @@ class BundledGumModels(BundledGum):
                 self.assertIn("Move a model to another node", page)
                 self.assertTrue(any(line.startswith("  org/model (212 GiB) stays on spark-1: its copies") for line in page),
                                 "\n".join(page))
-                asked = next(shot for shot in shots if "Which node should keep the files?" in shot)
+                asked = next(shot for shot in shots if "Which machine should keep the files?" in shot)
                 self.assertIn("> spark-2 (1.80 TiB free after its reserve)", asked, "\n".join(asked))
                 self.assertIn("  spark-3 (1.80 TiB free after its reserve)", asked)
                 plan = next(shot for shot in shots if "> Cancel" in shot)
@@ -1089,9 +2189,53 @@ class BundledGumModels(BundledGum):
         code, output = self.drive(script, b"\r", ready=b"Look again", columns=columns, rows=30,
                                   then=[(b"Which model on Hugging Face?", NEW.encode() + b"\r"),
                                         (b"Which commit, branch or tag", b"main\r"),
-                                        (b"Which node should keep the files?", b"\x1b[B\r"),
+                                        (b"Which machine should keep the files?", b"\x1b[B\r"),
                                         (b"> Cancel", b"\x1b"), (b"Look again", b"\x1b")])
         return root, code, output
+
+    def test_a_path_wrapping_over_many_rows_goes_to_the_viewer_before_approval(self):
+        # The path is a single, copyable command argument. Physical lines
+        # alone would put Yes on a page that has lost the reviewed model.
+        script = r'''
+. "$REPO_DIR/scripts/ui.sh"
+review_plan "Download a model" 2 "Cancel" "Download 212 GiB to spark-2" python3 -c '
+import sys
+print("Download org/model at commit abcdef012345 to spark-2")
+if "--brief" in sys.argv:
+    print("Save its manifest.")
+else:
+    print("/fixture/" + "a" * 488 + "/files.json")
+print("Nothing starts.")'
+echo "CHOICE=$PLAN_CHOICE"
+'''
+        for keys, index in ((b"\r", 0), (b"\x1b[B\r", 1)):
+            with self.subTest(index=index):
+                code, output = self.drive(script, b"q", ready=b"navigate", columns=80, rows=12,
+                                          then=[(b"> Cancel", keys)])
+                self.assertEqual(code, 0, output)
+                self.assertIn(f"CHOICE={index}", output)
+                screen = views(output.rsplit("\x1b[?1049l", 1)[1], 12, 80)[0]
+                self.assertIn("Download org/model at commit abcdef012345 to spark-2", screen)
+                self.assertIn("Save its manifest.", screen)
+                self.assertIn("> Cancel", screen)
+
+    def test_a_short_download_decision_keeps_the_revision_and_node_after_the_preview(self):
+        from tests.test_models_menu import NEW, DownloadWithoutARecipe, acquire_plan
+        root, script = self.fixture()
+        (root / "fixtures" / "acquire-plan.json").write_text(json.dumps(acquire_plan()))
+        code, output = self.drive(script, b"q", ready=b"navigate", columns=80, rows=12, then=[
+            (b"Download a model", b"\r"), (b"Which model on Hugging Face?", NEW.encode() + b"\r"),
+            (b"Which commit, branch or tag", b"main\r"), (b"Which machine should keep the files?", b"\x1b[B\r"),
+            (b"Pulsar will:", b"q"), (b"> Cancel", b"\r"), (b"navigate", b"\x03")])
+        self.assertEqual(code, 130, output)
+        screen = next(view for view in views(output, 12, 80) if "> Cancel" in view)
+        text = " ".join("\n".join(screen).split())
+        for label in (f"Download {NEW} at commit cccccccccccc to spark-2", "212 GiB", "Save a new manifest.",
+                      "Nothing is prepared for serving and nothing starts.", "> Cancel", "Show full plan"):
+            self.assertIn(label, text)
+        self.assertEqual((root / "pulsar.log").read_text().splitlines(),
+                         ["model files --json", "model budget --json", DownloadWithoutARecipe.PLAN])
+        self.assertFalse((root / ".pulsar" / "manifests").exists())
 
     def test_a_download_without_a_recipe_asks_in_plain_words_and_starts_on_cancel(self):
         from tests.test_models_menu import COMMIT, NEW  # noqa: PLC0415
@@ -1103,7 +2247,7 @@ class BundledGumModels(BundledGum):
                 asked = "\n".join(line for shot in shots for line in shot)
                 # Without colour the example is said above the field, never drawn in it.
                 for line in ("Which model on Hugging Face?", "Example: ORG/NAME", "Example: main",
-                             "Which node should keep the files?", "> spark-1"):
+                             "Which machine should keep the files?", "> spark-1"):
                     self.assertIn(line, asked)
                 plan = next(shot for shot in shots if "> Cancel" in shot)
                 text = "\n".join(plan)
@@ -1118,6 +2262,45 @@ class BundledGumModels(BundledGum):
                                   f"model acquire --model-id {NEW} --model-commit main --node spark-2 --plan --json"])
                 self.assertFalse((root / ".pulsar").exists())
                 self.assertNotIn(COMMIT + " --yes", output)
+
+    def test_removal_keeps_its_scope_and_cancel_after_each_full_preview(self):
+        from tests.test_serve_plan import SPEC
+        for columns, rows in ((80, 12), (32, 24)):
+            with self.subTest(columns=columns, rows=rows):
+                root, script = self.fixture()
+                code, output = self.drive(script, b"q", ready=b"navigate", rows=rows, columns=columns, then=[
+                    (b"Download a model", b"\x1b[B" * 4 + b"\r"), (b"What can go", b"q"),
+                    (b"> Remove org/model", b"\r"), (b"Pulsar will:", b"q"),
+                    (b"> Cancel", b"\x1b[B\x1b[B\r"), (b"Pulsar will:", b"q"),
+                    (b"> Cancel", b"\r"), (b"What can go", b"\x03")])
+                self.assertEqual(code, 130, output)
+                decisions = [part.split("\x1b[?1049h", 1)[0] for part in output.split("\x1b[?1049l")
+                             if "> Cancel" in part]
+                self.assertEqual(len(decisions), 2)
+                for decision in decisions:
+                    # Check the first visible view, before moving the cursor.
+                    screen = " ".join("\n".join(views(decision, rows, columns)[0]).split())
+                    for label in ("Remove org/model from the cluster", "spark-2 and spark-3 (424 GiB)",
+                                  "home of the model files on spark-1 (212 GiB)", "no verified archive",
+                                  "downloading it again", "No archive is deleted", "> Cancel", "Show full plan"):
+                        self.assertIn(label, screen)
+                self.assertEqual((root / "pulsar.log").read_text().splitlines(),
+                                 ["model files --json", "model budget --json", f"model purge {SPEC} --plan --json"])
+
+    def test_shrinking_a_removal_on_go_ahead_allows_only_cancel_and_full_review(self):
+        root, script = self.fixture()
+        code, output = self.drive(script, b"q", ready=b"navigate", rows=12, then=[
+            (b"Download a model", b"\x1b[B" * 4 + b"\r"), (b"What can go", b"q"),
+            (b"> Remove org/model", b"\r"), (b"Pulsar will:", b"q"),
+            (b"> Cancel", b"\x1b[B"), (b"> Go ahead", (12, 44)), (b"> Cancel", b"\x03")])
+        self.assertEqual(code, 130, output)
+        self.assertIn("Approval unavailable", output)
+        drawn = output[output.rindex("Approval unavailable"):]
+        screen = views(drawn, 12, 44)[0]
+        self.assertIn("> Cancel", screen)
+        self.assertIn("  Show full plan", screen)
+        self.assertNotIn("Go ahead", drawn)
+        self.assertTrue(all("--json" in command for command in (root / "pulsar.log").read_text().splitlines()))
 
     def test_a_free_up_space_plan_prints_above_its_choices_with_the_cursor_on_cancel(self):
         root, script = self.fixture()

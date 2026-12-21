@@ -13,6 +13,7 @@ import sys
 
 from release_spec import load_spec
 from release_spec.serving import required_snapshots
+from .file_discovery import MISSING_STAGE
 from .integrity import StorageError, verify_manifest
 from .state import Store, now, validate_home, validate_view
 
@@ -107,10 +108,22 @@ def combine(saved: dict, observations: list[dict]) -> dict:
         unidentified = []
         for item in (files or {}).get("unidentified", []):
             if item.get("kind") == "incomplete":
-                # Purge checks a recorded preparation's staging folder for mounts before deleting anything.
+                targets = [item["path"]]
+                if item.get("acquisition"):
+                    from .acquisition import overlaps_acquisition, paths
+                    stage = Path(item["path"])
+                    _, record = paths(stage.parents[1], item["acquisition"]["acquisition_id"])
+                    targets.append(str(record))
+                    # The observed payload can replace a different saved path in the joined location below.
+                    if any(row["node_id"] == node_id and overlaps_acquisition(row, (stage, record))
+                           for rows in (saved["homes"], saved["views"]) for row in rows):
+                        item = {**item, "reason": "another managed location references this acquisition"}
+                        item.pop("acquisition")
+                        item["kind"] = "home"
                 item = {**item, "container_references": None if containers is None else [
                     container for container in containers
-                    if _covering_mount({"hub_path": item["path"], "path": item["path"]}, container["mounts"]) is not None]}
+                    if any(_covering_mount({"hub_path": target, "path": target}, container["mounts"]) is not None
+                           for target in targets)]}
             unidentified.append(item)
         node = {"node_id": node_id, "hostname": observation["hostname"], "observed_at": (files or {}).get("observed_at"),
                 "status": "observed" if files is not None else "unknown",
@@ -295,11 +308,13 @@ def _freed(estimate: dict) -> int | None:
     return sum(values) if all(type(value) is int for value in values) else None
 
 
-def _mount_fixes(entries: list[dict], nodes: list[dict], spec_id: str, catalog: dict[str, str]) -> list[str]:
+def _mount_fixes(entries: list[dict], nodes: list[dict], spec_id: str, catalog: dict[str, str],
+                 *, management: bool = False) -> list[str]:
     """What clears each container that mounts this spec's files or unfinished copies, by who started
     it, as the purge plan's blocker details tell them apart. CATALOG maps catalog spec IDs to model IDs."""
     from .planning import CONF_LABEL, MANAGED_LABEL, SELECTED_SPEC_LABEL, SPEC_LABEL
     fixes = []
+    inventory = "Detailed inventory" if management else "Live service inventory"
     mounted = [location for entry in entries for location in entry["locations"]
                if any(binding.get("spec_id") == spec_id for binding in location.get("bindings") or [])]
     for location in [*mounted, *_unfinished(nodes, spec_id)]:
@@ -308,12 +323,15 @@ def _mount_fixes(entries: list[dict], nodes: list[dict], spec_id: str, catalog: 
             owner = (labels.get(SELECTED_SPEC_LABEL) or labels.get(CONF_LABEL) or labels.get(SPEC_LABEL)
                      if labels.get(MANAGED_LABEL) == "true" else None)
             if owner == spec_id:
-                fix = "Choose Stop first"
+                fix = "Choose Stop service first" if management else "Choose Stop first"
             elif owner in catalog:
-                fix = ("Stop " + (catalog[owner] or "[" + owner[:12] + "]")
-                       + " first, from its own recipe or Live service inventory")
+                if management:
+                    name = f"{catalog[owner] or ''} [{owner[:id_width(catalog)]}]".strip()
+                else:
+                    name = catalog[owner] or "[" + owner[:12] + "]"
+                fix = f"Stop {name} first, from its own recipe or {inventory}"
             elif labels.get(MANAGED_LABEL) == "true":
-                fix = "Stop it from Live service inventory first"
+                fix = f"Stop it from {inventory} first"
             else:
                 fix = "A container Pulsar did not start mounts the files; remove it outside Pulsar first"
             if fix not in fixes:
@@ -322,18 +340,24 @@ def _mount_fixes(entries: list[dict], nodes: list[dict], spec_id: str, catalog: 
 
 
 def purge_line(entry: dict, spec_id: str, nodes: list[dict], catalog: dict[str, str] | None = None,
-               snapshots: list[dict] | None = None) -> str:
+               snapshots: list[dict] | None = None, *, management: bool = False) -> str:
     """One sentence on what Purge through SPEC_ID would free from this snapshot, or why it would not run.
     CATALOG maps the catalog's spec IDs to model IDs, to name another spec's service; SNAPSHOTS are
     the inventory's snapshots, since Purge covers every snapshot the spec has copies of."""
     from .render import short_size
-    catalog = {value["spec_id"]: value.get("model_id") for value in entry["catalog_specs"]} | (catalog or {})
+    if catalog is None and management and snapshots:
+        catalog = _catalog_models(snapshots)
+    catalog = _catalog_models([entry]) | (catalog or {})
     hostnames = {node["node_id"]: node["hostname"] for node in nodes}
     def named(identities):
         return ", ".join(hostnames.get(node, node) for node in identities)
     estimate = purge_estimate(entry, spec_id, nodes, snapshots)
     members = _spec_snapshots(entry, spec_id, snapshots)
-    subject = "Purge via [" + spec_id[:12] + "]"
+    operation = "Removing serving copies for" if management else "Purge via"
+    width = id_width(catalog) if management else 12
+    prefix = spec_id[:width]
+    subject = f"{operation} [{prefix}]"
+    noun = "file set" if management else "snapshot"
     def where(key):
         """Each node for KEY once, noting where the blocker lies when it is not this snapshot's copy."""
         notes = {}
@@ -344,26 +368,27 @@ def purge_line(entry: dict, spec_id: str, nodes: list[dict], catalog: dict[str, 
                 found = _blockers(member, spec_id)[key]
                 name = next((value.get("snapshot") for value in member["catalog_specs"]
                              if value["spec_id"] == spec_id), None)
-                note = ("this snapshot" if member is entry
-                        else "its " + (name + " snapshot" if name else "other snapshot"))
+                note = ("this " + noun if member is entry else f"its {name or 'other'} {noun}")
             for node in found:
                 notes.setdefault(node, [])
                 if note not in notes[node]:
                     notes[node].append(note)
         # This snapshot's own copy needs no note unless the node also has another.
-        return ", ".join(named([node]) + ("" if place == ["this snapshot"] else " (" + ", ".join(place) + ")")
+        return ", ".join(named([node]) + ("" if place == ["this " + noun] else " (" + ", ".join(place) + ")")
                          for node in ordered(notes) for place in [notes[node]])
     def ordered(identities):
         order = [node["node_id"] for node in nodes]
         return sorted(dict.fromkeys(identities), key=lambda node: order.index(node) if node in order else len(order))
     # Purge refuses the whole spec while any copy is mounted or pinned: say so, and what clears it.
-    causes = [word + where(key) for key, word in (("in_use_on", "in use on "), ("pinned_on", "pinned on "))
+    pin = "protected on " if management else "pinned on "
+    causes = [word + where(key) for key, word in (("in_use_on", "in use on "), ("pinned_on", pin))
               if estimate[key]]
     if causes:
-        fixes = _mount_fixes(members, nodes, spec_id, catalog) if estimate["in_use_on"] else []
+        fixes = _mount_fixes(members, nodes, spec_id, catalog, management=management) if estimate["in_use_on"] else []
         text = "; ".join(fixes)
         if estimate["pinned_on"]:
-            text = text + ", then Unpin prepared copies" if text else "Choose Unpin prepared copies first"
+            action = "Remove protection" if management else "Unpin prepared copies"
+            text = text + ", then " + action if text else f"Choose {action} first"
         return subject + " is blocked: " + "; ".join(causes) + ". " + text + "."
     freeing = estimate["bytes_by_node"]
     values = list(freeing.values())
@@ -378,7 +403,11 @@ def purge_line(entry: dict, spec_id: str, nodes: list[dict], catalog: dict[str, 
         return subject + " " + WOULD_FREE + " " + amount + " on " + named(freeing) + "."
     if not any(binding.get("spec_id") == spec_id for location in entry["locations"]
                for binding in location.get("bindings") or []):
+        if management:
+            return f"No serving copies of this file set are recorded for [{prefix}]."
         return subject + ": no prepared copies of this snapshot are recorded for it."
+    if management:
+        return f"{subject} would free no space. Original files and copies shared with other specs stay."
     return (subject + " " + WOULD_FREE + " no space: it only releases the home or copies other specs share, "
             "and their files stay.")
 
@@ -439,6 +468,17 @@ def placement(entry: dict, node: dict, *, compact: bool = False, codes: bool = F
     return "; ".join(_words(item) for item in locations)
 
 
+def _catalog_models(entries: list[dict]) -> dict[str, str]:
+    """Include other file sets so every recipe prefix agrees with the blocking service hint."""
+    return {spec["spec_id"]: spec.get("model_id") for entry in entries for spec in entry["catalog_specs"]}
+
+
+def id_width(ids, minimum: int = 12) -> int:
+    """Keep adjacent IDs distinct after sorting, even when the usual prefixes match."""
+    keys = sorted(set(ids))
+    return max([minimum, *(len(os.path.commonprefix([a, b])) + 1 for a, b in zip(keys, keys[1:]))])
+
+
 def _labels(entries: list[dict]) -> list[str]:
     """Row labels without the org, which every row of a table shares in practice; a label keeps it
     when another row would otherwise read the same."""
@@ -469,7 +509,7 @@ def _key(keys: list[str], codes: bool) -> str:
     return ("; " if codes else " · ").join(entries)
 
 
-def _table(entries: list[dict], nodes: list[dict], width: int) -> tuple[list[str], str]:
+def _table(entries: list[dict], nodes: list[dict], width: int, *, file_set_width: int = 0) -> tuple[list[str], str]:
     """The model-by-node table and its key: words when they fit, short codes when they do not,
     and ([], "") when even the codes leave the first column under 16 columns."""
     from .render import short_size
@@ -477,9 +517,15 @@ def _table(entries: list[dict], nodes: list[dict], width: int) -> tuple[list[str
         return [], ""
     labels = _labels(entries)
     headers = ["Model snapshot", "Size per copy", *[node["hostname"] for node in nodes]]
+    if file_set_width:
+        headers.insert(1, "File set")
     for codes in (False, True):
         cells = [[short_size(entry["payload_bytes"]), *[placement(entry, node, compact=True, codes=codes)
                                                          for node in nodes]] for entry in entries]
+        if file_set_width:
+            # Only the model column can shrink. A cut prefix could identify another file set.
+            for entry, row in zip(entries, cells):
+                row.insert(0, entry["snapshot_manifest_id"][:file_set_width])
         rows = [headers, *[[label, *row] for label, row in zip(labels, cells)]]
         widths = [max(len(row[column]) for row in rows) for column in range(len(headers))]
         room = width - sum(widths[1:]) - 2 * (len(widths) - 1)
@@ -538,7 +584,7 @@ def _budget(out, budget: tuple[list | None, str | None], nodes: list[dict]) -> N
 
 
 def render(document: dict, *, writer=None, snapshot: str | None = None, menu: bool = False,
-           budget: tuple[list | None, str | None] | None = None) -> None:
+           budget: tuple[list | None, str | None] | None = None, management: bool = False) -> None:
     from scripts.terminal_format import TerminalWriter
     from .render import short_size
     from .catalog import age_seconds, age_text
@@ -546,13 +592,14 @@ def render(document: dict, *, writer=None, snapshot: str | None = None, menu: bo
         return (value + " (" + age_text(age_seconds(value)) + ")") if value else "not observed"
     out = writer or TerminalWriter()
     nodes = document["nodes"]
-    out.emit("Model files and disk space", role="heading")
+    out.emit("File inventory" if management else "Model files and disk space", role="heading")
     count = str(len(nodes)) + (" node" if len(nodes) == 1 else " nodes")
     out.field("Checked", (age_text(age_seconds(document["observed_at"])) + " (" + count + ")")
               if document["observed_at"] else "not observed")
     out.emit("Names and sizes were compared, not file contents. Archives are not looked at here.")
     if menu and snapshot is None:
-        out.emit("Close this page, then choose a snapshot for its paths and cleanup choices.")
+        out.emit("Close this page, then choose a file set for its locations and cleanup options." if management else
+                 "Close this page, then choose a snapshot for its paths and cleanup choices.")
     for issue in document.get("issues", []):
         out.field("Warning", issue, label_role="warn")
     if snapshot is None:
@@ -577,20 +624,38 @@ def render(document: dict, *, writer=None, snapshot: str | None = None, menu: bo
             for item in node["unidentified"]:
                 if item["kind"] == "incomplete":
                     spec = item.get("preparation_spec_id")
-                    line("Unfinished copy", item["path"] + " — "
-                         + (UNFINISHED_PREPARATION.format(spec=spec) if spec else UNFINISHED))
+                    if info := item.get("acquisition"):
+                        remaining = info.get("cleanup_scope") == "record_only"
+                        if remaining:
+                            out.emit("Interrupted download cleanup", role="heading")
+                            out.emit(f"{info['model_id']} at {info['snapshot_revision']}")
+                            out.emit("Staging folder absent. Only the acquisition record remains.")
+                        else:
+                            line("Unfinished download", f"{info['model_id']} at {info['snapshot_revision']} "
+                                 f"({info['phase']}) — {item['path']}")
+                        out.emit(info["acquisition_id"])
+                        if info["phase"] == "discarding":
+                            out.emit("Review with model acquire --discard-acquisition ID --node NODE --plan.")
+                        else:
+                            line("Review", "Use model acquire --recover ID or --discard-acquisition ID with --node NODE --plan.")
+                    elif spec and item.get("reason") == MISSING_STAGE:
+                        line("Unfinished copy", f"{item['path']} — staging directory absent. Purge on {spec} clears "
+                             "its record and any matching files at the destination.")
+                    else:
+                        line("Unfinished copy", item["path"] + " — "
+                             + (UNFINISHED_PREPARATION.format(spec=spec) if spec else UNFINISHED))
                 else:
                     line("Not recognized", item["path"] + " — " + item["reason"])
         if budget is not None:
             _budget(out, budget, nodes)
     entries = [entry for entry in document["snapshots"] if snapshot is None or entry["snapshot_manifest_id"] == snapshot]
     # Every catalog spec the inventory knows, to name another spec's service that mounts these files.
-    catalog = {value["spec_id"]: value.get("model_id") for entry in document["snapshots"]
-               for value in entry["catalog_specs"]}
+    catalog = _catalog_models(document["snapshots"])
     if not entries:
         out.blank()
         out.emit("No model files were found in Pulsar's folders or saved records.")
-    table, key = _table(entries, nodes, out.width) if snapshot is None else ([], "")
+    prefix = id_width(entry["snapshot_manifest_id"] for entry in entries) if management else 0
+    table, key = _table(entries, nodes, out.width, file_set_width=prefix) if snapshot is None else ([], "")
     if table:
         out.blank()
         for index, text in enumerate(table):
@@ -603,8 +668,12 @@ def render(document: dict, *, writer=None, snapshot: str | None = None, menu: bo
                  *(len(node["hostname"]) for node in nodes)]) + 1
     for entry in entries:
         out.blank()
-        out.emit(entry["model_id"] + " @ " + (entry["model_commit"] or "unknown")[:12], role="heading")
-        out.field("Snapshot", entry["snapshot_manifest_id"][:12], label_width=width)
+        revision = entry["model_commit"] or "unknown"
+        exact = management and snapshot is not None
+        out.emit(entry["model_id"] + " @ " + (revision if exact else revision[:12]), role="heading")
+        manifest = entry["snapshot_manifest_id"]
+        out.field("File set" if management else "Snapshot", manifest if exact else manifest[:prefix or 12],
+                  label_width=width)
         out.field("Size per copy", short_size(entry["payload_bytes"]), label_width=width)
         for node in nodes:
             locations = [location for location in entry["locations"] if location["node_id"] == node["node_id"]]
@@ -627,15 +696,19 @@ def render(document: dict, *, writer=None, snapshot: str | None = None, menu: bo
         if snapshot is not None and archive and archive.get("root"):
             out.field("Archive location", archive["root"], label_width=width)
         if snapshot is not None and entry["cleanup_spec_ids"]:
-            out.emit("Cleanup opens a spec's own menu: Purge removes its prepared copies, and Remove home "
-                     "removes this snapshot's home.")
+            if management:
+                out.emit("Removing serving copies affects the entire recipe. Shared files stay until the last release.")
+            else:
+                out.emit("Cleanup opens a spec's own menu: Purge removes its prepared copies, and Remove home "
+                         "removes this snapshot's home.")
             for spec_id in sorted(entry["cleanup_spec_ids"]):
-                out.emit(purge_line(entry, spec_id, nodes, catalog, document["snapshots"]), subsequent_indent="  ")
-        if not entry["cleanup_spec_ids"]:
+                out.emit(purge_line(entry, spec_id, nodes, catalog, document["snapshots"], management=management),
+                         subsequent_indent="  ")
+        if not entry["cleanup_spec_ids"] and not management:
             out.emit("No catalog spec uses these files, so Pulsar has no cleanup for them. Nothing was changed.")
     out.blank()
     purge_shown = snapshot is not None and any(entry["cleanup_spec_ids"] for entry in entries)
-    out.emit(FOOTER + (" The Purge lines above say what it would free." if purge_shown else ""))
+    out.emit(FOOTER + (" The Purge lines above say what it would free." if purge_shown and not management else ""))
 
 
 def read_inventory(path: Path) -> dict:
@@ -681,6 +754,7 @@ def main(argv=None) -> int:
     parser.add_argument("--node-id")
     parser.add_argument("--snapshot")
     parser.add_argument("--menu", action="store_true", help="name the menu choice that opens a snapshot")
+    parser.add_argument("--management", action="store_true", help="present file sets for the Home menu")
     parser.add_argument("--budget", type=Path, help="model budget --json output to show under the nodes")
     args = parser.parse_args(argv)
     try:
@@ -694,13 +768,19 @@ def main(argv=None) -> int:
         else:
             document = read_inventory(args.file)
             if args.command == "render":
-                render(document, snapshot=args.snapshot, menu=args.menu,
+                render(document, snapshot=args.snapshot, menu=args.menu, management=args.management,
                        budget=read_budget(args.budget) if args.budget else None)
             elif args.command == "choices":
                 from scripts.terminal_format import terminal_width
                 from .render import short_size
-                for entry in document["snapshots"]:
-                    label = entry["model_id"] + " @ " + (entry["model_commit"] or "unknown")[:8]
+                rows = document["snapshots"]
+                width = id_width(row["snapshot_manifest_id"] for row in rows) if args.management else 0
+                for entry in rows:
+                    revision = entry["model_commit"] or "unknown"
+                    label = entry["model_id"] + " @ " + revision[:8]
+                    if args.management:
+                        # Gum wraps long names. Put the distinguishing ID before the name.
+                        label = f"[{entry['snapshot_manifest_id'][:width]}] {label}"
                     if not entry["cleanup_spec_ids"]:
                         label += " — view only"
                     elif len(entry["cleanup_spec_ids"]) == 1:
@@ -709,16 +789,27 @@ def main(argv=None) -> int:
                                                       document["snapshots"]))
                         suffix = " — frees " + short_size(freed) if freed else ""
                         # A cut size would misread, so the suffix shows whole or not at all.
-                        if len(" ".join((label + suffix).split())) <= terminal_width() - 2:
+                        if args.management or len(" ".join((label + suffix).split())) <= terminal_width() - 2:
                             label += suffix
                     label = " ".join(label.split())
-                    print(entry["snapshot_manifest_id"] + "\t" + label[:terminal_width() - 2])
+                    key = entry["snapshot_manifest_id"]
+                    if args.management:
+                        # Carry the same unique prefix into the next menu's title.
+                        print(key, label, key[:width], sep="\t")
+                    else:
+                        print(key, label[:terminal_width() - 2], sep="\t")
             else:
                 for entry in document["snapshots"]:
                     if entry["snapshot_manifest_id"] == args.snapshot:
+                        width = id_width(_catalog_models(document["snapshots"])) if args.management else 12
                         for spec in sorted(entry["cleanup_spec_ids"]):
                             members = [value["snapshot"] for value in entry["catalog_specs"] if value["spec_id"] == spec]
-                            print(spec + "\t" + "Spec [" + spec[:12] + "] — " + ", ".join(members))
+                            prefix = spec[:width]
+                            label = f"Spec [{prefix}] — " + ", ".join(members)
+                            if args.management:
+                                print(spec, label, prefix, sep="\t")
+                            else:
+                                print(spec, label, sep="\t")
         return 0
     except (OSError, ValueError, KeyError, TypeError) as exc:
         from scripts.terminal_format import error_line

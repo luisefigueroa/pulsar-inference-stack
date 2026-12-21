@@ -12,6 +12,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from release_spec import load_spec
 from scripts.release_consumer import format_shell_assignments
 from scripts import launch_plan
+from scripts.container_runtime import is_flare_plan
 
 
 from release_spec.serving import identity_fields
@@ -47,8 +48,12 @@ def prepared_shell(document,spec,topology_id):
     doc=prepared_set(document,spec,topology_id)
     if spec.get('schema_version') == 3: doc=doc['snapshots']['target']
     identity=identity_fields(spec);manifest=identity['snapshot_manifest'];first=doc['ranks'][0]
-    hub_name='models--'+identity['model_id'].replace('/','--')
-    return format_shell_assignments(dict(LIBRARY_VIEW_INSTANCE_DIR=str(Path(first['hub_path']).parent),LIBRARY_VIEW_HUB_PATH=first['hub_path'],LIBRARY_VIEW_HOME_NODE_ID=doc['home_node_id'],LIBRARY_VIEW_CONTENT_ID=manifest['manifest_id'][:12],LIBRARY_VIEW_CONTENT_DIGEST=manifest['manifest_id'],LIBRARY_VIEW_TRANSPORT='ssh-control' if identity['geometry']['nodes']==1 else 'ssh-roce',LIBRARY_VIEW_INTEGRITY_SCHEME='sha256',LIBRARY_VIEW_MODEL_ID=identity['model_id'],LIBRARY_VIEW_REVISION=identity['snapshot_revision'],LIBRARY_VIEW_CONTAINER_MODEL_PATH=f'/root/.cache/huggingface/hub/{hub_name}/snapshots/{identity["snapshot_revision"]}',LIBRARY_VIEW_IDENTITY_STATUS='manifest-verified',LIBRARY_VIEW_VALIDATION_JSON='{}',LIBRARY_VIEW_PINNED='1' if first.get('pinned') else '0'))
+    if "engine" in spec.get("recipe", {}):
+        model_path = "/pulsar/snapshots/" + manifest["manifest_id"]
+    else:
+        hub_name='models--'+identity['model_id'].replace('/','--')
+        model_path=f'/root/.cache/huggingface/hub/{hub_name}/snapshots/{identity["snapshot_revision"]}'
+    return format_shell_assignments(dict(LIBRARY_VIEW_INSTANCE_DIR=str(Path(first['hub_path']).parent),LIBRARY_VIEW_HUB_PATH=first['hub_path'],LIBRARY_VIEW_HOME_NODE_ID=doc['home_node_id'],LIBRARY_VIEW_CONTENT_ID=manifest['manifest_id'][:12],LIBRARY_VIEW_CONTENT_DIGEST=manifest['manifest_id'],LIBRARY_VIEW_TRANSPORT='ssh-control' if identity['geometry']['nodes']==1 else 'ssh-roce',LIBRARY_VIEW_INTEGRITY_SCHEME='sha256',LIBRARY_VIEW_MODEL_ID=identity['model_id'],LIBRARY_VIEW_REVISION=identity['snapshot_revision'],LIBRARY_VIEW_CONTAINER_MODEL_PATH=model_path,LIBRARY_VIEW_IDENTITY_STATUS='manifest-verified',LIBRARY_VIEW_VALIDATION_JSON='{}',LIBRARY_VIEW_PINNED='1' if first.get('pinned') else '0'))
 
 
 def main():
@@ -61,11 +66,18 @@ def main():
         spec=load_spec(args.spec)
         if args.command=='prepared-shell':print(prepared_shell(json.load(sys.stdin),spec,args.topology_id));return 0
         plan=launch_plan.validate_launch_plan(json.loads(Path(args.plan).read_text()))
-        if plan.get('schema_version') in (3, 4, 5, 6):
+        flare = is_flare_plan(plan)
+        if flare or plan['schema_version'] in (3, 4, 5, 6):
             from datetime import datetime, timezone
             from scripts.container_runtime import observe_rank as observe_current_rank
             if spec['spec_id'] != plan['selected_spec_id']:
                 fail('observation selects another spec')
+            if flare:
+                if plan["lifecycle_action"] != "start":
+                    fail("Cannot observe a Flare dry run as a running service")
+                from scripts.flare_api import endpoint
+                if args.api_url != endpoint(plan) or args.served_name != plan["served_name"]:
+                    fail("Flare endpoint differs from its recorded binding")
             base=Path(args.observations)
             prepared=prepared_set(json.loads((base/'prepared.json').read_text()),spec,plan['topology_id'])
             if spec['schema_version'] == 3:
@@ -87,6 +99,7 @@ def main():
                 item['host_context']=json.loads(context_file.read_text()) if context_file.exists() else {'available':False}
                 ranks.append(item)
             print(json.dumps(dict(schema_version=3 if spec["schema_version"]==3 else 2,kind='pulsar-serving-observation',
+                **({"launch_plan_id": plan["plan_id"]} if flare else {}),
                 observed_at=datetime.now(timezone.utc).isoformat().replace('+00:00','Z'),
                 service_id=plan['service_id'],selected_spec_id=plan['selected_spec_id'],spec_id=plan['spec_id'],
                 matches_selected_spec=plan['matches_selected_spec'],effective_spec=plan['spec'],

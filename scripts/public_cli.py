@@ -231,16 +231,20 @@ def evaluate(args):
 COMMAND_HELP = {
     'image': """\
 usage: pulsar image check SPEC [--node NODE] [--spec-file FILE] [--json]
-       pulsar image stage SPEC [--node NODE] [--spec-file FILE] (--plan | --yes) [--pull | --export-tag TAG] [--json]
+       pulsar image stage SPEC [--node NODE] [--spec-file FILE] (--plan | --yes) [--pull | --export-tag repository:tag] [--json]
+       pulsar image stage SPEC [--spec-file FILE] --yes --plan-id ID (--pull | --export-tag repository:tag) [--json]
+       pulsar image stage --flare-plan ID [options] (--plan | --yes) [--json]
 
 Check or stage the spec's pinned image on its serving nodes; staging never starts or replaces a service.
 
   check SPEC        Verify the pinned image on every serving node; never pulls
   stage SPEC        Copy the pinned image from this node to serving nodes that lack it
   --plan            Preview the stage without changing any node
+  --plan-id ID      Apply the reviewed Flare stage. Its default preview uses the registry
+  --flare-plan ID   Use a draft Flare plan. See image stage --flare-plan --help
   --yes             Apply the stage that --plan previewed
   --pull            Pull the exact pinned digest from its registry instead of copying
-  --export-tag TAG  Copy a verified local tag in the pinned image's repository; never pulls
+  --export-tag repository:tag  Copy a full repository:tag verified against the pinned digest and image ID
   --node NODE       One-node spec: the serving node, by hostname or node ID
   --spec-file FILE  Use an explicit workbench candidate
   --json            Print the result as JSON
@@ -306,6 +310,8 @@ Run this checkout's deterministic checks: unit tests, then syntax, catalog and p
 # Commands that act only through a subcommand: what the command does, then
 # each subcommand with a one-line description for --help.
 SUBCOMMANDS = {
+    'flare': ('Inspect the confirmed ring. Only a frozen Flare spec can start a service.', {
+        'check': 'Inspect four nodes with --spec ID or draft files. Add --check-site to check site file metadata'}),
     'memory': ('Validate explicit memory estimates for an exact spec.', {
         'verify': 'Validate an estimate of resident weights against the exact spec'}),
     'evidence': ('Construct and assess compact evidence, independently of catalog membership.', {
@@ -361,15 +367,22 @@ def require_complete_spec_id(command, args):
 def dispatch(command, args):
     if command in SUBCOMMANDS and (not args or args[0] not in SUBCOMMANDS[command][1]):
         raise subcommand_mistake(command, args[0] if args else None)
+    if command == 'flare':
+        from scripts.flare_live import collect
+        return collect(args[1:], execute)
     if command == 'image':
         if not args or args in (['--help'], ['-h']):
             return {'check': 'image check SPEC [--spec-file FILE] [--json]',
-                    'stage': 'image stage SPEC [--spec-file FILE] (--plan | --yes) [--export-tag TAG] [--json]',
+                    'stage': 'image stage SPEC [--spec-file FILE] (--plan | --yes [--plan-id ID]) '
+                             '[--pull | --export-tag repository:tag] [--json]',
                     'scope': 'Exact images on selected confirmed serving ranks; named exports never pull.'}
         if args[0] == 'check':
             return execute('scripts/check-image.sh', [*args[1:], '--json'], json_result=True,
                            report=lambda document: document.get('kind') == 'pulsar-image-check')
         if args[0] == 'stage':
+            if args[1:2] == ['--flare-plan']:
+                from scripts.flare_stage import stage
+                return stage(args[1:], execute)
             return execute('scripts/sync-image.sh', [*args[1:], '--json'], json_result=True)
         raise UsageError('command', 'usage: pulsar image check|stage --help')
     if command == 'guarded':
@@ -434,7 +447,8 @@ def dispatch(command, args):
         return load(options.file,serving.load_spec(options.spec_file),expected_id=options.estimate_id)
     if command == 'observe':
         try:
-            result = execute('scripts/observe-serving.sh', args, json_result=True)
+            result = execute('scripts/observe-serving.sh', args, json_result=True,
+                             env={**os.environ, 'PULSAR_STATUS_CHECK': '0'})
         except ActionFailed as exc:
             # SSH's own status: a rank's node could not be reached, so nothing was established.
             if exc.returncode == 255:
@@ -449,9 +463,22 @@ def dispatch(command, args):
         from scripts.start_blockers import read as read_blockers
         from scripts.start_checks import read as read_checks
         with tempfile.TemporaryDirectory(prefix='pulsar-start-result.') as temp:
+            review=Path(temp)/'review.json'
             path=Path(temp)/'result.json'; blockers=Path(temp)/'blockers.jsonl'; checks=Path(temp)/'checks.jsonl'
+            def add_review(target):
+                if review.exists():
+                    info = serving.load_json(review)
+                    # Successful replacement passed the launchers' final checks.
+                    # Keep the original deferrals in checks for the review history.
+                    completed = {"port", "memory"} if target.get("lifecycle_action") == "replace" else set()
+                    pending = [item["id"] for item in target["checks"]
+                               if item["outcome"] == "not_run"
+                               or (item.get("deferred") and item["id"] not in completed)]
+                    target.update(launch_settings=info, settings_id=info["settings_id"], pending_checks=pending)
+
             try:
                 execute('scripts/up.sh',args,env={**os.environ,'PULSAR_LAUNCH_RESULT_FILE':str(path),
+                                                  '_PULSAR_REVIEW_RESULT':str(review),
                                                   'PULSAR_START_BLOCKERS_FILE':str(blockers),
                                                   'PULSAR_START_CHECKS_FILE':str(checks)})
             except Cancelled as exc:
@@ -471,11 +498,15 @@ def dispatch(command, args):
             except RuntimeError as exc:
                 recorded=read_blockers(blockers)
                 if recorded:
-                    raise StartBlocked(str(exc),recorded,read_checks(checks)) from exc
+                    failure = StartBlocked(str(exc), recorded, read_checks(checks))
+                    add_review(failure.envelope_extra)
+                    raise failure from exc
                 # A failure without blocker records, such as image staging, keeps its code.
                 exc.envelope_extra={'checks':read_checks(checks)}
                 raise
-            return {**serving.load_json(path),'checks':read_checks(checks)}
+            result = {**serving.load_json(path), 'checks': read_checks(checks)}
+            add_review(result)
+            return result
     if command == 'model':
         if not args or args[0].startswith('-'):
             raise UsageError('command', 'pulsar model needs an operation such as acquire, prepare, info or restore; '
@@ -604,9 +635,11 @@ def main(argv=None):
             raise UsageError('command', 'a public command is required')
         # Interpret artifact paths at the user's working directory before
         # entering Stack's implementation directory.
-        path_flags={'--spec-file','--manifest','--manifest-out','--override-file','--overlay','--memory-estimate-file','--output-dir'}
+        path_flags={'--spec-file','--manifest','--manifest-out','--override-file','--settings-file','--overlay','--memory-estimate-file','--output-dir'}
         for index in range(1,len(argv)):
             if argv[index-1] in path_flags:
+                if argv[0] in ("start", "image", "flare") and (not argv[index] or argv[index].startswith("--")):
+                    raise UsageError(argv[index-1], "supply a file path")
                 argv[index]=str(Path(argv[index]).absolute())
         human_scripts={'start':'scripts/up.sh','stop':'scripts/down.sh',
                        'status':'scripts/status.sh','model':'scripts/model-library.sh'}
@@ -618,7 +651,7 @@ def main(argv=None):
             # A missing subcommand is a usage mistake: help on stderr, exit 2.
             emit_help(COMMAND_HELP[argv[0]], TerminalWriter(stream=sys.stderr))
             return 2
-        if json_output and argv[0] in ('start', 'stop', 'status', 'model') \
+        if json_output and argv[0] in ('start', 'stop', 'status', 'model', 'image', 'flare') \
                 and not any(a in ('--help', '-h') for a in argv[1:]):
             require_complete_spec_id(argv[0], argv[1:])
         # --help is for people: it prints help and exits 0, with or without --json.
@@ -637,16 +670,21 @@ def main(argv=None):
             # A person reading the run gets a summary; --json keeps result.json's JSON.
             os.environ['PULSAR_HUMAN_OUTPUT'] = '1'
             os.execvp('bash', ['bash', str(ROOT/'scripts'/script), *argv[2:]])
-        if argv[0] == 'image' and argv[1:2] in (['check'], ['stage']) and (
-                not json_output or any(a in ('--help', '-h') for a in argv[2:])):
+        if (argv[0] == 'image' and argv[1:2] in (['check'], ['stage'])
+                and argv[1:3] != ['stage', '--flare-plan']
+                and (not json_output or any(a in ('--help', '-h') for a in argv[2:]))):
             script = 'check-image.sh' if argv[1] == 'check' else 'sync-image.sh'
             os.chdir(ROOT)
             os.execvp('bash', ['bash', str(ROOT/'scripts'/script), *argv[2:]])
         if argv[0] in human_scripts and (not json_output or any(a in ('--help','-h') for a in argv[1:])):
+            os.environ.pop('_PULSAR_REVIEW_RESULT', None)
             command=['bash',str(ROOT/human_scripts[argv[0]]),*argv[1:]]
             os.chdir(ROOT)
             os.execvp('bash',command)
         result=dispatch(argv[0],argv[1:])
+        if argv[:2] == ['flare', 'check'] and not json_output:
+            from scripts.flare_live import render
+            return render(result)
         if argv[:2] == ['guarded', 'reconcile'] and not json_output:
             from scripts.terminal_format import TerminalWriter
             out = TerminalWriter()

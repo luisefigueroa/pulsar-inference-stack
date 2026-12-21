@@ -430,14 +430,14 @@ class WhatTheOperatorReads(unittest.TestCase):
         self.assertEqual(self.phrase(loop_row(2)), self.phrase(loop_row(2), ring=False))
 
     def test_the_serve_list_says_why_it_does_not_fit(self):
-        self.assertEqual(self.phrase(loop_row(3)), 'needs 3 nodes cabled in a closed loop; the ring has 4 nodes')
+        self.assertEqual(self.phrase(loop_row(3)), 'needs 3 machines cabled in a closed loop; the ring has 4 machines')
         # On a full mesh every pair is cabled.
         self.assertNotRegex(self.phrase(loop_row(3), ring=False), 'ring|loop|cabled')
         # Without the declaration: as after the launch check judged the chosen nodes.
         self.assertEqual(self.phrase(loop_row(4, env=())),
-                         'needs every one of its nodes cabled to the others; the cluster is a ring')
+                         'needs every machine cabled to every other machine; the cluster is a ring')
         self.assertEqual(self.phrase(loop_row(4, env=('NCCL_ALGO=Ring,Tree',))),
-                         'needs every one of its nodes cabled to the others; the cluster is a ring')
+                         'needs every machine cabled to every other machine; the cluster is a ring')
 
     def test_the_serve_plan(self):
         whole = loop_row(4)
@@ -445,7 +445,7 @@ class WhatTheOperatorReads(unittest.TestCase):
         self.assertFalse([line for line in plan['blocked'] if 'cabled' in line], plan['blocked'])
         three = loop_row(3)
         plan = serve.compose(three, [three], names=RING_NAMES, inventory=inventory(), sizes={})
-        self.assertEqual(plan['blocked'], [f'Start refuses it: {tm.RING_LOOP}; on this ring only all 4 nodes form '
+        self.assertEqual(plan['blocked'], [f'Start refuses it: {tm.RING_LOOP}; on this ring only all 4 machines form '
                                            'one.'])
         self.assertEqual(plan['steps'], [])
         plain = loop_row(3, env=())

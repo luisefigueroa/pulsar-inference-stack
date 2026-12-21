@@ -30,6 +30,15 @@ class SpecSelector(unittest.TestCase):
         self.assertEqual(spec_selector.resolve(self.root, OTHER[:12]), OTHER)
         self.assertEqual(spec_selector.resolve(self.root, FIRST[:30]), FIRST)
 
+    def test_displayed_references_resolve_to_the_selected_spec_even_with_a_shared_prefix(self):
+        catalog = spec_selector.catalog_ids(self.root)
+        for spec, expected in ((FIRST, FIRST), (SIBLING, SIBLING), (OTHER, OTHER[:12])):
+            with self.subTest(spec=spec):
+                shown = spec_selector.human_reference(spec, iter(catalog))
+                self.assertEqual(shown, expected)
+                self.assertEqual(spec_selector.resolve(self.root, shown), spec)
+        self.assertEqual(spec_selector.human_reference(FIRST, [SIBLING]), FIRST)
+
     def test_errors_name_complete_ids(self):
         with self.assertRaisesRegex(spec_selector.SelectionError, "at least 12 characters.*" + OTHER):
             spec_selector.resolve(self.root, "bbbb")
@@ -50,6 +59,11 @@ class SpecSelector(unittest.TestCase):
     def test_spec_position(self):
         cases = {
             ("start", (OTHER[:12], "--dry-run")): (0, None),
+            ("flare", ("check", "--check-site", "--spec", OTHER[:12])): (3, None),
+            ("flare", ("check", "--draft", OTHER[:12])): (None, None),
+            ("image", ("stage", OTHER[:12], "--plan")): (1, "image stage"),
+            ("image", ("stage", "--flare-plan", OTHER[:12])): (None, None),
+            ("image", ("check", OTHER[:12])): (1, "image check"),
             ("stop", ("--all",)): (None, None),
             ("status", ("--node", "n1", OTHER[:12])): (2, None),
             ("status", (OTHER[:12], "--node", "n1")): (0, None),

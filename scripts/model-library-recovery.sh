@@ -17,12 +17,20 @@ archive_create() {
     . "$REPO_DIR/scripts/model-transfer.sh"
     model_transfer_plan_route "$rank" 0 || true
   fi
-  if [ "$PLAN" -eq 1 ]; then
-    result=$(model_json kind pulsar-archive-plan snapshot_manifest_id "$MANIFEST_ID" home: "$HOME_JSON" archive_root "$PULSAR_COLD_ROOT")
+  if [ "$PLAN" -eq 1 ] || [ -n "${_PULSAR_STORAGE_REVIEW:-}" ]; then
+    # Only the Storage menu needs the distinction for its review. The
+    # ordinary command's preview keeps its existing JSON shape.
+    local -a detail=()
+    if [ "${_PULSAR_MENU_ARCHIVE:-0}" = 1 ]; then
+      if [ "$exists" = 1 ]; then detail=(archive_action verify); else detail=(archive_action copy); fi
+    fi
+    result=$(model_json kind pulsar-archive-plan snapshot_manifest_id "$MANIFEST_ID" home: "$HOME_JSON" \
+      archive_root "$PULSAR_COLD_ROOT" "${detail[@]}")
     if [ "$ROUTE_PASSES" != '[]' ] || [ -n "$ROUTE_REFUSAL" ]; then
       result=$(model_transfer_route_plan "$result" "$(json_fields "$HOME_JSON" node_id)") || die "could not check the copy route"
     fi
-    emit_result "$result"; return
+    if [ "$PLAN" -eq 1 ]; then emit_result "$result"; return; fi
+    check_storage_review "$result"
   fi
   [ "$YES" -eq 1 ] || die "archive creation requires --yes"
   phase 1 3 "verifying the home on $(human_node_name "$(model_physical_rank "$(json_fields "$HOME_JSON" node_id)")")"
@@ -41,7 +49,8 @@ archive_create() {
     phase 2 3 "copying the home from $(human_node_name "$rank") into the archive"
     . "$REPO_DIR/scripts/model-transfer.sh"
     stage=$(local_node "$(model_node_request begin-archive archive_root "$PULSAR_COLD_ROOT")") || die "archive staging failed"
-    model_transfer "$rank" "$(json_fields "$HOME_JSON" path)" 0 "$(json_fields "$stage" path)" "$MANIFEST_JSON" || die "archive transfer incomplete"
+    # publish-archive hashes the received archive in full before accepting it.
+    model_transfer "$rank" "$(json_fields "$HOME_JSON" path)" 0 "$(json_fields "$stage" path)" "$MANIFEST_JSON" inventory publication || die "archive transfer incomplete"
     result=$(local_node "$(model_node_request publish-archive archive_root "$PULSAR_COLD_ROOT" stage "$(json_fields "$stage" stage)")") || die "archive was not published"
   fi
   phase 3 3 "recording the verified archive"
@@ -66,7 +75,7 @@ restore_model() {
     . "$REPO_DIR/scripts/model-transfer.sh"
     model_transfer_plan_route 0 "$rank" || true
   fi
-  if [ "$PLAN" -eq 1 ]; then
+  if [ "$PLAN" -eq 1 ] || [ -n "${_PULSAR_STORAGE_REVIEW:-}" ]; then
     # Capacity is advisory: an unavailable observation stays unknown and does
     # not replace the restore operation's existing checks or stage any files.
     if roots=$(model_node "$rank" "$(model_node_request roots)"); then
@@ -83,7 +92,8 @@ restore_model() {
       selected_node "${CLUSTER_NODE_IDS[$rank]}" archive_root "$PULSAR_COLD_ROOT" \
       destination_root "$destination_root" destination_space: "$space")
     [ "$rank" -eq 0 ] || result=$(model_transfer_route_plan "$result" "${CLUSTER_NODE_IDS[$rank]}") || die "could not check the copy route"
-    emit_result "$result"; return
+    if [ "$PLAN" -eq 1 ]; then emit_result "$result"; return; fi
+    check_storage_review "$result"
   fi
   [ "$YES" -eq 1 ] || die "restoration requires --yes"
   [ -z "$ROUTE_REFUSAL" ] || die "$ROUTE_REFUSAL; nothing was restored"
@@ -100,21 +110,25 @@ restore_model() {
   spec_ref=$(printf '%q ' "${selector[@]}"); spec_ref="${spec_ref% }"
   # A missing archive is not a mismatch: point to Download instead of to corruption.
   [ -d "$archive_path" ] || die "no archive of ${what:-the model files} in $PULSAR_COLD_ROOT; nothing was restored. Next: ./pulsar model acquire $spec_ref${SNAPSHOT:+ --snapshot $SNAPSHOT} --node $(human_node_name "$rank") --yes"
-  phase 1 4 "verifying the archive against the expected file hashes"
-  archive_verify >/dev/null || die "the archive of ${what:-the model files} in $PULSAR_COLD_ROOT does not match the spec's manifest; nothing was restored. Next: ./pulsar model archive verify $spec_ref shows the failing files"
+  # File set and sizes only: the copy compares every byte with the manifest, and
+  # the staged home is hashed in full before publication.
+  phase 1 4 "checking the archive's files and sizes"
+  local_node "$(model_node_request archive-inspect archive_root "$PULSAR_COLD_ROOT")" >/dev/null || die "the archive of ${what:-the model files} in $PULSAR_COLD_ROOT does not match the spec's manifest; nothing was restored. Next: ./pulsar model archive verify $spec_ref shows the failing files"
+  local damaged="if the archive's contents differ, ./pulsar model archive verify $spec_ref shows the failing files"
   phase 2 4 "staging on $(human_node_name "$rank")"
   stage=$(model_node "$rank" "$(model_node_request begin-home)") || die "restore staging failed"
   phase 3 4 "copying from the archive to $(human_node_name "$rank")"
   if [ "$rank" -eq 0 ]; then
-    python3 -c 'from model_library.local import copy_files; from pathlib import Path; import json,sys; copy_files(Path(sys.argv[1]),Path(sys.argv[2]),json.loads(sys.argv[3]))' "$archive_path" "$(json_fields "$stage" path)" "$MANIFEST_JSON" || die "restore copy failed"
+    python3 -c 'from model_library.local import copy_files; from pathlib import Path; import json,sys; copy_files(Path(sys.argv[1]),Path(sys.argv[2]),json.loads(sys.argv[3]))' "$archive_path" "$(json_fields "$stage" path)" "$MANIFEST_JSON" || die "restore copy failed; nothing was restored; $damaged"
   else
     . "$REPO_DIR/scripts/model-transfer.sh"
-    model_transfer 0 "$archive_path" "$rank" "$(json_fields "$stage" path)" "$MANIFEST_JSON" || die "restore transfer failed"
+    # publish-home hashes the received home in full before accepting it.
+    model_transfer 0 "$archive_path" "$rank" "$(json_fields "$stage" path)" "$MANIFEST_JSON" inventory publication || die "restore transfer failed; nothing was restored; $damaged"
   fi
   existing=$(find_source_homes) || die "cannot recheck all-node home absence"
   [ "$(printf '%s' "$existing" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" -eq 0 ] || die "another home appeared; restore remains staged"
   phase 4 4 "publishing the home on $(human_node_name "$rank")"
-  result=$(model_node "$rank" "$(model_node_request publish-home stage "$(json_fields "$stage" stage)" node_id "${CLUSTER_NODE_IDS[$rank]}")") || die "restore publication failed"
+  result=$(model_node "$rank" "$(model_node_request publish-home stage "$(json_fields "$stage" stage)" node_id "${CLUSTER_NODE_IDS[$rank]}")") || die "restore publication failed; $damaged"
   result=$(save_home_result "$result" "$previous") || die "verified files were published but home registration failed; inspect before retrying"
   emit_result "$result"
 }

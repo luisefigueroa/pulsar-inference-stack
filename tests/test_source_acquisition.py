@@ -1,10 +1,8 @@
 """Synthetic Git/LFS acquisition checks and a fake rank-local hf downloader."""
 import copy
 import hashlib
-import json
 import os
 from pathlib import Path
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -17,7 +15,6 @@ from model_library.integrity import StorageError, read_json
 from model_library.local import begin_staging, finish_staging
 from model_library.source import (normalize_inventory, validate_source, verify_download,
     compare_inventory_to_manifest, prepare_download, clean_download_metadata)
-from release_spec import pretty_json_bytes
 
 
 def upstream():
@@ -166,8 +163,13 @@ class SourceAcquisition(unittest.TestCase):
         binary = self.root / "bin"; binary.mkdir()
         fake = binary / "hf"
         fake.write_text("#!/usr/bin/env python3\n" + r'''
-import json,os,pathlib,sys
+import fcntl,json,os,pathlib,sys
 a=sys.argv; out=pathlib.Path(a[a.index('--local-dir')+1]); stage=out.parent.parent
+# Also check the inherited descriptor on this side of the Bash adapter.
+assert any(os.path.samefile(fd, stage) for fd in pathlib.Path('/proc/self/fd').iterdir() if fd.exists())
+try: fcntl.flock(os.open(stage,os.O_RDONLY), fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError: pass
+else: raise AssertionError('stage lock lost')
 assert a[1:3]==['download','example/synthetic']
 assert a[a.index('--revision')+1]=='a'*40
 assert '--cache-dir' not in a, 'hf rejects --local-dir together with --cache-dir'
@@ -180,29 +182,14 @@ meta=out/'.cache/huggingface/download';meta.mkdir(parents=True)
 (meta/'info').write_text('transient')
 ''')
         fake.chmod(0o700)
-        source_path = self.root / "source.json"; source_path.write_bytes(pretty_json_bytes(self.source))
-        script = r'''
-set -euo pipefail
-REPO_DIR=$1
-shell_join_q() { printf '%q ' "$@"; }
-model_node() {
-  printf '%s' "$2" | python3 -c '
-import json,sys
-from model_library.source import prepare_download,clean_download_metadata
-r=json.load(sys.stdin)
-if r["operation"]=="source-prepare": print(json.dumps(prepare_download(r["stage"],r["source"])))
-elif r["operation"]=="source-clean": clean_download_metadata(r["stage"],r["source"])
-else: raise SystemExit(9)
-'
-}
-source "$REPO_DIR/scripts/acquire-source.sh"
-source_download_on_rank 0 "$2" "$(cat "$3")"
-'''
-        env = dict(os.environ, PATH=str(binary) + os.pathsep + os.environ["PATH"],
-                   PYTHONPATH=str(ROOT), HF_HOME="unchanged-auth-location", PYTHONDONTWRITEBYTECODE="1")
-        result = subprocess.run(["bash", "-c", script, "test", str(ROOT), str(self.stage), str(source_path)],
-                                env=env, text=True, capture_output=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        import fcntl
+        from model_library.acquisition import run_downloader
+        from model_library.integrity import directory
+        with patch.dict(os.environ, PATH=str(binary) + os.pathsep + os.environ["PATH"],
+                        HF_HOME="unchanged-auth-location"), directory(self.stage) as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            run_downloader(fd, self.stage, self.source, None)
+        clean_download_metadata(self.stage, self.source)
         verify_download(self.snapshot, self.source)
         self.assertFalse((self.stage / ".download-cache").exists())
 

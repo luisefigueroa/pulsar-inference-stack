@@ -1,7 +1,8 @@
-"""Public document commands; never loads topology, credentials or Docker."""
+"""Public document commands. Only named inputs are read. No discovery or execution."""
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import json
 from pathlib import Path
 import sys
@@ -10,9 +11,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from release_spec import serving
+from release_spec import flare, serving
 from release_spec.schema import ReleaseSpecError
-from scripts.terminal_format import TerminalWriter
+from scripts.terminal_format import TerminalWriter, emit_help
 
 # The public error envelope's codes. Exit statuses are integers, except the
 # signal-derived "128+signal" for interrupted actions. docs/CONTRACT.md and
@@ -51,6 +52,17 @@ class UsageError(serving.SpecValidationError):
 class CommandParser(argparse.ArgumentParser):
     def error(self, message):
         raise UsageError("arguments", message)
+
+
+class DocumentParser(CommandParser):
+    """Format document help with the operator's visible command and terminal width."""
+
+    def print_help(self, file=None):
+        emit_help(self.format_help(), TerminalWriter(stream=file))
+
+    def __init__(self, *args, **kwargs):
+        # Let emit_help wrap once after aligning the argument descriptions.
+        super().__init__(*args, **kwargs, formatter_class=partial(argparse.HelpFormatter, width=180, max_help_position=42))
 
 
 def error_code(exc: BaseException) -> str:
@@ -100,33 +112,137 @@ def failure(exc, *, json_output: bool, code=None, exit_code=None):
     return exit_code
 
 
+class PlanOption(argparse.Action):
+    """A plan must not silently replace one observation or identity with another."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f"supply {option_string} only once")
+        setattr(namespace, self.dest, values)
+
+
+def flare_inputs(command, *, planning=False, live=False, allow_spec=False):
+    def file(*flags, **options):
+        command.add_argument(*flags, action=PlanOption if planning else "store", metavar="FILE", **options)
+
+    if allow_spec:
+        command.add_argument("--spec", action=PlanOption, metavar="ID",
+                             help="Check a frozen Flare spec without the draft inputs.")
+        file("--spec-file", help="Use this candidate with its complete --spec ID.")
+        file("--settings-file", help="Check the launch settings for this frozen spec.")
+    file("--draft", required=not allow_spec, help="Flare draft. Pin an image before planning.")
+    file("--manifest", required=not allow_spec, help="Snapshot manifest for the prepared package.")
+    file("--publisher", required=not allow_spec, help="Publisher verification file from the package.")
+    file("--inspection", required=planning and not allow_spec, help="Saved flare inspect --graphs --frontend --json output."
+         if planning else "Check saved flare inspect --graphs --json output.")
+    if not live:
+        file("--topology", help="Check a saved four-node ring.")
+    if planning:
+        file("--image-inspection", help="Check one saved Docker image inspection.")
+        file("--seccomp-profile", help="Check NVIDIA's io_uring system call filter.")
+        if live:
+            return
+        command.add_argument("--snapshot", action=PlanOption, metavar="DIR",
+                             help="Hash every file in one local snapshot. This reads the entire package.")
+        command.add_argument("--node-report", action="append", default=[], metavar="FILE",
+                             help="Check a saved report for one rank. Repeat for each rank.")
+    else:
+        file("--responses", help="Check saved /health and /v1/models responses.")
+
+
+def load_flare_plan_inputs(args):
+    frozen = (serving.load_json(args.draft), serving.load_json(args.manifest),
+              serving.load_bytes(args.publisher), serving.load_json(args.inspection))
+    optional = {}
+    if args.image_inspection is not None:
+        optional["image"] = serving.load_json(args.image_inspection)
+        if optional["image"] is None:
+            serving.invalid("image_inspection", "expected a saved Docker image inspection")
+    if args.seccomp_profile is not None:
+        optional["seccomp"] = serving.load_bytes(args.seccomp_profile)
+    return frozen, optional
+
+
+def _flare_command(args, json_output):
+    from scripts import flare_preview
+
+    optional = {}
+    if args.topology is not None:
+        optional["ring"] = serving.load_json(args.topology)
+        if not isinstance(optional["ring"], dict):
+            serving.invalid("ring", "expected a JSON object")
+    if args.command == "plan":
+        from scripts import flare_plan
+        inputs, files = load_flare_plan_inputs(args)
+        result = flare_plan.assess(*inputs, **files,
+                                   reports=[serving.load_json(path) for path in args.node_report],
+                                   snapshot=args.snapshot, **optional)
+        if not json_output:
+            flare_plan.render(result)
+            return 0 if result["preflight"]["offline_checks_passed"] else 1
+    else:
+        inputs = (serving.load_json(args.draft), serving.load_json(args.manifest), serving.load_bytes(args.publisher))
+        for key, path in (("inspection", args.inspection), ("responses", args.responses)):
+            if path is not None:
+                optional[key] = serving.load_json(path)
+                if not isinstance(optional[key], dict):
+                    serving.invalid(key, "expected a JSON object")
+        result = flare_preview.preview(*inputs, **optional)
+        if not json_output:
+            flare_preview.render(result)
+            return 1 if result["api_sample"] and not result["api_sample"]["matches"] else 0
+    emit(result, json_output=True)
+    return 0
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     json_output = "--json" in argv
     # Permit the output mode anywhere without teaching each subparser a copy.
     argv = [arg for arg in argv if arg != "--json"]
-    parser = CommandParser(description=__doc__)
-    subs = parser.add_subparsers(dest="command", required=True, parser_class=CommandParser)
-    sample = subs.add_parser("example", help="JSON draft with explicit execution defaults")
-    sample.add_argument("--nodes", type=int, default=1)
-    sample.add_argument("--schema-version", type=int, choices=(1, 2), default=1)
-    freeze = subs.add_parser("freeze", help="freeze a JSON draft and verified source manifest")
+    parser = DocumentParser(prog="pulsar spec", usage="%(prog)s COMMAND [options] [--json]",
+                            description="Author serving specs or check Flare drafts and plans offline.")
+    subs = parser.add_subparsers(prog=parser.prog, dest="command", required=True, metavar="COMMAND")
+    sample = subs.add_parser("example", help="Print a JSON draft with execution defaults.",
+                             usage="%(prog)s [--engine ENGINE] [--nodes N] [--schema-version N] [--json]",
+                             description="Print an editable draft. Use --engine flare --nodes 4 for the Flare prototype.")
+    sample.add_argument("--engine", choices=("vllm", "flare"), default="vllm",
+                        help="Select vLLM (default) or the Flare prototype.")
+    sample.add_argument("--nodes", type=int, default=1, metavar="N", help="Number of serving nodes.")
+    sample.add_argument("--schema-version", type=int, choices=(1, 2), default=1, help="Draft schema. Flare uses 1.")
+    preview = subs.add_parser("preview", help="Check a Flare draft offline.", allow_abbrev=False,
+                              usage="%(prog)s --draft FILE --manifest FILE --publisher FILE [options] [--json]",
+                              description="Check four Flare ranks using only local files. No service starts.")
+    flare_inputs(preview)
+    plan = subs.add_parser("plan", help="Plan Flare and check saved prerequisites offline.", allow_abbrev=False,
+                           usage="%(prog)s --draft FILE --manifest FILE --publisher FILE --inspection FILE [options] [--json]",
+                           description="Plan four Flare ranks from named files. A preview plan cannot start a service.")
+    flare_inputs(plan, planning=True)
+    freeze = subs.add_parser("freeze", help="Freeze a JSON draft and a verified source manifest.", allow_abbrev=False)
+    freeze.add_argument("--engine", choices=("vllm", "flare"), default="vllm", help="Select the serving engine.")
+    freeze.add_argument("--publisher", metavar="FILE", help="Flare requires the package publisher verification file.")
+    freeze.add_argument("--inspection", metavar="FILE", help="Flare requires saved flare inspect --graphs --frontend --json output.")
     freeze.add_argument("--draft", required=True)
     freeze.add_argument("--manifest", required=True, action="append", help="FILE for draft 1; repeated NAME=FILE for draft 2")
     for name in ("verify", "show"):
-        show = subs.add_parser(name)
+        show = subs.add_parser(name, help="Read a spec." if name == "show" else "Verify a spec.")
         show.add_argument("--file", required=True)
         if name == "show":
             show.add_argument("--historical", action="store_true")
-    compare = subs.add_parser("compare", help="show every changed recipe field")
+    compare = subs.add_parser("compare", help="Show every changed recipe field.")
     compare.add_argument("--before", required=True)
     compare.add_argument("--after", required=True)
     try:
         args = parser.parse_args(argv)
         if args.command == "example":
-            result = serving.example(args.nodes, args.schema_version)
+            example = flare.example if args.engine == "flare" else serving.example
+            result = example(args.nodes, args.schema_version)
+        elif args.command in ("preview", "plan"):
+            return _flare_command(args, json_output)
         elif args.command == "freeze":
             draft = serving.load_json(args.draft)
+            if not isinstance(draft, dict):
+                serving.invalid("draft", "expected a draft object")
             if draft.get("schema_version") == 1:
                 if len(args.manifest) != 1:
                     serving.invalid("manifests", "draft 1 requires one manifest file")
@@ -138,7 +254,15 @@ def main(argv=None):
                     if not separator or not name or not path or name in manifests:
                         serving.invalid("manifests", "use unique NAME=FILE inputs")
                     manifests[name] = serving.load_json(path)
-            result = serving.freeze(draft, manifests)
+            if args.engine == "flare":
+                if not args.publisher or not args.inspection:
+                    raise UsageError("arguments", "Flare requires --publisher and --inspection")
+                result = flare.freeze(draft, manifests, serving.load_bytes(args.publisher),
+                                      serving.load_json(args.inspection))
+            else:
+                if args.publisher or args.inspection:
+                    raise UsageError("arguments", "--publisher and --inspection require --engine flare")
+                result = serving.freeze(draft, manifests)
         elif args.command == "compare":
             result = serving.compare(serving.load_spec(args.before), serving.load_spec(args.after))
         else:

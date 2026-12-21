@@ -155,6 +155,11 @@ case "$existing_rc" in
   *) die "cannot determine whether $CONTAINER already exists on $(single_node_display); refusing launch" ;;
 esac
 if [ "$REPLACE" = 1 ]; then
+  if [ -n "${_PULSAR_SETTINGS_JSON:-}" ]; then
+    host=""
+    [ "$SINGLE_NODE_REMOTE" != 1 ] || host="$SINGLE_NODE_SSH_HOST"
+    check_reviewed_replacement_ports "$host" "$PORT"
+  fi
   stale_rc=0
   remove_stack_owned_single_at_resolved_node "$MODEL_NAME" || stale_rc=$?
   if [ "$stale_rc" -eq 2 ]; then
@@ -181,7 +186,7 @@ port_rc=0
 port_free "$PORT" ${port_host:+"$port_host"} || port_rc=$?
 if [ "$port_rc" = 1 ]; then
   START_BLOCKER_SPEC="$MODEL_NAME" start_blocker port_in_use --node "${SINGLE_NODE_HOSTNAME:-}" \
-    --node-id "${SINGLE_NODE_ID:-}" --detail "port $PORT"
+    --node-id "${SINGLE_NODE_ID:-}" --busy-port "$PORT" --detail "port $PORT"
   refuse_launch "port $PORT is unavailable on $(single_node_display); refusing launch"
 elif [ "$port_rc" != 0 ]; then
   START_BLOCKER_SPEC="$MODEL_NAME" start_blocker port_check_failed --node "${SINGLE_NODE_HOSTNAME:-}" \
@@ -204,9 +209,15 @@ SERVICE_ID=$(launch_plan_service_id "$PLAN_FILE")
 launch_rc=0
 if [ "$SINGLE_NODE_REMOTE" = 1 ]; then
   remote_cmd=$(shell_join_q "${CMD[@]}")
-  "$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$SINGLE_NODE_SSH_HOST" "$remote_cmd" || launch_rc=$?
+  CMD=("$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$SINGLE_NODE_SSH_HOST" "$remote_cmd")
 else
   CMD[0]="$PULSAR_DOCKER"
+fi
+if [[ -n $DETACH && -n ${_PULSAR_START_IDS_OUT:-} ]]; then
+  raw_id=$("${CMD[@]}") || launch_rc=$?
+  [ -z "$raw_id" ] || printf '%s\n' "$raw_id"
+  [ "$launch_rc" != 0 ] || record_started_containers "$raw_id"
+else
   "${CMD[@]}" || launch_rc=$?
 fi
 if [ "$launch_rc" != 0 ]; then

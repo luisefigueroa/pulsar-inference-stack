@@ -92,7 +92,11 @@ acquire_model() {
       HOME_JSON=$(json_fields "$candidate" home)
       printf '%s' "$candidate" | python3 -c 'import json,sys; assert json.load(sys.stdin)["manifest"]==json.loads(sys.argv[1]), "home differs from selected manifest"' "$MANIFEST_JSON" || die "existing home has different bytes"
       if [ -n "$NODE" ] && [ "$(json_fields "$HOME_JSON" node_id)" != "${CLUSTER_NODE_IDS[$rank]}" ]; then die "home is on another node; use explicit move"; fi
-      if [ "$PLAN" -eq 1 ]; then emit_result "$(model_json kind pulsar-acquisition-plan action reuse manifest: "$MANIFEST_JSON" home: "$HOME_JSON")"; return; fi
+      if [ "$PLAN" -eq 1 ] || [ -n "${_PULSAR_STORAGE_REVIEW:-}" ]; then
+        result=$(model_json kind pulsar-acquisition-plan action reuse manifest: "$MANIFEST_JSON" home: "$HOME_JSON")
+        if [ "$PLAN" -eq 1 ]; then emit_result "$result"; return; fi
+        check_storage_review "$result"
+      fi
       [ "$YES" -eq 1 ] || die "registering verified reuse requires --yes"
       result=$(save_home_result "$(model_json home: "$HOME_JSON")") || die "verified home registration failed"
       if [ -n "$MANIFEST_OUT" ]; then
@@ -101,6 +105,9 @@ acquire_model() {
       emit_result "$(model_json kind pulsar-acquisition-result reused: true manifest: "$MANIFEST_JSON" home: "$(json_fields "$result" home)")"
       return
     fi
+  fi
+  if [[ ${_PULSAR_STORAGE_REVIEW:-} = reuse:* ]]; then
+    die "the reviewed files are no longer present. Nothing was downloaded. Check the files again."
   fi
   # With no spec and an exact commit, look for the files before the Hub is asked.
   if [ -z "$original_manifest" ] && [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]; then
@@ -120,13 +127,13 @@ acquire_model() {
   count=$(printf '%s' "$existing" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')
   [ "$count" -le 1 ] || die "multiple managed homes match; resolve the duplicate before acquisition"
   [ "$count" -eq 0 ] || action=reuse
-  if [ "$PLAN" -eq 1 ]; then
+  if [ "$PLAN" -eq 1 ] || [ -n "${_PULSAR_STORAGE_REVIEW:-}" ]; then
     result=$(model_json kind pulsar-acquisition-plan action "$action" model_id "$MODEL_ID" snapshot_revision "$REVISION" selected_node "${CLUSTER_NODE_IDS[$rank]}" source: "$source" existing_homes: "$existing" archive_search: "$ARCHIVE_SEARCH")
     if [ "$action" = reuse ]; then
       result=$(printf '%s' "$result" | python3 -c 'import json,sys; d=json.load(sys.stdin); d["home"]=d["existing_homes"][0]["home"]; print(json.dumps(d))')
     fi
-    emit_result "$result"
-    return
+    if [ "$PLAN" -eq 1 ]; then emit_result "$result"; return; fi
+    check_storage_review "$result"
   fi
   [ "$YES" -eq 1 ] || die "acquisition requires --yes after reviewing the exact commit and selected node"
   if [ "$count" -eq 1 ]; then
@@ -148,17 +155,19 @@ acquire_model() {
     result=$(model_json home: "$HOME_JSON")
   else
     phase 1 4 "staging on $(human_node_name "$rank")"
-    stage=$(model_node "$rank" "$(model_node_request begin-source source: "$source")") || die "could not create private same-filesystem staging"
+    stage=$(model_node "$rank" "$(model_node_request begin-source source: "$source" node_id "${CLUSTER_NODE_IDS[$rank]}")") || die "could not record private same-filesystem staging"
+    ACQUISITION_ID=$(json_fields "$stage" acquisition_id)
     phase 2 4 "downloading $(source_summary "$source") to $(human_node_name "$rank")"
-    source_download_on_rank "$rank" "$(json_fields "$stage" stage)" "$source" || die "download incomplete; no home was published"
-    phase 3 4 "verifying SHA-256 of every downloaded file"
-    checked=$(model_node "$rank" "$(model_node_request source-verify path "$(json_fields "$stage" path)" source: "$source")") || die "download verification failed; no home was published"
-    MANIFEST_JSON=$(json_fields "$checked" manifest)
-    existing=$(find_source_homes) || die "cannot recheck all-node home absence before publication"
-    [ "$(printf '%s' "$existing" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" -eq 0 ] || die "another home appeared; staged download was not published"
-    phase 4 4 "publishing the home on $(human_node_name "$rank")"
-    result=$(model_node "$rank" "$(model_node_request publish-home stage "$(json_fields "$stage" stage)" node_id "${CLUSTER_NODE_IDS[$rank]}")") || die "home publication failed"
+    checked=$(model_node "$rank" "$(model_node_request acquisition-transfer acquisition_id "$ACQUISITION_ID" node_id "${CLUSTER_NODE_IDS[$rank]}" action fresh source: "$source")") ||
+      die "download incomplete or verification failed. Inspect acquisition $ACQUISITION_ID with ./pulsar model files"
+    publish_acquisition "$rank" "$checked"
+    return
   fi
+  register_acquisition "$result" "$original_manifest"
+}
+
+register_acquisition() {
+  local result="$1" original_manifest="$2"
   if [ -n "$original_manifest" ]; then
     printf '%s' "$MANIFEST_JSON" | python3 -c 'import json,sys; a=json.load(sys.stdin); b=json.loads(sys.argv[1]); assert a==b, "verified download differs from selected spec"' "$original_manifest" || die "verified files differ from selected spec"
   fi
@@ -168,4 +177,73 @@ acquire_model() {
     printf '%s' "$MANIFEST_JSON" | python3 -c 'import json,sys; from pathlib import Path; from model_library.integrity import atomic_json; atomic_json(Path(sys.argv[1]).absolute(),json.load(sys.stdin),replace=False)' "$MANIFEST_OUT" || die "manifest output exists or cannot be written"
   fi
   emit_result "$(model_json kind pulsar-acquisition-result manifest: "$MANIFEST_JSON" home: "$(json_fields "$result" home)")"
+}
+
+check_acquisition_absence() {
+  local existing archives
+  existing=$(find_source_homes) || die "cannot recheck homes on every confirmed node"
+  [ "$existing" = '[]' ] || die "a matching home already exists. Inspect model files before continuing"
+  if [ "$RECOVERY_ACTION" = recover ]; then
+    archives=$(search_archives) || die "cannot recheck the archive location"
+    [ "$(json_fields "$archives" state)" != unreadable ] && [ "$(json_fields "$archives" archives)" = '[]' ] ||
+      die "a matching archive exists or its location could not be checked"
+  fi
+}
+
+review_acquisition_location() {
+  local observed
+  observed=$(JSON=1 PLAN=1 show_files) || die "cannot inspect unfinished downloads"
+  printf '%s' "$observed" | python3 -c '
+import json,sys
+from model_library.acquisition import select, StorageError
+try: print(select(json.load(sys.stdin), *sys.argv[1:]))
+except StorageError as exc: raise SystemExit(str(exc))
+' "$NODE" "$ACQUISITION_ID" "$RECOVERY_ACTION"
+}
+
+publish_acquisition() {
+  local rank="$1" checked="$2" root="${3:-}" original_manifest="$MANIFEST_JSON" result
+  local -a scope=()
+  MANIFEST_JSON=$(json_fields "$checked" manifest)
+  if [ -n "$root" ]; then
+    [ "$(review_acquisition_location)" = "$root" ] || die "the recorded stage or its use changed"
+    scope+=(home_root "$root")
+  fi
+  check_acquisition_absence
+  phase 4 4 "publishing the home on $(human_node_name "$rank")"
+  result=$(model_node "$rank" "$(model_node_request acquisition-publish acquisition_id "$ACQUISITION_ID" \
+    node_id "${CLUSTER_NODE_IDS[$rank]}" generation "$(json_fields "$checked" generation)" "${scope[@]}")") ||
+    die "home publication could not be confirmed. Inspect ./pulsar model files before retrying"
+  register_acquisition "$result" "$original_manifest"
+}
+
+recover_acquisition() {
+  local rank root record source=null result
+  if [ -n "$MANIFEST_OUT" ] && { [ -e "$MANIFEST_OUT" ] || [ -L "$MANIFEST_OUT" ]; }; then
+    die "manifest output already exists. Name a new file"
+  fi
+  require_cluster_nodes 1 >/dev/null || die "recovery requires confirmed topology"
+  resolve_node_selector
+  rank=$(model_physical_rank "$NODE")
+  NODE="${CLUSTER_NODE_IDS[$rank]}"
+  root=$(review_acquisition_location) || die "cannot select an unused recorded download on this node"
+  local -a scope=(home_root "$root" node_id "$NODE" acquisition_id "$ACQUISITION_ID" action "$RECOVERY_ACTION")
+  record=$(model_node "$rank" "$(model_node_request acquisition-record "${scope[@]}")") || die "cannot verify acquisition ownership"
+  MODEL_ID=$(json_fields "$record" model_id)
+  REVISION=$(json_fields "$record" snapshot_revision)
+  if [ "$RECOVERY_ACTION" = recover ]; then
+    MANIFEST_JSON=$(json_fields "$record" manifest)
+    if [ -n "$MANIFEST_JSON" ]; then MANIFEST_ID=$(json_fields "$MANIFEST_JSON" manifest_id); fi
+    check_acquisition_absence
+    source=$(source_inventory_on_rank "$rank" "$MODEL_ID" "$REVISION") || die "cannot recheck the recorded source commit"
+  fi
+  result=$(model_node "$rank" "$(model_node_request acquisition-transfer "${scope[@]}" \
+    plan: "$([ "$PLAN" = 1 ] && echo true || echo false)" confirmed: "$([ "$YES" = 1 ] && echo true || echo false)" \
+    review_token "$REVIEW_TOKEN" reserve "${PULSAR_HOT_RESERVE_BYTES:-}" source: "$source")") ||
+    die "acquisition $ACQUISITION_ID did not finish. Inspect model files and preview again"
+  if [ "$PLAN" = 1 ] || [ "$RECOVERY_ACTION" = discard ]; then
+    emit_result "$result"
+  else
+    publish_acquisition "$rank" "$result" "$root"
+  fi
 }

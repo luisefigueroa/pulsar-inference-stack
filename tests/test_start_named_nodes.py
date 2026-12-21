@@ -149,6 +149,41 @@ class StartWithPreflight(Cluster):
         self.assertEqual([line for line in self.trace() if 'docker run' in line],
                          ['node-3 docker run rank 1 over ssh', 'node-2 docker run rank 0 over ssh'])
 
+    def test_replace_checks_the_fabric_and_only_replaces_the_owned_service(self):
+        c = self.cluster
+        spec, manifest = c.spec(2)
+        c.run(c.plan(spec, manifest, [0, 1]))
+        c.forget_calls()
+        blocked = c.start(spec['spec_id'])
+        self.assertIn('service_exists', blocked.stdout)
+        result = c.start(spec['spec_id'], '--replace')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('links that answered both ways', result.stdout)
+        self.assertEqual(len([row for row in self.trace() if 'docker rm by id' in row]), 2)
+
+    def test_replace_keeps_an_unrelated_cluster_container(self):
+        c = self.cluster
+        spec, manifest = c.spec(2)
+        plan = c.plan(spec, manifest, [0, 1])
+        c.run(plan)
+        c.run(plan, [1], name='vllm-cluster-' + 'e' * 64, ranks=[0])
+        c.forget_calls()
+        result = c.start(spec['spec_id'], '--replace', TMPDIR=str(c.root))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('preflight_failed', result.stdout)
+        self.assertIn('stale vllm-cluster container', result.stderr)
+        self.assertFalse(any('docker rm' in line for line in self.trace()))
+
+    def test_replace_refuses_an_unreadable_container_list_before_removal(self):
+        c = self.cluster
+        spec, manifest = c.spec(2)
+        c.run(c.plan(spec, manifest, [0, 1]))
+        c.forget_calls()
+        result = c.start(spec['spec_id'], '--replace', SERVICE_NAMES_FAIL=c.node_id(1), TMPDIR=str(c.root))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('cannot list containers', result.stderr)
+        self.assertFalse(any('docker rm' in line for line in self.trace()))
+
     def test_the_default_order(self):
         c = self.cluster
         spec, _ = c.spec(2)
@@ -262,6 +297,31 @@ class OneServicePerSpec(Cluster):
                               '(on fixture-ring-echo, fixture-ring-alpha). Next: ./pulsar stop '
                               f"{spec['spec_id'][:12]}", ' '.join(result.stdout.split()))
                 self.assertFalse([line for line in self.trace() if 'docker' in line])
+
+    def test_menu_dry_run_checks_both_ports_even_with_an_existing_container(self):
+        c = self.cluster
+        spec, plan = self.recorded_on([2, 1])
+        c.run(plan, state='exited')
+        for menu, port in ((False, 29500), (True, plan['port']), (True, 29500), (True, None)):
+            with self.subTest(menu=menu, port=port):
+                c.forget_calls()
+                result = c.start(spec['spec_id'], '--placement-nodes', 'fixture-ring-echo,fixture-ring-bravo',
+                                 '--dry-run', '--json', SERVICE_BUSY_PORT=f'{port}:ring-echo',
+                                 **({'_PULSAR_CHECK_BLOCKED_PORTS': '1'} if menu else {}))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                error = json.loads(result.stdout)['error']
+                expected = ['service_exists']
+                if menu and port:
+                    expected.append('port_in_use')
+                    self.assertEqual(error['details'][-1]['message'],
+                                     f'fixture-ring-echo: the service port is already in use (port {port})')
+                    self.assertEqual(error['details'][-1]['node_id'], c.node_id(2))
+                self.assertEqual([item['blocker'] for item in error['details']], expected)
+                checks = [row['outcome'] for row in error['checks'] if row['id'] == 'port']
+                self.assertEqual(checks, ['not_run' if not menu else 'fail' if port else 'pass'])
+                probes = [line for line in c.trace() if line.startswith('port ')]
+                self.assertEqual(probes, [f"port {plan['port']} on ring-echo", "port 29500 on ring-echo"] if menu else [])
+                self.assertEqual(c.removed(), [])
 
     def test_an_ordinary_dry_run_still_reports_a_record_on_other_nodes(self):
         c = self.cluster
@@ -496,6 +556,37 @@ class StartOnNamedNodes(Cluster):
                 plan = c.store.get('service-plans', record['plan_id'])
                 self.assertEqual([rank['node_id'] for rank in plan['ranks']], [c.node_id(p) for p in positions])
                 self.assertEqual(c.pulsar('stop', self.spec['spec_id']).returncode, 0)
+
+    def test_menu_receives_checks_and_blockers_from_a_refused_human_start(self):
+        from scripts.start_reasons import failed_start
+        checks = self.cluster.root / "attempt-checks.jsonl"
+        blockers = self.cluster.root / "attempt-blockers.jsonl"
+        # The menu runs Start without --json. The two selected machines have no direct link.
+        result = self.start((0, 2), PULSAR_START_CHECKS_FILE=str(checks), PULSAR_START_BLOCKERS_FILE=str(blockers))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        report = failed_start(str(checks), str(blockers))["error"]
+        outcomes = {item["id"]: item["outcome"] for item in report["checks"]}
+        self.assertEqual(outcomes["fabric"], "fail")
+        self.assertEqual(outcomes["plan"], "not_run")
+        self.assertEqual([item["blocker"] for item in report["details"]], ["fabric_incomplete"])
+        self.assertFalse(any("docker run" in line for line in self.trace()))
+
+    def test_menu_receives_container_ids_in_role_order_after_a_reversed_pair_start(self):
+        c = self.cluster
+        receipt = c.root / "started.ids"
+        result = self.start((3, 2), _PULSAR_START_IDS_OUT=str(receipt))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        by_node = {item["node"]: item["id"] for item in c.remaining()}
+        self.assertEqual(receipt.read_text().splitlines(), [by_node[c.node_id(i)] for i in (3, 2)])
+
+    def test_menu_receives_the_container_id_after_a_one_node_start(self):
+        c = self.cluster
+        receipt = c.root / "started.ids"
+        spec, _ = c.spec(1)
+        result = c.start(spec["spec_id"], "--node", c.hostname(0), SERVICE_HEALTHY="127.0.0.1",
+                         _PULSAR_START_IDS_OUT=str(receipt))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(receipt.read_text().splitlines(), [c.remaining()[0]["id"]])
 
     def test_this_machine_with_its_other_neighbour(self):
         c = self.cluster

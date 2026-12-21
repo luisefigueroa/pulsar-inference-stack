@@ -23,7 +23,8 @@ absent. Nothing here contacts a node; the menu (scripts/services-menu.sh)
 runs every command.
 
 `services` prints `CONF<TAB>KIND` lines (KIND `catalog` or `outside`), in the
-order the page lists them: services with a running container first. `choices`
+order the page lists them: services with a running container first. Home uses
+an observed launch key in place of KIND. `choices`
 prints `ACTION<TAB>LABEL` lines; `command` prints a command one argument per
 line, or how the outcome names it with --shown; `question` prints a Stop
 question.
@@ -34,6 +35,7 @@ import argparse
 import io
 import json
 from pathlib import Path
+import shlex
 import sys
 import textwrap
 import time
@@ -44,12 +46,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from model_library.catalog import age_seconds, age_text  # noqa: E402
-from model_library.catalog_menu import OUTSIDE_CATALOG, start_unsupported, stop_question  # noqa: E402
+from model_library.catalog_menu import OUTSIDE_CATALOG, SERVICE_STATES, start_unsupported, stop_question  # noqa: E402
 from model_library.node_names import NodeNames  # noqa: E402
 from model_library.render import short_size  # noqa: E402
 from scripts.cluster_status import ACTIVE_STATES, KEEP, service_name  # noqa: E402
-from scripts.inventory_menu import (gpu_process_parts, project, project_others, read_only_line,  # noqa: E402
-                                    stop_all_question, unobserved_hosts)
+from scripts.inventory_menu import (SPEC_ID, failed_probe_summary, gpu_process_parts, launch_summary,  # noqa: E402
+                                    project, project_others, read_only_line, service_selection, stop_all_question,
+                                    unobserved_hosts)
+from scripts.spec_selector import human_reference  # noqa: E402
 from scripts.terminal_format import MAX_WIDTH, MIN_WIDTH, TerminalWriter, terminal_width  # noqa: E402
 
 LABEL_WIDTH = 10
@@ -119,7 +123,8 @@ class Page:
     """One service inventory joined to the catalog, with the last Check it now of one service."""
 
     def __init__(self, inventory: dict, entries: list[dict], *, names: NodeNames | None = None,
-                 now: float | None = None, status: dict | None = None, topology: dict | None = None):
+                 now: float | None = None, status: dict | None = None, topology: dict | None = None,
+                 from_home: bool = False, repo_root: Path = ROOT):
         self.inventory = inventory
         # The saved cluster, for whether Start would run a service on the nodes it runs on.
         self.topology = topology
@@ -134,8 +139,34 @@ class Page:
         self.services = project(inventory, catalog)
         self.others = project_others(inventory, catalog)
         self.unobserved = unobserved_hosts(inventory)
-        worker = inventory.get("worker") or {}
-        self.blind = not self.unobserved and worker.get("status") not in ("ok", "unset")
+        self.blind = not self.unobserved and failed_probe_summary(inventory)
+        self.from_home = from_home
+        self.repo_root = repo_root
+        self.incomplete = ""
+        self.unconfirmed_stop = False
+        self.per_machine = {}
+        if from_home and not self.unobserved:
+            # A structurally valid inventory can omit a machine entirely. Check the
+            # same membership as the stop review before showing an empty list.
+            from scripts.container_runtime import SPEC_LABEL
+            from scripts.stop_review import (Refusal, confirmed_owner, machine_name, members,
+                                             separate_launches, stop_candidate)
+            from scripts.topology_manifest import TopologyError, extract_topology
+            # A disputed service can be read-only and absent from the selectable list.
+            self.unconfirmed_stop = any(stop_candidate(item) and not confirmed_owner(item)
+                                        for item in inventory["services"])
+            try:
+                machines = members(inventory, extract_topology(topology or {}).get("topology_id"), self.names.order)
+                for item in inventory["services"]:
+                    if separate_launches(item):
+                        by_node = {r["node"]: r["labels"][SPEC_LABEL] for r in item["ranks"]}
+                        launches = [(machine_name({"machines": machines}, m["index"]), by_node[m["key"]])
+                                    for m in machines if m["key"] in by_node]
+                        if len(launches) == len(by_node):
+                            self.per_machine[item["conf"]] = launches
+            except (Refusal, TopologyError) as exc:
+                self.incomplete = str(exc)
+                self.blind = True
 
     @property
     def age(self) -> str:
@@ -160,6 +191,9 @@ class Page:
         return next((item for item in self.inventory["services"] if isinstance(item, dict)
                      and item.get("conf") == conf), {})
 
+    def selection(self, conf: str) -> str:
+        return service_selection(self.inventory, self.raw(conf))
+
     def row(self, conf: str) -> dict | None:
         return next((row for row in self.entries if row["spec_id"] == conf), None)
 
@@ -169,7 +203,8 @@ class Page:
         after it."""
         service, outside = self.service(conf)
         room = max(12, width - 4)
-        text = service_name(service, room, outside=outside and bool(self.entries))
+        text = service_name(service, room, outside=outside and bool(self.entries),
+                            raw=self.raw(conf) if self.from_home else None)
         lines = textwrap.wrap(text, width, subsequent_indent="  ", break_long_words=False,
                               break_on_hyphens=False)
         return [_plain(line) for line in lines] or [_plain(text)]
@@ -187,7 +222,7 @@ class Page:
 
     def restart_blocker(self, conf: str) -> str | None:
         """Why Restart… is not offered, or None: it needs a catalog recipe this
-        Stack can start, unmodified, that Stop can remove, on the nodes Start
+        Stack can reproduce, that Stop can remove, on the nodes Start
         would use again."""
         service, outside = self.service(conf)
         row = self.row(conf)
@@ -195,27 +230,37 @@ class Page:
             return "it was started outside this catalog"
         if service["stop_reason"]:
             return "Pulsar cannot stop it"
-        if service.get("modified"):
+        if service.get("modified") and not (self.from_home and self.repo_root is not None
+                                            and row.get("serving_requirements", {}).get("engine") == "flare"):
             return "it was started from a modified recipe"
+        if self.from_home and service["catalog_conflict"]:
+            return "the selected spec conflicts with the inventory"
         if start_unsupported(row):
             return "this Stack cannot start its recipe"
+        from scripts.serve_recovery import restart_blocker
+        if reason := restart_blocker(row, self.repo_root if self.from_home else None, self.inventory):
+            return reason
         nodes = row["geometry"]["nodes"]
         if nodes == 1:
             if not service.get("node_id"):
                 return "the node it runs on was not identified"
             return None
         order = self.names.order
-        serving = [self.names(node) for node in order[:nodes]] if len(order) >= nodes else []
-        if list(service["hosts"]) != serving:
+        placement = self.placement(conf)
+        if len(placement) != nodes or len(set(placement)) != nodes:
+            return "the inventory did not identify a distinct machine for each role"
+        from scripts.serve_plan import placement_blocker, ring_pattern
+        if reason := placement_blocker(row, self.names, placement, self.inventory, self.topology):
+            return reason
+        if placement != order[:nodes]:
             # Start runs it again on its own nodes when it accepts them
             # (scripts/start_placement.py) and they are cabled as the recipe
             # needs, as the launch check reads the saved links.
-            from scripts.release_consumer import ring_pattern
             from scripts.start_placement import cabling_refusal, ordinary_start_refusal
-            placement = self.placement(conf)
-            if placement and self.topology is not None:
+            if self.topology is not None:
                 return (ordinary_start_refusal(self.topology, placement, guarded=False)
-                        or cabling_refusal(self.topology, placement, loop=ring_pattern(row.get("container_env"))))
+                        or cabling_refusal(self.topology, placement, loop=ring_pattern(row)))
+            serving = [self.names(node) for node in order[:nodes]] if len(order) >= nodes else []
             return (f"it runs on {_list(service['hosts'])}, but Start serves it on "
                     f"{_list(serving) or 'nodes the cluster does not have'}")
         return None
@@ -223,43 +268,72 @@ class Page:
     def placement(self, conf: str) -> list[str]:
         """The node IDs a multi-node service runs on, in role order, or [] when
         a rank's node is not identified."""
-        ranks = sorted((rank for rank in self.raw(conf).get("ranks") or [] if isinstance(rank, dict)),
-                       key=lambda rank: int(rank.get("rank")) if str(rank.get("rank")).isdigit() else -1)
-        nodes = self.inventory.get("nodes") or {}
-        ids = [(nodes.get(rank.get("node")) or {}).get("node_id") for rank in ranks]
-        return ids if ids and all(isinstance(item, str) and item for item in ids) else []
+        from scripts.serve_plan import is_flare, service_nodes
+        return service_nodes(self.inventory, conf, strict=is_flare(self.row(conf) or {}))
+
+    @property
+    def partial(self) -> bool:
+        return bool(self.unobserved or self.blind)
+
+    def can_stop(self, conf: str) -> bool:
+        service, _ = self.service(conf)
+        return not self.partial and (not service["stop_reason"] or conf in self.per_machine)
 
     def choices(self, conf: str | None) -> list[tuple[str, str]]:
         """The page's choices: for one service, or for the list or nothing."""
-        everything = ([("stop-all", "Stop every service…")]
-                      if stop_all_question(self.inventory, {row["spec_id"]: row for row in self.catalog}) else [])
+        from_home = self.from_home
+        partial = self.partial
+        everything = []
+        if not partial and (conf is None or not from_home):
+            if stop_all_question(self.inventory, {row["spec_id"]: row for row in self.catalog}):
+                everything = [("stop-all", "Stop all services…" if from_home else "Stop every service…")]
         if conf is None:
             # The list's services come first, by their names (label).
+            if from_home:
+                actions = [("again", "Refresh services"), ("inventory", "Detailed inventory…")]
+                listed = self.order()
+                if partial or (not listed and self.unconfirmed_stop):
+                    actions.append(("doctor", "Run diagnostics"))
+                elif not listed:
+                    actions.insert(0, ("serve", "Serve a model…"))
+                elif not self.unconfirmed_stop and all(
+                        key in self.per_machine or not self.service(key)[0]["stop_reason"] for key, _ in listed):
+                    actions += everything
+                return actions + [("back", "Back")]
             if not self.order():
                 return [("serve", "Serve a model…"), ("again", "Look again"), ("back", "Back")]
             return everything + [("back", "Back")]
         service, outside = self.service(conf)
         found = []
-        if not outside:
+        if from_home:
+            if not outside and service["state"] == "running" and self.endpoint(conf)[0]:
+                found += [("health", "Check health"), ("request", "How to connect")]
+        elif not outside:
             found.append(("check", "Check it now"))
             if service["state"] == "running":
                 found.append(("connect", "How to connect (a first request to copy)"))
-        found.append(("logs", "Logs"))
-        if not outside and self.restart_blocker(conf) is None:
-            found.append(("restart", "Restart…"))
-        if not outside and not service["stop_reason"]:
-            found.append(("switch", "Switch to another model…"))
-        if not service["stop_reason"]:
-            found.append(("stop", "Stop…"))
+        found.append(("logs", "View logs" if from_home else "Logs"))
+        if from_home:
+            if not outside and service["ownership"] == "managed" and service["state"] == "running" and not partial:
+                found.append(("verify", "Verify running service"))
+            if not outside and not service["catalog_conflict"]:
+                found.append(("catalog", "Open in catalog…"))
+            found.append(("again", "Refresh service information"))
+        if not partial:
+            if not outside and self.restart_blocker(conf) is None:
+                found.append(("restart", "Restart…"))
+            if not outside and not service["stop_reason"]:
+                found.append(("switch", "Switch to another model…"))
+        if self.can_stop(conf):
+            found.append(("stop", "Stop service…" if from_home else "Stop…"))
         return found + everything + [("back", "Back")]
 
     def command(self, conf: str, action: str, *, shown: bool = False) -> list[str]:
-        """The command behind ACTION; SHOWN names a catalog spec by its 12-character
-        prefix and a node by its hostname, as the outcome's Same as does."""
+        """Show an unambiguous catalog reference and machine selector."""
         service, outside = self.service(conf)
-        spec = conf[:12] if shown and not outside else conf
+        spec = human_reference(conf, (row["spec_id"] for row in self.entries)) if shown and not outside else conf
         node = service.get("node_id") if not outside else None
-        place = ["--node", self.names(node) if shown else node] if node else []
+        place = ["--node", self.names.selector(node) if shown else node] if node else []
         if action == "check":
             return ["./pulsar", "status", spec, *place]
         if action == "logs":
@@ -281,6 +355,8 @@ class Page:
 
     def question(self, conf: str | None) -> str | None:
         """Stop's question for one service, or stop --all's naming each service it removes."""
+        if self.partial:
+            return None
         if conf is None:
             return stop_all_question(self.inventory, {row["spec_id"]: row for row in self.catalog})
         service, outside = self.service(conf)
@@ -305,17 +381,24 @@ class Page:
                 out.emit(f"{STATUS_WORDS['none-seen']} on the nodes that answered. "
                          f"{_list(self.unobserved)} {STATUS_WORDS['not-observed']}, so what runs there is unknown, "
                          "not absent.", role="heading")
+            elif self.incomplete:
+                out.emit(f"{STATUS_WORDS['none-seen']}. Inventory incomplete because {self.incomplete}. "
+                         "What runs on the cluster is unknown.", role="heading")
             elif self.blind:
                 out.emit(f"{STATUS_WORDS['none-seen']}, but a node could not be observed, so what runs there is "
                          "unknown, not absent.", role="heading")
+            elif self.unconfirmed_stop:
+                out.emit("Pulsar could not verify service ownership. Check Detailed inventory.", role="heading")
             else:
                 out.emit(f"{STATUS_WORDS['none-running']}.", role="heading")
             field("Seen", f"{STATUS_WORDS['seen']} {self.age}")
         elif conf is None:
             count = len(listed)
-            out.emit(f"{count} Pulsar services", role="heading")
+            out.emit("1 Pulsar service" if count == 1 else f"{count} Pulsar services", role="heading")
             field("Seen", f"{STATUS_WORDS['seen']} {self.age}")
             self._unknown(field)
+            if self.unconfirmed_stop and not self.blind:
+                field("Stop all", "Pulsar could not verify every service. Check Detailed inventory.", "warn")
         else:
             self._card(conf, out, field, heading=heading)
             self._unknown(field)
@@ -326,6 +409,8 @@ class Page:
         if self.unobserved:
             field("Not seen", f"{_list(self.unobserved)} {STATUS_WORDS['not-observed']}, so what runs there is "
                               "unknown, not absent", "warn")
+        elif self.incomplete:
+            field("Not seen", f"Inventory incomplete because {self.incomplete}. Refresh services.", "warn")
         elif self.blind:
             field("Not seen", "a node could not be observed, so what runs there is unknown, not absent", "warn")
 
@@ -345,6 +430,84 @@ class Page:
         for index, line in enumerate(named):
             field("Others" if index == 0 else "", line)
 
+    def endpoint(self, conf: str) -> tuple[dict | None, str]:
+        """Join saved launch facts to the capture. Rendering never calls the API."""
+        from scripts.service_connection import connection
+        from scripts.service_status import StatusError
+        from scripts.service_verification import Unverified
+        if self.unobserved or self.blind:
+            return None, "The inventory is incomplete. Refresh service information."
+        try:
+            return connection(self.repo_root, conf, self.inventory), ""
+        except Unverified as exc:
+            return None, str(exc)
+        except (ValueError, KeyError, TypeError, OSError, AttributeError, StatusError):
+            return None, "The service address or launch record is incomplete."
+
+    def _api_health(self, endpoint: dict | None) -> str:
+        """Keep the response only for the exact launch and API that answered."""
+        result = self.status.get("result")
+        at = self.status.get("at")
+        if (not endpoint or self.status.get("rc") != 0 or at is None
+                or not isinstance(result, dict) or result.get("endpoint") != endpoint
+                or type(result.get("healthy")) is not bool):
+            return ""
+        state = "Healthy" if result["healthy"] else "Did not pass the API health check"
+        return f"{state} · checked {age_text(max(0, int(self.now - at)))}"
+
+    def _api(self, conf, field):
+        endpoint, reason = self.endpoint(conf)
+        if not endpoint:
+            field("API", f"Unknown. {reason}")
+            field("Health", "Unknown")
+            return
+        field("Model", f"`{clean(endpoint['served_name'])}` · name for requests")
+        field("API", f"`{endpoint['api_url']}/v1`" + self._loopback(endpoint["api_url"], self.raw(conf)))
+        field("API key", "Required for this service" if endpoint["api_auth"] else "No key required for this service")
+        field("Health", self._api_health(endpoint) or "Not checked. Choose Check health.")
+
+    def recipe_identity(self, conf: str) -> tuple[str, bool]:
+        """The same recipe identity on the short screen and the full report."""
+        raw = self.raw(conf)
+        selected, effective = raw.get("selected_spec_id"), raw.get("spec_id")
+        if selected and selected != conf:
+            return "The selected spec conflicts with the inventory. Refresh service information.", False
+        if conf in self.per_machine and effective is None:
+            # The inventory groups these by selected spec, even when each
+            # machine has its own effective recipe.
+            launches = self.per_machine[conf]
+            ids = {conf, *(value for _, value in launches)}
+            length = 12
+            while len({value[:length] for value in ids}) < len(ids):
+                length += 1
+            shown = [f"{host} [{value[:length]}]" for host, value in launches]
+            return f"Modified recipe · selected [{conf[:length]}] · effective on " + ", ".join(shown), True
+        if selected == conf and isinstance(effective, str) and SPEC_ID.fullmatch(effective) and effective != conf:
+            length = 12
+            while selected[:length] == effective[:length]:
+                length += 1
+            return f"Modified recipe · selected [{selected[:length]}] · effective [{effective[:length]}]", True
+        if self.services[conf]["modified"]:
+            return "Modified recipe · exact IDs unavailable. Refresh service information.", True
+        if selected == effective == conf:
+            return f"Selected and effective spec [{conf[:12]}]", False
+        return "Effective spec unknown. The inventory lacks launch identity.", False
+
+    def summary(self, conf: str, width: int) -> str:
+        service, outside = self.service(conf)
+        state = SERVICE_STATES.get(service["state"], service["state"])
+        if self.unobserved or self.blind:
+            state += " · incomplete inventory"
+        output = io.StringIO()
+        out = TerminalWriter(width=width, stream=output)
+        out.emit(f"{state} · checked {self.age}")
+        out.emit("Outside this catalog" if outside else self.recipe_identity(conf)[0])
+        if conf in self.per_machine:
+            out.emit(launch_summary(self.inventory, self.raw(conf), can_stop=not self.partial))
+        if self.status and (health := self._api_health(self.endpoint(conf)[0])):
+            out.emit(health)
+        return _plain(output.getvalue())
+
     def _card(self, conf: str, out: TerminalWriter, field, *, heading: bool) -> None:
         service, outside = self.service(conf)
         if heading:
@@ -353,17 +516,26 @@ class Page:
         field("Seen", f"{STATUS_WORDS['seen']} {self.age}")
         active = service["state"] in ACTIVE_STATES
         raw = self.raw(conf)
+        if self.from_home and not outside:
+            recipe, modified = self.recipe_identity(conf)
+            field("Recipe", recipe)
+            if modified:
+                field("Results", "Published results describe the selected spec and are for reference only.")
         result, rc, at = self.status.get("result"), self.status.get("rc"), self.status.get("at")
         checked = rc is not None and at is not None
         when = age_text(max(0, int(self.now - at))) if checked else None
+        can_stop = self.can_stop(conf)
         if outside:
             field("Model", f"`{clean(raw['served_name'])}`, {STATUS_WORDS['served-name']}"
                   if raw.get("served_name") else "served name not recorded in the service inventory")
-            field("", f"{STATUS_WORDS['outside']}. Pulsar can show its logs and stop it; it has no recipe here to "
-                      "check, restart or switch from.")
+            actions = "show its logs and stop it" if can_stop else "show its logs"
+            field("", f"{STATUS_WORDS['outside']}. Pulsar can {actions}. "
+                      "It has no recipe here to check, restart or switch from.")
         elif not active:
-            field("State", f"its containers exist, but none is running. **Stop…** removes them; model files are "
-                           "kept.")
+            hint = " **Stop…** removes them. Pulsar keeps the model files." if can_stop else ""
+            field("State", f"its containers exist, but none is running.{hint}")
+        elif self.from_home:
+            self._api(conf, field)
         else:
             from scripts.connect_card import plan_api_auth, recorded_api_auth, served_name
             name = (served_name(result) if isinstance(result, dict) and rc == 0 else None) or raw.get("served_name")
@@ -395,8 +567,12 @@ class Page:
             blocker = self.restart_blocker(conf)
             if blocker and blocker != "Pulsar cannot stop it":
                 field("Restart", f"{STATUS_WORDS['not-offered']}: {blocker}")
-        if service["stop_reason"]:
+        if conf in self.per_machine:
+            field("Stop", launch_summary(self.inventory, raw, can_stop=not self.partial))
+        elif service["stop_reason"]:
             field("Stop", self.stop_words(conf))
+        elif self.partial:
+            field("Stop", "not offered while the inventory is incomplete")
 
     def stop_words(self, conf: str) -> str:
         """Why Stop… is not offered, in the operator's words: a node that does not answer
@@ -507,6 +683,8 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--status-rc", type=int)
         command.add_argument("--status-at", type=float)
         command.add_argument("--now", type=float)
+        command.add_argument("--from-home", action="store_true")
+    sub.choices["screen"].add_argument("--summary", action="store_true")
     sub.choices["command"].add_argument("--action", required=True)
     sub.choices["command"].add_argument("--shown", action="store_true")
     sub.choices["question"].add_argument("--all", action="store_true")
@@ -533,22 +711,25 @@ def main(argv: list[str] | None = None) -> int:
         from model_library.node_names import topology_path
         topology = load_json(str(topology_path(args.repo_root)))
         page = Page(inventory, _entries(sys.stdin), names=NodeNames.saved(args.repo_root), now=args.now,
-                    status=status, topology=topology if isinstance(topology, dict) else None)
+                    status=status, topology=topology if isinstance(topology, dict) else None,
+                    from_home=args.from_home, repo_root=args.repo_root)
         if args.command == "services":
             for conf, kind in page.order():
-                print(f"{conf}\t{kind}")
+                print(f"{conf}\t{page.selection(conf) if args.from_home else kind}")
         elif args.command == "names":
-            # CONF<TAB>LABEL: each service's one name as a list choice.
+            # Home carries the selection from the exact inventory the operator saw.
             for conf, _ in page.order():
-                print(f"{conf}\t{page.label(conf, width)}")
+                key = page.selection(conf) + "\t" if args.from_home else ""
+                print(f"{conf}\t{key}{page.label(conf, width)}")
         elif args.command == "screen":
-            sys.stdout.write(page.screen(args.conf, width=width))
+            sys.stdout.write(page.summary(args.conf, width) if args.summary and args.conf
+                             else page.screen(args.conf, width=width))
         elif args.command == "choices":
             for action, label in page.choices(args.conf):
                 print(f"{action}\t{label}")
         elif args.command == "command":
             command = page.command(args.conf, args.action, shown=args.shown)
-            print(" ".join(command) if args.shown else "\n".join(command))
+            print(shlex.join(command) if args.shown else "\n".join(command))
         elif args.command == "question":
             question = page.question(None if args.all else args.conf)
             if question is None:

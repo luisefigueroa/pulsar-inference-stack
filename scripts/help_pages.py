@@ -39,10 +39,18 @@ REFERENCE = [
         ("pulsar help labels", "What the catalog's status words mean, such as not checked yet, and what to do."),
         ("pulsar help workflow", "How serving works, from download to purge, one step at a time.")]),
     ("Set up this checkout", [
-        ("pulsar", "Open the menu on a terminal with Gum. Before setup: **Set up this cluster…**, read-only "
-                   "catalog details and **Help and troubleshooting…**. After it: **Serve a model…**, **Running "
-                   "services…**, **Models and disk space…**, **Cluster…** and **Help and troubleshooting…**, "
-                   "whose **Advanced: single operations…** keeps each single operation. Archives are optional."),
+        ("pulsar", "Open the menu on a terminal with Gum. Before setup, the first choice depends on saved "
+                   "membership and SSH identities. Home offers **Set up this cluster…**, **Complete SSH setup…** "
+                   "or a preview under **Forget invalid cluster configuration…**. Local serving needs no SSH. "
+                   "With remote machines awaiting SSH setup, **View saved cluster information** lists machines "
+                   "without contacting them. Read-only catalog details and **Help and troubleshooting…** "
+                   "are available. After setup, "
+                   "Home offers **Serve a model…**, **Running services…**, **Models…**, **Storage…**, **Cluster…** "
+                   "and **Help and troubleshooting…**. **Models… → Browse catalog…** reads saved records. "
+                   "**Models on this cluster…** and **Storage…** can check files and disk space. "
+                   "Choose **Help and troubleshooting… → Diagnose startup problems…** to check a recipe. "
+                   "Home rereads saved observations and updates their ages on each visit without contacting "
+                   "machines. Follow the menu names beside a warning to inspect it. Archives are optional."),
         ("pulsar topology setup", "First-use setup in five steps: this machine, finding the machines, each "
                                   "machine's prerequisites, then membership and SSH identities, each with its "
                                   "own confirmation. It installs nothing."),
@@ -86,12 +94,15 @@ REFERENCE = [
         ("pulsar mcp", "Serve read-only tools to an agent harness over standard input and output; each tool "
                        "runs one of these commands and changes nothing."),
         ("pulsar spec example|freeze|verify|compare", "Author and inspect a complete JSON serving spec."),
+        ("pulsar spec preview", "Check a Flare draft offline and inspect the four rank templates."),
+        ("pulsar spec plan", "Plan four Flare ranks and check saved prerequisites offline."),
+        ("pulsar flare check", "Check Flare prerequisites on the four confirmed nodes without starting containers."),
         ("pulsar memory verify --file FILE --spec-file FILE",
          "Validate an explicit estimate of resident weights for the exact spec."),
         ("pulsar observe --service-id ID [--full] [--verification-jobs N] --json",
          "Verify every rank; reuse file verification unless `--full` requests hashing."),
         ("pulsar resources --service-id ID|--spec-file FILE --jsonl",
-         "Sample confirmed nodes before launch; wait for the matching owned container."),
+         "Sample nodes and matching containers. For edits, pass --settings-file and --settings-id."),
         ("pulsar policy show baseline-v1|baseline-v2", "Print a supported baseline policy: its digest, and what each gate requires."),
         ("pulsar evidence measurement|evaluate|verify|summary",
          "Build and assess compact evidence for a spec; never a catalog gate."),
@@ -204,12 +215,13 @@ def workflow() -> list[tuple[str, str]]:
         (LABELS["stop"], "Remove the *service*'s containers from every node; model files, *pins* and "
                          "*archives* are kept."),
         ("Back up",
-         "Copy each *home* of a model into the *archive* (**Models and disk space… → Back up a model to the archive…**), so "
-         "a model removed from the cluster comes back without the internet; **Check the archive copies…** verifies "
+         "Copy each *home* of a model into the *archive* "
+         "(**Storage… → Archives… → Back up a model…**), so "
+         "a model removed from the cluster comes back without the internet; **Verify backups…** verifies "
          "them."),
         (LABELS["purge"],
          "Remove the spec's *prepared copies* to free space, keeping the *home* and *archives*; pinned or "
-         "in-use copies are refused, and **Models and disk space… → Free up space…** lists what can go, "
+         "in-use copies are refused, and **Storage… → Free up space…** lists what can go, "
          "largest gain first, with what each frees and what it costs to get back."),
     ]
 
@@ -259,17 +271,17 @@ def emit_labels(writer: TerminalWriter, rows: list[tuple[str, str]]) -> None:
 
 def emit_workflow(writer: TerminalWriter) -> None:
     writer.emit("How serving works", role="heading")
-    writer.emit("**Set up this cluster…** first. Then choose **Serve a model…** and a model: Pulsar shows a plan "
-                "of the steps below that it still needs, with the *serving image* and a Stop of whatever is in "
-                "the way between Prepare and Start, and the cursor on **Cancel**. One **Go ahead** runs them in "
-                "order; each step checks first, and Pulsar stops and asks again if one would do more than the "
-                "plan says. **Running services…** shows what runs and how to connect to it, and restarts, switches "
-                "or stops it, after a plan that starts on Cancel or a question that starts on No. **Cluster…** checks the nodes and "
-                "saves a change to the cluster. After Pulsar's records were lost, **Models and disk space… → Record "
-                "model files found on the nodes…** records the files the nodes still hold, checking every file "
-                "first. **Help and troubleshooting… → Why will a model not start?** runs "
-                "Start's checks without starting and offers each fix. **Help and troubleshooting… → Advanced: "
-                "single operations…** runs each step on its own.", markup=True)
+    writer.emit("Choose **Set up this cluster…** first. Local serving needs no SSH. "
+                "For saved membership with remote machines awaiting SSH setup, choose **Complete SSH setup…**. "
+                "Then choose **Serve a model…** and a recipe. "
+                "Review the required steps and the selected machines. Pulsar checks each step before it runs. "
+                "It asks separately before it stops a service. **Prepare without starting…** leaves services alone. "
+                "Use **Running services…** to inspect a service, connect to it, restart, switch or stop it. "
+                "Use **Cluster… → Manage machines…** to review membership and SSH identities. "
+                "If Pulsar lost its records, **Models… → Register existing model files…** checks the files before recording them. "
+                "**Help and troubleshooting… → Diagnose startup problems…** checks startup without starting the service. "
+                "For individual steps, open **Models… → Browse catalog…**, choose a recipe and select "
+                "**Advanced operations…**.", markup=True)
     writer.blank()
     for number, (step, sentence) in enumerate(workflow(), 1):
         writer.emit(f"{number}. {step}", initial_indent="  ", role="heading")

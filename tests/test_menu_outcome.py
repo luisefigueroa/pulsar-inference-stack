@@ -72,6 +72,27 @@ class OutcomeWording(unittest.TestCase):
         # per-spec menu for the Models and disk space… page.
         self.assertEqual(menu_outcome.INSPECTIONS, {"status", "check", "readiness", "image-check", "verify"})
 
+    def test_browse_recovery_names_the_route_to_the_selected_inspection(self):
+        for action, route in (("restore", "Verify files → Check model files"),
+                              ("purge", "Verify files → Check model files"),
+                              ("start", "Advanced operations → Live status"),
+                              ("image-stage", "Advanced operations → Launch options → Check serving image")):
+            with self.subTest(action=action):
+                self.assertIn(f"use {route} before retrying", outcome(action, 3, browse=True)[1])
+                _, details = menu_outcome.interruption(action, LABELS[action], "Fixture-Model", 130, "3s", browse=True)
+                self.assertIn("Use " + route, details[1])
+
+    def test_archive_rejection_before_approval_is_distinct_from_a_failed_record(self):
+        for browse in (False, True):
+            with self.subTest(browse=browse):
+                preview, _ = outcome("archive", 2, browse=browse, preview=True)
+                self.assertIn("nothing changed", preview)
+                failed, detail = outcome("archive", 2, browse=browse)
+                self.assertNotIn("nothing changed", failed)
+                self.assertIn("The backup may already exist", detail)
+                expected = "Verify files → Verify backup" if browse else "Storage and archive → Verify archive"
+                self.assertIn(expected, detail)
+
     def test_rejected_requests_changed_nothing(self):
         headline, detail = outcome("prepare", 2)
         self.assertIn("rejected before it ran", headline)
@@ -143,6 +164,25 @@ class OutcomeCommand(unittest.TestCase):
 class SameAs(unittest.TestCase):
     SPEC = "ab" * 32
 
+    def setUp(self):
+        catalog = unittest.mock.patch.object(menu_outcome, "catalog_ids", return_value=[self.SPEC])
+        self.catalog = catalog.start()
+        self.addCleanup(catalog.stop)
+
+    def test_shared_or_external_spec_ids_stay_complete(self):
+        for ids in ([self.SPEC, self.SPEC[:12] + "c" * 52], []):
+            self.catalog.return_value = ids
+            self.assertEqual(menu_outcome.operator_command(["./pulsar", "start", self.SPEC]),
+                             f"./pulsar start {self.SPEC}")
+
+    def test_commands_preserve_machine_ids_for_aliases_and_ambiguous_names(self):
+        import shlex
+        for host in ("head", "local", "this-node", "worker", "rank-2", "0", "n0", "same", "a,b", "--yes"):
+            with self.subTest(host=host):
+                names = {"n0": "same", "n1": host}
+                ran = ["./pulsar", "start", self.SPEC, "--node", "n1"]
+                self.assertEqual(shlex.split(menu_outcome.operator_command(ran, names))[-2:], ["--node", "n1"])
+
     def test_internal_commands_become_the_operator_command(self):
         spec, names = self.SPEC, {"n1": "spark-2"}
         cases = [
@@ -170,6 +210,41 @@ class SameAs(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assertEqual(menu_outcome.operator_command(argv, names), expected)
         self.assertIsNone(menu_outcome.operator_command(["/repo/scripts/unknown.sh", spec]))
+
+    def test_failed_named_backup_shows_a_separate_read_only_check_for_that_set(self):
+        import shlex
+
+        for status, options, name in (("2", ["--browse"], "draft"), ("1", [], "target"),
+                                      ("130", ["--interrupted"], "draft"), ("0", ["--browse", "--interrupted"], "draft")):
+            with self.subTest(status=status, options=options, name=name):
+                output = io.StringIO()
+                with redirect_stdout(output), unittest.mock.patch.dict(os.environ, {"COLUMNS": "32"}):
+                    menu_outcome.main(["--action", "archive", "--label", "Create backup", "--subject", "M",
+                                       "--status", status, "--elapsed", "1s", *options, "--command",
+                                       "/repo/scripts/model-library.sh", "archive", "create", self.SPEC,
+                                       "--snapshot", name, "--yes"])
+                report = output.getvalue().replace("\\\n", "")
+                self.assertIn("Verify this file set", report)
+                attempt, check = report.split("Verify this file set")
+                _, ran = attempt.split("Same as:")
+                self.assertIn("(read-only)", check)
+                self.assertEqual(shlex.split(check[check.index("./pulsar"):]),
+                                 ["./pulsar", "model", "archive", "verify", self.SPEC[:12], "--snapshot", name])
+                self.assertEqual(shlex.split(ran), ["./pulsar", "model", "archive", "create", self.SPEC[:12],
+                                                    "--snapshot", name, "--yes"])
+
+    def test_named_backup_check_is_only_for_an_unsuccessful_copy_attempt(self):
+        for options, selection in ((["--status", "0"], ["--snapshot", "draft", "--yes"]),
+                                   (["--status", "2", "--preview"], ["--snapshot", "draft", "--plan"]),
+                                   (["--status", "2"], ["--yes"])):
+            with self.subTest(options=options, selection=selection):
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    menu_outcome.main(["--action", "archive", "--label", "Create backup", "--subject", "M",
+                                       *options, "--command", "model-library.sh", "archive", "create",
+                                       self.SPEC, *selection])
+                self.assertNotIn("Verify this file set", output.getvalue())
+                self.assertEqual(output.getvalue().count("./pulsar"), 1)
 
     def test_the_card_ends_with_the_command(self):
         output = io.StringIO()

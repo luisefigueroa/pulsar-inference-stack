@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from tests.support.launcher_session import launcher_session
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 from release_spec import pretty_json_bytes
@@ -151,6 +152,30 @@ library_hot_info_for_profile() {
             result.verification_jobs=trace.read_text().splitlines() if trace.exists() else []
             return result
 
+    def test_fixture_cleanup_reaches_a_nested_session(self):
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "worker"
+            script = 'import subprocess,sys; from pathlib import Path; p=subprocess.Popen(["sleep","30"],start_new_session=True); Path(sys.argv[1]).write_text(str(p.pid)); p.wait()'
+            with launcher_session([sys.executable, "-c", script, str(marker)]):
+                for _ in range(100):
+                    if marker.exists() and marker.read_text():
+                        break
+                    time.sleep(.02)
+                pid = int(marker.read_text())
+            state = Path(f"/proc/{pid}/stat")
+            # Signal delivery can finish after the driver has been reaped.
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                try:
+                    if state.read_text().split(") ")[1].startswith("Z "):
+                        break
+                except (FileNotFoundError, ProcessLookupError):
+                    break
+                time.sleep(.01)
+            else:
+                self.fail("nested worker remained alive after session cleanup")
+
     def interrupted_launch(self,root,envfile,env,spec,phase,signum):
         """Run the real cluster launcher, send SIGNUM in PHASE, and return what it reported.
 
@@ -174,6 +199,9 @@ container_state_exact() { echo running; }
 ''')
         binaries=root/'bin';binaries.mkdir()
         real_sleep=shutil.which('sleep')
+        if phase == 'probing':
+            with envfile.open('a') as stream:
+                stream.write(f'container_state_exact() {{ : >"$FIXTURE_ROOT/probe-running"; exec {real_sleep} 30; }}\n')
         doubles={
             # A remote docker run that hangs in the launching phase.
             'ssh':f'#!/usr/bin/env bash\n: >{root}/ssh-running\n'
@@ -187,6 +215,8 @@ container_state_exact() { echo running; }
             # answered by the trap, and the launcher goes on checking.
             'sleep':f'#!/usr/bin/env bash\n[ ! -e {root}/polled-once ] || : >{root}/health-waiting\n'
                     f'exec {real_sleep} "$@"\n'}
+        if phase == 'probe-failure':
+            doubles['curl'] = '#!/usr/bin/env bash\npgid=$(ps -o pgid= -p "$$"); kill -KILL -- "-${pgid// /}"\n'
         for name,body in doubles.items():
             (binaries/name).write_text(body);(binaries/name).chmod(0o755)
         blockers=root/'blockers.jsonl'
@@ -194,17 +224,20 @@ container_state_exact() { echo running; }
         env={**env,'PATH':f"{binaries}:{env['PATH']}",'PULSAR_SSH':str(binaries/'ssh'),
              'PULSAR_DOCKER':str(binaries/'docker-run'),'PULSAR_START_BLOCKERS_FILE':str(blockers),
              'WAIT_ATTEMPTS':'100','WAIT_SECONDS':'10','LOAD_PROGRESS_LOG_SECONDS':'0'}
-        process=subprocess.Popen(['bash',str(ROOT/'cluster/start-cluster.sh'),spec['spec_id'],'--skip-preflight'],
-                                 cwd=ROOT,env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-                                 start_new_session=True)
-        marker=root/('ssh-running' if phase=='launching' else 'health-waiting')
-        deadline=time.monotonic()+30
-        while not marker.exists() and process.poll() is None and time.monotonic()<deadline:
-            time.sleep(.05)
-        # A terminal's Ctrl-C, and --json cancellation's SIGTERM, reach the whole process group.
-        os.killpg(process.pid,signum)
-        stdout,stderr=process.communicate(timeout=30)
-        return process.returncode,stdout,stderr,start_blockers.read(blockers)
+        with launcher_session(['bash',str(ROOT/'cluster/start-cluster.sh'),spec['spec_id'],'--skip-preflight'],
+                                 cwd=ROOT,env=env,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as process:
+            if phase == 'probe-failure':
+                stdout, stderr = process.communicate(timeout=15)
+                return process.returncode, stdout, stderr, start_blockers.read(blockers)
+            marker=root/{'launching':'ssh-running', 'loading':'health-waiting', 'probing':'probe-running'}[phase]
+            deadline=time.monotonic()+30
+            while not marker.exists() and process.poll() is None and time.monotonic()<deadline:
+                time.sleep(.05)
+            self.assertTrue(marker.exists(), f'launcher failed to reach {phase}')
+            # A terminal's Ctrl-C, and --json cancellation's SIGTERM, reach the whole process group.
+            os.killpg(process.pid,signum)
+            stdout,stderr=process.communicate(timeout=30)
+            return process.returncode,stdout,stderr,start_blockers.read(blockers)
 
     def test_an_interrupted_cluster_launch_says_what_it_left_and_removes_nothing(self):
         for phase,signum,node,rank,detail in (
@@ -228,6 +261,174 @@ container_state_exact() { echo running; }
                     # TUI-31: the wait reports each rank's container state.
                     self.assertIn('health check 1 of 100 · all 2 ranks running\n',stderr)
                     self.assertIn('up to 100 health checks, 10 s apart',stdout)
+
+    def test_cancel_health_wait_reaps_a_stopped_probe_group(self):
+        import signal
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "pid"
+            command = """
+. scripts/lib.sh
+set -m
+sleep 30 &
+HEALTH_WAIT_PID=$!
+echo "$HEALTH_WAIT_PID" > "$1"
+kill -STOP -- "-$HEALTH_WAIT_PID"
+while ! grep -q "^State:.*T" "/proc/$HEALTH_WAIT_PID/status"; do sleep .01; done
+set +m
+worker=$HEALTH_WAIT_PID
+cancel_health_wait
+! kill -0 "$worker" 2>/dev/null
+"""
+            with subprocess.Popen(["bash", "-c", command, "_", str(marker)], cwd=ROOT,
+                                  start_new_session=True) as process:
+                try:
+                    self.assertEqual(process.wait(timeout=3), 0)
+                finally:
+                    if marker.exists():
+                        try:
+                            os.killpg(int(marker.read_text()), signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    if process.poll() is None:
+                        process.kill()
+
+    def test_suspension_pauses_health_checks_until_continue(self):
+        import signal
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "polls"
+            command = """
+. scripts/lib.sh
+poll_start_health() {
+  for ((i=0; i<15; i++)); do echo poll >> "$1"; sleep .05; done
+  echo 'healthy 0 running'
+}
+wait_for_start_health "$1"
+"""
+            with subprocess.Popen(["bash", "-c", command, "_", str(marker)], cwd=ROOT,
+                                  start_new_session=True) as process:
+                try:
+                    for _ in range(100):
+                        if marker.exists():
+                            break
+                        time.sleep(.02)
+                    self.assertTrue(marker.exists())
+                    os.kill(process.pid, signal.SIGTSTP)
+                    # Observe a stopped parent before measuring worker progress.
+                    for _ in range(100):
+                        if Path(f"/proc/{process.pid}/stat").read_text().split(") ")[1].startswith("T "):
+                            break
+                        time.sleep(.01)
+                    before = marker.read_bytes()
+                    time.sleep(.2)
+                    self.assertEqual(before, marker.read_bytes())
+                    os.kill(process.pid, signal.SIGCONT)
+                    self.assertEqual(process.wait(timeout=5), 0)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+
+    def test_launcher_death_stops_a_blocked_health_probe(self):
+        import signal
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            command = """
+. scripts/lib.sh
+poll_start_health() {
+  echo "$BASHPID" > "$TMPDIR/worker"
+  sleep 30
+}
+wait_for_start_health
+"""
+            with subprocess.Popen(['bash', '-c', command], cwd=ROOT, env={**os.environ, 'TMPDIR': tmp},
+                                  start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as parent:
+                worker = None
+                try:
+                    for _ in range(100):
+                        marker = root / 'worker'
+                        if marker.exists() and marker.read_text().strip():
+                            worker = int(marker.read_text())
+                            break
+                        time.sleep(.03)
+                    self.assertIsNotNone(worker)
+                    parent.kill()
+                    parent.communicate(timeout=5)  # The blocked probe must also close stderr.
+                    worker = None
+                    self.assertFalse(list(root.glob('pulsar-health.*')))
+                finally:
+                    if worker:
+                        try:
+                            os.killpg(worker, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    if parent.poll() is None:
+                        parent.kill()
+
+    def test_background_health_progress_with_terminal_tostop(self):
+        import pty
+        import signal
+        import termios
+        primary, terminal = pty.openpty()
+        self.addCleanup(os.close, primary)
+        self.addCleanup(os.close, terminal)
+        settings = termios.tcgetattr(terminal)
+        settings[3] |= termios.TOSTOP
+        termios.tcsetattr(terminal, termios.TCSANOW, settings)
+        command = """
+. scripts/lib.sh
+curl() { return 1; }
+container_state_exact() { echo running; }
+CONTAINER=fixture
+wait_for_start_health fixture 1 0 single local
+[[ $HEALTH_OUTCOME == timeout ]]
+"""
+        # Give the launcher its own controlling terminal and foreground group.
+        with subprocess.Popen(['bash', '-c', command], cwd=ROOT, env={**os.environ, 'TERM': 'xterm'},
+                              pass_fds=(terminal,), preexec_fn=lambda: os.login_tty(terminal)) as parent:
+            try:
+                self.assertEqual(parent.wait(timeout=5), 0)
+            finally:
+                if parent.poll() is None:
+                    os.kill(parent.pid, signal.SIGKILL)
+        self.assertIn(b'health check 1 of 1', os.read(primary, 65536))
+
+    def test_killed_cluster_probe_reports_cleanup(self):
+        status, stdout, stderr, records = self.run_scenario(2, launcher=True, interrupt='probe-failure')
+        self.assertEqual(status, 1, stdout + stderr)
+        record, = records
+        self.assertEqual((record['blocker'], record['stage'], record['cleanup']),
+                         ('health_probe_failed', 'launch', 'unconfirmed'))
+        self.assertIn('137', record['message'])
+        self.assertTrue(record['fix'].startswith('./pulsar stop '))
+
+    def test_background_health_probes_cannot_consume_the_launchers_input(self):
+        # A remote SSH probe must see EOF. The caller keeps its own input.
+        command = """
+. scripts/lib.sh
+poll_start_health() {
+  if read -r unexpected; then return 17; fi
+  printf 'healthy 0 running\n'
+}
+wait_for_start_health || exit $?
+read -r value && printf '%s' "$value"
+"""
+        result = subprocess.run(['bash', '-c', command], cwd=ROOT, input='operator input\n',
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'operator input')
+
+    def test_interrupt_during_container_probe_reports_the_running_service(self):
+        import signal
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=signum.name):
+                status, _, stderr, records = self.run_scenario(2, launcher=True, interrupt='probing', signum=signum)
+                self.assertEqual(status, 128 + signum, stderr)
+                record, = records
+                self.assertEqual(record['blocker'], 'start_interrupted')
+                self.assertIn('loading on all 2 ranks', record['message'])
+                self.assertIn('Nothing was removed', record['note'])
+                self.assertNotIn('removing launch-tracked IDs', stderr)
 
     def test_required_snapshots_through_public_observation_and_launcher(self):
         for nodes in (1,2):

@@ -101,9 +101,17 @@ BLOCKERS = {
     # After the checks passed, when containers were started.
     "container_start_failed": Kind("the service container could not be started", "./pulsar doctor",
                                    note="Docker's error is shown above.", stage="launch", nothing_runs=True),
+    "start_incomplete": Kind("the start command exited unexpectedly", STOP, stage="launch", detail_inline=True,
+                             note="The container may still exist. Stop verifies its identity and checks removal."),
     "smoke_test_failed": Kind("the service started and passed its health check, but the test completion failed; "
                               "it is still running", STOP,
                               note="Its last logs are shown above, and {logs} shows more.", stage="launch"),
+    "health_probe_failed": Kind("the health probe failed before it could determine service health",
+                                "./pulsar status {spec} {candidate}{placement}",
+                                note="Check the service state before trying another start.", stage="launch"),
+    "flare_readiness_failed": Kind("Flare failed its rank, authentication, model or completion check",
+                                   "./pulsar status {spec} {candidate}{placement}",
+                                   note="Check the service state before retrying.", stage="launch"),
     "health_timeout": Kind("the service did not become healthy in time", STOP,
                            note="It is still running; its last logs are shown above, and {logs} shows more.",
                            stage="launch"),
@@ -164,6 +172,7 @@ def _files_command(spec_id: str, shown: str, *, spec_file: str | None, candidate
 def blocker(code: str, *, spec: str = "", placement: str = "", node: str | None = None,
             node_id: str | None = None, rank: int | None = None, detail: str | None = None,
             spec_file: str | None = None, override_file: str | None = None,
+            settings_file: str | None = None, settings_id: str | None = None,
             memory_estimate_file: str | None = None, memory_estimate_id: str | None = None,
             start_flags: str = "", home_node: str | None = None, state_root: str | None = None,
             service_id: str | None = None, no_command: bool = False, note: str | None = None,
@@ -182,6 +191,7 @@ def blocker(code: str, *, spec: str = "", placement: str = "", node: str | None 
     candidate = _args(("--spec-file", spec_file))
     carried = [flag for flag in start_flags.split() if flag in CARRIED_START_FLAGS and flag != kind.adds]
     start_args = (candidate
+                  + _args(("--settings-file", settings_file), ("--settings-id", settings_id))
                   + _args(("--override-file", override_file), ("--memory-estimate-file", memory_estimate_file),
                           ("--memory-estimate-id", memory_estimate_id))
                   + placement + "".join(f"{flag} " for flag in carried)
@@ -283,6 +293,7 @@ def main(argv: list[str] | None = None) -> int:
     record.add_argument("--node-id")
     record.add_argument("--rank", type=int)
     record.add_argument("--detail")
+    record.add_argument("--busy-port", type=int)
     record.add_argument("--start-flags", default="")
     record.add_argument("--home-node")
     record.add_argument("--state-root")
@@ -292,18 +303,23 @@ def main(argv: list[str] | None = None) -> int:
     record.add_argument("--after-replace", action="store_true")
     record.add_argument("--unconfirmed")
     record.add_argument("--removed", action="store_true")
-    for flag in ("--spec-file", "--override-file", "--memory-estimate-file", "--memory-estimate-id"):
+    for flag in ("--spec-file", "--override-file", "--settings-file", "--settings-id", "--memory-estimate-file", "--memory-estimate-id"):
         record.add_argument(flag)
     args = parser.parse_args(argv)
     value = blocker(args.code, spec=args.spec, placement=args.placement, node=args.node or None,
                     node_id=args.node_id or None, rank=args.rank, detail=args.detail or None,
                     spec_file=args.spec_file or None, override_file=args.override_file or None,
+                    settings_file=args.settings_file or None, settings_id=args.settings_id or None,
                     memory_estimate_file=args.memory_estimate_file or None,
                     memory_estimate_id=args.memory_estimate_id or None, start_flags=args.start_flags,
                     home_node=args.home_node or None, state_root=args.state_root or None,
                     service_id=args.service_id or None, no_command=args.no_command, note=args.note,
                     after_replace=args.after_replace, unconfirmed=args.unconfirmed or None,
                     removed=args.removed)
+    if args.busy_port is not None:
+        if args.code != "port_in_use" or not 1 <= args.busy_port <= 65535:
+            parser.error("expected a valid busy port on port_in_use")
+        value["port"] = args.busy_port
     print(styled_human(value))
     target = os.environ.get("PULSAR_START_BLOCKERS_FILE")
     if target:

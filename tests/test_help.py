@@ -27,7 +27,8 @@ COMMANDS = [
     ("models", "--help"), ("model", "--help"), ("start", "--help"), ("stop", "--help"),
     ("status", "--help"), ("logs", "--help"), ("inventory", "--help"), ("doctor", "--help"), ("topology", "--help"),
     ("ssh-trust", "--help"), ("configure", "archive-root", "--help"), ("contract", "--help"), ("mcp", "--help"),
-    ("image", "--help"), ("guarded", "--help"),
+    ("image", "--help"), ("guarded", "--help"), ("flare", "--help"), ("flare", "check", "--help"),
+    ("image", "stage", "--flare-plan", "--help"),
     ("memory", "--help"), ("evidence", "--help"), ("privacy", "--help"), ("contribution", "--help"),
     ("observe", "--help"), ("policy", "--help"), ("selftest", "--help"),
 ]
@@ -176,6 +177,46 @@ class Help(unittest.TestCase):
         for marker in ("`", "**", "]("):
             self.assertNotIn(marker, text)
 
+    def test_cluster_help_uses_the_health_and_review_choices_from_home(self):
+        for guide in ("terms", "labels"):
+            with self.subTest(guide=guide):
+                text = " ".join(self.run_help(("help", guide), 80).split())
+                self.assertIn("Check cluster health", text)
+                self.assertIn("Review detected changes…", text)
+                self.assertNotIn("Check the cluster now", text)
+                self.assertNotIn("Review what changed…", text)
+
+    def test_status_help_points_to_current_service_and_file_actions(self):
+        text = " ".join(self.run_help(("help", "labels"), 80).split())
+        for action in ("Check health", "View logs", "Refresh service information", "Stop service…",
+                       "Refresh storage information", "Refresh model information", "Protect serving copies…",
+                       "Remove protection…", "Prepare without starting…", "Verify backups…"):
+            with self.subTest(action=action):
+                self.assertIn(action, text)
+        for old in ("Get a model with a recipe ready to serve…", "Check the archive copies…",
+                    "Back up a model to the archive…", "Keep a model on the cluster…"):
+            with self.subTest(old=old):
+                self.assertNotIn(old, text)
+
+    def test_service_status_help_distinguishes_home_from_the_standalone_card(self):
+        labels = dict(help_pages.labels())
+        for field, action in (("Cluster", "Check cluster health"), ("Services", "Running services…"),
+                              ("Storage", "Storage…")):
+            with self.subTest(field=field):
+                self.assertIn(action, labels[field + ": Not checked"])
+        home = labels["Services: Not checked. Choose Check health."]
+        self.assertIn("Running services…", home)
+        self.assertIn("Check health", home)
+        self.assertIn("View logs", labels["Services: Healthy, Did not pass the API health check"])
+        for status in ("not checked here; choose Check it now", "not in the service inventory; choose Check it now",
+                       "Check it now found no service, Check it now could not tell"):
+            with self.subTest(status=status):
+                meaning = labels["Services: " + status]
+                self.assertIn("standalone", meaning)
+                self.assertIn("Check it now", meaning)
+                self.assertNotIn("Refresh service information", meaning)
+        self.assertIn("**Logs**", labels["Services: answered /health, did not answer /health"])
+
     def test_labels_page_shows_every_row_of_the_docs_table_under_its_field(self):
         lines = (ROOT / "docs/OPERATIONS.md").read_text().split("## Catalog labels\n", 1)[1].split("\n## ", 1)[0]
         rows = [line.strip("|").split(" | ") for line in lines.splitlines() if line.startswith("| ")][2:]
@@ -245,6 +286,19 @@ class Help(unittest.TestCase):
             with self.subTest(step=step):
                 self.assertTrue(sentence.endswith(".") and ". " not in sentence, sentence)
         self.assertIn("preparing does not start a service", " ".join(text.split()))
+
+    def test_help_describes_the_configured_routes_for_diagnosis_and_recipe_operations(self):
+        for args in (("help",), ("help", "workflow")):
+            with self.subTest(args=args):
+                page = " ".join(self.run_help(args, 100).split())
+                self.assertIn("Help and troubleshooting… → Diagnose startup problems…", page)
+                self.assertIn("Local serving needs no SSH.", page)
+                self.assertIn("remote machines awaiting SSH setup", page)
+                self.assertNotIn("Advanced: single operations", page)
+                if "workflow" in args:
+                    self.assertIn("Models… → Register existing model files…", page)
+                    self.assertIn("Models… → Browse catalog…", page)
+                    self.assertIn("Advanced operations…", page)
 
     def test_unknown_help_topic_names_the_topics(self):
         result = subprocess.run([str(ROOT / "pulsar"), "help", "glossary"], stdin=subprocess.DEVNULL,

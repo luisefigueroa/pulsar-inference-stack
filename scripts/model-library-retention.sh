@@ -24,6 +24,17 @@ print(json.dumps({"views":views,"transactions":node["transactions"]}))
 ' "$current"
 }
 
+# Check the same document as --plan, after the command's own final checks.
+# A Flare grant can also supply the reviewed fingerprint on the command line.
+check_storage_review() {
+  local current
+  [ -n "${_PULSAR_STORAGE_REVIEW:-}" ] || return 0
+  current=$(printf '%s' "$1" | python3 -m model_library.menu_review "$OP" "$SPEC_ID") \
+    || die "cannot compare the reviewed storage plan"
+  [ -n "$current" ] && [ "$current" = "$_PULSAR_STORAGE_REVIEW" ] \
+    || die "the files or their use changed after review. Nothing changed in this step. Check the files again."
+}
+
 retention_model() {
   local gathered views transactions observations plan row rank result all_views removed retained
   local shared_retained=0 bindings_removed=0 copies_removed=0 preparations_removed=0
@@ -32,7 +43,11 @@ retention_model() {
   views=$(json_fields "$gathered" views); transactions=$(json_fields "$gathered" transactions)
   observations=$(all_observations) || die "every confirmed node must be observable before retention changes"
   if [ "$OP" = pin ] || [ "$OP" = unpin ]; then
-    if [ "$PLAN" -eq 1 ]; then emit_result "$(model_json kind pulsar-retention-plan action "$OP" views: "$views")"; return; fi
+    if [ "$PLAN" -eq 1 ] || [ -n "${_PULSAR_STORAGE_REVIEW:-}" ]; then
+      plan=$(model_json kind pulsar-retention-plan action "$OP" views: "$views") || die "cannot identify the copies"
+      if [ "$PLAN" -eq 1 ]; then emit_result "$plan"; return; fi
+      check_storage_review "$plan"
+    fi
     [ "$YES" -eq 1 ] || die "pin changes require --yes"
     [ "$views" != '[]' ] || die "no known prepared copies"
     local changed temporary flag
@@ -79,6 +94,9 @@ PY
   all_views=$(json_fields "$all_views" views)
   plan=$(model_ctl "$(model_json operation plan-purge spec_id "$SPEC_ID" topology_id "${CLUSTER_TOPOLOGY_ID:-}" views: "$views" all_views: "$all_views" node_ids: "$(all_node_ids)" observations: "$observations")") || return 2
   [ "$(json_fields "$plan" eligible)" = true ] || { emit_result "$plan"; return 1; }
+  if [ -n "${_PULSAR_STORAGE_REVIEW:-}" ]; then
+    check_storage_review "$(model_json plan: "$plan" incomplete_preparations: "$transactions")"
+  fi
   while IFS= read -r row; do
     select_record_manifest "$row" || die "record references an undeclared snapshot"
     rank=$(model_physical_rank "$(json_fields "$row" node_id)")
@@ -123,6 +141,10 @@ remove_home() {
   dependencies=$(snapshot_dependencies) || die "cannot recheck snapshot dependencies"
   plan=$(model_ctl "$(model_json operation plan-remove snapshot_manifest_id "$MANIFEST_ID" topology_id "${CLUSTER_TOPOLOGY_ID:-}" node_ids: "$(all_node_ids)" observations: "$observations" views: "$(json_fields "$dependencies" views)" transactions: "$(json_fields "$dependencies" transactions)")") || return 2
   [ "$(json_fields "$plan" eligible)" = true ] || { emit_result "$plan"; return 1; }
+  check_storage_review "$plan"
+  if [ -n "${_PULSAR_STORAGE_REVIEW:-}" ]; then
+    HOME_JSON=$(json_fields "$plan" home) || die "cannot identify the reviewed home"
+  fi
   rank=$(model_physical_rank "$(json_fields "$HOME_JSON" node_id)")
   "$REPO_DIR/scripts/guard-storage.sh" --node "$(json_fields "$HOME_JSON" node_id)" --path "$(json_fields "$HOME_JSON" hub_path)" --json >/dev/null || die "home acquired a container reference"
   model_node "$rank" "$(model_node_request remove-home hub_path "$(json_fields "$HOME_JSON" hub_path)" verification: "$(json_fields "$HOME_JSON" verification)")" >/dev/null || die "home removal did not complete"
@@ -142,7 +164,16 @@ move_destination_present() {
   [ "$(json_fields "$state" state)" = present ]
 }
 
+# A reviewed move can either verify existing destination files or copy
+# them. Verify that choice again after reading the actual destination.
+check_move_destination() {
+  [ -n "${_PULSAR_STORAGE_REVIEW:-}" ] || return 0
+  [ "$(json_fields "$1" exists)" = "$2" ] \
+    || die "the destination changed after review. Check the files again."
+}
+
 move_home() {
+  local destination_present=false
   require_home
   [ -n "$NODE" ] || die "move requires an explicit destination --node"
   local source_rank target_rank target_node views observations plan stage result dependencies source_state previous="$HOME_JSON" existing count route
@@ -160,7 +191,9 @@ move_home() {
   if [ "$source_rank" -eq "$target_rank" ]; then route=already-home; elif [ "$source_rank" -gt 0 ] && [ "$target_rank" -gt 0 ]; then route=controller-stream-relay; fi
   plan=$(model_json kind pulsar-home-move-plan snapshot_manifest_id "$MANIFEST_ID" source_node "$(json_fields "$HOME_JSON" node_id)" destination_node "$target_node" transfer_route "$route")
   ROUTE_PASSES='[]' ROUTE_REFUSAL=""
-  if [ "$route" != already-home ] && [ "$PLAN" -eq 1 ] && move_destination_present "$target_rank"; then
+  if [ "$route" != already-home ] && { [ "$PLAN" -eq 1 ] || [ -n "${_PULSAR_STORAGE_REVIEW:-}" ]; } \
+      && move_destination_present "$target_rank"; then
+    destination_present=true
     # A retry after a copy that finished: the run verifies the files already
     # there and copies nothing, so the plan has no copy route to check.
     plan=$(printf '%s' "$plan" | python3 -c 'import json,sys; d=json.load(sys.stdin); d["destination_present"]=True; print(json.dumps(d))')
@@ -171,11 +204,13 @@ move_home() {
     plan=$(model_transfer_route_plan "$plan" "$target_node") || die "could not check the copy route"
   fi
   if [ "$PLAN" -eq 1 ]; then emit_result "$plan"; return; fi
+  check_storage_review "$plan"
   [ "$YES" -eq 1 ] || die "move requires --yes after reviewing destination and transfer route"
   phase 1 3 "verifying the home on $(human_node_name "$source_rank")"
   source_state=$(model_node "$source_rank" "$(model_node_request path-state path "$(json_fields "$HOME_JSON" path)")") || die "source home is unobservable"
   if [ "$(json_fields "$source_state" state)" = missing ]; then
     existing=$(model_node "$target_rank" "$(model_node_request exists)") || die "target cannot be verified"
+    check_move_destination "$existing" "$destination_present"
     [ "$(json_fields "$existing" exists)" = true ] || die "neither source nor destination has the home; restore from the archive"
     result=$(printf '%s' "$existing" | python3 -c 'import json,sys; from pathlib import Path; from model_library.local import home_record; d=json.load(sys.stdin); print(json.dumps({"home":home_record(json.loads(sys.argv[1]),sys.argv[2],Path(d["hub_path"]),d["verification"])}))' "$MANIFEST_JSON" "$target_node") || return 2
     result=$(save_home_result "$result" "$previous") || die "verified move recovery could not update the home record"
@@ -185,6 +220,7 @@ move_home() {
   previous="$HOME_JSON"
   if [ "$source_rank" -eq "$target_rank" ]; then emit_result "$(model_json home: "$HOME_JSON" moved: false)"; return; fi
   existing=$(model_node "$target_rank" "$(model_node_request exists)") || die "destination cannot be verified"
+  check_move_destination "$existing" "$destination_present"
   if [ "$(json_fields "$existing" exists)" = true ]; then
     result=$(printf '%s' "$existing" | python3 -c 'import json,sys; from pathlib import Path; from model_library.local import home_record; d=json.load(sys.stdin); print(json.dumps({"home":home_record(json.loads(sys.argv[1]),sys.argv[2],Path(d["hub_path"]),d["verification"])}))' "$MANIFEST_JSON" "$target_node")
   else
@@ -193,7 +229,8 @@ move_home() {
     phase 2 3 "copying the home to $(human_node_name "$target_rank")"
     stage=$(model_node "$target_rank" "$(model_node_request begin-home)") || die "destination already has files; inspect before reuse or movement"
     . "$REPO_DIR/scripts/model-transfer.sh"
-    model_transfer "$source_rank" "$(json_fields "$HOME_JSON" path)" "$target_rank" "$(json_fields "$stage" path)" "$MANIFEST_JSON" || die "move transfer incomplete; original home remains"
+    # publish-home hashes the received home in full before accepting it.
+    model_transfer "$source_rank" "$(json_fields "$HOME_JSON" path)" "$target_rank" "$(json_fields "$stage" path)" "$MANIFEST_JSON" inventory publication || die "move transfer incomplete; original home remains"
     result=$(model_node "$target_rank" "$(model_node_request publish-home stage "$(json_fields "$stage" stage)" node_id "$target_node")") || die "new home was not published"
   fi
   "$REPO_DIR/scripts/guard-storage.sh" --node "$(json_fields "$HOME_JSON" node_id)" --path "$(json_fields "$HOME_JSON" hub_path)" --json >/dev/null || die "source acquired a reference; both verified copies remain for explicit recovery"

@@ -31,7 +31,51 @@ DOCUMENT_FORM_OPERATIONS=['models.list','models.show','inventory','doctor','topo
 
 
 class IntegrationContract(unittest.TestCase):
-    def test_contract_names_schema_only_catalog_and_public_commands(self):
+    def test_file_level_acquisition_recovery(self):
+        self.assertEqual(integration_contract.contract()["acquisition_recovery"], {
+            "schema_version": 1, "actions": ["recover", "discard"],
+            "record_only_cleanup": True,
+            "record_only_plan_kind": "pulsar-acquisition-record-cleanup-plan",
+            "plan_kind": "pulsar-acquisition-recovery-plan",
+            "result_kinds": ["pulsar-acquisition-result", "pulsar-acquisition-discarded"]})
+
+    def test_flare_prerequisite_discovery_and_snapshot_access(self):
+        from release_spec import flare_requirements as fixed
+        contract = integration_contract.contract()
+        engine = contract['serving_engines']['flare']
+        self.assertEqual(engine['snapshot_access'], {
+            'prepare_option': '--grant-flare-access', 'uid': fixed.UID, 'files': fixed.FILE_ACCESS,
+            'directories': fixed.DIRECTORY_ACCESS})
+        self.assertEqual(engine['grant_review'], {
+            'option': '--review-token', 'field': 'review_token', 'required': False})
+        self.assertEqual(engine['spec_check'], {
+            'operation': 'flare.check', 'selector': '--spec', 'spec_file_option': '--spec-file',
+            'kind': 'pulsar-flare-spec-check', 'schema_version': 1})
+        self.assertEqual(engine['launch_plan_schema_version'], 7)
+        self.assertEqual(engine['launch_plan_schema_versions'], [7, 8])
+        self.assertEqual(engine['launch_settings'], {
+            'kind': 'pulsar-launch-settings', 'schema_version': 1,
+            'file_option': '--settings-file', 'preview_only': False,
+            'operations': ['flare.check', 'start', 'resources'], 'review_option': '--settings-id',
+            'fields': ['api_port', 'kv_cache', 'max_concurrency'],
+            'cache_modes': ['memory', 'context', 'concurrency', 'shared_tokens'], 'cache_scope': 'shared_tokens',
+            'kv_cache_limit_schema_version': 1, 'changed_plan_schema_version': 8})
+        self.assertEqual(engine['image_stage'], {
+            'operation': 'image.stage', 'selector': 'SPEC', 'review_option': '--plan-id',
+            'sources': ['--pull', '--export-tag']})
+        self.assertIn('resources', contract['serving_engines']['vllm']['launch_settings']['operations'])
+        self.assertTrue({'flare.check', 'image.stage', 'resources'} <= set(engine['operations']))
+        requirements = engine['prerequisites']
+        self.assertEqual(requirements, {
+            'schema_version': 1, 'offline': 'spec.plan', 'host_inspection': 'flare.check',
+            'site_inspection': {'operation': 'flare.check', 'option': '--check-site',
+                                'schema_version': 1, 'metadata_only': True},
+            'preparation_preview': 'model.prepare', 'launch_preflight': 'start'})
+        for key in ('offline', 'host_inspection', 'preparation_preview', 'launch_preflight'):
+            self.assertIn(requirements[key], contract['operations'])
+        self.assertFalse(engine['catalog_supported'])
+
+    def test_contract_names_catalog_checks_and_public_commands(self):
         document=integration_contract.contract()
         self.assertEqual(document['kind'],'pulsar-stack-integration-contract')
         self.assertNotIn('recipe_projector',document)
@@ -42,9 +86,16 @@ class IntegrationContract(unittest.TestCase):
                          {'guarded.template', 'guarded.validate', 'guarded.run', 'guarded.stop', 'guarded.reconcile'})
         self.assertEqual({operation for operation in document['operations'] if operation.startswith('image.')},
                          {'image.check', 'image.stage'})
+        self.assertEqual(document['engine_previews']['flare']['image_stage'],
+                         {'operation': 'image.stage', 'selector': '--flare-plan', 'mode': 'named-export'})
         self.assertFalse(any(operation.startswith('diagnostic.') for operation in document['operations']))
         self.assertIn('spec.freeze',document['operations'])
         self.assertIn('logs',document['operations'])
+        self.assertEqual(document['catalog']['admission_schema_version'],1)
+        self.assertEqual(document['catalog']['required_checks'],
+                         ['spec-schema','filename-spec-id','privacy','engine-policy'])
+        self.assertTrue(document['serving_engines']['vllm']['catalog_supported'])
+        self.assertFalse(document['catalog']['launch_compatibility_gate'])
         self.assertFalse(document['catalog']['state_gate'])
         self.assertFalse(document['catalog']['review_gate'])
         self.assertFalse(document['catalog']['evidence_gate'])

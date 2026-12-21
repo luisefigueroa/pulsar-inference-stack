@@ -105,7 +105,7 @@ elapsed_text() {
 # interruptions themselves.
 report_outcome() {
   PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m scripts.menu_outcome \
-    --action "$1" --label "$2" --subject "$3" --status "$4" --elapsed "$5" "${@:6}"
+    --repo-root "$REPO_DIR" --action "$1" --label "$2" --subject "$3" --status "$4" --elapsed "$5" "${@:6}"
 }
 
 # require_gum WHAT [COMMAND WHAT_IT_DOES]...
@@ -149,7 +149,11 @@ _ui_require_gum() {
 
 # _ui_gum ARGS... runs Gum; without color it runs with NO_COLOR=1.
 _ui_gum() {
-  if pulsar_color_enabled; then
+  if [ "$1" = choose ] && [ -n "${_UI_DECISION_SIZE:-}" ]; then
+    local -a gum=("$GUM_CMD")
+    if ! pulsar_color_enabled; then gum=(env NO_COLOR=1 "$GUM_CMD"); fi
+    _ui_gum_at_size "$_UI_DECISION_SIZE" "${gum[@]}" "$@"
+  elif pulsar_color_enabled; then
     "$GUM_CMD" "$@"
   else
     NO_COLOR=1 "$GUM_CMD" "$@"
@@ -188,7 +192,7 @@ _ui_gum_choose_style_args() {
       --selected.foreground="$PULSAR_ACCENT"
     )
   fi
-  GUM_CHOOSE_STYLE_ARGS+=(--padding "1 0")
+  GUM_CHOOSE_STYLE_ARGS+=(--padding "${1:-1 0}")
 }
 
 # Without colour Gum's confirm marks the selected answer with nothing at all
@@ -209,10 +213,11 @@ _ui_gum_confirm_style_args() {
     GUM_CONFIRM_STYLE_ARGS+=(
       --prompt.foreground= --selected.foreground= --selected.background=
       --unselected.foreground= --unselected.background=
-      --selected.bold --selected.underline --no-show-help
+      --selected.bold --selected.underline
     )
   fi
-  GUM_CONFIRM_STYLE_ARGS+=(--padding "1 0")
+  GUM_CONFIRM_STYLE_ARGS+=(--padding "${1:-1 0}")
+  if [ "${2:-}" != native ]; then GUM_CONFIRM_STYLE_ARGS+=(--no-show-help); fi
 }
 
 _ui_gum_style_frame_args() {
@@ -278,19 +283,28 @@ emit_error() {
   _ui_gum style "${style[@]}" >&2
 }
 
-# prompt_input HEADER [PLACEHOLDER]
-# Prints the entered line on stdout. Returns 1 on Esc/empty input, 130 on Ctrl-C.
+# prompt_input HEADER [PLACEHOLDER [CURRENT]]
+# With CURRENT, edit that value and let the form validate an empty submission.
+# Without it, empty input cancels. Esc returns 1 and Ctrl-C returns 130.
 prompt_input() {
   local header="$1" placeholder="${2:-}" out rc columns
-  local -a gum=(_ui_gum)
+  local -a gum=(_ui_gum) value=()
+  local hint=$_UI_INPUT_HINT
+  if [ "$#" -ge 3 ]; then
+    value=(--value="$3")
+    hint="enter submit · esc ${PULSAR_INPUT_ESC:-cancel}"
+  fi
   _ui_require_gum || return
   if ! pulsar_color_enabled; then
     # Plain mode (see _ui_gum_input_style_args): the example is said above the
     # field, never drawn in it, so it cannot be read as typed text.
     [ -z "$placeholder" ] || header+=$'\n'"Example: $placeholder"
-    header+=$'\n'"$_UI_INPUT_HINT"
+    header+=$'\n'"$hint"
     placeholder=""
     gum=(env -u NO_COLOR "$GUM_CMD")
+  elif [ "$#" -ge 3 ]; then
+    header+=$'\n'"$hint"
+    value+=(--no-show-help)
   fi
   # Gum cuts a header line wider than the terminal: it wraps between words.
   if columns=$(_ui_terminal_columns); then
@@ -299,7 +313,7 @@ prompt_input() {
   _ui_gum_input_style_args
   set +e
   out=$("${gum[@]}" input \
-    "${GUM_INPUT_STYLE_ARGS[@]}" \
+    "${GUM_INPUT_STYLE_ARGS[@]}" "${value[@]}" \
     --header "$header" \
     --placeholder "$placeholder")
   rc=$?
@@ -309,7 +323,7 @@ prompt_input() {
   fi
   # Esc: Gum's "not submitted" line goes, so the screen keeps what was there.
   [ "$rc" -ne 1 ] || [ -n "${out:-}" ] || _ui_gum_esc_line "not submitted"
-  if [ "$rc" -ne 0 ] || [ -z "${out:-}" ]; then
+  if [[ $rc != 0 || ( -z $out && $# -lt 3 ) ]]; then
     return 1
   fi
   printf '%s\n' "$out"
@@ -389,11 +403,12 @@ _ui_card_page() {
   printf '%s\n' "$((best > 0 ? best : largest))"
 }
 
-# _ui_wrap WIDTH TEXT
+# _ui_wrap WIDTH TEXT [choice]
 # TEXT with each of its lines wrapped between words to WIDTH columns. A word
 # wider than WIDTH, such as a long unbroken name, gets a row of its own and is
-# not split there, so the words around it stay whole. Characters are counted,
-# not their display width.
+# not split there, so the words around it stay whole. For a plain menu
+# choice, also split an overlong word so Gum cannot hide its distinguishing
+# end. Characters are counted, not their display width.
 _ui_wrap() {
   local width="$1" text="$2" part word row out=""
   local -a words
@@ -409,10 +424,77 @@ _ui_wrap() {
         out+="${out:+$'\n'}$row"
         row=$word
       fi
+      if [[ ${3:-} = choice ]]; then
+        while ((width > 0 && ${#row} > width)); do
+          out+="${out:+$'\n'}${row:0:width}"
+          row=${row:width}
+        done
+      fi
     done
     out+="${out:+$'\n'}$row"
   done <<<"$text"
   printf '%s\n' "$out"
+}
+
+# menu_position [--or-back] KEY KEYS... restores an ordinary menu item by identity.
+# On a refreshed object list use Back when the selected object disappears.
+# Confirmations and recovery screens always set their own safe default.
+menu_position() {
+  local back=0 fallback=0
+  if [ "$1" = --or-back ]; then back=1; shift; fi
+  local key="$1" value position=0
+  shift
+  for value in "$@"; do
+    if [ "$key" = "$value" ]; then printf '%s\n' "$position"; return 0; fi
+    if [[ $back = 1 && $value = back ]]; then fallback=$position; fi
+    position=$((position + 1))
+  done
+  printf '%s\n' "$fallback"
+}
+
+# choose_recipe_index TITLE PATH DEFAULT QUERY LABEL...
+# Both recipe lists render the same local filters. Their read_cards functions
+# supply the printable query and distinct counts. An empty RECIPE_INDEX asks
+# the caller to redraw from its catalog. No inventory or plan runs here.
+choose_recipe_index() {
+  local title="$1" path="$2" start="$3" query="$4" choice rc count answer selected=0
+  local location="$path" search="Search by model name…" machines="Filter by machine count…" clear="Clear filters" rows
+  local -a counts=(0) labels=("Any machine count")
+  shift 4
+  RECIPE_INDEX=""
+  [ -z "$query" ] || search+=" ($query)"
+  [ "$FILTER_MACHINES" = 0 ] || machines+=" ($FILTER_MACHINES)"
+  if [ "${#CARD_IDS[@]}" = 0 ]; then
+    clear+=" — no matching recipes"
+    start=2
+  else
+    start=$((start + 3))
+  fi
+  # Short pages may put the controls above the first visible recipe.
+  if rows=$(_ui_terminal_rows) && ((rows <= 14 && start >= 3)); then
+    location+=" · ↑ to filters"
+  fi
+  choice=$(_UI_MENU_PATH="$location" PULSAR_CHOOSE_DEFAULT="$start" \
+    choose_index "$title" "$search" "$machines" "$clear" "$@") || return $?
+  case "$choice" in
+    0)
+      answer=$(prompt_input "Search by model name" "org/model") \
+        || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+      FILTER_MODEL=$answer ;;
+    1)
+      for count in "${CARD_COUNTS[@]}"; do
+        if [ "$count" = "$FILTER_MACHINES" ]; then selected=${#counts[@]}; fi
+        counts+=("$count")
+        if [ "$count" = 1 ]; then labels+=("1 machine"); else labels+=("$count machines"); fi
+      done
+      choice=$(_UI_MENU_PATH="$path › Filter by machine count" PULSAR_CHOOSE_DEFAULT="$selected" \
+        choose_index "Filter by machine count" "${labels[@]}" "Back") \
+        || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+      [ "$choice" -lt "${#counts[@]}" ] || return 0
+      FILTER_MACHINES=${counts[$choice]} ;;
+    2) FILTER_MODEL="" FILTER_MACHINES=0 ;;
+    *) RECIPE_INDEX=$((choice - 3)) ;;
+  esac
 }
 
 # choose_index HEADER OPTION...
@@ -425,12 +507,19 @@ _ui_wrap() {
 # in the catalog list, is one cursor stop. Card lines come at their screen
 # columns and may carry styles; a menu with cards pages so its title stays on
 # screen and each page starts with a model's name or a single-line choice
-# where it can (see _ui_card_page). Single-line menus are drawn as before.
-# PULSAR_CHOOSE_DEFAULT=N starts the cursor on option N, except in a menu with
-# cards. Returns 1 on Esc or cancel and 130 on Ctrl-C, so a nested menu can
+# where it can (see _ui_card_page). Long plain labels become cards too.
+# PULSAR_CHOOSE_DEFAULT=N starts the cursor on option N.
+# _UI_CHOOSE_ABOVE reserves rows for a summary above this menu.
+# _UI_OPTIONAL_GAPS counts trailing newlines added to group single-line actions.
+# Ordinary submenus can pass their path in _UI_MENU_PATH. From the third
+# submenu on, Home follows Back and returns 90 through each caller. A
+# standalone command, confirmation, input or report has no menu path.
+# _UI_KEEP_PARENT is the number of ancestors to retain for the selected
+# object, including any intervening group menus.
+# Returns 1 on Esc or cancel and 130 on Ctrl-C, so a nested menu can
 # step back on Esc and leave entirely on Ctrl-C.
 choose_index() {
-  local header="$1"
+  local header="$1" home="" path="${_UI_MENU_PATH:-}"
   shift
   if [ "$#" -eq 0 ]; then
     return 1
@@ -440,12 +529,61 @@ choose_index() {
   local index=1 height=$# default="${PULSAR_CHOOSE_DEFAULT:-}" cards=0
   local -a initial=() card_args=()
   local -A seen=()
+  local columns formatted=0 limit=0
+  local -a parts=()
+  columns=$(_ui_terminal_columns) || columns=""
+  if [[ $path == "Home › "* ]]; then
+    # Decisions can show the path. Only ordinary menus get a Home action.
+    if [[ ! -v _UI_DECISION_SIZE && $path == "Home › "*" › "*" › "* ]]; then
+      set -- "$@" "Home"
+      home=$#
+      height=$#
+    fi
+    header=$path
+    # Drop ancestors first. Keep the last title, including its object,
+    # intact even if the title itself must wrap.
+    while ((columns > 0 && ${#header} > columns)) && [[ $path == *" › "* ]]; do
+      case "${_UI_KEEP_PARENT:-}" in
+        1) [[ $path == *" › "*" › "* ]] || break ;;
+        2) [[ $path == *" › "*" › "*" › "* ]] || break ;;
+        3) [[ $path == *" › "*" › "*" › "*" › "* ]] || break ;;
+      esac
+      path=${path#*" › "}
+      header="… › $path"
+    done
+  fi
+  # Gum's own key hint names neither Esc nor what it does, so it is replaced by
+  # Pulsar's under the title. PULSAR_CHOOSE_ESC says what Esc does (default back).
+  local hint="↑/↓ move · enter choose · esc ${PULSAR_CHOOSE_ESC:-back}" title=$header extra=0
+  # Gum cuts a header line wider than the terminal at its edge, so the title
+  # wraps between words to the terminal's width; each row it adds takes one
+  # row from the list. The hint stays one line.
+  if [ -n "$columns" ]; then
+    if ((${#hint} > columns)); then hint="↑↓ move · enter · esc ${PULSAR_CHOOSE_ESC:-back}"; fi
+    if [ -n "$path" ]; then
+      title=$(_ui_wrap "$columns" "$header" choice)
+    else
+      title=$(_ui_wrap "$columns" "$header")
+    fi
+    extra=$(($(printf '%s\n' "$title" | wc -l) - 1))
+  fi
+  if rows=$(_ui_terminal_rows); then
+    rows=$((rows - extra))
+    if [[ ${_UI_CHOOSE_ABOVE:-} =~ ^[1-9][0-9]*$ ]]; then rows=$((rows - _UI_CHOOSE_ABOVE)); fi
+    limit=$((rows - 6))
+    # Drop optional separators before paging. Only now do we know the
+    # height of the wrapped title and whether the list includes Home.
+    if [[ ${_UI_OPTIONAL_GAPS:-} =~ ^[1-9][0-9]*$ ]] && (( $# + _UI_OPTIONAL_GAPS + 5 > rows )); then
+      set -- "${@%$'\n'}"
+    fi
+  fi
   for option in "$@"; do
-    [[ "$option" != *$'\n'* ]] || cards=1
+    [[ "$option" != *$'\n'* ]] || formatted=1
   done
+  cards=$formatted
   for option in "$@"; do
     label=${option//$'\t'/ } gap=""
-    if [ "$cards" = 1 ]; then
+    if [ "$formatted" = 1 ]; then
       # Gum draws its two-column cursor gutter before an option's first line
       # only and prints later lines as given, so a first line given at screen
       # columns gives its two leading spaces to the gutter.
@@ -455,7 +593,25 @@ choose_index() {
       [[ "$label" != *$'\n' ]] || { gap=$'\n'; label=${label%$'\n'}; }
     fi
     candidate=$label suffix=2
-    while [ -n "${seen["x$candidate"]+x}" ]; do
+    while true; do
+      # Compare displayed labels, including suffixes. Leave wrapping and
+      # styles to the caller for cards that already have their own layout.
+      if ((columns > 2 && ${#candidate} > columns - 2)) && [[ "$candidate" != *$'\n'* && "$candidate" != *$'\e'* ]]; then
+        candidate=$(_ui_wrap "$((columns - 2))" "$candidate" choice)
+        # An individual choice can exceed even a page of its own. Keep its
+        # beginning and end, including any distinguishing suffix.
+        local room=$((limit - ${#gap}))
+        if ((room >= 3)) && [[ ! -v _UI_DECISION_SUMMARY ]]; then
+          mapfile -t parts <<<"$candidate"
+          if ((${#parts[@]} > room)); then
+            printf -v candidate '%s\n' "${parts[@]:0:room/2}" "…" "${parts[@]: -((room-1)/2)}"
+            candidate=${candidate%$'\n'}
+          fi
+        fi
+        candidate=${candidate//$'\n'/$'\n  '}
+        cards=1
+      fi
+      [ -n "${seen["x$candidate"]+x}" ] || break
       candidate="$label ($suffix)"
       suffix=$((suffix + 1))
     done
@@ -464,51 +620,60 @@ choose_index() {
     entries+=("$candidate$gap"$'\t'"$index")
     index=$((index + 1))
   done
-  # Gum's own key hint names neither Esc nor what it does, so it is replaced by
-  # Pulsar's under the title. PULSAR_CHOOSE_ESC says what Esc does (default back).
-  local hint="↑/↓ move · enter choose · esc ${PULSAR_CHOOSE_ESC:-back}" title=$header columns extra=0
-  # Gum cuts a header line wider than the terminal at its edge, so the title
-  # wraps between words to the terminal's width; each row it adds takes one
-  # row from the list. The hint stays one line.
-  if columns=$(_ui_terminal_columns); then
-    title=$(_ui_wrap "$columns" "$header")
-    extra=$(($(printf '%s\n' "$title" | wc -l) - 1))
+  if [[ "$default" =~ ^[0-9]+$ ]] && [ "$default" -lt "$#" ]; then
+    # Gum splits --selected at commas; a backslash keeps one in the label.
+    initial=(--selected="${labels[$default]//,/\\,}")
   fi
   if [ "$cards" = 1 ]; then
     # Options are separated by the record separator, so they may hold
     # newlines; a trailing separator would be an empty option, which Gum
     # rejects. Gum strips styles from options unless told not to.
-    card_args=(--input-delimiter=$'\x1e' --no-strip-ansi)
+    card_args=(--input-delimiter=$'\x1e')
+    # Wrapping a plain label must not turn on styles for the rest of the menu.
+    if [ "$formatted" = 1 ]; then card_args+=(--no-strip-ansi); fi
     for option in "${entries[@]}"; do input+="${input:+$'\x1e'}$option"; done
-    if rows=$(_ui_terminal_rows); then
-      height=$(_ui_card_page "$((rows - extra))" "${labels[@]}")
-    fi
-  else
-    if [[ "$default" =~ ^[0-9]+$ ]] && [ "$default" -lt "$#" ]; then
-      # Gum splits --selected at commas; a backslash keeps one in the label.
-      initial=(--selected="${labels[$default]//,/\\,}")
-    fi
-    # Gum adds 5 rows around the list: padding and the two-line header, and
-    # one more for each row the title wrapped onto.
-    if rows=$(_ui_terminal_rows); then
-      rows=$((rows - extra))
-      if [ $((rows - 5)) -ge 3 ] && [ "$height" -gt $((rows - 5)) ]; then
-        height=$((rows - 5))
-      fi
+  fi
+  if [ -n "$rows" ]; then
+    if [[ $cards = 1 || -n ${_UI_CHOOSE_ABOVE:-} ]]; then
+      # Include page dots in the layout when a summary must stay visible.
+      height=$(_ui_card_page "$rows" "${labels[@]}")
+    elif [ $((rows - 5)) -ge 3 ] && [ "$height" -gt $((rows - 5)) ]; then
+      height=$((rows - 5))
     fi
   fi
-  _ui_gum_choose_style_args
+  local padding="1 0"
+  hint=$'\n'"$hint"
+  if [[ -v _UI_DECISION_SUMMARY ]]; then
+    # Never page the approval away from its scope. Drop the key hint and
+    # padding before refusing approval (76). Include all wrapped choices.
+    local lines required
+    required=$(PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m scripts.terminal_format \
+      --screen-rows "${columns:-80}" <<<"$_UI_DECISION_SUMMARY") || return "$?"
+    for option in "${labels[@]}"; do
+      lines=${option//[!$'\n']/}
+      required=$((required + ${#lines} + 1))
+    done
+    if [ -n "$rows" ] && ((required + 5 > rows)); then
+      padding="0 0" hint=""
+      ((required + 2 <= rows)) || return 76
+    fi
+    [ -n "$_UI_DECISION_SUMMARY" ] || return 76
+    printf '\n%s\n' "$_UI_DECISION_SUMMARY" >&2
+    height=$#
+  fi
+  _ui_gum_choose_style_args "$padding"
   set +e
   # Capture the selection on stdout only. Do NOT redirect Gum stderr: the
   # interactive TUI is drawn on stderr; silencing it makes the menu invisible.
   out=$(if [ "$cards" = 1 ]; then printf '%s' "$input"; else printf '%s\n' "${entries[@]}"; fi | _ui_gum choose \
     "${GUM_CHOOSE_STYLE_ARGS[@]}" "${initial[@]}" "${card_args[@]}" \
-    --label-delimiter=$'\t' --height="$height" --no-show-help --header "$title"$'\n'"$hint")
+    --label-delimiter=$'\t' --height="$height" --no-show-help --header "$title$hint")
   rc=$?
   set -e
   if [ "$rc" -eq 130 ]; then
     return 130
   fi
+  if [ "$rc" = 75 ] && [ -n "${_UI_DECISION_SIZE:-}" ]; then return 75; fi
   # Esc: Gum's "nothing selected" line goes, so the screen keeps what was there.
   [ "$rc" -ne 1 ] || [ -n "${out:-}" ] || _ui_gum_esc_line "nothing selected"
   if [ "$rc" -ne 0 ] || [ -z "${out:-}" ]; then
@@ -520,43 +685,240 @@ choose_index() {
       || [ "$selected" -lt 1 ] || [ "$selected" -gt "$#" ]; then
     return 1
   fi
+  [ "$selected" != "$home" ] || return 90
   printf '%s\n' "$((selected - 1))"
 }
 
-# confirm MSG [yes|no]
-# Returns 0 if affirmed, 1 if declined, 130 on Ctrl-C.
-confirm() {
-  local msg="$1"
-  local default="${2:-no}" rc columns
-  _ui_require_gum || return
-  # Gum cuts a prompt line wider than the terminal, and draws the prompt one
-  # column in: it wraps between words, a column short of the edge on each side.
-  if columns=$(_ui_terminal_columns) && [ "$columns" -gt 4 ]; then
-    msg=$(_ui_wrap "$((columns - 2))" "$msg")
+# Run only the Gum process that reads a decision at SIZE. A terminal resize
+# invalidates even an answer already moving through the input queue. Wait for
+# Gum to restore the terminal before the caller redraws with the safe default.
+# The subshell keeps its signal handler out of the surrounding menu.
+_ui_gum_at_size() (
+  local size="$1" pid rc=0 resized=0
+  shift
+  if [ -z "$size" ]; then exec "$@"; fi
+  trap 'resized=1' WINCH
+  [ "$size" = "$(stty size <&2)" ] || return 75
+  # Enter typed before Gum switches to raw input can arrive as a Down
+  # keystroke and move No to Yes. Ignore input queued for an earlier view.
+  python3 -c 'import termios; termios.tcflush(2, termios.TCIFLUSH)' || return "$?"
+  # An explicit stdin keeps the keyboard (confirm) or label pipe (choose)
+  # open for the background command. A foreground wait defers the trap.
+  "$@" <&0 &
+  pid=$!
+  if [ "$resized" = 0 ]; then wait "$pid" || rc=$?; fi
+  trap '' WINCH
+  if [ "$resized" = 1 ]; then
+    if kill -TERM "$pid" 2>/dev/null; then
+      wait "$pid" || rc=$?
+    fi
+    [ "$rc" -ne 130 ] || return 130
+    return 75
   fi
-  _ui_gum_confirm_style_args
-  local -a gum=(_ui_gum)
-  if ! pulsar_color_enabled; then
-    # Plain mode: no colour flag is passed (see _ui_gum_confirm_style_args),
-    # and the selected answer keeps its bold and underline.
-    msg+=$'\n'"$_UI_CONFIRM_HINT"
-    gum=(env -u NO_COLOR "$GUM_CMD")
-  fi
-  set +e
-  # Leave stderr open — Gum confirm draws its TUI on stderr.
-  # Gum defaults to Yes when --default is omitted; pass both values explicitly.
-  if [ "$default" = yes ]; then
-    "${gum[@]}" confirm \
-      "${GUM_CONFIRM_STYLE_ARGS[@]}" \
-      --default=true "$msg"
-  else
-    "${gum[@]}" confirm \
-      "${GUM_CONFIRM_STYLE_ARGS[@]}" \
-      --default=false "$msg"
-  fi
-  rc=$?
-  set -e
+  [ "$rc" -ne 130 ] || return 130
+  [ "$size" = "$(stty size <&2)" ] || return 75
+  # Only this helper may request a redraw.
+  [ "$rc" -ne 75 ] || return 1
   return "$rc"
+)
+
+# The summary is plain text. Render it at the actual width of this prompt,
+# even if the caller's COLUMNS still describes a previous window.
+_ui_question() {
+  PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m scripts.terminal_format --question "$1" <<<"$2"
+}
+
+_ui_no_room() {
+  local columns
+  columns=$(_ui_terminal_columns) || columns=80
+  _ui_wrap "$columns" 'Approval unavailable. Enlarge the terminal to see the whole decision.' >&2
+}
+
+# Read both dimensions together. A real prompt needs a known window.
+_ui_decision_size() {
+  local size
+  [ -t 2 ] || return 0  # noninteractive test double
+  if size=$(stty size <&2) && [[ "$size" =~ ^[1-9][0-9]*\ [1-9][0-9]*$ ]]; then
+    printf '%s\n' "$size"
+  else
+    _ui_no_room
+    return 1
+  fi
+}
+
+# confirm MSG [yes|no]
+# Returns 0 if affirmed, 1 if declined or the decision cannot fit, 130 on Ctrl-C.
+confirm() {
+  local question="$1" default=false msg hint rc size columns rows breaks padding help
+  _ui_require_gum || return
+  if [ "${2:-no}" = yes ]; then default=true; fi
+  while true; do
+    size=$(_ui_decision_size) || return "$?"
+    if [ -n "$size" ]; then
+      rows=${size%% *} columns=${size##* }
+    else
+      columns=$(_ui_terminal_columns) || columns=80
+      rows=$(_ui_terminal_rows) || rows=""
+    fi
+    # Gum draws one column in. The buttons and padding use four more rows.
+    if ((columns < 25)); then _ui_no_room; return 1; fi
+    msg=$(_ui_question "$((columns - 2))" "$question") || return "$?"
+    breaks=${msg//[!$'\n']/}
+    padding="1 0" help=""
+    local -a gum=("$GUM_CMD")
+    if ! pulsar_color_enabled; then
+      # Keep bold and underline for the selected answer in plain mode.
+      gum=(env -u NO_COLOR "$GUM_CMD")
+    fi
+    hint=$_UI_CONFIRM_HINT
+    if ((${#hint} > columns - 2)); then hint="←/→ move · y yes · n no"; fi
+    if pulsar_color_enabled && ((columns >= 40)) && { [[ -z "$rows" ]] || ((${#breaks} + 7 <= rows)); }; then
+      # The native hint takes a line and a blank row in color.
+      help=native
+    elif [[ -z "$rows" ]] || ((${#breaks} + 6 <= rows)); then
+      msg+=$'\n'"$hint"
+    elif ((${#breaks} + 5 > rows)); then
+      if ((${#breaks} + 3 > rows)); then _ui_no_room; return 1; fi
+      padding="0 0"
+    fi
+    _ui_gum_confirm_style_args "$padding" "$help"
+    rc=0
+    _ui_gum_at_size "$size" "${gum[@]}" confirm "${GUM_CONFIRM_STYLE_ARGS[@]}" \
+      --default="$default" "$msg" || rc=$?
+    [ "$rc" = 75 ] || return "$rc"
+    default=false
+  done
+}
+
+# Finish Start's read-only checks after approval and before Stop takes its
+# exclusive lock. A running service can block the dry run before file checks.
+check_start_before_stop() {
+  local -a check=(python3 -m scripts.serve_plan before-stop --repo-root "$REPO_DIR" --plan "$1") request
+  local rows preview verdict rc=0 base=1
+  rows=$("${check[@]}") || return $?
+  mapfile -t request <<<"$rows"
+  [[ ${request[0]:-} =~ ^[a-f0-9]{64}$ ]] || return 1
+  # File checks take only the selected recipe and placement. Start must
+  # also recheck the complete settings pair from the reviewed plan.
+  if [[ ${request[1]:-} = --node || ${request[1]:-} = --placement-nodes ]]; then
+    [[ -n ${request[2]:-} ]] || return 1
+    base=3
+  fi
+  if (( ${#request[@]} != base )); then
+    (( ${#request[@]} == base + 4 )) || return 1
+    [[ ${request[base]} = --settings-file && ${request[base+1]} = /* &&
+       ${request[base+2]} = --settings-id && ${request[base+3]} =~ ^[a-f0-9]{64}$ ]] || return 1
+  fi
+  preview=$(spin "Rechecking the serving requirements before Stop…" \
+    bash -c 'unset PULSAR_LAUNCH_PLAN_OUT; exec "$@" </dev/null 2>/dev/null' _ \
+    env _PULSAR_CHECK_BLOCKED_PORTS=1 "$REPO_DIR/pulsar" start "${request[@]}" --dry-run --json) || rc=$?
+  [ "$rc" != 130 ] || return 130
+  verdict=$("${check[@]}" --preview-rc "$rc" <<<"$preview") || return $?
+  case "$verdict" in
+    ready) return 0 ;;
+    verify-flare)
+      local observed launch
+      observed=$(spin "Verifying all Flare containers and files before Stop…" \
+        "$REPO_DIR/pulsar" observe "${request[0]}" --full --json) || return $?
+      launch=$("${check[@]}" --observation <<<"$observed") || return $?
+      [[ $launch =~ ^[a-f0-9]{64}$ ]] || return 1
+      spin "Checking the Flare installation before Stop…" bash "$REPO_DIR/scripts/flare-preflight.sh" \
+        "${PULSAR_MODEL_LIBRARY_DIR:-$REPO_DIR/.model-library}/service-plans/$launch.json" before-stop || return $?
+      "${check[@]}" >/dev/null || return $? ;;
+    weights)
+      spin "Checking the prepared files before Stop…" bash -c 'exec "$@" </dev/null >/dev/null 2>&1' _ \
+        "$REPO_DIR/scripts/check-weights.sh" "${request[@]:0:base}" || {
+          [ "$?" != 130 ] || return 130
+          python3 -m scripts.terminal_format --status fail "✗" \
+            "The prepared files could not be verified. Review the plan again." >&2
+          return 1
+        } ;;
+    *) return 1 ;;
+  esac
+}
+
+# A single recipe can run independently on more than one machine. The
+# preview contains one complete question and one approval per machine.
+choose_stop_machine() {
+  local header node host digest question extra choice rc
+  local -a nodes=() hosts=() approvals=() questions=()
+  IFS= read -r header || return 3
+  [[ $header =~ ^machines$'\t'([a-f0-9]{12,64})$ ]] || return 3
+  local title="Stop service [${BASH_REMATCH[1]}] on which machine?" columns
+  while IFS=$'\t' read -r digest node host question extra; do
+    [[ $digest =~ ^[a-f0-9]{64}$ && -n $node && -n $host && -n $question && -z $extra ]] || return 3
+    nodes+=("$node")
+    hosts+=("$host")
+    approvals+=("$digest")
+    questions+=("$question")
+  done
+  [ "${#hosts[@]}" -gt 1 ] || return 3
+  # Split a long spec ID so Gum cannot clip the digits that distinguish it.
+  if columns=$(_ui_terminal_columns); then title=$(_ui_wrap "$columns" "$title" choice); fi
+  choice=$(PULSAR_CHOOSE_DEFAULT="${#hosts[@]}" choose_index "$title" "${hosts[@]}" "Back") \
+    || { rc=$?; [ "$rc" != 130 ] || return 130; return 1; }
+  [[ $choice =~ ^[0-9]+$ ]] && [ "$choice" -lt "${#hosts[@]}" ] || return 1
+  printf '%s\n%s\n%s\n' "${nodes[$choice]}" "${approvals[$choice]}" "${questions[$choice]}"
+}
+
+# reviewed_stop [--before-start PLAN] [--reference INVENTORY | --blocked-plan FILE] ACTION [SPEC...]
+# Never run the equivalent CLI command if the reviewed operation refuses the scope.
+# 0 stopped, 1 declined, 2 inspect, 3 review a new plan, 130 interrupted.
+reviewed_stop() {
+  local runner="$REPO_DIR/scripts/stop-reviewed.sh" preview approval question rc before="" selected_node
+  if [ "${1:-}" = --before-start ]; then
+    [[ -n ${2:-} && ${3:-} = --reference ]] || return 3
+    before=$2
+    shift 2
+  fi
+  # A declined second review also invalidates the caller's service list.
+  STOP_REVIEW_CHANGED=0
+  while true; do
+    # An interrupted preview or question has not dispatched any removal.
+    STOP_APPLY_STARTED=0 selected_node=""
+    rc=0
+    preview=$(spin "Checking the services and machines…" "$runner" preview "$@") || rc=$?
+    if [[ $rc = 0 && $preview = machines$'\t'* ]]; then
+      preview=$(choose_stop_machine <<<"$preview") || rc=$?
+      if [ "$rc" = 1 ]; then echo 'Nothing was stopped.'; return 1; fi
+      selected_node=${preview%%$'\n'*}
+      preview=${preview#*$'\n'}
+    fi
+    [ "$rc" -ne 130 ] || return 130
+    approval=${preview%%$'\n'*}
+    question=${preview#*$'\n'}
+    if [[ $rc != 0 || ! $approval =~ ^[a-f0-9]{64}$ || -z $question || $question = "$preview" ]]; then
+      printf '\nThe stop could not be reviewed. Nothing was stopped.\n'
+      return 3
+    fi
+    confirm "$question" no || { rc=$?; echo 'Nothing was stopped.'; [ "$rc" -ne 130 ] || return 130; return 1; }
+    if [ -n "$before" ]; then
+      check_start_before_stop "$before" || rc=$?
+      [ "$rc" != 130 ] || return 130
+      [ "$rc" = 0 ] || return 3
+    fi
+    STOP_APPLY_STARTED=1
+    "$runner" apply "$approval" "$@" || rc=$?
+    case "$rc" in
+      0)
+        # Catalog supplies a local variable for the machine it can report.
+        if [[ -v STOP_REVIEW_NODE ]]; then STOP_REVIEW_NODE=$selected_node; fi
+        return 0 ;;
+      75)
+        STOP_APPLY_STARTED=0
+        # The runner already printed the specific lock refusal and recovery.
+        printf '\nNothing was stopped.\n'
+        return 3 ;;
+      3)
+        STOP_REVIEW_CHANGED=1
+        # A service can be reviewed again only against its original
+        # selection. An enclosing plan must be rebuilt before retrying.
+        if [[ $1 = --blocked-plan || ( $1 = --reference && ${3:-} != stop ) ]]; then return 3; fi
+        printf '\nReview the current services and machines again.\n' ;;
+      130) printf '\nStop interrupted. Check the services before retrying.\n'; return 130 ;;
+      *) return 2 ;;
+    esac
+  done
 }
 
 # spin TITLE CMD...
@@ -653,6 +1015,17 @@ page_output() {
   return "$rc"
 }
 
+# Both service views keep even a short log visible until the operator returns.
+selected_service_logs() {
+  local inventory="$1" spec="$2" ids="${3:-}"
+  if [ -z "$ids" ]; then
+    ids=$(python3 -m scripts.inventory_menu --inventory "$inventory" --spec-id "$spec" --log-containers) || return $?
+  fi
+  [[ $ids =~ ^[0-9a-f]{64}(,[0-9a-f]{64})*$ ]] || return 2
+  local _UI_PAGER_LINES=0
+  page_output "Reading service logs…" env "_PULSAR_LOG_CONTAINERS=$ids" "$REPO_DIR/pulsar" logs "$spec"
+}
+
 # wait_continue [HEADER]
 # Holds the screen until the operator chooses Continue, so an operation's
 # output and outcome stay readable before a menu redraws. Esc also continues;
@@ -664,20 +1037,89 @@ wait_continue() {
   return 0
 }
 
+# review_plan TITLE COUNT LABEL... [--browse INDEX]... RENDERER...
+# Only choices named by --browse may accompany Cancel and the full viewer
+# when the decision cannot fit. These indices must never run a plan.
+# The caller pairs the labels with actions, with Cancel first. Set PLAN_CHOICE
+# to the selected index. RENDERER reads the same plan on each visit. It also
+# accepts --brief for the summary under a closed pager. Never rerun a check
+# in order to show the plan or redraw it at the new width.
+review_plan() {
+  local title="$1" count="$2" size columns screen rc shown=0
+  local -a labels=("${@:3:count}")
+  shift $((count + 2))
+  local -a safe=("${labels[0]}") indices=(0)
+  while [ "${1:-}" = --browse ]; do
+    [[ "$2" =~ ^[1-9][0-9]*$ ]] && (( $2 < count )) || return 1
+    safe+=("${labels[$2]}"); indices+=("$2")
+    shift 2
+  done
+  safe+=("Show full plan"); indices+=("$count")
+  while true; do
+    size=$(_ui_decision_size) || return "$?"
+    columns=$(_ui_terminal_columns) || columns=80
+    # The plan renderers have a minimum width of 32 columns.
+    rc=76
+    if ((columns >= 32)); then
+      screen=$(COLUMNS="$columns" "$@") || return "$?"
+      rc=0
+      PLAN_CHOICE=$(_UI_DECISION_SIZE="$size" _UI_DECISION_SUMMARY="$screen" PULSAR_CHOOSE_DEFAULT=0 \
+        choose_index "$title" "${labels[@]}") || rc=$?
+    fi
+    case "$rc" in
+      75) continue ;;
+      76) ;; # Not enough room for the full plan and every choice.
+      *) return "$rc" ;;
+    esac
+    if [ "$shown" = 1 ]; then
+      if ((columns >= 32)); then
+        screen=$(COLUMNS="$columns" "$@" --brief) || return "$?"
+        rc=0
+        PLAN_CHOICE=$(_UI_DECISION_SIZE="$size" _UI_DECISION_SUMMARY="$screen" PULSAR_CHOOSE_DEFAULT=0 \
+          choose_index "$title" "${labels[@]}" "Show full plan") || rc=$?
+      fi
+      if [ "$rc" = 76 ]; then
+        # Never map a visible index back to a hidden action.
+        (( ${#safe[@]} == count + 1 )) || _ui_no_room
+        rc=0
+        PLAN_CHOICE=$(_UI_DECISION_SIZE="$size" PULSAR_CHOOSE_DEFAULT=0 \
+          choose_index "$title" "${safe[@]}") || rc=$?
+        if [ "$rc" = 0 ]; then PLAN_CHOICE=${indices[$PLAN_CHOICE]}; fi
+      fi
+      [ "$rc" != 75 ] || continue
+      [ "$rc" = 0 ] || return "$rc"
+      [ "$PLAN_CHOICE" = "$count" ] || return 0
+    fi
+    _UI_PAGER_LINES=0 page_output "" "$@" || return "$?"
+    shown=1
+  done
+}
+
 # confirm_or_review QUESTION ACTION_LABEL PREVIEW_COMMAND...
-# Prints QUESTION, then offers "Yes, <action label>", "Show full preview" and
-# "No, change nothing", with No selected first. Gum cuts a long header, so the
-# question prints above the choice. Show full preview runs PREVIEW_COMMAND
-# through page_output and asks again. Returns 0 only for yes, 1 for no or Esc,
-# and 130 after Ctrl-C at the choice or in the pager.
+# Redraw the full decision after the preview or a resize. Return 0 only for
+# a visible, explicit Yes, 1 for No or Esc and 130 for Ctrl-C.
 confirm_or_review() {
-  local question="$1" action="$2" choice rc
+  local question="$1" action="$2" choice rc size columns summary full="Show full preview"
+  [[ ${PULSAR_MENU_PARENT:-} != "Home › "* ]] || full="Show full plan"
   shift 2
   _ui_require_gum || return
-  printf '\n%s\n' "$question" | python3 "$REPO_DIR/scripts/terminal_format.py"
   while true; do
-    choice=$(PULSAR_CHOOSE_DEFAULT=2 choose_index "$action" "Yes, ${action,,}" "Show full preview" \
-      "No, change nothing") || return
+    size=$(_ui_decision_size) || return "$?"
+    columns=$(_ui_terminal_columns) || columns=80
+    rc=0
+    if ((columns < 25)); then _ui_no_room; return 1; fi
+    summary=$(_ui_question "$columns" "$question") || return "$?"
+    choice=$(_UI_DECISION_SIZE="$size" _UI_DECISION_SUMMARY="$summary" PULSAR_CHOOSE_DEFAULT=2 \
+      choose_index "$action" "Yes, ${action,,}" "$full" "No, change nothing") || rc=$?
+    if [ "$rc" = 76 ]; then
+      _ui_no_room
+      rc=0
+      choice=$(_UI_DECISION_SIZE="$size" PULSAR_CHOOSE_DEFAULT=1 \
+        choose_index "$action" "$full" "No, change nothing") || rc=$?
+      [ "$rc" -ne 0 ] || choice=$((choice + 1))
+    fi
+    [ "$rc" -ne 75 ] || continue
+    [ "$rc" -eq 0 ] || return "$rc"
     case "$choice" in
       0) return 0 ;;
       1) page_output "" "$@" || { rc=$?; [ "$rc" -ne 130 ] || return 130; } ;;

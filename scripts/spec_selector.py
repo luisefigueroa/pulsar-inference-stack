@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,9 +25,10 @@ SPEC_ID = re.compile(r"^[0-9a-f]{64}$")
 HEX = re.compile(r"^[0-9a-f]+$")
 FULL_ID_OPERATIONS = {"purge", "remove"}
 VALUE_OPTIONS = {
+    "--recover", "--discard-acquisition", "--review-token",
     "--snapshot", "--spec-file", "--manifest", "--model-id", "--model-commit",
     "--revision", "--node", "--placement-nodes", "--manifest-out", "--verification-jobs",
-    "--override-file", "--memory-estimate-file", "--memory-estimate-id",
+    "--override-file", "--settings-file", "--settings-id", "--memory-estimate-file", "--memory-estimate-id",
     "--backend", "--transport", "--copy-streams", "--repo-root", "--state-root",
     "--service-id", "--rank", "--tail",
 }
@@ -41,6 +43,13 @@ def catalog_ids(repo: Path) -> list[str]:
     if not releases.is_dir():
         return []
     return sorted(path.stem for path in releases.glob("*.json") if SPEC_ID.match(path.stem))
+
+
+def human_reference(spec_id: str, catalog: Iterable[str]) -> str:
+    """Shorten a spec only when the displayed prefix resolves to it alone."""
+    prefix = spec_id[:MIN_PREFIX]
+    found = {candidate for candidate in catalog if candidate.startswith(prefix)}
+    return prefix if found == {spec_id} else spec_id
 
 
 def matches(repo: Path, prefix: str) -> list[str]:
@@ -84,6 +93,13 @@ def _first_positional(args: list[str], start: int = 0) -> int | None:
 
 def spec_position(command: str, args: list[str]) -> tuple[int | None, str | None]:
     """Locate the spec argument and whether its operation requires the full ID."""
+    if command == "flare" and args[:1] == ["check"] and "--spec" in args:
+        index = args.index("--spec") + 1
+        return (index if index < len(args) else None), None
+    if command == "image" and args[:1] in (["check"], ["stage"]):
+        if len(args) > 1 and not args[1].startswith("-"):
+            return 1, "image " + args[0]
+        return None, None
     if command in ("start", "stop"):
         return (0 if args and not args[0].startswith("-") else None), None
     if command in ("status", "logs"):
@@ -103,6 +119,16 @@ def spec_position(command: str, args: list[str]) -> tuple[int | None, str | None
 def human_mode(args: list[str]) -> bool:
     return not any(arg == "--json" or arg in ("-h", "--help") or arg == "--spec-file"
                    or arg.startswith("--spec-file=") for arg in args)
+
+
+def displayed_command(words: list[str], catalog: Iterable[str]) -> list[str]:
+    """Shorten just the spec argument when this invocation accepts the prefix."""
+    result = list(words)
+    if len(words) > 1 and human_mode(words[2:]):
+        index, required = spec_position(words[1], words[2:])
+        if index is not None and not required and SPEC_ID.fullmatch(words[index + 2]):
+            result[index + 2] = human_reference(words[index + 2], catalog)
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:

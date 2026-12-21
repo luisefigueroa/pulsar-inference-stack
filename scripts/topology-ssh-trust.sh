@@ -65,7 +65,7 @@ collect_and_check_idle() {
   COLLECTED_PROBE_FILES=()
 
   rows=$(python3 "$MANIFEST_TOOL" rows "$CLUSTER_TOPOLOGY_FILE") \
-    || die "confirmed topology is invalid"
+    || topology_review_failure "$?" "confirmed topology is invalid"
   enrollment_ssh_options
   while IFS=$'\t' read -r kind rank _node_id hostname alias control_ip _rest; do
     [ "$kind" = NODE ] || continue
@@ -73,28 +73,25 @@ collect_and_check_idle() {
     if [ "$rank" = 0 ]; then
       python3 "$PROBE_TOOL" --local --ssh-host local \
         --include-ssh-host-keys >"$probe_file" \
-        || die "rank 0 identity probe failed"
-      if ! running=$("$PULSAR_DOCKER" ps -q \
-          --filter "label=${PULSAR_MANAGED_LABEL}=true" 2>/dev/null); then
-        die "cannot query rank 0 Docker before topology trust rewrite"
-      fi
+        || topology_review_failure "$?" "rank 0 identity probe failed"
+      running=$("$PULSAR_DOCKER" ps -q \
+          --filter "label=${PULSAR_MANAGED_LABEL}=true" 2>/dev/null) \
+        || topology_review_failure "$?" "cannot query rank 0 Docker before topology trust rewrite"
     else
       safe_alias "$alias" \
         || die "rank $rank SSH host must be a plain alias before enrollment"
       host_key_alias="$alias"
       remote_command="python3 - --ssh-host $(printf '%q' "$alias") --include-ssh-host-keys"
-      if ! "$PULSAR_SSH" "${ENROLLMENT_SSH_OPTS[@]}" \
+      "$PULSAR_SSH" "${ENROLLMENT_SSH_OPTS[@]}" \
           -o "HostName=$control_ip" -o "HostKeyAlias=$host_key_alias" \
-          -- "$alias" "$remote_command" <"$PROBE_TOOL" >"$probe_file"; then
-        die "rank $rank identity probe failed on saved control IP $control_ip; verify normal OpenSSH trust first"
-      fi
+          -- "$alias" "$remote_command" <"$PROBE_TOOL" >"$probe_file" \
+        || topology_review_failure "$?" "rank $rank identity probe failed on saved control IP $control_ip; verify normal OpenSSH trust first"
       printf -v remote_query 'docker ps -q --filter %q' \
         "label=${PULSAR_MANAGED_LABEL}=true"
-      if ! running=$("$PULSAR_SSH" "${ENROLLMENT_SSH_OPTS[@]}" \
+      running=$("$PULSAR_SSH" "${ENROLLMENT_SSH_OPTS[@]}" \
           -o "HostName=$control_ip" -o "HostKeyAlias=$host_key_alias" \
-          -- "$alias" "$remote_query" </dev/null 2>/dev/null); then
-        die "cannot query rank $rank Docker on saved control IP $control_ip"
-      fi
+          -- "$alias" "$remote_query" </dev/null 2>/dev/null) \
+        || topology_review_failure "$?" "cannot query rank $rank Docker on saved control IP $control_ip"
     fi
     if [ -n "$running" ]; then
       die "rank $rank ($hostname) has running stack-managed containers; stop them before enrollment"
@@ -117,7 +114,7 @@ cmd_check() {
     esac
     shift
   done
-  load_cluster_topology >/dev/null || die "trusted topology/config is unavailable"
+  load_cluster_topology >/dev/null || topology_review_failure "$?" "trusted topology/config is unavailable"
   require_topology_ssh_trust \
     || die "topology-bound SSH identity is not enrolled"
   args=(
@@ -134,11 +131,23 @@ cmd_check() {
 # topology_id_of FILE: the saved document's topology_id, or nothing.
 topology_id_of() {
   python3 -c 'import json,sys
-d=json.load(open(sys.argv[1])); print((d.get("topology") or d).get("topology_id") or "")' "$1" 2>/dev/null || true
+d=json.load(open(sys.argv[1])); print((d.get("topology") or d).get("topology_id") or "")' "$1" 2>/dev/null || topology_review_failure "$?"
+}
+
+trust_state() {
+  python3 "$REPO_DIR/scripts/setup_steps.py" trust-state "${1:-$CLUSTER_TOPOLOGY_FILE}" "${2:-$CLUSTER_SSH_CONFIG_FILE}"
+}
+
+check_trust_state() {
+  local current
+  current=$(trust_state "${@:2}") || return $?
+  [ "$current" = "$1" ] || die "membership or SSH configuration changed. Review the identities again."
 }
 
 cmd_enroll() {
   local yes=0 accept_key_change=0 tmpdir staged_topology staged_config
+  local reviewed="" candidate="" question="Record these SSH identities?"
+  local -a review=()
   local -a probe_files=() enroll_args=()
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -167,6 +176,10 @@ cmd_enroll() {
   TRUST_TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/pulsar-ssh-trust.XXXXXX")
   tmpdir="$TRUST_TMPDIR"
   trap cleanup_trust_tmpdir EXIT
+  if [[ $yes = 0 && ( ${PULSAR_MENU_PARENT:-} = Home || ${PULSAR_MENU_PARENT:-} = "Home › "* ) ]]; then
+    reviewed=$(trust_state) || return $?
+    [ -n "$reviewed" ] || die "cannot verify membership and SSH configuration"
+  fi
   collect_and_check_idle "$tmpdir"
   probe_files=("${COLLECTED_PROBE_FILES[@]}")
 
@@ -177,12 +190,18 @@ cmd_enroll() {
     || enroll_args+=(--accept-key-change)
   enroll_args+=("$CLUSTER_TOPOLOGY_FILE" "${probe_files[@]}")
   python3 "$MANIFEST_TOOL" "${enroll_args[@]}" >"$staged_topology" \
-    || die "SSH trust enrollment candidate was rejected"
+    || topology_review_failure "$?" "SSH trust enrollment candidate was rejected"
   python3 "$MANIFEST_TOOL" render-ssh-config "$staged_topology" \
     --topology-path "$staged_topology" >"$staged_config"
 
-  python3 "$MANIFEST_TOOL" trust-diff \
-    "$CLUSTER_TOPOLOGY_FILE" "$staged_topology"
+  if [ -n "$reviewed" ]; then
+    check_trust_state "$reviewed" || return $?
+    candidate=$(trust_state "$staged_topology" "$staged_config") || return $?
+    [ -n "$candidate" ] || die "cannot verify the proposed SSH identities"
+    review=(python3 "$REPO_DIR/scripts/setup_steps.py" identities "$CLUSTER_TOPOLOGY_FILE" "$staged_topology")
+  else
+    python3 "$MANIFEST_TOOL" trust-diff "$CLUSTER_TOPOLOGY_FILE" "$staged_topology"
+  fi
   echo
   log "verifying exact control and RoCE endpoints before write"
   python3 "$TRUST_TOOL" check \
@@ -190,13 +209,21 @@ cmd_enroll() {
     --ssh-config "$staged_config" \
     --probe "$PROBE_TOOL" \
     --ssh-bin "$PULSAR_SSH" \
-    || die "one or more exact topology endpoints failed identity verification"
+    || topology_review_failure "$?" "one or more exact topology endpoints failed identity verification"
 
   echo
   print_hanging "  Effect    " \
     "Saves confirmed SSH identities and endpoint configuration. If topology identity changes, prepare the selected model again before serving."
   if [ "$yes" = 0 ]; then
-    if confirm 'Record these SSH identities?'; then
+    if [ -n "$reviewed" ]; then
+      _UI_PAGER_LINES=0 page_output "" "${review[@]}" || return $?
+      # With a zero line limit, empty output or a failed pager did not
+      # give the operator a scrollable list of fingerprints.
+      [ "$PAGE_OUTPUT_IN_PLACE" = 0 ] || die "cannot show the SSH fingerprints for review"
+      question=$("${review[@]}" --question) || return $?
+      [ -n "$question" ] || die "cannot show the SSH identity confirmation"
+    fi
+    if confirm "$question" no; then
       :
     else
       local confirmation_rc=$?
@@ -206,12 +233,21 @@ cmd_enroll() {
     fi
   fi
 
-  require_topology_rewrite_idle "$CLUSTER_TOPOLOGY_FILE" || die "existing cluster is not idle"
-  require_topology_rewrite_idle "$staged_topology" || die "proposed cluster is not idle"
+  if [ -n "$reviewed" ]; then
+    acquire_model_library_lifecycle_lock exclusive
+    check_trust_state "$reviewed" || return $?
+    check_trust_state "$candidate" "$staged_topology" "$staged_config" || return $?
+  fi
+  require_topology_rewrite_idle "$CLUSTER_TOPOLOGY_FILE" || topology_review_failure "$?" "existing cluster is not idle"
+  require_topology_rewrite_idle "$staged_topology" || topology_review_failure "$?" "proposed cluster is not idle"
 
   local topology_id_before topology_id_after
   topology_id_before=$(topology_id_of "$CLUSTER_TOPOLOGY_FILE")
   topology_id_after=$(topology_id_of "$staged_topology")
+  if [ -n "$reviewed" ]; then
+    check_trust_state "$reviewed" || return $?
+    check_trust_state "$candidate" "$staged_topology" "$staged_config" || return $?
+  fi
   python3 "$MANIFEST_TOOL" write-trust-bundle \
     "$staged_topology" "$CLUSTER_TOPOLOGY_FILE" "$CLUSTER_SSH_CONFIG_FILE"
   log "topology-bound SSH identity enrolled"

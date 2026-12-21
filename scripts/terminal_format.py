@@ -8,11 +8,14 @@ import re
 import shutil
 import sys
 import textwrap
+import unicodedata
 from typing import TextIO
 
 
 DEFAULT_WIDTH = 80
 MIN_WIDTH = 32
+# page_output reserves four columns for the Gum pager border and padding.
+PAGER_MIN_WIDTH = MIN_WIDTH - 4
 MAX_WIDTH = 100
 
 
@@ -31,6 +34,24 @@ def error_line(message: object, *, tag: str, stream: TextIO | None = None) -> No
     if terminal:
         label = TerminalWriter(stream=stream).paint(label, ["fail"] * len(label))
     print(f"{prefix}{label} {message}", file=stream)
+
+
+def screen_rows(text: str, columns: int) -> int:
+    """Count displayed rows, including terminal wrapping of long literal paths."""
+    if columns < 2:
+        raise ValueError("invalid terminal width")
+    rows, used = 1, 0
+    for char in re.sub(r"\x1b\[[0-9;]*m", "", text):
+        if char == "\n":
+            rows, used = rows + 1, 0
+            continue
+        if unicodedata.category(char) in ("Cc", "Cf", "Cs"):
+            raise ValueError("control character in decision")
+        cells = 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        if used + cells > columns:
+            rows, used = rows + 1, 0
+        used += cells
+    return rows
 
 
 def terminal_width(
@@ -166,11 +187,11 @@ def _command_roles(text: str) -> list[str | None]:
 class TerminalWriter:
     """Render labeled fields and hanging-indented text without line overflow."""
 
-    def __init__(self, width: int | None = None, stream: TextIO | None = None):
+    def __init__(self, width: int | None = None, stream: TextIO | None = None, *, minimum: int = MIN_WIDTH):
         self.width = (
-            terminal_width()
+            terminal_width(minimum=minimum)
             if width is None
-            else max(MIN_WIDTH, min(width, MAX_WIDTH))
+            else max(minimum, min(width, MAX_WIDTH))
         )
         self.stream = stream or sys.stdout
         self.styles = styles_enabled(self.stream)
@@ -505,6 +526,8 @@ def main(argv: list[str]) -> int:
       --sgr TTY                        shell assignments of the status styles for
                                        output that is (1) or is not (0) a terminal
       --text                           paragraphs from stdin, with their marks
+      --question WIDTH                 plain confirmation at the available width
+      --screen-rows WIDTH              visible rows needed for a plan from stdin
       --same-as COMMAND                "Same as: COMMAND", wrapped as command_lines does"""
     if argv[:1] == ["--sgr"] and len(argv) == 2:
         class Destination:
@@ -513,12 +536,37 @@ def main(argv: list[str]) -> int:
         sgr = _sgr(colors_enabled(Destination())) if styles_enabled(Destination()) else {}
         for role in ("pass", "warn", "fail"):
             print(f"_SGR_{role.upper()}='{sgr.get(role, '')}'")
+    elif argv[:1] == ["--screen-rows"] and len(argv) == 2:
+        try:
+            print(screen_rows(sys.stdin.read().removesuffix("\n"), int(argv[1])))
+        except ValueError:
+            print("Approval unavailable. The plan cannot be displayed safely.", file=sys.stderr)
+            return 1
+    elif argv[:1] == ["--question"] and len(argv) == 2:
+        # Gum cuts overlong rows. Keep literal paths and repeated spaces,
+        # including when a single name must wrap. Never pass terminal control
+        # characters through a question.
+        width = int(argv[1])
+        question = sys.stdin.read().rstrip("\n")
+        if width < 2 or not question.strip() or any(
+                c != "\n" and unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in question):
+            print("Approval unavailable. The question cannot be displayed safely.", file=sys.stderr)
+            return 1
+        for line in question.split("\n"):
+            # A wide glyph can take two columns. Count conservatively on
+            # those lines so an answer never depends on a clipped ending.
+            cells = 2 if any(unicodedata.east_asian_width(c) in ("W", "F") for c in line) else 1
+            available = width // cells
+            # Start an overlong name on a new row before splitting it.
+            parts = textwrap.wrap(line, available, break_on_hyphens=False, break_long_words=False)
+            for part in parts or [""]:
+                print("\n".join(part[i:i + available] for i in range(0, len(part), available)))
     elif argv == ["--text"]:
         writer = TerminalWriter()
         for line in sys.stdin.read().splitlines():
             writer.emit(line, markup=True)
     elif argv[:1] == ["--same-as"] and len(argv) == 2:
-        TerminalWriter().emit_command(argv[1], "Same as: ", "  ")
+        TerminalWriter(minimum=PAGER_MIN_WIDTH).emit_command(argv[1], "Same as: ", "  ")
     elif argv[:1] == ["--checks"] and len(argv) >= 2 and len(argv) % 2 == 0:
         emit_checks(argv[1], list(zip(argv[2::2], argv[3::2])))
     elif argv[:1] == ["--status"] and len(argv) == 4:
@@ -526,7 +574,7 @@ def main(argv: list[str]) -> int:
     elif not argv:
         emit_help(sys.stdin.read())
     else:
-        print("usage: terminal_format.py [--checks TITLE [LEVEL TEXT]... | --status LEVEL WORD TEXT | --sgr TTY | --text | --same-as COMMAND]",
+        print("usage: terminal_format.py [--checks TITLE [LEVEL TEXT]... | --status LEVEL WORD TEXT | --sgr TTY | --text | --question WIDTH | --screen-rows WIDTH | --same-as COMMAND]",
               file=sys.stderr)
         return 2
     return 0

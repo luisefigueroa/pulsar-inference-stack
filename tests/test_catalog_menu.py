@@ -100,6 +100,221 @@ class CardChecks:
             at = found + len(part)
 
 
+class BrowseOperations(unittest.TestCase):
+    def groups(self, selected, archive="configured", **options):
+        choices = {}
+        for line in menu.view_lines(selected, archive, browse=True, **options):
+            if line.startswith("option\t"):
+                _, group, action, label = line.split("\t")
+                self.assertEqual(label, menu.BROWSE_LABELS[action])
+                choices.setdefault(group, []).append(action)
+        return choices
+
+    def test_cards_name_machines_once_even_when_the_count_distinguishes_recipes(self):
+        first = row(model_id="org/node-home")
+        other = row(model_id=first["model_id"], spec_id="cd" * 32, geometry={"nodes": 1, "tp": 1})
+        live = {"age": 5, "incomplete": False, "services": {other["spec_id"]: {
+            "state": "running", "hosts": ["node-home"], "modified": False}}}
+        for width in (32, 44, 80, 120):
+            with self.subTest(width=width):
+                cards = menu.list_cards([first, other], width, browse=True, live=live)
+                text = flat(screen(cards))
+                self.assertIn("org/node-home", text)
+                self.assertIn("3 machines", text)
+                self.assertIn("running on 1 machine", text)
+                self.assertEqual(text.count("1 machine"), 1)
+                self.assertNotIn("1 node", text)
+                self.assertTrue(all(len(line) <= width for line in screen(cards)))
+
+    def test_the_recipe_frame_names_visible_actions_and_keeps_machine_and_file_set_names(self):
+        snapshots = two_snapshots(HOME, None)
+        snapshots["node-home"] = snapshots.pop("draft")
+        selected = checked(local_state="missing", snapshots=snapshots)
+        for width in (32, 44, 80, 120):
+            with self.subTest(width=width):
+                text = frame_text(menu.view_lines(selected, "not-configured", width=width, browse=True))
+                for phrase in ("3 machines", "see View recipe", "not prepared on every serving machine",
+                               "choose Advanced operations → Live status", "Stop → Remove serving copies",
+                               "no original files recorded for node-home", "Home → Cluster → Settings"):
+                    self.assertIn(phrase, text)
+                for phrase in ("Show details", "Purge", "no home", "for snapshot", "serving node"):
+                    self.assertNotIn(phrase, text)
+                before = frame_text(menu.view_lines(selected, "configured", browse=True, read_only=True, width=width))
+                self.assertIn("see View recipe", before)
+                self.assertNotIn("Advanced operations", before)
+                self.assertNotIn("Live status", before)
+                live = {"kind": "service", "state": "running", "hosts": ["node-home"], "age": 1,
+                        "source": "inventory", "modified": False}
+                seen = frame_text(menu.view_lines(selected, "configured", browse=True, live=live, width=width))
+                self.assertIn("running on node-home", seen)
+
+    def test_the_compact_identity_preserves_withdrawal_and_the_spec(self):
+        selected = row(model_id="org/" + "very-long-model" * 5,
+                       review={"status": "withdrawn", "reason": "fixture reason"})
+        lines = menu.view_lines(selected, "configured", browse=True, width=32)
+        self.assertEqual(lines[1], "header\tWithdrawn spec [abababababab]")
+        self.assertIn("Reason: fixture reason", frame_text(lines))
+
+    def test_only_supported_recipes_in_an_active_catalog_offer_the_planner(self):
+        for selected, read_only, offered in ((row(), False, True), (row(), True, False),
+                                             (row(start_supported=False), False, False),
+                                             (row(historical=True), False, False)):
+            lines = menu.view_lines(selected, "configured", browse=True, read_only=read_only)
+            self.assertEqual("guided\tyes" in lines, offered)
+            self.assertNotIn("guided\tyes", menu.view_lines(selected, "configured", read_only=read_only))
+
+    def test_browse_places_every_eligible_operation_without_changing_its_identity(self):
+        groups = self.groups(row(home=HOME))
+        self.assertEqual(groups, {
+            "verify": ["check", "audit", "verify"],
+            "advanced": ["acquire", "restore", "prepare", "start", "status", "observe", "logs", "stop"],
+            "launch": ["readiness", "image-check", "image-stage"],
+            "storage": ["audit", "move", "archive", "verify", "pin", "unpin", "purge", "remove"],
+        })
+        self.assertEqual(set().union(*groups.values()), set(menu.MAIN + menu.LAUNCH + menu.STORAGE))
+        self.assertEqual(len(set().union(*groups.values())), 20)
+        self.assertIn("many minutes", menu.BROWSE_LABELS["audit"])
+        self.assertIn("all declared archives", menu.BROWSE_LABELS["verify"])
+
+    def test_suggested_paths_name_every_menu_that_contains_the_action(self):
+        selected = row(home=HOME)
+        for width in (32, 44, 80, 120):
+            for after, action, expected in (
+                    ("image-interrupted", "image-check", "Advanced operations → Launch options → Check serving image"),
+                    ("service-interrupted", "status", "Advanced operations → Live status"),
+                    ("storage-interrupted", "check", "Verify files → Check model files")):
+                with self.subTest(width=width, after=after):
+                    lines = menu.view_lines(selected, "configured", browse=True, after=after, width=width)
+                    suggested = flat([line.split("\t")[1] for line in lines if line.startswith("next\t")])
+                    self.assertIn(expected, suggested)
+                    self.assertIn(f"suggest\t{action}", lines)
+        self.assertEqual(menu.BROWSE_PATHS[menu.operation_groups("pin", browse=True)[0]],
+                         "Advanced operations → Storage and archive")
+
+    def test_history_guards_missing_files_and_disabled_archives_keep_their_restrictions(self):
+        for reason in ("historical_spec", "guard_unsupported", None):
+            for location in ("configured", "disabled", "not-configured"):
+                with self.subTest(reason=reason, location=location):
+                    selected = row(start_supported=reason is None, start_unsupported_reason=reason)
+                    offered, _, _ = menu.operations(selected, location)
+                    groups = self.groups(selected, location)
+                    self.assertEqual(set().union(*groups.values()), set(offered))
+                    self.assertIn("acquire", groups["advanced"])
+                    self.assertEqual("restore" in groups["advanced"], location == "configured")
+                    self.assertEqual("verify" in groups["verify"], location == "configured")
+                    self.assertEqual("start" in groups["advanced"], not reason)
+                    self.assertEqual(self.groups(selected, location, read_only=True), {})
+
+
+class FileScope(unittest.TestCase):
+    def setUp(self):
+        self.files = two_snapshots(HOME, None)
+        self.files["target"]["snapshot_manifest_id"] = "a" * 64
+        self.files["draft"].update(snapshot_manifest_id="b" * 64, model_commit="e" * 40)
+        self.row = row(snapshots=self.files)
+        self.views = [{"snapshot_manifest_id": char * 64, "spec_id": self.row["spec_id"],
+                       "node_id": f"n{i}", "is_home_view": i == 0, "pinned": False}
+                      for i, char in enumerate("aab")]
+
+    def test_narrow_choices_keep_the_full_identity_and_put_missing_files_first(self):
+        view = menu.view_lines(self.row, "configured", browse=True, width=32, names=NAMES)
+        for action in ("restore", "acquire"):
+            lines = [line.split("\t") for line in view if line.startswith("snapshot\t" + action + "\t")]
+            self.assertEqual([line[2] for line in lines], ["draft", "target"])
+            self.assertEqual(lines[0][3], "draft · org/draft @ " + "e" * 40 + " · no original location recorded")
+            self.assertIn("originals on spark-1", lines[1][3])
+        self.assertFalse(any(line.startswith(("snapshot\tpurge", "snapshot\tverify")) for line in view))
+
+    def test_one_command_names_one_set_and_checks_its_manifest(self):
+        for action in ("acquire", "restore", "move", "archive", "remove"):
+            plan = {"snapshot_manifest_id": "a" * 64}
+            text = flat(menu.file_scope(action, self.row, NAMES, snapshot="target", plan=plan))
+            self.assertIn("target · org/model @ " + "c" * 40, text)
+            self.assertIn("originals on spark-1", text)
+            self.assertNotIn("draft", text)
+            for invalid in ("draft", None):
+                with self.assertRaises(ValueError):
+                    menu.file_scope(action, self.row, NAMES, snapshot=invalid, plan=plan)
+        with self.assertRaises(ValueError):
+            menu.file_scope("acquire", self.row, NAMES, snapshot="target", plan={"snapshot_revision": "1" * 40})
+
+    def test_service_copies_list_every_effect_and_distinguish_a_release(self):
+        steps = [{"node_id": view["node_id"], "action": "remove-copy" if i == 2 else "release-binding"}
+                 for i, view in enumerate(self.views)]
+        plan = {"plan": {"views": self.views, "actions": steps},
+                "incomplete_preparations": [{"node_id": "n1", "snapshot_manifest_id": "b" * 64}]}
+        lines = menu.file_scope("purge", self.row, NAMES, plan=plan)
+        self.assertIn("Spec [abababababab] · all required file sets", lines)
+        self.assertIn("target · Release reference. Keep originals on spark-1. "
+                      "Release reference. Keep shared copy on spark-2", lines)
+        self.assertIn("draft · Delete copy on spark-3. Clear unfinished copy on spark-2", lines)
+        for action in ("purge", "pin", "unpin", "prepare", "audit", "check", "verify"):
+            with self.assertRaises(ValueError):
+                menu.file_scope(action, self.row, NAMES, snapshot="draft", plan=plan)
+        steps[0]["node_id"] = "n2"
+        with self.assertRaises(ValueError):
+            menu.file_scope("purge", self.row, NAMES, plan=plan)
+
+    def test_blocked_purge_can_show_a_stage_without_assigning_it_to_a_file_set(self):
+        record = {"node_id": "n1", "stage": "/fixture/staging"}
+        plan = {"plan": {"kind": "pulsar-purge-plan", "eligible": False, "views": [], "blockers": ["pinned"]},
+                "incomplete_preparations": [record]}
+        lines = menu.file_scope("purge", self.row, NAMES, plan=plan)
+        self.assertIn("Unfinished copy on spark-2 has no file set ID.", lines)
+        self.assertNotIn("Clear unfinished copy", flat(lines))
+        plan["plan"].update(eligible=True, actions=[], blockers=[])
+        with self.assertRaisesRegex(ValueError, "no file set ID"):
+            menu.file_scope("purge", self.row, NAMES, plan=plan)
+        record.update(spec_id=self.row["spec_id"], snapshot_manifest_id="b" * 64)
+        self.assertIn("draft · Clear unfinished copy on spark-2", menu.file_scope("purge", self.row, NAMES, plan=plan))
+        for change in ({"snapshot_manifest_id": "c" * 64}, {"spec_id": "c" * 64}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                menu.file_scope("purge", self.row, NAMES, plan={**plan, "incomplete_preparations": [{**record, **change}]})
+
+    def test_file_inventory_matches_the_manifest_before_offering_removal(self):
+        def actions(manifest):
+            return menu.view_lines(self.row, "configured", browse=True, inventory_manifest=manifest)
+
+        self.assertFalse(any("\tremove\t" in line for line in actions("b" * 64)))
+        self.assertTrue(any("\tpurge\t" in line for line in actions("b" * 64)))
+        self.files["draft"]["home"] = HOME
+        for role, key in (("target", "a"), ("draft", "b")):
+            options = [line.split("\t")[2] for line in actions(key * 64) if line.startswith("snapshot\tremove\t")]
+            self.assertEqual(options, [role])
+        with self.assertRaisesRegex(ValueError, "no longer uses"):
+            actions("f" * 64)
+
+    def test_protection_labels_changed_and_unchanged_machines(self):
+        self.views[0]["pinned"] = True
+        plan = {"views": self.views}
+        self.assertIn("target · Unchanged on spark-1. Protect on spark-2",
+                      menu.file_scope("pin", self.row, NAMES, plan=plan))
+        self.assertIn("draft · Unchanged on spark-3", menu.file_scope("unpin", self.row, NAMES, plan=plan))
+        self.views[2]["spec_id"] = "f" * 64
+        with self.assertRaises(ValueError):
+            menu.file_scope("pin", self.row, NAMES, plan=plan)
+
+    def test_preparation_lists_each_set_and_sharing_only_once(self):
+        target = {"snapshot_manifest_id": "a" * 64, "actions": [{"node_id": "n0", "action": "home-view"}]}
+        draft = {"snapshot_manifest_id": "b" * 64, "actions": [{"node_id": "n0", "action": "bind"}]}
+        plan = {"snapshots": [target, draft]}
+        lines = menu.file_scope("prepare", self.row, NAMES, plan=plan)
+        self.assertIn("target · Use originals on spark-1", lines)
+        self.assertIn("draft · Share a copy on spark-1", lines)
+        with self.assertRaises(ValueError):
+            menu.file_scope("prepare", self.row, NAMES, plan=target)
+        self.files["draft"] = self.files["target"]
+        lines = menu.file_scope("prepare", self.row, NAMES, plan={"snapshots": [target, target]})
+        self.assertEqual(lines[1:], ["target + draft · Use originals on spark-1"])
+
+    def test_file_checks_name_the_placement_and_every_revision(self):
+        for action in ("audit", "check", "verify"):
+            text = flat(menu.file_scope(action, self.row, NAMES, node="n1"))
+            self.assertIn("c" * 40, text)
+            self.assertIn("e" * 40, text)
+            self.assertIn("all declared archives" if action == "verify" else "spark-2", text)
+
+
 class Operations(unittest.TestCase):
     def test_recovery_available_with_a_recorded_home(self):
         for state in ("unknown", "missing", "changed", "ready"):
@@ -1391,6 +1606,36 @@ class SuggestedCommand(unittest.TestCase):
                          ["./pulsar", "models", "check", "abababababab"])
 
 
+class Filters(unittest.TestCase):
+    def test_literal_search_and_machine_count_keep_recipe_facts_and_withdrawal(self):
+        rows = [checked(model_id="org/Model.A", geometry={"nodes": 1, "tp": 1, "pp": 1}),
+                checked(spec_id="cd" * 32, model_id="org/Model.A", review={"status": "withdrawn"}),
+                checked(spec_id="ef" * 32, model_id="org/modelXA")]
+        output = io.StringIO()
+        with patch("sys.stdin", io.StringIO(json.dumps({"entries": rows}))), patch("sys.stdout", output):
+            self.assertEqual(menu.main(["cards", "--search=MODEL.a", "--machines", "3"]), 0)
+        lines = output.getvalue().splitlines()
+        self.assertEqual(lines[:3], ["search\tMODEL.a", "machines\t1", "machines\t3"])
+        self.assertEqual([line.split("\t")[1] for line in lines if line.startswith("spec\t")], ["cd" * 32])
+        self.assertIn("withdrawn", output.getvalue())
+        self.assertIn("org/Model.A", output.getvalue())
+
+    def test_historical_recipes_stay_in_browse_and_never_add_a_serving_count(self):
+        old = row(model_id="old/model", geometry={"nodes": 4}, historical=True)
+        current = row(spec_id="cd" * 32, model_id="new/model")
+        for serving in (False, True):
+            with self.subTest(serving=serving), patch("sys.stdout", io.StringIO()) as output:
+                hidden = menu.filter_cards([old, current], "old/", 0, serving=serving)
+                self.assertEqual(hidden, {current["spec_id"]})
+                self.assertEqual("machines\t4" in output.getvalue(), not serving)
+                self.assertIn("machines\t3", output.getvalue())
+
+    def test_a_search_cannot_add_terminal_controls_or_menu_rows(self):
+        with patch("sys.stdout", io.StringIO()) as output:
+            self.assertEqual(menu.filter_cards([row()], "--org\t\n\x1e\x1b", 0), {"ab" * 32})
+        self.assertEqual(output.getvalue().splitlines(), ["search\t--org", "machines\t3"])
+
+
 class Cards(CardChecks, unittest.TestCase):
     """The catalog list: a card per spec, grouped by model, with every part."""
 
@@ -1759,15 +2004,15 @@ HOSTS = {"head": ("n0", "spark-1"), "w1": ("n1", "spark-2"), "w2": ("n2", "spark
 
 def inventory(*services, generated_at="2026-09-05T00:08:00Z", unobserved=()):
     """A service inventory document; each service is (spec_id, state, node keys[, matches])."""
-    nodes = {key: {"node_id": node_id, "hostname": host, "confirmed": True,
+    nodes = {key: {"node_id": node_id, "hostname": host, "confirmed": True, "topology_index": index,
                    "probe_status": "unreachable" if key in unobserved else "ok"}
-             for key, (node_id, host) in HOSTS.items()}
+             for index, (key, (node_id, host)) in enumerate(HOSTS.items())}
     rows = [{"service_id": spec, "conf": spec, "state": state, "ownership": "managed", "safe_to_stop": True,
              "matches_selected_spec": rest[0] if rest else True,
              "ranks": [{"rank": str(i), "node": key} for i, key in enumerate(keys)]}
             for spec, state, keys, *rest in services]
-    return {"schema_version": 1, "generated_at": generated_at, "nodes": nodes, "worker": {"status": "ok"},
-            "unmanaged_gpu_processes": [], "services": rows}
+    return {"schema_version": 1, "generated_at": generated_at, "topology_id": "a" * 64,
+            "nodes": nodes, "worker": {"status": "ok"}, "unmanaged_gpu_processes": [], "services": rows}
 
 
 def epoch(minutes_before):
@@ -1895,6 +2140,13 @@ class SessionServices(unittest.TestCase):
         self.assertEqual(menu.live_label(fact), "partly running on 2 nodes (modified recipe)")
         self.assertIn("partly running on spark-1, spark-2 (modified recipe)", menu.live_line(fact))
 
+    def test_modified_recipe_marks_the_published_results_as_a_reference(self):
+        fact = self.fact(inventory((self.SPEC, "running", ["head", "w1", "w2"], False)))
+        lines = menu.view_lines(checked(), "configured", live=fact, browse=True, width=120)
+        self.assertIn("reference\tyes", lines)
+        self.assertIn("Selected spec only · reference for this modified recipe", "\n".join(lines))
+        self.assertNotIn("reference\tyes", menu.view_lines(checked(), "configured", browse=True))
+
     def test_other_specs_and_no_observation(self):
         other = self.fact(inventory(("cd" * 32, "running", ["head"])))
         self.assertEqual(other["kind"], "absent")
@@ -1931,6 +2183,17 @@ class SessionServices(unittest.TestCase):
                 lines = menu.card_lines(self.SPEC, menu.card_parts(state, fact), width)
                 self.assertEqual(tokens(lines)[:2], ["abababababab", "running on 3 nodes"])
                 self.assertTrue(all(len(line) <= width for line in lines), lines)
+
+    def test_verification_invalidates_only_the_selected_recipes_earlier_inventory(self):
+        other = "8" * 64
+        document = inventory((self.SPEC, "running", ["head"]), (other, "running", ["w1"]))
+        first, second = checked(spec_id=self.SPEC), checked(spec_id=other)
+        live = menu.live_inventory(document, [first, second], now=LIVE_NOW)
+        for rc in (0, 1):
+            outcomes = menu.service_outcomes([f"{self.SPEC}:verify:{rc}:{epoch(0)}"], now=LIVE_NOW)
+            self.assertIsNone(menu.live_fact(first, live, outcomes[self.SPEC]))
+            self.assertEqual(menu.live_fact(second, live, outcomes.get(other))["state"], "running")
+            self.assertEqual(menu.live_fact(first, live, None)["state"], "running")
 
     def test_malformed_outcomes_are_rejected(self):
         for value in ("x", f"{self.SPEC}:restart:0:1", f"{self.SPEC}:status:0:soon", f"{self.SPEC}:status::1"):
@@ -2258,6 +2521,8 @@ class PlanSummary(unittest.TestCase):
                          ["Move the home from spark-1 to spark-3: a direct copy over the confirmed RoCE rail."])
         self.assertEqual(self.summary("move", {**plan, "transfer_route": "already-home"}),
                          ["Nothing to move: the home is already on spark-3."])
+        self.assertIn("Verify and reuse the files there. No copy is made.",
+                      self.summary("move", {**plan, "destination_present": True})[0])
 
     def test_a_copy_through_a_neighbour_names_the_nodes_it_passes_through(self):
         leg = {"copies": "to", "node_id": "n2", "through": ["n1"]}
@@ -2343,8 +2608,8 @@ class PlanSummary(unittest.TestCase):
         # Inside the menu the fix names the choice that takes it over, not Prepare's flag (D7).
         detail["fix"] = UNRECORDED_DESTINATION_FIX
         text = " ".join(self.summary("prepare", plan))
-        self.assertIn("Record model files found on the nodes… on Models and disk space… checks every file "
-                      "and takes it over if all of them match", text)
+        self.assertIn("Models… → Register existing model files… "
+                      "checks every file and takes it over if all of them match", text)
         self.assertNotIn("--adopt-unrecorded", text)
 
     def test_prepare_that_adopts_says_it_checks_every_file_first(self):
@@ -2389,6 +2654,15 @@ class BlockedChoices(unittest.TestCase):
         self.assertEqual(menu.blocked_choices(plan, [checked(), other]), [
             ("stop", "cd" * 32, "org/other", "Stop org/other (cdcdcdcdcdcd)"),
             ("inventory", "", "", "Open Live service inventory")])
+
+    def test_blocked_cleanup_distinguishes_recipes_with_matching_short_ids(self):
+        specs = ["a" * 63 + digit for digit in "12"]
+        entries = [checked(spec_id=spec, model_id="org/same") for spec in specs]
+        plan = {"eligible": False, "blocker_details": [container_detail(spec) for spec in specs]}
+        choices = menu.blocked_choices(plan, entries, browse=True)
+        self.assertEqual(choices[:-1], [("stop", spec, "org/same", f"Stop conflicting service… org/same ({spec})")
+                                        for spec in specs])
+        self.assertEqual(choices[-1], ("inventory", "", "", "Detailed inventory…"))
 
     def test_a_spec_outside_the_catalog_gets_only_the_inventory(self):
         plan = {"eligible": False, "blocker_details": [container_detail("ef" * 32)]}
@@ -2551,6 +2825,26 @@ class ServicesInTheWay(unittest.TestCase):
         self.assertEqual(menu.stop_other_label(unknown, 78), "Stop nvidia/Nemotron-Super-VL on spark-1")
         self.assertEqual(menu.stop_other_label({**unknown, "mib": 2048}, 78),
                          "Stop nvidia/Nemotron-Super-VL on spark-1 (2.0 GiB)")
+
+    def test_start_recovery_distinguishes_matching_names_hosts_and_short_ids(self):
+        specs = ["a" * 63 + digit for digit in "12"]
+        model = "org/" + "very-long-" * 6 + "same-model"
+        records = [{"blocker": "port_in_use", "detail": "port 8000"}]
+        stops = [{"conf": spec, "name": model, "hosts": ["fixture-machine"]} for spec in specs]
+        for width in (118, 78, 42, 30):
+            with self.subTest(width=width):
+                lines = menu.start_choice_lines(records, checked(), "configured", stops=stops, width=width, browse=True)
+                rows = [line.split("\t") for line in lines if line.startswith("stop-other\t")]
+                self.assertEqual([row[1:3] for row in rows], [[spec, model] for spec in specs])
+                for row, spec in zip(rows, specs):
+                    self.assertIn(f"[{spec}]", row[3])
+                    self.assertIn("same-model", row[3])
+
+    def test_start_recovery_describes_memory_per_machine_from_home(self):
+        stop = {"conf": OTHER, "name": "org/example", "hosts": ["east", "west"], "mib": 2048}
+        rows = menu.start_choice_lines([{"blocker": "port_in_use"}], checked(), "configured", stops=[stop],
+                                      width=78, browse=True)
+        self.assertIn(f"stop-other\t{OTHER}\torg/example\tStop org/example on east, west (2.0 GiB per machine)", rows)
 
     def test_choice_lines_put_start_again_first_and_stops_before_the_inventory(self):
         records = [{"blocker": "image_missing"}, {"blocker": "port_in_use", "detail": "port 8000"}]

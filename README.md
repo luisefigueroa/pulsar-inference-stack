@@ -6,9 +6,9 @@ Pulsar manages model files, prepares them on the selected machines, checks the
 serving configuration, and starts or stops the service. Verified archives
 provide a separate recovery path.
 
-You select a **spec** from the catalog: a serving specification that fixes the
-model files, container image, execution settings, and required hardware together.
-Its **recipe** is the execution configuration. You can browse, restore, prepare,
+Select a **spec** from the catalog. It identifies the model files, pinned image,
+required hardware and a ready-to-serve default **recipe** (execution configuration).
+You can browse, restore, prepare,
 and serve published specs using this public repository alone. The separate
 private `pulsar-inference-workbench` owns model onboarding and experiments.
 
@@ -45,21 +45,28 @@ Browsing reads saved information; it does not download files or check whether a
 model is running. When you are ready to operate a recipe, choose **Set up this
 cluster…**: it checks this machine, finds the others, checks each one's
 prerequisites, then saves the cluster and records its SSH identities, each with
-its own question. After setup, the menu opens with a short status from saved
-records, each with its age (the cluster, what is serving, disk room, and what
-needs attention), then offers what you came to do: **Serve a model…**, which
-shows the steps a model still needs as one plan to approve, **Running services…**, **Models and disk space…**, **Cluster…** (where **Check
-the cluster now** checks every node) and **Help and troubleshooting…**, whose
-**Advanced: single operations…** keeps each single operation. Archive storage
-is optional. After Pulsar's records were lost, **Models and disk space… → Record
-model files found on the nodes…** records the model files the nodes still
-hold, checking every file first.
-**Models and disk space…** on the home menu, and **Model files and disk space
-(checks nodes now)** in the catalog, list managed downloads and prepared copies across all confirmed nodes,
-including uncataloged downloads, with each node's storage budget and what each
-spec's Purge would free. Use `./pulsar model files` for the read-only report;
-cleanup keeps its existing previews and confirmations.
+its own question. If saved membership includes remote machines and SSH
+identities are missing, choose **Complete SSH setup…** to reuse that
+membership. Local serving needs no SSH. You can record identities later
+under **Cluster… → Manage machines… → Record SSH identities…**.
+After setup, Home shows saved cluster, service and storage information with
+the age of each observation. Choose **Serve a model…** to review a plan or
+**Running services…** to inspect services. Use **Cluster… → Check cluster health** to check machines.
+**Help and troubleshooting… → Diagnose startup problems…** checks a recipe
+without starting a service.
 
+**Models… → Browse catalog…** lets you read the catalog without checking
+machines. **Models… → Models on this cluster…** checks files and disk space.
+It lists managed downloads and prepared copies, including downloads without
+a recipe. If Pulsar lost its records, choose **Models… → Register existing
+model files…**. Pulsar verifies the files before recording them. To run a
+single operation, select a recipe in the catalog and open **Advanced operations…**.
+
+**Storage…** shows disk usage and file management together. Use the arrow
+keys and Enter to open **File inventory…**, **Free up space…**, **Move model
+files…** or **Archives…**. Archive storage is optional.
+For a read-only report, use `./pulsar model files`. Cleanup still requires
+a preview and confirmation.
 
 See the [menu reference](docs/OPERATIONS.md#menu-reference) for interactive
 actions. The walkthrough below gives the corresponding direct commands.
@@ -67,7 +74,7 @@ actions. The walkthrough below gives the corresponding direct commands.
 ## Serve a catalog recipe
 
 Run each step separately and inspect its result before continuing. These
-examples use a one-node recipe. For a multi-node recipe, keep `--node NODE`
+examples use a one-node vLLM recipe. For a multi-node recipe, keep `--node NODE`
 when choosing the source copy's location during acquisition or restoration,
 but omit it from preparation, image, start, status, and stop commands. Those
 commands use the recipe's node count and the confirmed topology.
@@ -90,6 +97,11 @@ Replace `NODE` with a confirmed hostname from `topology show`.
 Inspect the selected spec's image, node count, required snapshots, and any
 launch limitation. This walkthrough uses ordinary `start`. A recipe with a
 serving guard requires [bounded guarded serving](docs/GUARDED_SERVING.md).
+
+Use `./pulsar models show SPEC --json` to inspect each entry's
+`serving_requirements`. It lists defaults, limits and available controls
+before live checks. You can review supported [one-launch settings](docs/CONTRACT.md#one-launch-settings)
+without editing the catalog. Omit the settings file to use the defaults.
 
 ### 2. Obtain the model files
 
@@ -204,8 +216,14 @@ or that it can run on this installation.
 
 `./pulsar models results SPEC` shows historical published results for the exact
 recipe. Those results, saved file checks, and live service health are distinct.
-Changing execution settings with an override creates a modified recipe with its
-own identity. It does not inherit the selected recipe's measurements.
+Changing an execution setting, such as vLLM context length, gives the effective
+recipe its own ID. It inherits no measurements. Changing only the API port
+or a supported served name changes the deployment and preserves recipe identity.
+
+[Catalog admission](docs/CONTRIBUTIONS.md#catalog-admission) currently supports
+vLLM. The [Flare prototype](docs/CONTRACT.md#flare-serving-prototype) accepts
+private spec files only. See [its installation review](docs/OPERATIONS.md#review-a-flare-installation)
+for the four-node ring, image, file access and authentication requirements.
 
 New operations support spec schemas 2 and 3. Historical specs remain readable;
 code updates do not automatically restart existing services. Integrators can

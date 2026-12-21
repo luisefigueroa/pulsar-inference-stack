@@ -4,15 +4,13 @@
 # no SSH, Docker, GPU or Hugging Face probes: the status block reads only
 # saved records, each with its age (scripts/cluster_status.py home).
 #
-# After setup: Serve a model…, Running services…, Models and disk space…,
-# Cluster…, Help and troubleshooting…, Exit. Serve a model… answers with a
-# plan (scripts/serve-menu.sh); Running services… shows what runs and how to
-# reach it (scripts/services-menu.sh); Models and disk space… shows room and
-# models and answers each of its choices with a plan (scripts/models-menu.sh).
-# Today's Model files page stays under Advanced. Before setup: Set up this cluster… (or Start over: forget
-# this cluster… when saved membership is invalid), read-only catalog
-# browsing, Help and troubleshooting… and Exit. Help and troubleshooting…
-# holds Advanced: single operations…, today's menus unchanged.
+# Models… opens a local menu for catalog browsing and model management.
+# Storage… starts the shared collector and offers file operations on the overview.
+# Before setup, the first row follows saved membership and SSH identities.
+# Guided setup uses saved membership when only SSH setup remains. Invalid
+# membership goes to the Forget preview. Before SSH setup, saved membership
+# opens directly from Home. Browsing stays read-only.
+# Help includes startup diagnosis only after setup.
 set -euo pipefail
 REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 if [ ! -t 0 ] && [ "${PULSAR_FORCE_MENU:-0}" != 1 ]; then exec "$REPO_DIR/pulsar" help; fi
@@ -33,74 +31,65 @@ review_catalog_error() {
 catalog_menu() {
   local rc=0
   "$REPO_DIR/pulsar" models menu "$@" || rc=$?
-  [ "$rc" -ne 130 ] || return 130
+  [[ $rc != 90 && $rc != 130 ]] || return "$rc"
   [ "$rc" -eq 0 ] || review_catalog_error "$rc" || return $?
 }
 
-# Advanced: single operations…: today's menus, unchanged, each the same
-# command as before. Before setup, only what reads saved records.
-advanced_menu() {
-  local choice rc
-  while true; do
-    rc=0
-    if [ "$complete" = 1 ]; then
-      choice=$(choose_index "Advanced: single operations" "Catalog and storage" \
-        "Model files and disk space (checks nodes now)" "Live service inventory" "Cluster topology" \
-        "Archive storage configuration" "Back") || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
-      case "$choice" in
-        0) catalog_menu || rc=$? ;;
-        1) "$REPO_DIR/pulsar" models files || rc=$? ;;
-        2) "$REPO_DIR/pulsar" inventory menu || rc=$? ;;
-        3) "$REPO_DIR/scripts/topology.sh" menu || rc=$? ;;
-        4) "$REPO_DIR/pulsar" configure archive-root menu || rc=$? ;;
-        *) return 0 ;;
-      esac
-    else
-      choice=$(choose_index "Advanced: single operations" "Cluster topology (read-only)" "Back") \
-        || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
-      case "$choice" in
-        0) page_output "" "$REPO_DIR/pulsar" topology show || rc=$? ;;
-        *) return 0 ;;
-      esac
-    fi
-    [ "$rc" -ne 130 ] || return 130
-  done
-}
-
-# Help and troubleshooting…: after setup, Why will a model not start?
-# (scripts/why-not-start.sh); then diagnostics, the guides and the command
-# reference, each opening in the pager and returning here, and Advanced.
-# Back or Esc returns home.
+# Back or Esc returns to Home. Closing a guide returns to its row.
 help_menu() {
-  local choice rc
+  local choice rc selected=0 path="Home › Help and troubleshooting"
   local -a labels=() actions=()
-  if [ "$complete" = 1 ]; then labels+=("Why will a model not start?"); actions+=(why); fi
-  labels+=("Run diagnostics (checks nodes now)" "What the words mean" "What the labels mean" "How serving works"
-    "Command reference" "Advanced: single operations…" "Back")
-  actions+=(doctor terms labels workflow reference advanced back)
+  if [ "$complete" = 1 ]; then labels+=("Diagnose startup problems…"); actions+=(why); fi
+  labels+=("Run diagnostics" "How serving works" "Glossary" "Status labels" "Command reference" "Back")
+  actions+=(doctor workflow terms labels reference back)
   while true; do
-    choice=$(choose_index "Help and troubleshooting" "${labels[@]}") \
-      || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+    choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$selected" choose_index "Help and troubleshooting" "${labels[@]}") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    selected=$choice
     rc=0
     case "${actions[$choice]}" in
-      why) "$REPO_DIR/scripts/why-not-start.sh" || rc=$? ;;
+      why) PULSAR_MENU_PARENT="$path" "$REPO_DIR/scripts/why-not-start.sh" || rc=$? ;;
       # Long output opens in the pager, so this menu cannot bury it.
       doctor) page_output "Running diagnostics…" "$REPO_DIR/pulsar" doctor || rc=$? ;;
       terms) page_output "" "$REPO_DIR/pulsar" help terms || rc=$? ;;
       labels) page_output "" "$REPO_DIR/pulsar" help labels || rc=$? ;;
       workflow) page_output "" "$REPO_DIR/pulsar" help workflow || rc=$? ;;
       reference) page_output "" "$REPO_DIR/pulsar" help || rc=$? ;;
-      advanced) advanced_menu || rc=$? ;;
       *) return 0 ;;
     esac
-    [ "$rc" -ne 130 ] || return 130
+    [[ $rc != 90 && $rc != 130 ]] || return "$rc"
+  done
+}
+
+# File management opens the scan only after a model task is selected.
+# Browsing uses saved observations until an explicit operation asks for more.
+models_menu() {
+  local choice rc selected=0
+  local -a actions=(browse local download register refresh back)
+  local -a labels=("Browse catalog…" $'Models on this cluster…\n  Checks files and disk space\n'
+                   "Download a model without a recipe…" $'Register existing model files…\n'
+                   $'Refresh model information\n' "Back")
+  while true; do
+    choice=$(PULSAR_CHOOSE_DEFAULT=$selected choose_index "Home › Models" "${labels[@]}") \
+      || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
+    selected=$choice
+    rc=0
+    case "${actions[$choice]}" in
+      browse) PULSAR_MENU_PARENT="Home › Models" PULSAR_CATALOG_BROWSE=1 catalog_menu || rc=$? ;;
+      local|download|register|refresh)
+        PULSAR_MENU_PARENT="Home › Models" "$REPO_DIR/scripts/models-menu.sh" "--${actions[$choice]}" || rc=$? ;;
+      *) return 0 ;;
+    esac
+    [[ $rc != 90 && $rc != 130 ]] || return "$rc"
   done
 }
 
 SETUP_PY="${PULSAR_SETUP_STATUS_PY:-$REPO_DIR/scripts/setup_status.py}"
 status_json=$(python3 "$SETUP_PY" --repo-root "$REPO_DIR" --format json)
-read -r complete topology_state < <(printf '%s' "$status_json" | python3 -c 'import json,sys
-d=json.load(sys.stdin); print("1" if d.get("complete") else "0", d["topology"]["status"])')
+read -r complete topology_state setup_label < <(printf '%s' "$status_json" | python3 -c 'import json,sys
+d=json.load(sys.stdin)
+print("1" if d["complete"] else "0", d["topology"]["status"], d.get("next_label", ""))')
+setup_step=${setup_label%…}
 # Without Gum the menu does not open; name the commands behind its choices.
 if [ "$complete" = 1 ]; then
   require_gum "the Pulsar menu" "./pulsar models list" "serve a model: each recipe and its saved state" \
@@ -117,13 +106,17 @@ if [ "$complete" = 1 ]; then
     "./pulsar configure archive-root" "archive location setting" \
     "./pulsar help" "commands and guides (help terms, help labels, help workflow)"
 elif [ "$topology_state" = invalid ]; then
-  require_gum "the Pulsar menu" "./pulsar topology forget" "start over: forget this cluster (next step)" \
+  require_gum "the Pulsar menu" "./pulsar topology forget" "${setup_step,} (next step)" \
     "./pulsar models list" "browse the catalog" "./pulsar doctor" "diagnostics" \
     "./pulsar help" "commands and guides (help terms, help labels, help workflow)"
 else
-  require_gum "the Pulsar menu" "./pulsar topology setup" "set up this cluster (next step)" \
+  saved_commands=()
+  if [ "$topology_state" = confirmed ]; then
+    saved_commands+=("./pulsar topology show" "saved cluster membership")
+  fi
+  require_gum "the Pulsar menu" "./pulsar topology setup" "${setup_step,} (next step)" \
     "./pulsar models list" "browse the catalog" "./pulsar models show SPEC" "one spec's saved details" \
-    "./pulsar doctor" "diagnostics" "./pulsar topology show" "saved cluster membership" \
+    "${saved_commands[@]}" "./pulsar doctor" "diagnostics" \
     "./pulsar help" "commands and guides (help terms, help labels, help workflow)"
 fi
 ui_keep_styles
@@ -133,82 +126,133 @@ columns=$(_ui_terminal_columns) || columns=""
 with_width() {
   if [ -n "$columns" ]; then COLUMNS=$columns "$@"; else "$@"; fi
 }
-# The status prints on entry, then again only when a saved record changed;
-# the previous run of this menu passes the key it printed.
+
+# Build each row with its action so neither its position nor its wording
+# determines which command runs. Help and Exit belong to both menus.
+home_actions=()
+home_labels=()
+home_groups=()
+home_extra=0
+home_default=${PULSAR_CHOOSE_DEFAULT-}
+home_choice() {
+  local label="$2" breaks
+  # Reselect the caller by its action only if it still has a row.
+  if [ "$1" = "${PULSAR_HOME_FOCUS-}" ]; then home_default=${#home_actions[@]}; fi
+  home_actions+=("$1")
+  if [[ -n $columns ]] && ((${#label} > columns - 2)); then
+    label=$(_ui_wrap "$((columns - 2))" "$label")
+    label=${label//$'\n'/$'\n  '}
+    breaks=${label//[!$'\n']/}
+    home_extra=$((home_extra + ${#breaks}))
+  fi
+  home_labels+=("$label")
+}
+end_group() { home_groups+=("$((${#home_labels[@]} - 1))"); }
+
 if [ "$complete" = 1 ]; then
-  # The catalog names the services' models; a catalog that cannot be read
-  # leaves them by their served names, and Serve a model… reports the error.
-  catalog_json=$("$REPO_DIR/pulsar" models list --json 2>/dev/null) || catalog_json='{"entries": []}'
+  home_choice serve "Serve a model…"
+  home_choice services "Running services…"
+  end_group
+  home_choice models "Models…"
+  home_choice storage "Storage…"
+  end_group
+  home_choice cluster "Cluster…"
+else
+  if [ "$topology_state" = invalid ]; then
+    home_choice forget "$setup_label"
+  else
+    home_choice setup "$setup_label"
+  fi
+  end_group
+  home_choice browse "Browse catalog (read-only)…"
+  if [ "$topology_state" = confirmed ]; then
+    home_choice saved_cluster "View saved cluster information"
+  fi
+fi
+end_group
+home_choice help "Help and troubleshooting…"
+end_group
+home_choice exit "Exit"
+unset PULSAR_HOME_FOCUS
+
+# Leave a separator and five rows for Gum's padding and two header lines.
+# On a short terminal, keep the three primary observations and page the choices.
+rows=$(_ui_terminal_rows) || rows=24
+available=$((rows - 6 - ${#home_labels[@]} - home_extra))
+summary_lines=$available
+# Count a failed setup result as part of this visit's summary, including
+# any continuation line on a narrow screen.
+setup_failure=""
+if [ "${PULSAR_HOME_SETUP_FAILED-}" = 1 ]; then
+  setup_failure=$(printf '✗ Setup step did not complete; details above\n' | with_width python3 -m scripts.terminal_format)
+  setup_failure+=$'\n'
+  breaks=${setup_failure//[!$'\n']/}
+  summary_lines=$((summary_lines - ${#breaks}))
+fi
+unset PULSAR_HOME_SETUP_FAILED
+if ((summary_lines < 3)); then summary_lines=3; fi
+
+# Recompute ages even if no record changed. A catalog that cannot be read
+# leaves services by their served names. Serve a model… reports the error.
+if [ "$complete" = 1 ]; then
+  catalog_json=$("$REPO_DIR/pulsar" models list --json 2>/dev/null) || {
+    [ "$?" -ne 130 ] || exit 130
+    catalog_json='{"entries": []}'
+  }
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  output=$(printf '%s' "$catalog_json" | with_width python3 -m scripts.cluster_status home \
-    --now "$now" --repo-root "$REPO_DIR" 2>/dev/null) || output=""
-  status_key="" status_text=""
-  case "$output" in
-    key$'\t'*$'\n'?*)
-      status_key=${output%%$'\n'*}
-      status_key=${status_key#key$'\t'}
-      status_text=${output#*$'\n'}
-      ;;
-  esac
+  status_text=$(printf '%s' "$catalog_json" | with_width python3 -m scripts.cluster_status home \
+    --now "$now" --repo-root "$REPO_DIR" --max-lines "$summary_lines") || {
+    [ "$?" -ne 130 ] || exit 130
+    status_text="Saved summary unavailable"
+  }
 else
-  status_text=$(with_width python3 "$SETUP_PY" --repo-root "$REPO_DIR" --format text)
-  status_key="$status_text"
+  # Render the same snapshot that selected the first row. Keep the outcome
+  # of an unsuccessful setup step above the summary, even on a short screen.
+  status_text=$(printf '%s' "$status_json" | with_width python3 -c 'import json,sys
+from scripts.setup_status import render_text
+render_text(json.load(sys.stdin), home=True)')
+  breaks=${status_text//[!$'\n']/}
+  if ((${#breaks} >= summary_lines)) || [ -n "$setup_failure" ]; then
+    case "$topology_state" in
+      confirmed) status_text="Membership saved · SSH setup incomplete" ;;
+      invalid) status_text="Saved cluster membership is invalid" ;;
+      *) status_text="No saved cluster membership" ;;
+    esac
+    status_text=$(printf '%s\n' "$status_text" | with_width python3 -m scripts.terminal_format)
+  fi
 fi
-shown=${PULSAR_HOME_STATUS_SHOWN-}
-unset PULSAR_HOME_STATUS_SHOWN
-[ -z "$status_text" ] || [ "$status_key" = "$shown" ] || printf '\n%s\n' "$status_text"
-
-if [ "$complete" = 1 ]; then
-  choice=$(PULSAR_CHOOSE_ESC=exit choose_index "Pulsar Inference Stack" "Serve a model…" "Running services…" \
-    "Models and disk space…" "Cluster…" "Help and troubleshooting…" "Exit") \
-    || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
-  # Each choice runs as a child; the menu returns here until Exit, Esc or Ctrl-C.
-  set +e
-  case "$choice" in
-    0) "$REPO_DIR/scripts/serve-menu.sh" ;;
-    1) "$REPO_DIR/scripts/services-menu.sh" ;;
-    2) if [[ -n ${PULSAR_MENU_SESSION:-} ]]; then
-         python3 "$REPO_DIR/scripts/storage_overview.py" view
-         overview_rc=$?
-         if [[ $overview_rc == 10 ]]; then "$REPO_DIR/scripts/models-menu.sh"; else (exit "$overview_rc"); fi
-       else
-         "$REPO_DIR/scripts/models-menu.sh"
-       fi ;;
-    3) "$REPO_DIR/scripts/cluster-menu.sh" ;;
-    4) help_menu ;;
-    *) exit 0 ;;
-  esac
-  rc=$?
-  set -e
-  [ "$rc" -ne 130 ] || exit 130
-  # Re-read local setup state; a submenu may have changed it.
-  PULSAR_HOME_STATUS_SHOWN="$status_key" exec "$REPO_DIR/scripts/home.sh"
+status_text="$setup_failure$status_text"
+printf '\n%s\n' "$status_text"
+breaks=${status_text//[!$'\n']/}
+# Group related choices with a blank line only if every choice still fits.
+if ((${#breaks} + 1 + ${#home_groups[@]} <= available)); then
+  for index in "${home_groups[@]}"; do home_labels[index]+=$'\n'; done
 fi
-
-# Before setup: the next setup step and read-only inspection. Each choice
-# returns here with the setup status read again. Invalid saved membership
-# cannot be set up again; forget is the way out.
-if [ "$topology_state" = invalid ]; then
-  first="Start over: forget this cluster…"
-else
-  first="Set up this cluster…"
-fi
-choice=$(PULSAR_CHOOSE_ESC=exit choose_index "Pulsar Inference Stack" "$first" "Browse the catalog (read-only)" \
-  "Help and troubleshooting…" "Exit") \
+choice=$(_UI_CHOOSE_ABOVE=$((${#breaks} + 1)) PULSAR_CHOOSE_ESC="exit" PULSAR_CHOOSE_DEFAULT="$home_default" \
+  choose_index "Pulsar Inference Stack" "${home_labels[@]}") \
   || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
-set +e
-case "$choice:$topology_state" in
-  0:invalid) "$REPO_DIR/pulsar" topology forget ;;
-  0:*) "$REPO_DIR/pulsar" topology setup ;;
-  # Saved records only: catalog browsing probes no node.
-  1:*) catalog_menu --read-only ;;
-  2:*) help_menu ;;
-  *) exit 0 ;;
+action=${home_actions[$choice]}
+rc=0
+case "$action" in
+  serve) PULSAR_MENU_PARENT=Home "$REPO_DIR/scripts/serve-menu.sh" || rc=$? ;;
+  services) PULSAR_MENU_PARENT=Home "$REPO_DIR/scripts/services-menu.sh" || rc=$? ;;
+  models) models_menu || rc=$? ;;
+  storage) PULSAR_MENU_PARENT="Home › Storage" "$REPO_DIR/scripts/models-menu.sh" --storage || rc=$? ;;
+  cluster) PULSAR_MENU_PARENT=Home "$REPO_DIR/scripts/cluster-menu.sh" || rc=$? ;;
+  forget) _PULSAR_MENU_FORGET=1 "$REPO_DIR/pulsar" topology forget || rc=$? ;;
+  setup) PULSAR_MENU_PARENT="Home › $setup_step" "$REPO_DIR/pulsar" topology setup || rc=$? ;;
+  browse) PULSAR_MENU_PARENT=Home catalog_menu --read-only || rc=$? ;;
+  saved_cluster)
+    # Even one machine can scroll out of view above Home on a short terminal.
+    _UI_PAGER_LINES=0 page_output "" "$REPO_DIR/pulsar" topology show || rc=$? ;;
+  help) help_menu || rc=$? ;;
+  exit) exit 0 ;;
 esac
-rc=$?
-set -e
 [ "$rc" -ne 130 ] || exit 130
-if [ "$choice" = 0 ] && [ "$rc" -ne 0 ]; then
-  printf '✗ Setup step did not complete; details above\n'
+if [[ $rc -ne 0 && $rc -ne 90 && ( $action = setup || $action = forget ) ]]; then
+  export PULSAR_HOME_SETUP_FAILED=1
 fi
-PULSAR_HOME_STATUS_SHOWN="$status_key" exec "$REPO_DIR/scripts/home.sh"
+# A submenu may have changed the saved setup state. Let a setup step
+# choose the next primary action. Otherwise return to the same destination.
+if [[ $action != setup && $action != forget ]]; then export PULSAR_HOME_FOCUS="$action"; fi
+exec "$REPO_DIR/scripts/home.sh"

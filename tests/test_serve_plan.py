@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import shlex
 from pathlib import Path
 import sys
 import tempfile
@@ -21,6 +22,7 @@ NAMES = NodeNames({"n0": "spark-1", "n1": "spark-2", "n2": "spark-3"}, ["n0", "n
 GIB = 1024 ** 3
 SPEC = "ab" * 32
 OTHER = "cd" * 32
+IMAGE = "example.invalid/fixture@sha256:" + "d" * 64
 SIZES = {None: 212 * GIB}
 
 
@@ -48,6 +50,7 @@ def prepare_plan(*actions, eligible=True, details=()):
 
 def image_plan(*states, mode="stream-from-controller"):
     return {"kind": "pulsar-image-check", "operation": "stage-image", "mode": mode, "nodes": len(states),
+            "model": SPEC, "image": IMAGE,
             "ranks": [{"rank": rank, "topology_index": index, "state": state}
                       for rank, (index, state) in enumerate(states)]}
 
@@ -75,18 +78,29 @@ def everything(state, other=OTHER):
 
 
 class Readiness(unittest.TestCase):
+    def test_unavailable_probe_preserves_other_eligible_machines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = Path(tmp) / "memory.json"
+            result.write_text(json.dumps(dict(kind="pulsar-memory-check", mode="cold-start", result="pass",
+                                              head_available_gib=100)))
+            row = checked(geometry={"nodes": 1, "tp": 1, "pp": 1})
+            lines = serve.eligible_node_lines(row, NAMES, inventory(), {"n1": (0, result)}, 80, [])
+            self.assertIn("Could not check", lines[0])
+            self.assertFalse(any(line.startswith("node\tn0\t") for line in lines))
+            self.assertTrue(any(line.startswith("node\tn1\t") for line in lines))
+
     def phrase(self, state, *, service=None, archive="configured", order=("n0", "n1", "n2")):
         return serve.readiness(state, order=list(order), archive_location=archive, sizes=SIZES, service=service)
 
     def test_one_phrase_per_recipe_from_saved_records(self):
         self.assertEqual(self.phrase(checked(home=HOME, local_state="ready")), "ready to start (checked 2 hours ago)")
-        self.assertEqual(self.phrase(checked(home=HOME, local_state="missing")), "needs copying to 2 nodes · 424 GiB")
+        self.assertEqual(self.phrase(checked(home=HOME, local_state="missing")), "needs copying to 2 machines · 424 GiB")
         self.assertEqual(self.phrase(row()), "needs downloading · 212 GiB")
         self.assertEqual(self.phrase(checked(archive_state="verified")), "needs restoring from its archive")
         # An archive is no source while archives are not configured.
         self.assertEqual(self.phrase(checked(archive_state="verified"), archive="disabled"),
                          "needs downloading · 212 GiB")
-        self.assertEqual(self.phrase(row(), order=("n0", "n1")), "needs 3 nodes; the cluster has 2 nodes")
+        self.assertEqual(self.phrase(row(), order=("n0", "n1")), "needs 3 machines; the cluster has 2 machines")
         self.assertEqual(self.phrase(row(start_supported=False, start_unsupported_reason="guard_unsupported")),
                          "start unsupported")
         self.assertEqual(self.phrase(row(geometry={"nodes": 1, "tp": 1, "pp": 1}, home=HOME)),
@@ -123,14 +137,92 @@ class Readiness(unittest.TestCase):
             self.assertIsNone(FORBIDDEN.search(text), text)
             self.assertLessEqual(len(text), 78)
         flat = " ".join(" ".join(texts).split())
-        self.assertIn("context 1M · 3 nodes · ready to start", flat)
-        self.assertIn("context 256K · 3 nodes · ready to start", flat)
+        self.assertIn("context 1M · 3 machines · ready to start", flat)
+        self.assertIn("context 256K · 3 machines · ready to start", flat)
         # Only the image differs: 8 characters of its digest.
         self.assertIn("image 22222222", flat)
         # Nothing differs: numbered in catalog order.
         self.assertIn("recipe 1 of 2", flat)
         self.assertIn("recipe 2 of 2", flat)
         self.assertEqual([line.split("\t")[0] for line in lines].count("heading"), 3)
+
+    def test_historical_recipes_do_not_change_serve_cards_or_plan_titles(self):
+        past, first, second = [checked(spec_id=letter * 64, model_id="org/twin-image",
+                                      image={"digest": "sha256:" + "1" * 8 + digit * 56})
+                               for letter, digit in zip("abc", "345")]
+        past["historical"] = True
+        other = checked(spec_id="d" * 64, model_id="org/twin-image", image={"digest": "sha256:" + "6" * 64})
+
+        def cards(entries):
+            return serve.list_lines(entries, width=44, inventory=None, archive_location="disabled",
+                                    order=NAMES.order, repo=Path(repo))
+
+        def title(row, entries):
+            return serve.compose(row, entries, names=NAMES, node=None, sizes=SIZES, inventory=inventory())["title"]
+
+        with tempfile.TemporaryDirectory() as repo:
+            for current in ([first], [first, second], [first, other]):
+                with self.subTest(specs=[row["spec_id"][:1] for row in current]):
+                    self.assertEqual(cards([past, *current]), cards(current))
+                    for row in current:
+                        self.assertEqual(title(row, [past, *current]), title(row, current))
+
+    def test_recipes_with_matching_short_image_names_keep_their_numbers_when_filtered(self):
+        for shared in (8, 12, 63):
+            rows = [checked(spec_id=letter * 64, model_id="org/twin-image",
+                            image={"digest": "sha256:" + "1" * shared + digit * (64 - shared)})
+                    for letter, digit in zip("abc", "345")]
+            for width in (32, 44, 80, 120):
+                with self.subTest(width=width, shared=shared), tempfile.TemporaryDirectory() as repo:
+                    lines = serve.list_lines(rows, width=width, inventory=None, archive_location="disabled",
+                                             order=NAMES.order, repo=Path(repo),
+                                             leave_out=frozenset([rows[1]["spec_id"]]))
+                    cards = [line.split("\t") for line in lines if line.startswith("spec\t")]
+                    self.assertEqual([card[1] for card in cards], [rows[0]["spec_id"], rows[2]["spec_id"]])
+                    for card, number in zip(cards, (1, 3)):
+                        self.assertIn(f"recipe {number} of 3", card[2])
+                    for line in lines:
+                        visible = line.split("\t")[-1]
+                        self.assertLessEqual(len(visible), width)
+                        self.assertIsNone(FORBIDDEN.search(visible), visible)
+            for number, state in enumerate(rows, 1):
+                plan = serve.compose(state, rows, names=NAMES, node=None, sizes=SIZES, inventory=inventory())
+                self.assertIn(f"org/twin-image (recipe {number} of 3)", plan["title"])
+                self.assertIn(state["spec_id"], plan["steps"][-1]["command"])
+
+    def test_capacity_warning_fits_as_the_first_or_only_card_fact(self):
+        for width in (32, 44, 80, 120):
+            for states in ([row()], [row(), row(spec_id="b" * 64, geometry={"nodes": 1, "tp": 1, "pp": 1})]):
+                with self.subTest(width=width, recipes=len(states)), tempfile.TemporaryDirectory() as repo:
+                    lines = serve.list_lines(states, width=width, inventory=None, archive_location="disabled",
+                                             order=NAMES.order[:2], repo=Path(repo))
+                    cards = [line.split("\t")[-1] for line in lines if line != "gap"]
+                    self.assertTrue(all(len(text) <= width for text in cards), cards)
+                    flat = " ".join(" ".join(cards).split())
+                    self.assertEqual(flat.count("3 machines"), 1, flat)
+                    self.assertIn("needs 3 machines; the cluster has 2 machines", flat)
+
+    def test_recipe_cards_and_review_name_machines_without_changing_identifiers(self):
+        rows = [checked(geometry={"nodes": count, "tp": 1, "pp": count}, spec_id=digit * 64,
+                        model_id="org/node-1", home=HOME) for count, digit in ((1, "a"), (2, "b"))]
+        for width in (32, 44, 80, 120):
+            with self.subTest(width=width), tempfile.TemporaryDirectory() as repo:
+                lines = serve.list_lines(rows, width=width, inventory=None, archive_location="disabled",
+                                         order=NAMES.order, repo=Path(repo))
+                cards = [line.split("\t")[-1] for line in lines if line != "gap"]
+                self.assertTrue(all(len(text) <= width for text in cards), cards)
+                self.assertIn("org/node-1", " ".join(cards))
+                self.assertIn("needs copying to 1 machine", " ".join(" ".join(cards).split()))
+                self.assertEqual(" ".join(cards).count("1 machine"), 2, cards)
+                self.assertEqual(" ".join(cards).count("2 machines"), 1, cards)
+                for state, count in zip(rows, ("1 machine", "2 machines")):
+                    self.assertEqual(sum(card.strip().startswith(count) for card in cards), 1, cards)
+                    review = serve.review_identity(state, rows, NAMES)
+                    self.assertIn(f"Recipe  {count} · tensor parallel 1", review[1])
+                    self.assertIn(state["spec_id"][:12], review[0])
+                self.assertNotRegex(" ".join(cards), r"\d+ nodes?\b")
+        self.assertEqual(self.phrase(rows[0], service={"state": "running", "hosts": []}),
+                         "running on machines not identified")
 
     def test_the_machine_question_starts_where_the_files_are_and_uses_no_low_level_noun(self):
         state = checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home={**HOME, "node_id": "n1"},
@@ -210,6 +302,12 @@ class Compose(unittest.TestCase):
         self.assertEqual(plan["blocked"], [])
         self.assertEqual([step["authority"] for step in plan["steps"]], [False, False, True, True, False])
         self.assert_no_unapproved_authority(plan)
+        decision = " ".join(serve.decision(plan, width=44).split())
+        for step in plan["steps"][:-1]:
+            self.assertIn(" ".join(step["sentence"].split()), decision)
+        self.assertIn("Start the service", decision)
+        self.assertIn("stopped services stay down", decision)
+        self.assertIn("are estimates", decision)
         download, prepare, image, stop, start = plan["steps"]
         self.assertEqual(download["command"], ["./pulsar", "model", "acquire", SPEC, "--node", "spark-1", "--yes"])
         self.assertIn("Download the model files from Hugging Face to spark-1 (212 GiB). They become its home",
@@ -262,6 +360,40 @@ class Compose(unittest.TestCase):
                           previews={"prepare": envelope(prepare_plan(("n0", "reuse"), ("n1", "reuse"),
                                                                      ("n2", "reuse")))})
         self.assertEqual(ready["steps"], [])
+
+    def test_remote_alias_uses_the_selected_id_in_previews_and_serving_steps(self):
+        state = checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home={**HOME, "node_id": "n1"}, local_state="missing")
+        names = NodeNames({**NAMES.hostnames, "n1": "head"}, NAMES.order)
+        requests = serve.preview_requests(state, everything(state), names=names, node="n1",
+                                          sources=[], files_scanned=True, source=None)
+        self.assertEqual([key for key, _ in requests], ["prepare", "image", "start"])
+        plan = serve.compose(state, everything(state), names=names, node="n1", inventory=inventory(),
+                             previews={"image": envelope(image_plan((1, "missing")))})
+        self.assertEqual(plan["serving"], ["n1"])
+        self.assertEqual(plan["hosts"], ["head"])
+        self.assertIn("start", [step["kind"] for step in plan["steps"]])
+        for command in [*(cmd for _, cmd in requests), *(step["command"] for step in plan["steps"])]:
+            self.assertEqual(command[command.index("--node") + 1], "n1", command)
+
+    def test_pair_commands_preserve_order_when_machine_names_collide(self):
+        names = NodeNames({"n0": "same", "n1": "same", "n2": "spark-3"}, NAMES.order)
+        two = {"geometry": {"nodes": 2}}
+        self.assertEqual(serve.placement_args(two, names, ["n2", "n1"], "n2,n1"),
+                         ["--placement-nodes", "spark-3,n1"])
+        self.assertEqual(serve.placement_args(two, names, ["n1", "n0"], "n1,n0"),
+                         ["--placement-nodes", "n1,n0"])
+
+    def test_repeated_machine_names_show_ids_in_the_choice_and_review(self):
+        names = NodeNames({"n0": "same", "n1": "same", "n2": "spark-3"}, NAMES.order)
+        state = checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home=HOME, local_state="ready")
+        choices = serve.node_lines(state, names.order, names, width=44)
+        for node in ("n0", "n1"):
+            with self.subTest(node=node):
+                host = f"same [{node}]"
+                self.assertTrue(any(line.startswith(f"node\t{node}\t{host}") for line in choices), choices)
+                plan = serve.compose(state, everything(state), names=names, node=node, inventory=inventory())
+                self.assertEqual(plan["hosts"], [host])
+                self.assertIn(host, plan["title"])
 
     def test_a_one_node_recipe_runs_on_the_node_chosen_for_it(self):
         state = checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home={**HOME, "node_id": "n1"}, local_state="missing")
@@ -425,6 +557,7 @@ class Compose(unittest.TestCase):
         self.assertEqual(plan["blocked"], [])
         self.assertIn("Start's dry run found free memory below the recommended headroom.", plan["warnings"][0])
         self.assertIn("Warning: Start's dry run found free memory", " ".join(serve.render(plan, width=80).split()))
+        self.assertIn("Warning: Start's dry run found free memory", " ".join(serve.decision(plan, width=32).split()))
         for step in plan["steps"]:
             self.assertNotIn("--accept-memory-warn", step["command"])
 
@@ -434,6 +567,23 @@ class Compose(unittest.TestCase):
         self.assertEqual(plan["steps"][0]["sentence"].replace(serve.KEEP, " "),
                          "Remove the containers of org/model, which is partly running, on spark-1 and spark-2; "
                          "Start does not replace a service. Model files are kept.")
+
+    def test_shown_commands_preserve_full_ids_options_and_quoted_paths(self):
+        catalog = [{"spec_id": SPEC}, {"spec_id": OTHER}]
+        collision = catalog + [{"spec_id": SPEC[:12] + "c" * 52}]
+        for words, entries in (
+                (["start", SPEC], collision), (["stop", SPEC], collision),
+                (["model", "purge", SPEC, "--yes"], catalog),
+                (["model", "remove", SPEC, "--plan"], catalog),
+                (["model", "move", "--manifest", "/model files/a'b.json", "--node", OTHER], catalog),
+                (["start", SPEC, "--spec-file", "a b.json"], catalog),
+                (["status", SPEC, "--json"], catalog), (["start", SPEC], [])):
+            command = ["./pulsar", *words]
+            with self.subTest(words=words):
+                self.assertEqual(shlex.split(serve.shown(command, entries)), command)
+        args = ["./pulsar", "models", "check", "--node", OTHER, SPEC]
+        self.assertEqual(shlex.split(serve.shown(args, catalog)), [*args[:-1], SPEC[:12]])
+        self.assertEqual(args[-1], SPEC)
 
     def test_the_outcome_names_commands_by_prefix_where_their_human_mode_takes_one(self):
         state = row()
@@ -534,6 +684,10 @@ class Compose(unittest.TestCase):
         live = inventory((SPEC, "running", ["head", "w1", "w2"]), (OTHER, "running", ["w2"]))
         plan = self.plan(state, live=live, restart=True)
         self.assertEqual(plan["title"], "Restart org/model on spark-1, spark-2 and spark-3")
+        decision = " ".join(serve.decision(plan, width=32).split())
+        self.assertIn(plan["title"], decision)
+        self.assertIn("Stop org/model on spark-1, spark-2 and spark-3", decision)
+        self.assertIn("Step 2 is an estimate", decision)
         self.assertEqual(plan["blocked"], [])
         # Nothing else: no copies even though the saved records say files are missing.
         self.assertEqual([step["kind"] for step in plan["steps"]], ["stop", "start"])
@@ -545,6 +699,23 @@ class Compose(unittest.TestCase):
         self.assertEqual(serve.preview_requests(state, everything(state), names=NAMES, node=None, sources=[],
                                                 files_scanned=True, source=None, restart=True), [])
         self.assert_no_unapproved_authority(plan)
+
+    def test_restart_matches_each_role_by_machine_id_when_hostnames_repeat(self):
+        names = NodeNames({"n0": "same", "n1": "same", "n2": "spark-3"}, NAMES.order)
+        for count, requested, keys, allowed in (
+                (1, "n1", ["head"], False),
+                (1, "n1", ["w1"], True),
+                (2, "n0,n1", ["head", "w1"], True),
+                (2, "n0,n1", ["w1", "head"], False),
+                (2, "n0,n1", ["head"], False),
+                (2, "n0,n0", ["head", "head"], False)):
+            with self.subTest(requested=requested, observed=keys):
+                state = checked(home=HOME, local_state="ready", geometry={"nodes": count, "tp": count, "pp": 1})
+                live = inventory((SPEC, "running", keys))
+                live["nodes"]["head"]["hostname"] = live["nodes"]["w1"]["hostname"] = "same"
+                plan = serve.compose(state, everything(state), names=names, node=requested, inventory=live, restart=True)
+                self.assertEqual(not plan["blocked"], allowed, plan["blocked"])
+                self.assertEqual(("go", "Go ahead") in serve.choices(plan), allowed)
 
     def test_restart_refuses_other_nodes_a_modified_recipe_or_nothing_running(self):
         state = checked(home=HOME, local_state="ready")
@@ -723,6 +894,44 @@ class ForeignContainers(unittest.TestCase):
                 self.assertNotIn("Blocked", text)
 
 
+class ReviewedFiles(unittest.TestCase):
+    def setUp(self):
+        self.plan = {"spec_id": SPEC, "membership": {"id": "a" * 64}, "serving": ["n1", "n0"],
+                     "file_sets": {"target": {"manifest": "e" * 64}, "draft": {"manifest": "f" * 64}}}
+        self.step = {"kind": "prepare", "projected": False}
+        parts = [{**prepare_plan(("n1", "home-view"), ("n0", "copy")), "snapshot": name, "spec_id": SPEC,
+                  "topology_id": "a" * 64, "snapshot_manifest_id": item["manifest"]}
+                 for name, item in self.plan["file_sets"].items()]
+        self.preview = {"kind": "pulsar-preparation-set-plan", "spec_id": SPEC, "eligible": True, "snapshots": parts}
+
+    def test_preparation_matches_each_manifest_and_role_including_the_draft(self):
+        self.assertRegex(serve.storage_review(self.plan, self.step, self.preview), "^[a-f0-9]{64}$")
+        target, draft = self.preview["snapshots"]
+        for parts in ([target], [target, target], [target, dict(draft, snapshot_manifest_id="e" * 64)],
+                      [target, dict(draft, topology_id="b" * 64)], [target, dict(draft, spec_id=OTHER)],
+                      [target, dict(draft, eligible=False)], [target, dict(draft, actions=draft["actions"][::-1])]):
+            with self.subTest(parts=parts), self.assertRaises(ValueError):
+                serve.storage_review(self.plan, self.step, dict(self.preview, snapshots=parts))
+
+    def test_a_projected_copy_cannot_take_over_or_share_a_copy_instead(self):
+        self.step["projected"] = True
+        for action in ("bind", "rebind", "adopt", "unknown"):
+            self.preview["snapshots"][1]["actions"][1]["action"] = action
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                serve.storage_review(self.plan, self.step, self.preview)
+
+    def test_restore_binds_archive_and_destination_to_the_named_file_set(self):
+        step = {"kind": "restore", "snapshot": "draft", "facts": {"node": "n1"}}
+        proposal = {"kind": "pulsar-restore-plan", "archive_root": "/fixture/archive", "selected_node": "n1",
+                    "snapshot_manifest_id": "f" * 64, "total_bytes": 10, "destination_space": {"available": 100}}
+        stamp = serve.storage_review(self.plan, step, proposal)
+        for changed in ({"archive_root": "/fixture/other"}, {"destination_space": {"available": 5}}):
+            self.assertNotEqual(serve.storage_review(self.plan, step, {**proposal, **changed}), stamp)
+        for changed in ({"archive_root": ""}, {"selected_node": "n0"}, {"snapshot_manifest_id": "e" * 64}):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                serve.storage_review(self.plan, step, {**proposal, **changed})
+
+
 class CheckStep(unittest.TestCase):
     """A step's own preview, run when its turn comes, against the approved plan."""
 
@@ -733,6 +942,20 @@ class CheckStep(unittest.TestCase):
     def step(self, step_kind, **facts):
         return {"kind": step_kind, "facts": facts, "sentence": f"{step_kind}.", "authority": step_kind == "stop",
                 "command": ["./pulsar"], "preview": ["./pulsar"]}
+
+    def test_one_review_covers_the_exact_ordered_group_immediately_before_start(self):
+        stop = self.step("stop", conf=OTHER, requested=True)
+        own = self.step("stop", conf=SPEC)
+        start = self.step("start")
+        self.assertEqual(serve.stop_request(self.plan(self.step("prepare"), own, stop, start)),
+                         ["switch", SPEC, OTHER])
+        self.assertEqual(serve.stop_request(self.plan(own, start, restart=True)), ["restart", SPEC])
+        self.assertEqual(serve.stop_request(self.plan(own, start)), ["blocker", SPEC])
+        for plan in (self.plan(own, start, ready_only=True), self.plan(own, own, start),
+                     self.plan(own, self.step("prepare"), stop, start), self.plan(stop),
+                     self.plan(stop, start, restart=True), self.plan(own, start, blocked=["refused"])):
+            with self.subTest(plan=plan), self.assertRaises(ValueError):
+                serve.stop_request(plan)
 
     def check(self, plan, preview, rc=0, index=0):
         catalog = [{"spec_id": SPEC, "model_id": "org/model", "geometry": {"nodes": 3}},
@@ -792,7 +1015,7 @@ class CheckStep(unittest.TestCase):
         verdict, reason = self.check(plan, envelope(prepare_plan(("n0", "home-view"), ("n1", "copy"),
                                                                  eligible=False, details=[detail])))
         self.assertEqual(verdict, "blocked")
-        self.assertIn("Record model files found on the nodes… on Models and disk space…", reason)
+        self.assertIn("Models… → Register existing model files…", reason)
         self.assertNotIn("--adopt-unrecorded", reason)
 
     def test_the_image_is_skipped_when_already_there_and_differs_when_staged_elsewhere(self):
@@ -840,6 +1063,18 @@ class Outcome(unittest.TestCase):
                 "serving": ["n0", "n1"], "steps": steps, "ready_only": False,
                 "stopped": [{"conf": OTHER, "name": "org/other", "hosts": ["spark-1"], "in_catalog": True,
                              "node": None}], **fields}
+
+    def test_prepared_inspection_requires_each_exact_revision_and_one_match_per_manifest(self):
+        sets = {name: {"manifest": manifest, "model": "org/" + name, "revision": "a" * 40}
+                for name, manifest in (("target", "b" * 64), ("draft", "d" * 64))}
+        plan = self.plan(file_sets=sets, ready_only=True)
+        target, draft = [{"snapshot_manifest_id": item["manifest"], "model_id": item["model"],
+                          "model_commit": item["revision"]} for item in sets.values()]
+        self.assertEqual(serve.prepared_files(plan, {"snapshots": [draft, target]}), ["b" * 64, "d" * 64])
+        for changed in ([], [target], [target, draft, draft], [target, dict(draft, model_id="org/other")],
+                        [dict(target, model_commit="e" * 40), draft]):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                serve.prepared_files(plan, {"snapshots": changed})
 
     def test_a_finished_plan_names_the_commands_that_ran(self):
         text, choices = serve.outcome(self.plan(), done=3, ran=["./pulsar model prepare abababababab --yes",
@@ -922,6 +1157,18 @@ class Outcome(unittest.TestCase):
         self.assertEqual(printed.getvalue().splitlines(), ["./pulsar", "start", SPEC, "--accept-memory-warn",
                                                            "./pulsar start abababababab --accept-memory-warn"])
 
+    def test_memory_acknowledgement_preserves_the_spec_and_order_of_named_machines(self):
+        plan = self.plan(hosts=["spark-3", "spark-1"], serving=["n2", "n0"])
+        command = ["./pulsar", "start", SPEC, "--placement-nodes", "spark-3,spark-1"]
+        plan["steps"][2]["command"] = command
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plan.json"
+            path.write_text(json.dumps(plan))
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as printed:
+                serve.main(["command", "--plan", str(path), "--accept-memory-warning"])
+                serve.main(["command", "--plan", str(path), "--step", "2"])
+        self.assertEqual(printed.getvalue().splitlines(), [*command, "--accept-memory-warn", *command])
+
 
 class Authority(unittest.TestCase):
     def test_no_code_path_passes_replace_or_pull_image_and_a_pull_is_its_own_step(self):
@@ -959,6 +1206,37 @@ class PageAuthority(unittest.TestCase):
 
 class Cli(unittest.TestCase):
     """The menu's protocol: compose writes the plan; steps, command and choices read it."""
+
+    def test_home_outcome_omits_acquire_for_registration_but_keeps_prepare_and_start(self):
+        state = row()
+        plan = serve.compose(state, [state], names=NAMES, inventory=inventory(),
+                             sources=[{"snapshot": None, "kind": "register", "node": "n0"}],
+                             previews={"image": envelope(image_plan((0, "ok"), (1, "ok"), (2, "ok")))})
+        plan["review"] = serve.review_identity(state, [state], NAMES)
+        self.assertEqual([step["kind"] for step in plan["steps"]], ["register", "prepare", "start"])
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("sys.stdout", io.StringIO()) as output:
+            path = Path(tmp) / "plan.json"
+            path.write_text(json.dumps(plan))
+            self.assertEqual(serve.main(["outcome", "--plan", str(path), "--repo-root", tmp, "--width", "100",
+                                         "--done", "3", "--ran-step", "0", "--ran-step", "1", "--ran-step", "2"]), 0)
+        text = output.getvalue()
+        self.assertNotIn("model acquire", text)
+        self.assertIn(f"./pulsar model prepare {SPEC[:12]} --yes", text)
+        self.assertIn(f"./pulsar start {SPEC[:12]}", text)
+
+    def test_the_list_filters_locally_and_keeps_its_serving_restrictions(self):
+        rows = [checked(model_id="org/Model.A", geometry={"nodes": 1, "tp": 1, "pp": 1}),
+                checked(spec_id=OTHER, model_id="org/Model.A", review={"status": "withdrawn"}),
+                checked(spec_id="ef" * 32, model_id="org/modelXA"),
+                checked(spec_id="01" * 32, model_id="org/Model.A", historical=True)]
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("sys.stdin", io.StringIO(json.dumps({"entries": rows}))), \
+                mock.patch("sys.stdout", io.StringIO()) as output:
+            self.assertEqual(serve.main(["list", "--repo-root", tmp, "--search=MODEL.a", "--machines", "3"]), 0)
+        lines = output.getvalue().splitlines()
+        self.assertEqual(lines[:3], ["search\tMODEL.a", "machines\t1", "machines\t3"])
+        self.assertEqual([line.split("\t")[1] for line in lines if line.startswith("spec\t")], [OTHER])
+        self.assertIn("withdrawn", output.getvalue())
 
     def test_compose_then_read_steps_commands_and_choices(self):
         state = checked(home=HOME, local_state="ready")

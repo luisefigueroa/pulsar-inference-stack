@@ -3,24 +3,42 @@
 # the exact digest only with --pull-if-stream-incomplete, which start passes when
 # --pull-image grants pulling.
 set -euo pipefail
-if [ "${1:-}" = --help ] || [ "${1:-}" = -h ]; then echo "Usage: pulsar image stage SPEC [--spec-file FILE] [--node NODE | --placement-nodes LIST] [--plan | --yes] [--pull | --pull-if-stream-incomplete | --export-tag TAG] [--json]"; exit 0; fi
+if [ "${1:-}" = --help ] || [ "${1:-}" = -h ]; then
+  python3 "$(dirname "${BASH_SOURCE[0]}")/terminal_format.py" <<'HELP'
+Usage: pulsar image stage SPEC [--spec-file FILE] [options] [--json]
+Review or stage the pinned serving image.
+
+  --plan  Preview the transfer. Flare previews a registry pull by default.
+  --pull  Pull the exact registry digest.
+  --export-tag repository:tag  Copy the verified controller tag without registry access.
+  --yes  Apply the transfer. For Flare, also specify --plan-id and either --pull or --export-tag.
+  --plan-id ID  Use the ID from the frozen Flare image staging preview.
+
+Only vLLM accepts --node NODE, --placement-nodes LIST or --pull-if-stream-incomplete.
+For Flare drafts, see pulsar image stage --flare-plan --help.
+HELP
+  exit 0
+fi
 SCRIPT_NAME=sync-image
 PLACEMENT_NODES=""
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 case "${1:-}" in ""|-*) usage_die "image stage requires a spec ID; see ./pulsar image --help" ;; esac
 NAME="$1"; shift
 PULL=0 YES=0 PLAN=0 JSON=0 NODE_SELECTOR="" PULL_FALLBACK=0 EXPORT_TAG=""
+PLAN_ID=""
+spec_file_seen=0 tag_seen=0
 # The operator's selection and transfer flags, repeated in a suggested --plan command.
 selection_flags=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    --placement-nodes|--export-tag|--node|--spec-file)
+    --placement-nodes|--export-tag|--node|--spec-file|--plan-id)
       case "${2:-}" in ""|-*) usage_die "$1 requires a value" ;; esac
       case "$1" in
         --placement-nodes) PLACEMENT_NODES="$2" ;;
-        --export-tag) EXPORT_TAG="$2" ;;
+        --export-tag) EXPORT_TAG="$2"; tag_seen=$((tag_seen+1)) ;;
+        --plan-id) [ -z "$PLAN_ID" ] || usage_die "supply --plan-id only once"; PLAN_ID="$2" ;;
         --node) NODE_SELECTOR="$2" ;;
-        --spec-file) export PULSAR_SPEC_FILE="$2" ;;
+        --spec-file) export PULSAR_SPEC_FILE="$2"; spec_file_seen=$((spec_file_seen+1)) ;;
       esac
       selection_flags+=("$1" "$2"); shift ;;
     --pull) PULL=1; selection_flags+=("$1") ;;
@@ -36,31 +54,44 @@ done
 [ -z "$EXPORT_TAG" ] || { [ "$PULL" = 0 ] && [ "$PULL_FALLBACK" = 0 ]; } \
   || usage_die "named export and registry pulling are separate modes"
 load_conf "$NAME"
+if [ "${SERVING_ENGINE:-}" = flare ]; then
+  [[ -z $PLACEMENT_NODES && -z $NODE_SELECTOR && $PULL_FALLBACK = 0 && -z ${_PULSAR_IMAGE_REVIEW:-} ]] \
+    || usage_die "Flare requires the saved ring and a separate image staging plan. No fallback is available."
+  [[ $spec_file_seen -le 1 && $tag_seen -le 1 ]] || usage_die "select only one spec file and export tag"
+  [[ $PULSAR_EFFECTIVE_SPEC_ID = "$NAME" ]] || die "Flare image staging requires the selected frozen recipe."
+  if [ "$YES" = 1 ]; then
+    [[ $PLAN_ID =~ ^[0-9a-f]{64}$ && ( $PULL = 1 || -n $EXPORT_TAG ) ]] \
+      || usage_die "Flare requires --yes --plan-id ID and either --pull or --export-tag repository:tag."
+  else
+    [[ $PLAN = 1 && -z $PLAN_ID ]] || usage_die "Preview Flare image staging with --plan before using --yes --plan-id ID."
+  fi
+  exec python3 -m scripts.flare_stage "$NAME" "$CONF_PATH" "$PLAN_ID" "$EXPORT_TAG" "$JSON"
+fi
+[ -z "$PLAN_ID" ] || usage_die "--plan-id applies only to a frozen Flare spec"
 [ "$NODES" != 1 ] || [ -z "$PLACEMENT_NODES" ] || usage_die "--placement-nodes requires a multi-node spec; use --node"
 export_image="$IMAGE"
 source_image_id=""
-verify_export_source() {
-  local inspected
-  inspected=$("$PULSAR_DOCKER" image inspect "$IMAGE" "$EXPORT_TAG") || die "export tag or pinned image is unavailable"
-  printf '%s' "$inspected" | python3 -c '
-import json,re,sys
-image,tag=sys.argv[1:]
-repository,digest=image.rsplit("@",1)
-if not tag.startswith(repository+":") or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}",tag[len(repository)+1:]):
- raise SystemExit("export tag must be an explicit tag in the pinned repository")
-rows=json.load(sys.stdin)
-if not isinstance(rows,list) or len(rows)!=2:raise SystemExit("export image observation incomplete")
-for row in rows:
- if row.get("Architecture")!="arm64" or row.get("Os")!="linux" or not row.get("Id"):
-  raise SystemExit("export requires exact ARM64 Linux images")
- if image not in row.get("RepoDigests",[]):
-  raise SystemExit("export tag does not resolve to the pinned digest")
-if rows[0]["Id"]!=rows[1]["Id"]:raise SystemExit("export tag image differs from pinned image")
-print(rows[0]["Id"])
-' "$IMAGE" "$EXPORT_TAG"
+# shellcheck source=scripts/image-export.sh
+. "$REPO_DIR/scripts/image-export.sh"
+matching_export_tag() {
+  local candidate tags
+  tags=$("$PULSAR_DOCKER" image inspect --format '{{range .RepoTags}}{{println .}}{{end}}' "$IMAGE" 2>/dev/null) || return 1
+  while IFS= read -r candidate; do
+    [[ "$candidate" == "${IMAGE%@*}:"* ]] || continue
+    if verify_export_source "$candidate" >/dev/null 2>&1; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done <<<"$tags"
+  return 1
 }
 if [ -n "$EXPORT_TAG" ]; then
-  source_image_id=$(verify_export_source) || die "export tag identity check failed"
+  if [[ "$EXPORT_TAG" != "${IMAGE%@*}:"* ]]; then
+    hint=""
+    if tag=$(matching_export_tag); then hint=" Use --export-tag $tag."; fi
+    usage_die "--export-tag requires the full repository:tag in the pinned repository.$hint"
+  fi
+  source_image_id=$(verify_export_source "$EXPORT_TAG") || die "export tag identity check failed"
   export_image="$EXPORT_TAG"
 fi
 placement=()
@@ -74,6 +105,7 @@ else
 fi
 rc=0
 report=$("$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json) || rc=$?
+if [[ -n ${_PULSAR_IMAGE_REVIEW:-} && $rc = 130 ]]; then exit 130; fi
 [ -n "$report" ] || die "image inspection failed"
 state=$(printf '%s' "$report" | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')
 case "$state" in
@@ -88,16 +120,11 @@ if [ -n "$EXPORT_TAG" ]; then
   mapfile -t destinations < <(printf '%s' "$report" | python3 -c 'import json,sys; [print(r["topology_index"]) for r in json.load(sys.stdin)["ranks"] if r["state"] in ("missing","other-name")]')
   for physical in "${destinations[@]}"; do
     [ "$physical" != 0 ] || die "export tag requires the controller pinned image"
-    ids=$(ssh_node "$physical" "$(shell_join_q docker image ls --all --quiet --no-trunc "$EXPORT_TAG")") || die "destination export tag observation failed"
-    while IFS= read -r id; do
-      [ -z "$id" ] || [ "$id" = "$source_image_id" ] || die "destination export tag belongs to another image"
-    done <<<"$ids"
+    check_export_destination "$physical" "$source_image_id"
   done
 fi
-# pull_name_command — the stage that adds the pinned name where a copy did not
-# keep it: the operator's selection with --pull and --yes, never a fallback or
-# export mode.
-pull_name_command() {
+# Preserve placement and spec-file selection when changing transfer mode.
+stage_name_command() {
   local -a flags=() kept=(${selection_flags[@]+"${selection_flags[@]}"})
   local i=0
   while [ "$i" -lt "${#kept[@]}" ]; do
@@ -108,8 +135,8 @@ pull_name_command() {
     esac
     i=$((i + 1))
   done
-  printf './pulsar image stage %s --pull --yes\n' \
-    "$(python3 -c 'import shlex,sys; print(shlex.join(sys.argv[1:]))' "$NAME" ${flags[@]+"${flags[@]}"})"
+  printf './pulsar image stage %s\n' \
+    "$(python3 -c 'import shlex,sys; print(shlex.join(sys.argv[1:]))' "$NAME" ${flags[@]+"${flags[@]}"} "$@")"
 }
 if [ "$PLAN" = 1 ]; then
   if [ "$mode" = stream-from-controller ] && [ -z "$EXPORT_TAG" ] \
@@ -117,12 +144,33 @@ if [ "$PLAN" = 1 ]; then
     # Said on stderr: stdout is the preview's JSON.
     if [ "$PULL_FALLBACK" = 1 ]; then
       warn "a copy from this machine can arrive without the pinned name, on a node whose Docker uses the containerd image store; --pull-if-stream-incomplete then calls the registry on that node to add the name, reusing the content the copy brought"
+    elif tag=$(matching_export_tag); then
+      warn "a copy can arrive without the pinned name. Use $(stage_name_command --export-tag "$tag" --yes) for a verified named export."
     else
-      warn "a copy from this machine can arrive without the pinned name, on a node whose Docker uses the containerd image store; staging then ends with the content there and the name missing, and $(pull_name_command) adds the name: it contacts the registry and reuses the content already there"
+      warn "a copy from this machine can arrive without the pinned name, on a node whose Docker uses the containerd image store; staging then ends with the content there and the name missing, and $(stage_name_command --pull --yes) adds the name: it contacts the registry and reuses the content already there"
     fi
   fi
   printf '%s' "$report" | python3 -c 'import json,sys; d=json.load(sys.stdin);d["operation"]="stage-image";d.update(mode=sys.argv[1],export_reference=sys.argv[2],source_image_id=sys.argv[3] or None);print(json.dumps(d,indent=2))' "$mode" "$export_image" "$source_image_id"
   exit 0
+fi
+# A successful stage lets a guided plan continue, even when no transfer is
+# needed. Check the reviewed inspection before either path can succeed.
+if [ -n "${_PULSAR_IMAGE_REVIEW:-}" ]; then
+  # check-image returns 1 for a confirmed missing image. A failed check can
+  # also leave a complete report on stdout, but cannot authorize a transfer.
+  [[ ( $state = ok && $rc = 0 ) || ( $state != ok && $rc = 1 ) ]] \
+    || die "the reviewed image inspection did not complete as expected"
+  [[ $PULL_FALLBACK = 0 && -z $EXPORT_TAG ]] || die "the reviewed image source changed"
+  reviewed=("$NAME" "$mode" "${CLUSTER_TOPOLOGY_ID:-}" --apply "$IMAGE")
+  for id in "${CLUSTER_NODE_IDS[@]}"; do reviewed+=(--node "$id"); done
+  if [ "$NODES" = 1 ]; then
+    reviewed+=(--serving "${SINGLE_NODE_ID:-}")
+  else
+    for id in "${SERVING_NODE_IDS[@]}"; do reviewed+=(--serving "$id"); done
+  fi
+  current=$(printf '%s' "$report" | python3 "$REPO_DIR/scripts/image_review.py" "${reviewed[@]}") \
+    || die "the reviewed image staging plan could not be checked"
+  [ "$current" = "$_PULSAR_IMAGE_REVIEW" ] || die "the image staging plan changed. Review it again."
 fi
 if [ "$state" = ok ]; then
   if [ "$JSON" = 1 ]; then printf '%s\n' "$report"; else log "Exact spec image already present on all $NODES serving ranks."; fi
@@ -138,6 +186,7 @@ if [ "$YES" != 1 ]; then
     else renamed_nodes+="$(human_node_name "$physical") (rank $rank), "; renamed=$((renamed + 1)); fi
     [ "$physical" != 0 ] || controller="$lacking"
   done <<<"$lacking_rows"
+  retry_mode=()
   why="" suggested=(${selection_flags[@]+"${selection_flags[@]}"})
   if [ "$PULL" = 0 ] && [ -z "$EXPORT_TAG" ] && [ -n "$lacking_rows" ]; then
     # Without --pull, staging copies from this node; when this node lacks the
@@ -145,10 +194,15 @@ if [ "$YES" != 1 ]; then
     # while a pull records the pinned name over content already there.
     if [ "$controller" = missing ]; then
       why=" This node lacks it too, so staging must pull the exact digest from its registry."
-      suggested+=(--pull)
+      retry_mode=(--pull)
     elif [ -n "$renamed_nodes" ]; then
-      why=" A pull adds the pinned name and reuses the content already there."
-      suggested+=(--pull)
+      if tag=$(matching_export_tag); then
+        why=" Try a verified named export; Docker must retain the pinned reference."
+        retry_mode=(--export-tag "$tag")
+      else
+        why=" A pull adds the pinned name and reuses the content already there."
+        retry_mode=(--pull)
+      fi
     fi
   fi
   found=""
@@ -156,12 +210,14 @@ if [ "$YES" != 1 ]; then
   verb=holds; [ "$renamed" -le 1 ] || verb=hold
   [ -z "$renamed_nodes" ] || found+="${found:+; }${renamed_nodes%, } $verb the pinned content only under another name"
   suggestion=$(python3 -c 'import shlex,sys; print(shlex.join(sys.argv[1:]))' "$NAME" ${suggested[@]+"${suggested[@]}"})
-  die "$found; nothing was staged.$why Next: ./pulsar image stage $suggestion --plan, then rerun it with --yes"
+  preview_command="./pulsar image stage $suggestion --plan"
+  if [ "${#retry_mode[@]}" -gt 0 ]; then preview_command=$(stage_name_command "${retry_mode[@]}" --plan); fi
+  die "$found; nothing was staged.$why Next: $preview_command, then rerun it with --yes"
 fi
 if [ "$PULL" = 0 ]; then
   # Docker save/load can omit registry references. A stream never falls back to
   # a registry pull unless the caller passed --pull-if-stream-incomplete.
-  "$PULSAR_DOCKER" image inspect "$IMAGE" >/dev/null 2>&1 || die "controller lacks pinned image; choose --pull --yes or acquire it explicitly"
+  controller_holds_pinned_image || die "controller cannot verify the exact pinned ARM64 image; acquire the pinned image on the controller or explicitly pull it on the destination"
 fi
 # A node that holds the pinned content under another name gets no second copy
 # when a pull may follow (--pull-if-stream-incomplete): the pull adds the name
@@ -173,26 +229,39 @@ for physical in "${missing[@]}"; do
   if [ "$PULL" = 1 ]; then
     if [ "$physical" = 0 ]; then "$PULSAR_DOCKER" pull "$IMAGE" >&2; else ssh_node "$physical" "$(shell_join_q docker pull "$IMAGE")" >&2; fi
   else
-    [ "$physical" != 0 ] || die "local missing image requires explicit --pull"
-    if [ -n "$EXPORT_TAG" ]; then
-      [ "$(verify_export_source)" = "$source_image_id" ] || die "export source changed before transfer"
-      ids=$(ssh_node "$physical" "$(shell_join_q docker image ls --all --quiet --no-trunc "$EXPORT_TAG")") || die "destination export tag observation failed"
-      while IFS= read -r id; do
-        [ -z "$id" ] || [ "$id" = "$source_image_id" ] || die "destination export tag changed before transfer"
-      done <<<"$ids"
-    fi
-    "$PULSAR_DOCKER" save "$export_image" | PULSAR_SSH_NODE_STDIN=1 ssh_node "$physical" 'docker load' >&2
-    if [ -n "$EXPORT_TAG" ]; then
-      [ "$(verify_export_source)" = "$source_image_id" ] || die 'export source changed during transfer'
-    fi
+    stream_pinned_image "$physical" "$export_image" "$source_image_id"
   fi
 done
-if ! "$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json >/dev/null; then
+# A reviewed transfer must establish the pinned reference on the same ranks.
+# The menu needs the interrupt status to offer inspection after a partial copy.
+inspect_staged_image() {
+  local status=0
+  report=$("$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json) || status=$?
+  if [ -n "${_PULSAR_IMAGE_REVIEW:-}" ]; then
+    [ "$status" != 130 ] || exit 130
+    if [ "$status" = 0 ]; then
+      printf '%s' "$report" | python3 "$REPO_DIR/scripts/image_review.py" "${reviewed[@]}" --complete >/dev/null \
+        || die "the image transfer ran but the reviewed image or machines could not be verified"
+    fi
+  fi
+  return "$status"
+}
+if ! inspect_staged_image; then
+  # A plain copy to a remote one-node placement names the state it observed. A
+  # named export reports each failed rank and the pull command below instead.
+  if [ "$NODES" = 1 ] && [ "$SINGLE_NODE_REMOTE" = 1 ] && [ "$PULL" = 0 ] && [ "$PULL_FALLBACK" != 1 ] \
+      && [ -z "$EXPORT_TAG" ]; then
+    state=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["ranks"][0]["state"])' <<<"$report" 2>/dev/null) || state=unknown
+    case "$state" in
+      unreachable) die "the destination became unreachable after staging; reconnect and check the pinned image" ;;
+      docker-error) die "Docker could not verify the pinned image after staging; check Docker and its image metadata on the destination" ;;
+      missing) die "the pinned image is missing after staging; check the destination image store. An explicit pull needs registry access." ;;
+    esac
+  fi
   if [ "$PULL" != 0 ] || [ "$PULL_FALLBACK" != 1 ]; then
     if [ "$PULL" = 0 ] && [ -z "$EXPORT_TAG" ]; then
       # A copy whose content arrived but whose pinned name Docker did not keep
       # (the containerd image store): the check finds the content by digest.
-      report=$("$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json || true)
       lacking=$(printf '%s' "$report" | python3 -c 'import json,sys; [print(r["rank"], r["topology_index"], r["state"]) for r in json.load(sys.stdin)["ranks"] if r["state"] in ("missing","other-name")]' 2>/dev/null || true)
       arrived="" still_missing=""
       while read -r rank physical lacking_state; do
@@ -201,8 +270,21 @@ if ! "$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json >/dev/n
         else still_missing+="${still_missing:+, }$(human_node_name "$physical") (rank $rank)"; fi
       done <<<"$lacking"
       if [ -n "$arrived" ] && [ -z "$still_missing" ]; then
-        die "the image content arrived on $arrived, but Docker there did not record the pinned name, so the pinned image is not established yet. Next: $(pull_name_command), which contacts the registry to add the pinned name and reuses the content already there"
+        if tag=$(matching_export_tag); then
+          die "the image content arrived on $arrived without the pinned name. Next: $(stage_name_command --export-tag "$tag" --yes), which tries the verified local tag without registry access and checks the pinned reference afterward"
+        fi
+        die "the image content arrived on $arrived, but Docker there did not record the pinned name, so the pinned image is not established yet. Next: $(stage_name_command --pull --yes), which contacts the registry to add the pinned name and reuses the content already there"
       fi
+    fi
+    if [ -n "$EXPORT_TAG" ]; then
+      failed=$(python3 -c 'import json,sys; [print(r["rank"], r["topology_index"], r["state"]) for r in json.load(sys.stdin)["ranks"] if not r["ok"]]' <<<"$report" 2>/dev/null) || failed=""
+      while read -r rank physical state; do
+        [ -n "$rank" ] || continue
+        reason="$state"
+        [ "$state" != other-name ] || reason="content present without the pinned repository digest"
+        error_line "$(human_node_name "$physical") (rank $rank): $reason"
+      done <<<"$failed"
+      die "named export could not verify the pinned image. No pull was attempted. Check the destination image store. If the pinned image is published, retry with: $(stage_name_command --pull --yes)"
     fi
     die "staging did not establish the pinned digest on every node; rerun with --pull to pull the exact digest"
   fi
@@ -216,6 +298,5 @@ if ! "$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json >/dev/n
   "$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json >/dev/null \
     || die "the pinned image is still missing after pulling it; run ./pulsar doctor"
 fi
-report=$("$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json) \
-  || die "the pinned repository/digest reference is not established on every serving rank"
+inspect_staged_image || die "the pinned repository/digest reference is not established on every serving rank"
 if [ "$JSON" = 1 ]; then printf '%s\n' "$report"; else log "Pinned spec image verified on all $NODES serving ranks."; fi

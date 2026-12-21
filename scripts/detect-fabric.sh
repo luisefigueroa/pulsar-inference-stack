@@ -9,6 +9,7 @@ SCRIPT_NAME=detect-fabric
 
 JSON=0
 WRITE=0
+PLAN=0
 YES=0
 ACCEPT_NEW=0
 REMOVE_MISSING=0
@@ -24,6 +25,7 @@ Hostnames are descriptive only; cluster identity comes from each machine ID.
 
   --json                    emit the discovery document as JSON
   --write-topology          confirm and atomically write .cluster-topology.json
+  --plan                    preview --write-topology without saving or accepting keys
   --write-env               deprecated alias for --write-topology
   --candidate HOST          probe an additional hostname or IP (repeatable)
   --yes, -y                 skip membership confirmation (automation)
@@ -48,6 +50,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --json) JSON=1 ;;
     --write-topology) WRITE=1 ;;
+    --plan) PLAN=1 ;;
     --write-env)
       WRITE=1
       [ "$JSON" = 1 ] || warn "--write-env is now an alias for --write-topology; per-node fabric is stored in .cluster-topology.json"
@@ -66,6 +69,9 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+if [ "$PLAN" = 1 ] && { [ "$WRITE" != 1 ] || [ "$YES" = 1 ] || [ "$ACCEPT_NEW" = 1 ]; }; then
+  die "use pulsar topology configure --plan without --yes or --accept-new-host-keys" 2
+fi
 if [ "$JSON" = 1 ] && [ "$WRITE" = 1 ]; then
   die "--json and --write-topology are separate operations"
 fi
@@ -74,7 +80,7 @@ if [ "$REMOVE_MISSING" = 1 ] && [ "$WRITE" != 1 ]; then
   die "--remove-missing applies only when saving membership: pulsar topology configure --remove-missing" 2
 fi
 
-if [ "$WRITE" = 1 ] && [ "$YES" != 1 ]; then
+if [ "$WRITE" = 1 ] && [ "$PLAN" != 1 ] && [ "$YES" != 1 ]; then
   # The save confirmation draws with Gum; check before any discovery work.
   . "$REPO_DIR/scripts/ui.sh"
   gum_available \
@@ -121,6 +127,7 @@ notice_changes() {
   [ -z "$issue" ] || args+=(--failure "$issue")
   python3 "$REPO_DIR/scripts/topology_actions.py" "${args[@]}" >"$noticed" 2>/dev/null || return 0
   mv "$noticed" "$document"
+  [ "$PLAN" != 1 ] || return 0
   python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["changes_noticed"]))' "$document" \
     | save_noticed_changes || true
 }
@@ -273,7 +280,9 @@ report_skipped_candidates() {
   print_hanging "  SSH       " "$skipped_probe_count advertised SSH $noun could not be checked with saved keys."
   report_untrusted_candidates "$discovery"
   if [ "${_PULSAR_SETUP_REVIEW:-0}" = 1 ]; then
-    print_hanging "  Help      " "These are usually unrelated devices. If a GB10 is missing, choose Add a machine by hostname or IP below."
+    local add="Add a machine by hostname or IP"
+    [[ ${PULSAR_MENU_PARENT:-} != "Home › "* ]] || add="Look for a machine by address…"
+    print_hanging "  Help      " "These are usually unrelated devices. If a GB10 is missing, choose $add below."
   else
     print_hanging "  Help      " "These are usually unrelated devices. If a GB10 is missing, set up key-based SSH and rerun with --candidate HOST."
   fi
@@ -342,7 +351,7 @@ verified="$tmpdir/verified.json"
 "$MANIFEST_TOOL" mark-verified "$discovery" >"$verified"
 notice_changes "$verified"
 # Guided setup's step 3 checks each machine this discovery verified (private marker).
-[ -z "${_PULSAR_SETUP_DISCOVERY:-}" ] || cp -- "$verified" "$_PULSAR_SETUP_DISCOVERY" 2>/dev/null || :
+[ "$PLAN" = 1 ] || [ -z "${_PULSAR_SETUP_DISCOVERY:-}" ] || cp -- "$verified" "$_PULSAR_SETUP_DISCOVERY" 2>/dev/null || :
 
 if [ "$JSON" = 1 ]; then
   cat "$verified"
@@ -375,14 +384,15 @@ fi
 # leaves out. Discovery already refused any missing node that answered.
 declare -a unanswered_ids=() unanswered_names=()
 if [ "$REMOVE_MISSING" = 1 ]; then
+  unanswered_rows=$(python3 -c 'import json,sys
+for item in json.load(open(sys.argv[1]))["saved_membership"]["missing"]:
+    if item.get("answered") is False: print(item["node_id"] + "\t" + item["hostname"])
+' "$verified") || topology_review_failure "$?" "cannot verify the missing machines"
   while IFS=$'\t' read -r unanswered_id unanswered_name; do
     [ -n "$unanswered_id" ] || continue
     unanswered_ids+=("$unanswered_id")
     unanswered_names+=("$unanswered_name")
-  done < <(python3 -c 'import json,sys
-for item in json.load(open(sys.argv[1]))["saved_membership"]["missing"]:
-    if item.get("answered") is False: print(item["node_id"] + "\t" + item["hostname"])
-' "$verified")
+  done <<<"$unanswered_rows"
 fi
 unanswered_list=""
 if [ "${#unanswered_names[@]}" -gt 0 ]; then
@@ -396,17 +406,30 @@ fi
 # only a node left out under --remove-missing may fail to answer.
 if [ -f "$CLUSTER_TOPOLOGY_FILE" ]; then
   require_topology_rewrite_idle "$CLUSTER_TOPOLOGY_FILE" "${unanswered_ids[@]}" \
-    || die "existing cluster is not idle; stop managed services and restore access to every node"
+    || topology_review_failure "$?" "existing cluster is not idle; stop managed services and restore access to every node"
 fi
 require_topology_rewrite_idle "$verified" \
-  || die "proposed cluster is not idle; stop managed services and restore access to every node"
+  || topology_review_failure "$?" "proposed cluster is not idle; stop managed services and restore access to every node"
 
 echo
 impact_args=(--new "$verified" --state-root "$PULSAR_MODEL_LIBRARY_DIR")
 [ ! -f "$CLUSTER_TOPOLOGY_FILE" ] || impact_args+=(--old "$CLUSTER_TOPOLOGY_FILE")
 python3 "$REPO_DIR/scripts/topology_storage_impact.py" "${impact_args[@]}" \
-  || die "managed storage impact could not be inspected; topology was not changed"
+  || topology_review_failure "$?" "managed storage impact could not be inspected; topology was not changed"
 echo
+if [ "$PLAN" = 1 ]; then
+  echo "PREVIEW ONLY"
+  if [ -n "$unanswered_list" ]; then
+    print_hanging "Services    " "Pulsar cannot ask $unanswered_list whether a Pulsar service runs there."
+    for i in "${!unanswered_ids[@]}"; do
+      print_hanging "Missing node  " "${unanswered_names[i]} (${unanswered_ids[i]})"
+    done
+  fi
+  print_hanging "Services    " "The responding nodes passed the managed-service check."
+  print_hanging "Membership  " "A changed membership requires new SSH enrollment and inspection of its prepared copies and services. No files were changed."
+  exit 0
+fi
+
 "$MANIFEST_TOOL" render-save "$verified" "$CLUSTER_TOPOLOGY_FILE"
 if [ -n "$unanswered_list" ]; then
   print_hanging "Left out    " "$unanswered_list, which did not answer."
@@ -427,8 +450,16 @@ if [ "$YES" != 1 ]; then
   question="Save cluster membership with $node_count $machine_word?"
   [ -z "$unanswered_list" ] \
     || question="Save cluster membership with $node_count $machine_word, without $unanswered_list, which did not answer?"
-  if confirm "$question"; then
-    :
+  if [[ ${PULSAR_MENU_PARENT:-} = Home || ${PULSAR_MENU_PARENT:-} = "Home › "* ]]; then
+    question=$(python3 "$REPO_DIR/scripts/setup_steps.py" membership "$verified") || exit $?
+    [ -n "$question" ] || die "cannot show the membership confirmation"
+  fi
+  if confirm "$question" no; then
+    # Serialize the final service checks and membership write with Start,
+    # Forget and SSH enrollment. Never hold the lock over a menu question.
+    if [[ ${PULSAR_MENU_PARENT:-} = Home || ${PULSAR_MENU_PARENT:-} = "Home › "* ]]; then
+      acquire_model_library_lifecycle_lock exclusive
+    fi
   else
     confirmation_rc=$?
     log "aborted — topology not modified"
@@ -441,9 +472,9 @@ fi
 
 # Recheck after the human prompt so a newly started service blocks saving.
 if [ -f "$CLUSTER_TOPOLOGY_FILE" ]; then
-  require_topology_rewrite_idle "$CLUSTER_TOPOLOGY_FILE" "${unanswered_ids[@]}" || die "existing cluster is not idle"
+  require_topology_rewrite_idle "$CLUSTER_TOPOLOGY_FILE" "${unanswered_ids[@]}" || topology_review_failure "$?" "existing cluster is not idle"
 fi
-require_topology_rewrite_idle "$verified" || die "proposed cluster is not idle"
+require_topology_rewrite_idle "$verified" || topology_review_failure "$?" "proposed cluster is not idle"
 if [ -f "$tmpdir/saved-before.json" ]; then
   cmp -s "$tmpdir/saved-before.json" "$CLUSTER_TOPOLOGY_FILE" \
     || die "saved membership changed during discovery; review it and retry"

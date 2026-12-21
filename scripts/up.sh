@@ -15,7 +15,9 @@ up_usage() {
 usage: pulsar start SPEC_ID [options]
 
   --spec-file FILE       Use an explicit workbench candidate
-  --override-file FILE   Explicit typed execution changes; report a modified recipe
+  --settings-file FILE   Review one launch with typed settings and --dry-run
+  --settings-id ID       Require this review for Start with --settings-file
+  --override-file FILE   Legacy recipe changes. Cannot be combined with launch settings
   --memory-estimate-file FILE  Explicit estimate of resident weights for this spec
   --memory-estimate-id ID      Require the previously reviewed estimate digest
   --dry-run             Check prerequisites without launching
@@ -31,13 +33,16 @@ usage: pulsar start SPEC_ID [options]
 Model-file verification cannot be skipped. Overrides create a distinct effective
 spec without changing the selected catalog entry or inheriting its measurements.
 Explicit memory estimates are admission guidance; see docs/MEMORY_ESTIMATES.md.
+Flare requires prepared files, staged images and prior site configuration.
+It uses the saved four-node ring. See docs/CONTRACT.md for the Flare prototype.
 HELP
 }
 case "${1:-}" in -h|--help) up_usage; exit 0 ;; esac
 
 NAME="${1:-}"
-unset PULSAR_OVERRIDE_FILE PULSAR_EFFECTIVE_SPEC_ID
-unset PULSAR_MEMORY_ESTIMATE_JSON
+unset PULSAR_OVERRIDE_FILE PULSAR_EFFECTIVE_SPEC_ID _PULSAR_MODE_REVIEW
+unset PULSAR_MEMORY_ESTIMATE_JSON _PULSAR_SETTINGS_JSON _PULSAR_SETTINGS_ID _PULSAR_SETTINGS_PROFILE
+SETTINGS_FILE="" SETTINGS_ID=""
 [ -n "$NAME" ] || usage_die "usage: pulsar start SPEC_ID [options]; see ./pulsar start --help"
 shift
 
@@ -47,7 +52,9 @@ MEMORY_ESTIMATE_FILE="" MEMORY_ESTIMATE_ID=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --placement-nodes) [ -n "${2:-}" ] || usage_die "--placement-nodes requires an ordered node list"; PLACEMENT_NODES="$2"; shift ;;
-    --override-file) [ "$#" -ge 2 ] || usage_die "--override-file requires a JSON file"; export PULSAR_OVERRIDE_FILE="$2"; shift ;;
+    --settings-file) [[ -z $SETTINGS_FILE && -n ${2:-} && $2 != --* ]] || usage_die "supply one --settings-file FILE"; SETTINGS_FILE=$2; shift ;;
+    --settings-id) [[ -z $SETTINGS_ID && ${2:-} =~ ^[0-9a-f]{64}$ ]] || usage_die "supply one --settings-id digest"; SETTINGS_ID=$2; shift ;;
+    --override-file) [ -n "${2:-}" ] || usage_die "--override-file requires a JSON file"; export PULSAR_OVERRIDE_FILE="$2"; shift ;;
     --spec-file) [ "$#" -ge 2 ] || usage_die "--spec-file requires a file"; export PULSAR_SPEC_FILE="$2"; shift ;;
     --memory-estimate-file) [ "$#" -ge 2 ] && [ -n "$2" ] || usage_die "--memory-estimate-file requires a file"; MEMORY_ESTIMATE_FILE="$2"; shift ;;
     --memory-estimate-id) [ "$#" -ge 2 ] && [ -n "$2" ] || usage_die "--memory-estimate-id requires a digest"; MEMORY_ESTIMATE_ID="$2"; shift ;;
@@ -80,6 +87,15 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+if [ -n "$SETTINGS_FILE" ]; then
+  [ -z "${PULSAR_OVERRIDE_FILE:-}" ] || usage_die "choose --settings-file or --override-file"
+  [[ $DRY = 1 || -n $SETTINGS_ID ]] || usage_die "preview --settings-file with --dry-run first, then supply --settings-id"
+  _PULSAR_SETTINGS_JSON=$(python3 -m scripts.launch_review freeze "$SETTINGS_FILE") || usage_die "cannot read --settings-file"
+  export _PULSAR_SETTINGS_JSON
+  export _PULSAR_SETTINGS_ID="$SETTINGS_ID" START_BLOCKER_SETTINGS_FILE="$SETTINGS_FILE"
+elif [ -n "$SETTINGS_ID" ]; then
+  usage_die "--settings-id requires --settings-file"
+fi
 if [ "$DRY" = 1 ] && [ "$_pulsar_mcp_start_preview" = 1 ]; then
   # The command can report its plan, but must not export it to a configured path.
   unset PULSAR_LAUNCH_PLAN_OUT
@@ -93,9 +109,13 @@ export START_BLOCKER_MEMORY_ESTIMATE_FILE="$MEMORY_ESTIMATE_FILE" START_BLOCKER_
 # confirms absence. START_PHASE says how far start got, from the first lock
 # wait on; a multi-node launch reports its own phases from cluster/start-cluster.sh.
 START_PHASE=checks
+HEALTH_INTERRUPT_HANDLER=start_interrupted
+HEALTH_WAIT_STARTING=0 HEALTH_WAIT_SIGNAL="" HEALTH_WAIT_RESULT="" HEALTH_WAIT_PID=""
 start_interrupted() {
+  if [ "${HEALTH_WAIT_STARTING:-0}" = 1 ]; then HEALTH_WAIT_SIGNAL=$1; return; fi
   local detail=""
   trap - INT TERM HUP
+  if [ -n "${HEALTH_WAIT_RESULT:-}" ]; then cancel_health_wait; fi
   load_progress_end
   case "$START_PHASE" in
     checks) printf 'Interrupted before launch; nothing was started.\n' >&2 || true ;;
@@ -123,7 +143,12 @@ trap 'start_interrupted 15' TERM
 trap 'start_interrupted 1' HUP
 
 acquire_model_library_lifecycle_lock shared
+SERVING_ENGINE=vllm
 load_conf "$NAME"
+if [ "$SERVING_ENGINE" = flare ]; then
+  [[ "$REPLACE$PULL_IMG$ACCEPT_MEM$SKIP_PF" = 0000 && -z "$MEMORY_ESTIMATE_FILE$MEMORY_ESTIMATE_ID" ]] \
+    || usage_die "Flare needs staged images and a separate stop. Its host and memory checks cannot be overridden."
+fi
 [ "$NODES" != 1 ] || [ -z "$PLACEMENT_NODES" ] || usage_die "--placement-nodes requires a multi-node spec; use --node"
 if [ -n "$MEMORY_ESTIMATE_FILE$MEMORY_ESTIMATE_ID" ]; then
   select_memory_estimate "$MEMORY_ESTIMATE_FILE" "" "$MEMORY_ESTIMATE_ID"
@@ -164,7 +189,7 @@ else
   # The API runs on the first node: its own address, the loopback address only
   # when it is this machine (saved position 0).
   FIRST_INDEX="${SERVING_NODE_INDEXES[0]}"
-  if [ "$FIRST_INDEX" != 0 ]; then
+  if [ "$FIRST_INDEX" != 0 ] || [ "$SERVING_ENGINE" = flare ]; then
     SERVICE_API_BASE="http://$(url_host "${CLUSTER_NODE_CONTROL_IPS[$FIRST_INDEX]}"):$PORT"
   fi
   OFF_DEFAULT_ORDER=0
@@ -179,6 +204,14 @@ else
       --spec "$CONF_PATH" "${SERVING_NODE_IDS[@]}") \
       || usage_die "start does not run this recipe on $PLACEMENT_NODES: ${placement_refusal:-the placement could not be judged}"
   fi
+fi
+if [ -n "$SETTINGS_FILE" ]; then
+  review_nodes=()
+  if [ "$NODES" = 1 ]; then review_nodes=("$SINGLE_NODE_ID")
+  else review_nodes=("${SERVING_NODE_IDS[@]}"); fi
+  _PULSAR_SETTINGS_ID=$(python3 -m scripts.launch_review bind "$CONF_PATH" "$CLUSTER_TOPOLOGY_ID" \
+    "$PORT" "$SERVED_NAME" "${FLARE_RENDEZVOUS_PORT:-${MASTER_PORT:-29500}}" "${review_nodes[@]}") || die "launch settings review failed"
+  export _PULSAR_SETTINGS_ID
 fi
 resolve_spec_decode "$SPEC_MODE"
 SPEC_REVIEW_CELL="${SPEC_REVIEW_STATUS:-not specified}"
@@ -199,6 +232,9 @@ if [ "$NODES" -eq 1 ]; then
 fi
 if [ "${PULSAR_EFFECTIVE_SPEC_ID:-$NAME}" != "$NAME" ]; then
   echo "│  Modified recipe: ${PULSAR_EFFECTIVE_SPEC_ID}"
+  if [ -n "${_PULSAR_MODE_REVIEW:-}" ]; then
+    echo "│  Speculative decoding off · paired review ${_PULSAR_MODE_REVIEW:0:12}"
+  fi
   echo "│  Selected spec: $NAME; its measurements are reference only"
 else
   echo "│  recipe=exact selected spec"
@@ -380,6 +416,10 @@ text=re.sub(r"\x1b\[[0-9;]*[A-Za-z]","",sys.stdin.read())
 print(" ".join(re.sub(r"^(PASS|FAIL|INFO|WARN) +image +","",text).split()))')
 if [ "$img_rc" = 0 ]; then
   start_check pass image "${img_message:-pinned image verified on every serving rank}"
+elif [ "$SERVING_ENGINE" = flare ]; then
+  start_check fail image "the pinned Flare image must be present on every node"
+  blocked image_check_failed --detail "Check the four references with pulsar flare check --spec SPEC before reviewing image staging."
+  stop_if_blocked
 else
   if [ -z "$img_state" ]; then
     # No report: the check itself failed, which says nothing about the image.
@@ -452,6 +492,52 @@ else
 fi
 rm -f "$img_err"
 
+# A menu switch must compare the same ports even when an existing
+# container prevents the dry run from reaching the normal port check.
+check_start_ports() {
+  local -a port_rows
+  local ports_busy head_index row index checked_port port_host port_rc ports
+  local deferred=""
+  port_rows=() ports_busy=0
+  if [ "$NODES" -eq 1 ]; then
+    port_rows=("${SINGLE_NODE_INDEX:-0}:$PORT")
+  else
+    head_index="${SERVING_NODE_INDEXES[0]:-0}"
+    port_rows=("$head_index:$PORT" "$head_index:${FLARE_RENDEZVOUS_PORT:-${MASTER_PORT:-29500}}")
+  fi
+  for row in "${port_rows[@]}"; do
+    index="${row%%:*}" checked_port="${row#*:}" port_host="" port_rc=0
+    if [ "$index" -gt 0 ]; then port_host="${CLUSTER_NODE_SSH_HOSTS[$index]}"; fi
+    port_free "$checked_port" ${port_host:+"$port_host"} || port_rc=$?
+    [ "$port_rc" != 0 ] || continue
+    if [[ $port_rc = 1 && $REPLACING = 1 && -n $SETTINGS_FILE ]] &&
+        reviewed_replacement_uses_port "$port_host" "$checked_port"; then
+      deferred="${deferred:+$deferred, }$checked_port"
+      continue
+    fi
+    ports_busy=1
+    if [ "$port_rc" = 1 ]; then
+      status_line "FAIL  port      $checked_port is in use on $(human_node_name "$index")"
+      start_check fail port "$checked_port is in use" --node "$(human_node_name "$index")"
+      blocked port_in_use --node "$(human_node_name "$index")" --node-id "${CLUSTER_NODE_IDS[$index]:-}" \
+        --busy-port "$checked_port" --detail "port $checked_port"
+    else
+      # Unknown is not in use: the node did not answer the check.
+      status_line "FAIL  port      $checked_port could not be checked on $(human_node_name "$index")"
+      start_check fail port "$checked_port could not be checked" --node "$(human_node_name "$index")"
+      blocked port_check_failed --node "$(human_node_name "$index")" --node-id "${CLUSTER_NODE_IDS[$index]:-}" \
+        --detail "port $checked_port"
+    fi
+  done
+  if [ -n "$deferred" ]; then
+    echo "INFO  port      recheck $deferred after removing the recorded service"
+    start_check info port "recheck $deferred after removing the recorded service" --deferred
+  elif [ "$ports_busy" = 0 ]; then
+    ports=$(printf '%s, ' "${port_rows[@]##*:}")
+    start_check pass port "${ports%, } free on $(human_node_name "${port_rows[0]%%:*}")"
+  fi
+}
+
 # --- existing service: before memory and port, which a running service distorts ---
 CONTAINER=$(container_name_for "$NAME" "$NODES")
 REPLACING=0
@@ -495,16 +581,31 @@ if [ "${#existing_hosts[@]}" -gt 0 ]; then
     REPLACING=1
     echo "INFO  service   $CONTAINER exists on $where; --replace removes it after the image recheck"
     start_check info service "$CONTAINER exists on $where; --replace removes it after the image recheck"
-  elif [ "$NODES" -eq 1 ]; then
-    start_check fail service "container $CONTAINER exists on $where"
-    blocked service_exists --node "${existing_hosts[0]}" --node-id "${existing_ids[0]}" --detail "container $CONTAINER"
-    stop_if_blocked
   else
     start_check fail service "container $CONTAINER exists on $where"
-    blocked service_exists --detail "container $CONTAINER on $where"
+    if [ "$SERVING_ENGINE" = flare ]; then
+      blocked service_exists --detail "container $CONTAINER on $where" --note "Stop the recorded Flare service before restarting."
+    elif [ "$NODES" -eq 1 ]; then
+      blocked service_exists --node "${existing_hosts[0]}" --node-id "${existing_ids[0]}" --detail "container $CONTAINER"
+    else
+      blocked service_exists --detail "container $CONTAINER on $where"
+    fi
+    if [[ $DRY = 1 && ${_PULSAR_CHECK_BLOCKED_PORTS:-0} = 1 ]]; then check_start_ports; fi
     stop_if_blocked
   fi
 else
+  if [ "$SERVING_ENGINE" = flare ] && ! python3 -c '
+import sys
+from model_library.state import Store
+from scripts.container_runtime import service_identifier
+service = service_identifier(sys.argv[2], sys.argv[3], sys.argv[4:])
+sys.exit(int(Store(sys.argv[1]).get("services", service) is not None))
+' "$PULSAR_MODEL_LIBRARY_DIR" "$NAME" "$CLUSTER_TOPOLOGY_ID" "${SERVING_NODE_IDS[@]}" 2>/dev/null; then
+    start_check fail service "a Flare service record needs review"
+    blocked service_exists --detail "the Flare service record could not be confirmed absent" \
+      --note "Check Inventory. Use Stop to verify all four machines before retrying."
+    stop_if_blocked
+  fi
   start_check pass service "no container of this spec exists on its serving nodes"
 fi
 
@@ -554,10 +655,11 @@ memory_reason() {
   QUIET=1 "$REPO_DIR/scripts/check-memory.sh" "$NAME" "${PLACEMENT_ARGS[@]}" "${MEMORY_ARGS[@]}" --json 2>/dev/null \
     | python3 -c 'import json,sys; print(json.load(sys.stdin).get("reason","").strip().rstrip(";"))' 2>/dev/null || true
 }
+# Flare checks each rank's subtotal and system reserve in its host preflight.
 if [ "$REPLACING" = 1 ]; then
   echo "SKIP  memory    rechecked after the previous service is removed"
-  start_check info memory "rechecked after the previous service is removed"
-else
+  start_check info memory "rechecked after the previous service is removed" --deferred
+elif [ "$SERVING_ENGINE" != flare ]; then
   m_err=$(mktemp "${TMPDIR:-/tmp}/pulsar-memory.XXXXXX")
   set +e
   if [ "$VERBOSE" = 1 ]; then
@@ -599,40 +701,11 @@ else
 fi
 
 # --- port: after the existence check; a service being replaced frees its port ---
-if [ "$REPLACING" = 1 ]; then
+if [[ $REPLACING = 1 && -z $SETTINGS_FILE ]]; then
   echo "SKIP  port      rechecked after the previous service is removed"
-  start_check info port "rechecked after the previous service is removed"
+  start_check info port "rechecked after the previous service is removed" --deferred
 else
-  port_rows=() ports_busy=0
-  if [ "$NODES" -eq 1 ]; then
-    port_rows=("${SINGLE_NODE_INDEX:-0}:$PORT")
-  else
-    head_index="${SERVING_NODE_INDEXES[0]:-0}"
-    port_rows=("$head_index:$PORT" "$head_index:${MASTER_PORT:-29500}")
-  fi
-  for row in "${port_rows[@]}"; do
-    index="${row%%:*}" checked_port="${row#*:}" port_host="" port_rc=0
-    if [ "$index" -gt 0 ]; then port_host="${CLUSTER_NODE_SSH_HOSTS[$index]}"; fi
-    port_free "$checked_port" ${port_host:+"$port_host"} || port_rc=$?
-    [ "$port_rc" != 0 ] || continue
-    ports_busy=1
-    if [ "$port_rc" = 1 ]; then
-      status_line "FAIL  port      $checked_port is in use on $(human_node_name "$index")"
-      start_check fail port "$checked_port is in use" --node "$(human_node_name "$index")"
-      blocked port_in_use --node "$(human_node_name "$index")" --node-id "${CLUSTER_NODE_IDS[$index]:-}" \
-        --detail "port $checked_port"
-    else
-      # Unknown is not in use: the node did not answer the check.
-      status_line "FAIL  port      $checked_port could not be checked on $(human_node_name "$index")"
-      start_check fail port "$checked_port could not be checked" --node "$(human_node_name "$index")"
-      blocked port_check_failed --node "$(human_node_name "$index")" --node-id "${CLUSTER_NODE_IDS[$index]:-}" \
-        --detail "port $checked_port"
-    fi
-  done
-  if [ "$ports_busy" = 0 ]; then
-    ports=$(printf '%s, ' "${port_rows[@]##*:}")
-    start_check pass port "${ports%, } free on $(human_node_name "${port_rows[0]%%:*}")"
-  fi
+  check_start_ports
 fi
 stop_if_blocked
 
@@ -654,15 +727,17 @@ if [ -n "$IMAGE_SYNC" ]; then
 fi
 
 # --- multi-node preflight ---
-if [ "$NODES" -gt 1 ]; then
+if [ "$NODES" -gt 1 ] && [ "$SERVING_ENGINE" != flare ]; then
   if [ "$SKIP_PF" != 1 ]; then
     if [ "$DRY" = 1 ]; then
       echo "PASS  preflight would run before launch"
-      start_check info preflight "would run before launch"
+      start_check info preflight "would run before launch" --deferred
     else
       echo "│  running cluster preflight…"
+      preflight_flags=("${PLACEMENT_ARGS[@]}")
+      [ "$REPLACE" != 1 ] || preflight_flags+=(--replace)
       if [ "$VERBOSE" = 1 ]; then
-        if "$REPO_DIR/cluster/preflight.sh" "$NAME" "${PLACEMENT_ARGS[@]}"; then
+        if "$REPO_DIR/cluster/preflight.sh" "$NAME" "${preflight_flags[@]}"; then
           start_check pass preflight "cluster OK"
         else
           start_check fail preflight "see the preflight output above"
@@ -673,7 +748,7 @@ if [ "$NODES" -gt 1 ]; then
         _pf_log=$(mktemp "${TMPDIR:-/tmp}/pulsar-preflight.XXXXXX")
         # shellcheck disable=SC2064
         trap 'rm -f "${_pf_log:-}"' RETURN
-        if "$REPO_DIR/cluster/preflight.sh" "$NAME" "${PLACEMENT_ARGS[@]}" \
+        if "$REPO_DIR/cluster/preflight.sh" "$NAME" "${preflight_flags[@]}" \
             >"$_pf_log" 2>&1; then
           echo "PASS  preflight cluster OK"
           # The links preflight pinged between the serving nodes, as it
@@ -711,7 +786,7 @@ launch_flags=()
 if [ "$REPLACE" = 1 ]; then
   launch_flags+=(--replace)
 fi
-if [ "$NODES" -gt 1 ]; then
+if [ "$NODES" -gt 1 ] && [ "$SERVING_ENGINE" != flare ]; then
   # up.sh already ran (or explicitly skipped) this preflight. Always suppress
   # start-cluster.sh's duplicate run while preserving the caller's decision.
   launch_flags+=(--skip-preflight)
@@ -728,6 +803,16 @@ fi
 LAUNCH_ACTION=start
 [ "$REPLACE" != 1 ] || LAUNCH_ACTION=replace
 write_launch_plan_file "$PLAN_FILE" "$([ "$DRY" = 1 ] && echo dry-run || echo "$LAUNCH_ACTION")"
+if [ "$SERVING_ENGINE" = flare ]; then
+  if ! flare_detail=$(bash "$REPO_DIR/scripts/flare-preflight.sh" "$PLAN_FILE" hosts 2>&1); then
+    start_check fail preflight "${flare_detail:-Flare host checks failed}"
+    blocked preflight_failed --detail "${flare_detail:-Flare host checks failed}"
+    stop_if_blocked
+  fi
+  start_check pass memory "each rank exceeds its Flare subtotal and system reserve. Dynamic allocations remain unknown."
+  start_check pass preflight "four Flare hosts, images, links and site files checked"
+  echo "PASS  Flare     host checks passed. Only a real start checks the signed core in each container."
+fi
 plan_schema=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["schema_version"])' "$PLAN_FILE")
 echo "PASS  plan      schema=$plan_schema ranks=$NODES; prerequisites checked separately"
 start_check pass plan "schema $plan_schema, $NODES rank(s)"
@@ -769,11 +854,23 @@ fi
 
 # Tell open storage menus that container references can change during launch.
 storage_overview_changed service
-if [ -z "${PULSAR_LAUNCH_PLAN_OUT:-}" ]; then
-  trap 'rm -f "${PLAN_FILE:-}"; storage_overview_changed service' EXIT
-else
-  trap 'storage_overview_changed service' EXIT
-fi
+finish_start() {
+  local rc=$1 detail=""
+  if [ "$rc" != 0 ] && [ "$BLOCKER_COUNT" = 0 ]; then
+    case "$START_PHASE" in
+      loading) detail="after detached launch and before health was confirmed" ;;
+      testing) detail="after the service passed its health check and before its test completion was confirmed" ;;
+    esac
+    if [ -n "$detail" ]; then
+      load_progress_end
+      start_blocker start_incomplete --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" \
+        --service-id "$SERVICE_ID" --detail "$detail (exit $rc)" || true
+    fi
+  fi
+  if [ -z "${PULSAR_LAUNCH_PLAN_OUT:-}" ]; then rm -f -- "${PLAN_FILE:-}"; fi
+  storage_overview_changed service
+}
+trap 'finish_start "$?"' EXIT
 # --- launch ---
 if [ -n "${PULSAR_MEMORY_ESTIMATE_JSON:-}" ]; then
   launch_flags+=(--memory-estimate-frozen "$PULSAR_MEMORY_ESTIMATE_JSON")
@@ -786,7 +883,7 @@ SERVICE_ID=$(launch_plan_service_id "$PLAN_FILE")
 # while a service loads; the containers' references protect their files.
 release_model_library_locks
 api_auth_args=()
-api_auth_curl_args api_auth_args
+if [ "$SERVING_ENGINE" != flare ]; then api_auth_curl_args api_auth_args; fi
 if [ "$NODES" -gt 1 ]; then
   log "starting exact $NODES-node cluster…"
   SERVICE_NODE="$(human_node_name "$FIRST_INDEX")" SERVICE_NODE_ID="${CLUSTER_NODE_IDS[$FIRST_INDEX]:-}"
@@ -819,90 +916,91 @@ else
   }
   # As long as a multi-node Start's wait (START_HEALTH_WAIT_SECONDS), checked
   # every 5 s so an exited container is seen as soon as before.
-  wait_attempts="${WAIT_ATTEMPTS:-$((START_HEALTH_WAIT_SECONDS / 5))}" wait_started=$SECONDS
+  wait_attempts="${WAIT_ATTEMPTS:-$((START_HEALTH_WAIT_SECONDS / 5))}"
   log "waiting for ${SERVICE_API_BASE}/health on $(single_node_display) (cold load can take minutes;" \
     "up to $wait_attempts health checks, ${WAIT_SECONDS:-5} s apart)"
-  ok=0 container_state=""
-  for i in $(seq 1 "$wait_attempts"); do
-    if curl -fsS --max-time 3 "${api_auth_args[@]}" "${SERVICE_API_BASE}/health" >/dev/null 2>&1; then
-      ok=1
-      break
-    fi
-    container_state=$(container_state_exact "$CONTAINER" "$state_host")
-    case "$container_state" in exited|absent) load_progress_end ;; esac
-    case "$container_state" in
-      exited)
-        error_line "the container $CONTAINER exited before it became healthy; last logs:"
-        service_log=$(mktemp "${TMPDIR:-/tmp}/pulsar-service-log.XXXXXX")
-        service_logs "${ENGINE_LOG_LINES:-400}" 2>"$service_log"
-        tail -n 80 "$service_log" >&2
-        blocked container_exited --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID"
-        engine_memory_refusal "$(single_node_display)" "$service_log" || true
-        rm -f "$service_log"
-        exit 1
-        ;;
-      absent)
-        error_line "the container $CONTAINER was removed before it became healthy"
-        blocked service_stopped --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID"
-        exit 1
-        ;;
-    esac
-    load_progress "$wait_started" "$i" "$wait_attempts" "container $(container_state_word "$container_state")"
-    sleep "${WAIT_SECONDS:-5}"
-  done
-  load_progress_end
-  if [ "$ok" != 1 ]; then
-    if [ "$container_state" = unknown ]; then
-      # Docker or SSH stopped answering: the service is not known to run.
-      error_line "timed out waiting for health; the container on $(single_node_display) could not be observed"
-      blocked health_timeout --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID" \
-        --note "Its state could not be observed when the wait ended, so it may still be running."
-    else
-      error_line "timed out waiting for health; last logs:"
-      service_logs 100
-      blocked health_timeout --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID"
-    fi
+  wait_for_start_health "$SERVICE_API_BASE" "$wait_attempts" "${WAIT_SECONDS:-5}" single "$state_host" || {
+    probe_status=$?
+    blocked health_probe_failed --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID" \
+      --detail "probe exit $probe_status"
     exit 1
-  fi
+  }
+  case "$HEALTH_OUTCOME" in
+    healthy) ;;
+    exited)
+      error_line "the container $CONTAINER exited before it became healthy; last logs:"
+      service_log=$(mktemp "${TMPDIR:-/tmp}/pulsar-service-log.XXXXXX")
+      service_logs "${ENGINE_LOG_LINES:-400}" 2>"$service_log"
+      tail -n 80 "$service_log" >&2
+      blocked container_exited --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID"
+      engine_memory_refusal "$(single_node_display)" "$service_log" || true
+      rm -f "$service_log"
+      exit 1
+      ;;
+    absent)
+      error_line "the container $CONTAINER was removed before it became healthy"
+      blocked service_stopped --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID"
+      exit 1
+      ;;
+    timeout)
+      if [ "$HEALTH_LAST_STATE" = unknown ]; then
+        # Docker or SSH stopped answering: the service is not known to run.
+        error_line "timed out waiting for health; the container on $(single_node_display) could not be observed"
+        blocked health_timeout --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID" \
+          --note "Its state could not be observed when the wait ended, so it may still be running."
+      else
+        error_line "timed out waiting for health; last logs:"
+        service_logs 100
+        blocked health_timeout --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID"
+      fi
+      exit 1 ;;
+    *) die "health probe returned an unknown outcome" ;;
+  esac
 fi
 
 # --- smoke test: READY only after the model answers a request ---
-START_PHASE=testing
-log "healthy — sending a test completion"
-smoke_body=$(mktemp "${TMPDIR:-/tmp}/pulsar-smoke.XXXXXX")
-smoke_status=0
-smoke_http=$(curl -sS --max-time 120 -o "$smoke_body" -w '%{http_code}' "${api_auth_args[@]}" \
-  -H 'Content-Type: application/json' \
-  -d "{\"model\":\"${SERVED_NAME}\",\"prompt\":\"2+2=\",\"max_tokens\":4,\"temperature\":0}" \
-  "${SERVICE_API_BASE}/v1/completions" 2>"$smoke_body.err") || smoke_status=$?
-if [ "$smoke_status" != 0 ] || [ "${smoke_http:-000}" != 200 ]; then
-  if [ "$smoke_status" != 0 ]; then
-    smoke_detail="curl: $(tr '\n' ' ' <"$smoke_body.err" | sed 's/^curl: ([0-9]*) //; s/ *$//')"
-  else
-    smoke_detail="HTTP $smoke_http: $(head -c 200 "$smoke_body" | tr '\n' ' ')"
+if [ "$SERVING_ENGINE" != flare ]; then
+  START_PHASE=testing
+  log "healthy — sending a test completion"
+  smoke_body=$(mktemp "${TMPDIR:-/tmp}/pulsar-smoke.XXXXXX")
+  smoke_status=0
+  smoke_http=$(curl -sS --max-time 120 -o "$smoke_body" -w '%{http_code}' "${api_auth_args[@]}" \
+    -H 'Content-Type: application/json' \
+    -d "{\"model\":\"${SERVED_NAME}\",\"prompt\":\"2+2=\",\"max_tokens\":4,\"temperature\":0}" \
+    "${SERVICE_API_BASE}/v1/completions" 2>"$smoke_body.err") || smoke_status=$?
+  if [ "$smoke_status" != 0 ] || [ "${smoke_http:-000}" != 200 ]; then
+    if [ "$smoke_status" != 0 ]; then
+      smoke_detail="curl: $(tr '\n' ' ' <"$smoke_body.err" | sed 's/^curl: ([0-9]*) //; s/ *$//')"
+    else
+      smoke_detail="HTTP $smoke_http: $(head -c 200 "$smoke_body" | tr '\n' ' ')"
+    fi
+    error_line "the test completion failed ($smoke_detail); the service is still running; last logs:"
+    if [ "$NODES" -gt 1 ] && [ "$FIRST_INDEX" != 0 ]; then
+      "$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "${CLUSTER_NODE_SSH_HOSTS[$FIRST_INDEX]}" \
+        "$(shell_join_q docker logs --tail 80 "$CONTAINER")" >&2 || true
+    elif [ "$NODES" -gt 1 ]; then
+      "$PULSAR_DOCKER" logs --tail 80 "$CONTAINER" >&2 || true
+    else
+      service_logs 80
+    fi
+    rm -f "$smoke_body" "$smoke_body.err"
+    blocked smoke_test_failed --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID" \
+      --detail "$smoke_detail"
+    exit 1
   fi
-  error_line "the test completion failed ($smoke_detail); the service is still running; last logs:"
-  if [ "$NODES" -gt 1 ] && [ "$FIRST_INDEX" != 0 ]; then
-    "$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "${CLUSTER_NODE_SSH_HOSTS[$FIRST_INDEX]}" \
-      "$(shell_join_q docker logs --tail 80 "$CONTAINER")" >&2 || true
-  elif [ "$NODES" -gt 1 ]; then
-    "$PULSAR_DOCKER" logs --tail 80 "$CONTAINER" >&2 || true
-  else
-    service_logs 80
-  fi
+  START_PHASE=ready
+  head -c 400 "$smoke_body"; echo
   rm -f "$smoke_body" "$smoke_body.err"
-  blocked smoke_test_failed --node "$SERVICE_NODE" --node-id "$SERVICE_NODE_ID" --service-id "$SERVICE_ID" \
-    --detail "$smoke_detail"
-  exit 1
+else
+  START_PHASE=ready
 fi
-START_PHASE=ready
-head -c 400 "$smoke_body"; echo
-rm -f "$smoke_body" "$smoke_body.err"
 # The menu's Connect card reads this (scripts/connect_card.py).
 if [ -n "${PULSAR_SERVICE_RESULT_FILE:-}" ]; then
-  python3 -c 'import json,sys; plan=json.load(open(sys.argv[1]))
+  python3 -c 'import json,sys; from scripts.container_runtime import is_flare_plan
+plan=json.load(open(sys.argv[1]))
 open(sys.argv[2],"w").write(json.dumps(dict(state="running",service_id=plan["service_id"],api_url=sys.argv[3],
-    served_name=plan.get("served_name"),api_auth=plan.get("api_auth"))))' \
+    served_name=plan.get("served_name"),api_auth=plan.get("api_auth"),
+    **({"engine":"flare"} if is_flare_plan(plan) else {}))))' \
     "$PLAN_FILE" "$PULSAR_SERVICE_RESULT_FILE" "$SERVICE_API_BASE" || true
 fi
 

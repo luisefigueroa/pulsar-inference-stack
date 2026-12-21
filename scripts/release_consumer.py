@@ -67,6 +67,7 @@ SPEC_ID_RE = re.compile(r"[0-9a-f]{64}")
 
 
 from release_spec.serving import identity_fields
+from release_spec.serving_requirements import DEFAULT_PORT, ring_pattern, serving_requirements
 
 
 class SpecCatalogError(ValueError):
@@ -181,25 +182,6 @@ def _gpu_mem_util_from_engine_args(engine_args: list[str]) -> tuple[str, list[st
         fail("identity.engine_args must include --gpu-memory-utilization")
     return gpu_value, remaining
 
-# A multi-node recipe declares that its ranks pass data around a loop, each to
-# the next and the last back to the first, with exactly one NCCL_ALGO entry in
-# its own container_env whose whole value is Ring, in any case. Such a recipe
-# needs only those neighbouring ranks cabled (TOPOLOGY_CLASS=roce-ring); every
-# other multi-node recipe needs every pair of its nodes cabled. The same rule
-# is in recipe_ring_pattern in scripts/lib.sh.
-RING_PATTERN_KEY = "NCCL_ALGO"
-
-
-def ring_pattern(container_env: Any) -> bool:
-    """Whether CONTAINER_ENV (KEY=VALUE strings) declares the ring pattern.
-
-    A list such as Ring,Tree, an exclusion (^Tree), a per-collective form
-    (allreduce:ring), a repeated key, or anything outside container_env does
-    not."""
-    values = [item.split("=", 1)[1] for item in container_env or []
-              if isinstance(item, str) and item.split("=", 1)[0] == RING_PATTERN_KEY and "=" in item]
-    return len(values) == 1 and values[0].lower() == "ring"
-
 
 def spec_shell_values(
     spec: dict[str, Any],
@@ -249,11 +231,14 @@ def spec_shell_values(
     ) else None
     if not isinstance(digest, str) or not digest.startswith("sha256:"):
         fail("spec identity.image.digest is missing")
-    repo = image_repo_from_reference(image_repo)
-    gpu_mem_util, engine_args = _gpu_mem_util_from_engine_args(
-        list(identity.get("engine_args") or [])
-    )
-    if nodes > 1 or tensor_parallel != 1 or pipeline_parallel != 1:
+    requirements = serving_requirements(spec)
+    engine = requirements["engine"] == "flare"
+    repo = spec["source"]["image_repository"] if engine else image_repo_from_reference(image_repo)
+    if engine:
+        gpu_mem_util, engine_args = "", []
+    else:
+        gpu_mem_util, engine_args = _gpu_mem_util_from_engine_args(list(identity.get("engine_args") or []))
+    if not engine and (nodes > 1 or tensor_parallel != 1 or pipeline_parallel != 1):
         engine_args = [
             *engine_args,
             "--tensor-parallel-size",
@@ -262,8 +247,8 @@ def spec_shell_values(
             str(pipeline_parallel),
         ]
     served_name = overlay_entry.get("served_name")
-    if not isinstance(served_name, str) or not served_name:
-        fail("overlay served_name is missing")
+    if not isinstance(served_name, str) or not served_name or served_name.startswith("-"):
+        fail("overlay served_name is missing or looks like an option")
     port = overlay_entry.get("port")
     if isinstance(port, bool) or not isinstance(port, int):
         fail("overlay port must be an integer")
@@ -274,15 +259,9 @@ def spec_shell_values(
         if isinstance(node_id, str):
             placement_node = node_id
     cache_root = overlay_entry.get("cache_root")
-    if nodes == 1:
-        topology_class = "single"
-        min_rails = "0"
-    elif ring_pattern(identity.get("container_env")):
-        topology_class = "roce-ring"
-        min_rails = "2"
-    else:
-        topology_class = "roce-full-mesh"
-        min_rails = "2"
+    placement_rules = requirements["placement"]
+    topology_class = {"single": "single", "loop": "roce-ring", "mesh": "roce-full-mesh"}[placement_rules["cabling"]]
+    min_rails = str(placement_rules["rails_per_link"])
     snapshot_revision = identity.get("snapshot_revision")
     if not isinstance(snapshot_revision, str) or not snapshot_revision:
         fail("spec identity.snapshot_revision is missing")
@@ -336,6 +315,14 @@ def spec_shell_values(
     }
     if not variables["MODEL"]:
         fail("spec identity.model_id is missing")
+    if engine:
+        defaults = requirements["defaults"]
+        from release_spec.flare import validate_api_port
+        validate_api_port(port)
+        if served_name != defaults["served_name"]["value"] or placement_node:
+            fail("Flare requires its core model name and the saved ring order")
+        variables.update(SERVING_ENGINE="flare",
+                         FLARE_RENDEZVOUS_PORT=str(requirements["constraints"]["rendezvous_port"]))
     if isinstance(cache_root, str) and cache_root:
         variables["HF_CACHE"] = cache_root
     return variables
@@ -500,7 +487,7 @@ def default_overlay() -> dict[str, Any]:
         "schema_version": OVERLAY_SCHEMA_VERSION,
         "kind": OVERLAY_KIND,
         "defaults": _overlay_entry(
-            {"port": 8000, "served_name": None, "cache_root": None, "placement": None},
+            {"port": DEFAULT_PORT, "served_name": None, "cache_root": None, "placement": None},
             path="overlay.defaults",
         ),
         "specs": {},
@@ -558,7 +545,8 @@ def overlay_for_spec(
         entry.update(overlay["specs"][spec_id])
     served = entry.get("served_name")
     if served is None:
-        served = identity_fields(spec)["model_id"]
+        served = (identity_fields(spec)["model_id"] if spec["schema_version"] == 1
+                  else serving_requirements(spec)["defaults"]["served_name"]["value"])
     return {
         "served_name": served,
         "port": entry["port"],
@@ -600,14 +588,14 @@ def cmd_shell_values(
         spec = load_release(repo_root, spec_id, releases_root=releases_root)
     selected_spec_id = spec['spec_id']
     selected_document = spec
+    document = os.environ.get('_PULSAR_SETTINGS_JSON')
     if spec['schema_version'] in (2, 3):
         from release_spec.serving import apply_overrides, load_json as load_contract_json
         override = os.environ.get('PULSAR_OVERRIDE_FILE')
+        if override and document:
+            fail('choose --settings-file or --override-file')
         if override:
             spec = apply_overrides(spec, load_contract_json(override))
-        previous = os.environ.get('PULSAR_EFFECTIVE_SPEC_ID')
-        if previous and previous != spec['spec_id']:
-            fail('effective recipe changed after selection; review the override again')
     overlay_file = (
         pathlib.Path(overlay_path)
         if overlay_path not in (None, "")
@@ -615,12 +603,34 @@ def cmd_shell_values(
     )
     overlay = load_overlay(overlay_file)
     entry = overlay_for_spec(overlay, selected_document)
+    binding = None
+    if document:
+        from scripts.launch_review import resolved_profile, profile_id
+        spec, updated = resolved_profile(selected_document, json.loads(document), entry)
+        binding = profile_id(selected_document, spec, entry)
+        if os.environ.get('_PULSAR_SETTINGS_PROFILE', binding) != binding:
+            fail('deployment changed after selection. Repeat the settings review.')
+        entry = updated
+    mode_review = None
+    if spec['schema_version'] in (2, 3):
+        from scripts.container_runtime import check_launch_policy
+        mode_review = check_launch_policy(selected_document, spec, _releases_root(repo_root, releases_root))
+        previous_review = os.environ.get('_PULSAR_MODE_REVIEW')
+        if previous_review is not None and previous_review != (mode_review or ''):
+            fail('speculative decoding review changed. Repeat the launch review.')
+        previous = os.environ.get('PULSAR_EFFECTIVE_SPEC_ID')
+        if previous and previous != spec['spec_id']:
+            fail('effective recipe changed after selection; review the override again')
     repo = image_repo_from_reference(
         image_repo or os.environ.get("VLLM_IMAGE_MAINLINE")
     )
     variables = spec_shell_values(
         spec, entry, repo, active_platform_id=active_platform_id or None
     )
+    if mode_review:
+        variables['_PULSAR_MODE_REVIEW'] = mode_review
+    if binding:
+        variables['_PULSAR_SETTINGS_PROFILE'] = binding
     variables['CONF_NAME'] = selected_spec_id
     variables['SPEC_REVIEW_STATUS'] = (selected_document.get('review') or {}).get('status') or 'not specified'
     variables['PULSAR_EFFECTIVE_SPEC_ID'] = spec['spec_id'] if spec['schema_version'] in (2, 3) else ''

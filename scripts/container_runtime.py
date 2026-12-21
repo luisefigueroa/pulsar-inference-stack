@@ -9,7 +9,7 @@ import copy
 import json
 from datetime import datetime, timezone
 import os
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 import secrets
 
@@ -17,11 +17,16 @@ from release_spec import serving
 from release_spec.memory_estimate import validate_frozen as validate_memory_estimate
 from release_spec.normalize import canonical_json_digest
 
-PLAN_SCHEMA_VERSION = 6
+PLAN_SCHEMA_VERSION = 8
 SELECTED_SPEC_LABEL = "io.pulsar.gb10.selected-spec-id"
 SPEC_LABEL = "io.pulsar.gb10.spec-id"
 PLAN_LABEL = "io.pulsar.gb10.launch-plan"
 PREFIX = "io.pulsar.gb10."
+
+
+def is_flare_plan(plan):
+    """Identify the engine of an already validated launch plan."""
+    return plan["schema_version"] in (7, 8)
 
 
 def fail(message):
@@ -87,7 +92,56 @@ def prepared_snapshots(spec, prepared, topology_id):
     return members
 
 
+_BINDING_FIELDS = ('schema_version', 'kind', 'spec_id', 'topology_id', 'snapshot_manifest_id', 'revision',
+                   'home_node_id')
+_RANK_BINDING_FIELDS = ('rank', 'node_id', 'hub_path', 'path', 'snapshot_manifest_id')
+
+
+def launch_binding(spec, prepared, topology_id):
+    """The part of a verified prepared set that a launch plan binds.
+
+    Storage verification has already checked every file; the plan needs only
+    each snapshot's identity, home and per-rank location. The result has the
+    shape validate_plan rebuilds, and its size does not grow with file count.
+    """
+    members = prepared_snapshots(spec, prepared, topology_id)
+
+    def bound(member):
+        return {**{key: member[key] for key in _BINDING_FIELDS},
+                'ranks': [{key: row[key] for key in _RANK_BINDING_FIELDS if key in row} for row in member['ranks']]}
+
+    if spec['schema_version'] == 2:
+        return bound(members['target'])
+    return {**{key: prepared[key] for key in ('schema_version', 'kind', 'spec_id', 'topology_id')},
+            'snapshots': {name: bound(member) for name, member in members.items()}}
+
+
+def check_launch_policy(selected, effective, catalog_root=None):
+    """New launches check both catalogs, even when selected with --spec-file."""
+    if selected["spec_id"] == effective["spec_id"]:
+        return
+    from release_spec import speculative_modes
+    from release_spec.decoding_lock import check_decoding
+    root = speculative_modes.ROOT / "releases"
+    active = catalog_root or os.environ.get("PULSAR_RELEASES_ROOT") or root
+    reviews = {check_decoding(selected, effective, catalog) for catalog in {root, Path(active)}}
+    reviews.discard(None)
+    if len(reviews) > 1:
+        fail("speculative decoding review changed during selection")
+    return next(iter(reviews), None)
+
+
 def build_plan(spec, selected_spec_id, facts, prepared, *, selected_spec=None):
+    plan = _build_plan(spec, selected_spec_id, facts, prepared, selected_spec=selected_spec)
+    review = check_launch_policy(plan["selected_spec"], plan["spec"])
+    if review:
+        plan["mode_review_sha256"] = review
+        plan["plan_id"] = canonical_json_digest({k: v for k, v in plan.items() if k != "plan_id"})
+    return plan
+
+
+def _build_plan(spec, selected_spec_id, facts, prepared, *, selected_spec=None):
+    """Reconstruction for observation and Stop never depends on current policy."""
     spec = serving.verify_spec(spec)
     selected_spec_id = digest(selected_spec_id, "selected_spec_id")
     selected_spec = serving.verify_spec(selected_spec if selected_spec is not None else spec)
@@ -103,7 +157,11 @@ def build_plan(spec, selected_spec_id, facts, prepared, *, selected_spec=None):
     topology = digest(facts.get("topology_id"), "topology_id")
     members = prepared_snapshots(selected_spec, prepared, topology)
     prepared = members["target"]
-    serving.snapshot_engine_args(recipe)
+    is_flare = "engine" in recipe
+    if is_flare != ("engine" in selected_spec["recipe"]):
+        fail("effective recipe cannot change the engine")
+    if not is_flare:
+        serving.snapshot_engine_args(recipe)
     if (not isinstance(prepared, dict) or prepared.get("kind") != "pulsar-prepared-set"
             or type(prepared.get("schema_version")) is not int or prepared["schema_version"] != 1):
         fail("invalid prepared-set document")
@@ -152,6 +210,9 @@ def build_plan(spec, selected_spec_id, facts, prepared, *, selected_spec=None):
             "lifecycle_action": facts.get("lifecycle_action", "dry-run")}
     if plan["lifecycle_action"] not in ("dry-run", "start", "replace"):
         fail("unknown lifecycle action")
+    if is_flare:
+        from scripts import flare_runtime
+        flare_runtime.bind(plan, facts)
     if "memory_estimate" in facts:
         plan["memory_estimate"] = validate_memory_estimate(facts["memory_estimate"], spec)
         plan["schema_version"] = 5
@@ -173,13 +234,11 @@ def build_plan(spec, selected_spec_id, facts, prepared, *, selected_spec=None):
 
 
 def validate_plan(plan):
-    if not isinstance(plan, dict) or type(plan.get("schema_version")) is not int or plan["schema_version"] not in (3, 4, 5, 6):
+    if not isinstance(plan, dict) or type(plan.get("schema_version")) is not int or plan["schema_version"] not in (3, 4, 5, 6, 7, 8):
         fail("unsupported launch-plan schema")
     spec = serving.verify_spec(plan["spec"])
-    expected_version = (6 if spec["recipe"]["container"].get("guard") else
-                        5 if "memory_estimate" in plan else spec["schema_version"] + 1)
-    if plan["schema_version"] != expected_version:
-        fail("launch-plan schema differs from spec schema")
+    # The reconstruction below chooses the unique schema for these inputs.
+    # Flare retains schema 7 for original plans and 8 for edited launches.
     if plan.get("spec_id") != spec["spec_id"]:
         fail("launch plan spec identity differs")
     body = {key: value for key, value in plan.items() if key != "plan_id"}
@@ -207,14 +266,22 @@ def validate_plan(plan):
                          for row in plan['ranks']]}
         prepared = {'schema_version':2,'kind':'pulsar-prepared-set','spec_id':plan['selected_spec_id'],
                     'topology_id':plan['topology_id'],'snapshots':snapshots}
-    rebuilt = build_plan(spec, plan["selected_spec_id"], plan, prepared, selected_spec=plan['selected_spec'])
+    rebuilt = _build_plan(spec, plan["selected_spec_id"], plan, prepared, selected_spec=plan['selected_spec'])
     # Authentication is a recorded site choice; validation never depends on the
     # current shell's secret. The value is applied only at actual launch.
     if type(plan.get("api_auth")) is not bool:
         fail("api_auth must be boolean")
-    rebuilt["api_auth"] = plan["api_auth"]
+    if "engine" not in spec["recipe"]:
+        rebuilt["api_auth"] = plan["api_auth"]
     rebuilt.pop("plan_id")
-    if rebuilt != body:
+    if "mode_review_sha256" in plan:
+        if plan["matches_selected_spec"] or "engine" in spec["recipe"] or "guard_run_id" in plan:
+            fail("unexpected speculative decoding review")
+        rebuilt["mode_review_sha256"] = digest(plan["mode_review_sha256"], "mode_review_sha256")
+    if rebuilt["schema_version"] != plan["schema_version"]:
+        fail("launch-plan schema differs from spec schema")
+    # Python equality alone would allow true in a recorded setting that expects 1.
+    if rebuilt != body or (is_flare_plan(plan) and canonical_json_digest(rebuilt) != plan["plan_id"]):
         fail("launch plan differs from its validated inputs")
     return plan
 
@@ -235,6 +302,10 @@ def rank_spec(plan, rank):
               PREFIX + "weight-owner": plan["home_node_id"], PREFIX + "weight-config": manifest["manifest_id"][:12],
               PREFIX + "model-revision": model["model_commit"], PREFIX + "model-identity-status": "manifest-verified",
               SELECTED_SPEC_LABEL: plan["selected_spec_id"], SPEC_LABEL: plan["spec_id"], PLAN_LABEL: plan["plan_id"]}
+    if "engine" in recipe:
+        from scripts import flare_runtime
+        labels[PREFIX + "engine"] = "flare"
+        return flare_runtime.rank_spec(plan, rank, labels)
     if recipe["container"].get("guard"):
         labels[PREFIX + "guard-run"] = plan["guard_run_id"]
     mounts = [{"source": row["hub_path"], "target": target, "mode": "ro"}]
@@ -250,6 +321,8 @@ def rank_spec(plan, rank):
 
 def environment(plan, rank):
     recipe = plan["spec"]["recipe"]
+    if "engine" in recipe:
+        return {}
     env = dict(item.split("=", 1) for item in recipe["container_env"])
     if len(plan["ranks"]) > 1:
         row = plan["ranks"][rank]
@@ -261,6 +334,12 @@ def environment(plan, rank):
 
 def docker_argv(plan, rank, *, detach=False, include_secrets=True):
     spec = rank_spec(plan, rank)
+    if include_secrets:
+        if is_flare_plan(plan) and plan["lifecycle_action"] != "start":
+            fail("A Flare dry run cannot start containers")
+        review = check_launch_policy(plan["selected_spec"], plan["spec"])
+        if review != plan.get("mode_review_sha256"):
+            fail("speculative decoding review changed. Repeat the launch review.")
     recipe = plan["spec"]["recipe"]
     c = recipe["container"]
     guard = c.get("guard")
@@ -289,7 +368,10 @@ def docker_argv(plan, rank, *, detach=False, include_secrets=True):
     for device in c["devices"]:
         args += ["--device", "/dev/" + device]
     for mount in spec["mounts"]:
-        args += ["-v", f"{mount['source']}:{mount['target']}:ro"]
+        if "engine" in recipe:
+            args += ["--mount", f"type=bind,src={mount['source']},dst={mount['target']},readonly"]
+        else:
+            args += ["-v", f"{mount['source']}:{mount['target']}:ro"]
     for name, value in sorted(environment(plan, rank).items()):
         args += ["-e", f"{name}={value}"]
     if len(plan['ranks']) == 1:
@@ -307,6 +389,10 @@ def docker_argv(plan, rank, *, detach=False, include_secrets=True):
                  "--health-start-period", str(health["start_period_seconds"]) + "s"]
     else:
         args.append("--no-healthcheck")
+    if "engine" in recipe:
+        from scripts import flare_runtime
+        return [*args, *flare_runtime.docker_options(plan), flare_runtime.image_reference(plan["spec"]),
+                *spec["engine_args"]]
     args += [plan["spec"]["source"]["image_repository"] + "@" + recipe["image_digest"],
              "--model", spec["model_path"], "--served-model-name", plan["served_name"],
              "--host", "0.0.0.0", "--port", str(plan["port"]), *spec["engine_args"],
@@ -383,7 +469,8 @@ def observe_rank(plan, rank, container, image):
     args = docker_argv(plan, rank, include_secrets=False)
     image_ref = plan["spec"]["source"]["image_repository"] + "@" + recipe["image_digest"]
     command = list(config.get("Cmd") or [])
-    if rank == 0 and plan["api_auth"]:
+    is_flare = "engine" in recipe
+    if rank == 0 and plan["api_auth"] and not is_flare:
         if command.count("--api-key") != 1 or command.index("--api-key") + 1 >= len(command):
             fail(f"rank {rank}: API authentication binding differs")
         text(command[command.index('--api-key') + 1], 'API credential')
@@ -401,6 +488,9 @@ def observe_rank(plan, rank, container, image):
     if len(actual) != len(actual_items) or actual != env:
         fail(f"rank {rank}: environment differs")
     mounts = container.get("Mounts") or []
+    if is_flare:
+        from scripts import flare_runtime
+        mounts = flare_runtime.check_container(plan, rank, container, image)
     if guard:
         if any(m.get('Destination') in ('/', '/proc', '/sys', '/sys/fs', '/sys/fs/cgroup')
                or str(m.get('Destination', '')).startswith('/sys/fs/cgroup/') for m in mounts):
@@ -430,7 +520,8 @@ def observe_rank(plan, rank, container, image):
     observed = container_configuration(container, image)
     c = recipe["container"]
     host=container.get('HostConfig') or {}
-    if host.get('Privileged') or host.get('CapAdd') or host.get('CapDrop') or host.get('ReadonlyRootfs'):
+    if (host.get('Privileged') or host.get('CapAdd')
+            or (not is_flare and (host.get('CapDrop') or host.get('ReadonlyRootfs')))):
         fail(f'rank {rank}: unsupported container privilege or filesystem override')
     if (host.get('CpuPeriod',0) not in (0,100000) or host.get('CpuShares',0) not in (0,1024)
             or host.get('CpusetCpus') or host.get('CpusetMems') or host.get('CpuRealtimeRuntime')
@@ -490,7 +581,11 @@ def observe_rank(plan, rank, container, image):
         r'(?i)(?:^|_)(?:TOKEN|PASSWORD|SECRET|CREDENTIAL|API_KEY|AUTHORIZATION)(?:_|$)',name) else value
         for name,value in actual.items()}
     observed['model_mounts'] = [{'source':item['Source'],'target':item['Destination'],'read_only':not item['RW']}
-                                 for item in matching]
+                                 for item in matching if not is_flare or item['Destination'] == expected['model_path']]
+    if is_flare:
+        # The complete image environment was checked above. Its values do
+        # not belong in a service observation, even with unfamiliar names.
+        observed["environment"] = dict.fromkeys(actual, "<image>")
     portable = {key: observed[key] for key in ('network_mode','ipc_mode','shm_size_bytes',
         'memory_limit_bytes','cpu_limit_nanos','restart_policy','restart_max_retries')}
     portable['ulimits'] = observed['ulimits']
@@ -508,6 +603,7 @@ def observe_rank(plan, rank, container, image):
     else:
         portable['healthcheck']=None
     return {"rank": rank, "running": True, "owned": True, "spec_id": plan["spec_id"],
+            **({"container_id": container["Id"]} if is_flare else {}),
             "image_digest": recipe["image_digest"], **({'snapshots':{name:{'snapshot_manifest_id':item['snapshot_manifest']['manifest_id']}
                 for name,item in serving.required_snapshots(plan['spec']).items()}} if plan['spec']['schema_version']==3
                 else {'snapshot_manifest_id':recipe['model']['snapshot_manifest']['manifest_id']}),

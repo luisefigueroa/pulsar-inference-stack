@@ -20,22 +20,20 @@ if str(_ROOT) not in sys.path:
 
 from model_library.configuration import effective
 from model_library.integrity import StorageError
-from scripts.terminal_format import TerminalWriter
-from scripts.topology_manifest import extract_topology, topology_has_ssh_trust
+from scripts.terminal_format import TerminalWriter, error_line
+from scripts.topology_manifest import (
+    TopologyPlatformError, extract_topology, load_json, topology_has_ssh_trust, validate_manifest,
+)
 
 KIND = "pulsar-setup-status"
 SCHEMA_VERSION = 1
 SPEC_FILENAME = re.compile(r"^[0-9a-f]{64}\.json$")
-# The next setup step, as the home menu labels it. Guided setup confirms
-# membership and records SSH identities in one sequence, and records only the
-# identities when membership is already saved, so one choice covers both.
-# Saved membership that is invalid cannot be set up again: the way out is
-# to start over.
+# Guided setup reuses saved membership when only SSH identities remain.
 ACTIONS = {
     "set-up-topology": "Set up this cluster…",
-    "enroll-ssh-trust": "Set up this cluster…",
+    "enroll-ssh-trust": "Complete SSH setup…",
 }
-FORGET_LABEL = "Start over: forget this cluster…"
+FORGET_LABEL = "Forget invalid cluster configuration…"
 
 
 def topology_file(repo: Path) -> Path:
@@ -52,27 +50,32 @@ def catalog_spec_count(repo: Path) -> int:
     return sum(1 for path in releases.iterdir() if path.is_file() and SPEC_FILENAME.fullmatch(path.name))
 
 
+def local_membership(nodes: list[dict]) -> bool:
+    """A verified cluster needs no remote connection only when its sole endpoint is local."""
+    return len(nodes) == 1 and nodes[0].get("ssh_host") == "local"
+
+
 def _topology_view(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {"status": "missing", "nodes": None, "trust": "not-enrolled"}
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
-        topology = extract_topology(document)
-        identity = topology.get("topology_id")
-        nodes = topology.get("nodes")
-        if not isinstance(identity, str) or not identity:
-            raise ValueError("topology_id missing")
-        if not isinstance(nodes, list) or not nodes:
-            raise ValueError("nodes missing")
-        count = len(nodes)
-        if count > 1 and topology_has_ssh_trust(topology):
+        # Validate saved membership even when there is no remote machine.
+        topology = extract_topology(load_json(path))
+        validate_manifest(topology, require_verified=True)
+        nodes = topology["nodes"]
+        if topology_has_ssh_trust(topology):
             trust = "enrolled"
-        elif count > 1:
-            trust = "not-enrolled"
-        else:
+        elif local_membership(nodes):
+            # Local operations need no SSH. Guided setup and topology check
+            # still require explicit enrollment to report success.
             trust = "not-required"
-        return {"status": "confirmed", "nodes": count, "trust": trust}
-    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError, KeyError):
+        else:
+            trust = "not-enrolled"
+        return {"status": "confirmed", "nodes": len(nodes), "trust": trust}
+    except TopologyPlatformError:
+        # A broken platform reference is not a reason to forget membership.
+        raise
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {"status": "invalid", "nodes": None, "trust": "not-enrolled"}
 
 
@@ -125,12 +128,14 @@ def render_text(
     *,
     writer: TerminalWriter | None = None,
     width: int | None = None,
+    home: bool = False,
 ) -> None:
     out = writer or TerminalWriter(width=width)
     topology = document["topology"]["status"]
     if topology == "confirmed":
         nodes = document["topology"]["nodes"]
-        topology_text = f"{nodes} node" if nodes == 1 else f"{nodes} nodes"
+        unit = "machine" if home else "node"
+        topology_text = f"{nodes} {unit}{'' if nodes == 1 else 's'}"
     elif topology == "invalid":
         topology_text = "invalid"
     else:
@@ -171,13 +176,20 @@ def render_text(
         out.emit(catalog, initial_indent="  ", subsequent_indent="  ")
         return
     out.emit("Setup", role="heading")
-    out.field("Topology", topology_text, indent=2)
-    out.field("SSH trust", trust, indent=2)
+    if home:
+        out.field("Cluster", topology_text, indent=2)
+        out.field("SSH", "setup incomplete" if topology == "confirmed" else "after membership", indent=2)
+    else:
+        out.field("Topology", topology_text, indent=2)
+        out.field("SSH trust", trust, indent=2)
     out.field("Archives", archives, indent=2)
     out.field("Catalog", catalog, indent=2)
     out.blank()
     if topology == "confirmed":
-        out.emit("Cluster membership is confirmed; SSH trust is not enrolled.")
+        if home:
+            out.emit("Membership is saved. Review and record the SSH identities to finish setup.")
+        else:
+            out.emit("Cluster membership is confirmed; SSH trust is not enrolled.")
     elif topology == "invalid":
         out.emit("Saved cluster membership is invalid, and setup cannot replace it. Starting over keeps a "
                  "private backup copy, and model files, archives and records stay.")
@@ -194,7 +206,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--format", choices=("text", "json"), default="text")
     parser.add_argument("--width", type=int)
     args = parser.parse_args(argv)
-    document = build(args.repo_root)
+    try:
+        document = build(args.repo_root)
+    except TopologyPlatformError as exc:
+        error_line(exc, tag="setup status")
+        return 1
     if args.format == "json":
         json.dump(document, sys.stdout, sort_keys=True)
         sys.stdout.write("\n")

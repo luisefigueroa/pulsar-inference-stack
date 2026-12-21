@@ -10,6 +10,9 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from release_spec import catalog_policy, launch_settings, flare, flare_requirements as requirements
+from release_spec.schema import FLARE_PLAN_KIND
+from release_spec.serving_requirements import FLARE_ACCESS, SCHEMA_VERSION as REQUIREMENTS_VERSION
 from release_spec.serving import SUPPORTED_SPEC_SCHEMAS
 from release_spec.contribution import APPROVED_POLICY_DIGEST
 from release_spec.baseline_policy import SUPPORTED_POLICY_DIGESTS
@@ -57,6 +60,13 @@ def contract() -> dict:
         'schema_version': 2,
         'kind': 'pulsar-stack-integration-contract',
         'cli_contract_versions': [1],
+        'acquisition_recovery': {
+            'schema_version': 1, 'actions': ['recover', 'discard'],
+            'record_only_cleanup': True,
+            'record_only_plan_kind': 'pulsar-acquisition-record-cleanup-plan',
+            'plan_kind': 'pulsar-acquisition-recovery-plan',
+            'result_kinds': ['pulsar-acquisition-result', 'pulsar-acquisition-discarded'],
+        },
         'draft_schema_versions': [1, 2],
         'spec_schema_versions': list(SUPPORTED_SPEC_SCHEMAS),
         'historical_spec_schema_versions': [1],
@@ -65,6 +75,59 @@ def contract() -> dict:
         'run_record_schema_versions': [3, 4],
         'memory_estimate_schema_versions': [1],
         'serving_guard_schema_versions': [1, 2],
+        'serving_engines': {'vllm': {'default': True, 'spec_schema_versions': [2, 3],
+                                     'launch_settings': {
+                                         'schema_version': launch_settings.SCHEMA_VERSION, 'kind': launch_settings.KIND,
+                                         'file_option': '--settings-file', 'review_option': '--settings-id',
+                                         'operations': ['start', 'resources'],
+                                         'fields': sorted(set(launch_settings.FLAGS) | launch_settings.SITE
+                                                          | {'speculative_decoding'}),
+                                         'cache_modes': ['auto', 'bytes_per_gpu'],
+                                         'speculative_decoding': 'reviewed_pair_only'},
+                                     'catalog_supported': catalog_policy.CATALOG_SUPPORTED['vllm']},
+                            'flare': {'default': False, 'version': flare.VERSION, 'stage': 'prototype',
+                                      'supported_versions': list(flare.SUPPORTED_VERSIONS),
+                                      'spec_schema_versions': [2], 'launch_plan_schema_version': 7,
+                                      'launch_plan_schema_versions': [7, 8],
+                                      'launch_settings': {
+                                          'kind': launch_settings.KIND, 'schema_version': launch_settings.SCHEMA_VERSION,
+                                          'file_option': '--settings-file', 'preview_only': False,
+                                          'operations': ['flare.check', 'start', 'resources'], 'review_option': '--settings-id',
+                                          'fields': ['api_port', 'kv_cache', 'max_concurrency'],
+                                          'cache_modes': list(flare.CACHE_MODES), 'cache_scope': 'shared_tokens',
+                                          'kv_cache_limit_schema_version': flare.CACHE_SCHEMA_VERSION,
+                                          'changed_plan_schema_version': 8},
+                                      'freeze_options': ['--engine', '--draft', '--manifest', '--publisher', '--inspection'],
+                                      'geometry': dict(flare.GEOMETRY), 'placement': 'saved-ring',
+                                      'operations': ['spec.freeze', 'start', 'observe', 'inventory', 'status', 'logs', 'stop', 'resources',
+                                                     'model.prepare', 'model.info', 'model.check', 'flare.check', 'image.stage'],
+                                      'spec_check': {'operation': 'flare.check', 'selector': '--spec',
+                                                     'spec_file_option': '--spec-file', 'kind': flare.SPEC_CHECK_KIND,
+                                                     'schema_version': flare.SPEC_CHECK_SCHEMA_VERSION},
+                                      'image_stage': {'operation': 'image.stage', 'selector': 'SPEC',
+                                                      'review_option': '--plan-id',
+                                                      'sources': ['--pull', '--export-tag']},
+                                      'snapshot_access': dict(FLARE_ACCESS),
+                                      'grant_review': {'option': '--review-token', 'field': 'review_token',
+                                                       'required': False},
+                                      'prerequisites': {
+                                          'schema_version': 1, 'offline': 'spec.plan', 'host_inspection': 'flare.check',
+                                          'site_inspection': {'operation': 'flare.check', 'option': '--check-site',
+                                                              'schema_version': requirements.SITE_SCHEMA_VERSION,
+                                                              'metadata_only': True},
+                                          'preparation_preview': 'model.prepare', 'launch_preflight': 'start'},
+                                      'catalog_supported': catalog_policy.CATALOG_SUPPORTED['flare'],
+                                      'replace_supported': False}},
+        'engine_previews': {'flare': {'version': flare.VERSION, 'schema_version': flare.SCHEMA_VERSION,
+                                      'supported_versions': list(flare.SUPPORTED_VERSIONS),
+                                      'draft_kind': flare.DRAFT_KIND, 'kind': flare.PREVIEW_KIND,
+                                      'plan_kind': FLARE_PLAN_KIND, 'plan_schema_version': flare.PLAN_SCHEMA_VERSION,
+                                      'node_report_kind': flare.NODE_REPORT_KIND,
+                                      'node_report_schema_version': flare.NODE_REPORT_SCHEMA_VERSION,
+                                      'check_kind': flare.CHECK_KIND, 'check_schema_version': flare.CHECK_SCHEMA_VERSION,
+                                      'image_stage': {'operation': 'image.stage', 'selector': '--flare-plan',
+                                                      'mode': 'named-export'},
+                                      'launch_supported': False}},
         # Only completed, tested operations are advertised during the rollout.
         'operations': ['contract', 'spec.example', 'spec.freeze', 'spec.verify', 'spec.show', 'spec.compare',
                        'policy.show', 'evidence.measurement', 'evidence.evaluate', 'evidence.verify',
@@ -74,12 +137,14 @@ def contract() -> dict:
                        'guarded.template', 'guarded.validate', 'guarded.run', 'guarded.stop', 'guarded.reconcile',
                        'image.check', 'image.stage', 'models.list', 'models.show', 'model.check', 'model.budget',
                        'model.files', 'inventory', 'doctor', 'topology.show', 'topology.check', 'topology.detect',
-                       'ssh-trust.check', 'configure.archive-root.show'],
+                       'ssh-trust.check', 'configure.archive-root.show', 'spec.preview', 'spec.plan', 'flare.check'],
         'baseline_policy_digest': APPROVED_POLICY_DIGEST,  # Legacy baseline-v1 field.
         'baseline_policies': dict(SUPPORTED_POLICY_DIGESTS),
         'catalog': {
             'authority': 'workbench-maintainer',
-            'required_checks': ['spec-schema', 'filename-spec-id', 'privacy'],
+            'admission_schema_version': 1,
+            'serving_requirements_schema_version': REQUIREMENTS_VERSION,
+            'required_checks': ['spec-schema', 'filename-spec-id', 'privacy', 'engine-policy'],
             'state_gate': False,
             'review_gate': False,
             'evidence_gate': False,

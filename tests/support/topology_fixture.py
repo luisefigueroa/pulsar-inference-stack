@@ -220,11 +220,58 @@ def double_main():
     if not root.is_absolute() or not root.is_relative_to(Path('/tmp')):
         raise RuntimeError('fixture requires an absolute temporary root')
     tool, args = Path(sys.argv[0]).name, sys.argv[1:]
+    failed = os.environ.get('TOPOLOGY_REVIEW_FAILURE')
+    if failed:
+        confirmed = (root/'confirmed').exists()
+        if tool == 'gum' and args[:1] == ['confirm']:
+            (root/'confirmed').touch()
+        if tool == 'python3' and args[:1] == [str(ROOT/'scripts/setup_steps.py')]:
+            if args[1] == 'trust-state':
+                if failed == 'empty state':
+                    return 0
+                if failed == 'changed proposal' and confirmed and args[2] != str(root/'topology.json'):
+                    # Change the staged membership after the operator reviewed it.
+                    Path(args[2]).write_text('{}')
+                if failed == 'recheck' and confirmed:
+                    return 130
+            if args[1] == 'identities':
+                if failed == 'incomplete proposal':
+                    args[3] = str(root/'incomplete.json')
+                if failed == 'no fingerprints' and '--question' not in args:
+                    return 0
+                if failed == 'question' and '--question' in args:
+                    return 130
+        if (tool == 'python3' and args[:1] == ['-c'] and 'topology_id' in args[1]
+                and failed == 'before write' and confirmed):
+            return 130
+        if tool == 'ssh' and '--identity-only' in args[-1] and failed == 'identity' and confirmed:
+            return 130
+        if (tool == 'python3' and args[:2] == [str(ROOT/'scripts/topology_manifest.py'), 'rows']
+                and failed == 'partial' and confirmed):
+            # A readable header and only one machine from a larger membership.
+            rows = subprocess.check_output([sys.executable, *args], text=True)
+            print(*rows.splitlines()[:2], sep='\n')
+            return 0
+    if (tool == 'python3' and len(args) >= 2 and args[0] == str(ROOT/'scripts/topology_manifest.py')
+            and os.environ.get('_PULSAR_MENU_FORGET') == '1'
+            and args[1] == os.environ.get('TOPOLOGY_INTERRUPT_FORGET_READ')):
+        return 130
+    if tool == 'python3' and os.environ.get('TOPOLOGY_EMPTY_FORGET_MACHINES'):
+        if args[:2] == [str(ROOT/'scripts/topology_manifest.py'), 'rows']:
+            return 0
+    if tool == 'python3' and os.environ.get('TOPOLOGY_WRONG_FORGET_REPLY'):
+        if args[:2] == [str(ROOT/'scripts/topology_forget.py'), 'apply']:
+            print(json.dumps({"result": "planned", "backup": "unrelated"}))
+            return 0
+    if tool == 'python3' and args[:2] == [str(ROOT/'scripts/topology_forget.py'), 'render']:
+        if '--menu' in args and os.environ.get('TOPOLOGY_EMPTY_FORGET_REVIEW'):
+            return 0
     if tool == 'python3' and args and args[0] == str(ROOT/'scripts/topology_ssh_trust.py'):
         # Keep the real trust checker, but its sys.executable local subprocess
         # must use a synthetic identity probe, never inspect this host's keys.
         args[args.index('--probe')+1] = str(root/'local-identity-probe.py')
-    if tool == 'python3' and (not args or args[0] != str(ROOT/'scripts/probe-node.py')):
+    flare_local = args[:2] == ['-I', '-B'] and len(args) == 4 and Path(args[2]).name == 'flare_node.py'
+    if tool == 'python3' and not flare_local and (not args or args[0] != str(ROOT/'scripts/probe-node.py')):
         os.execv(sys.executable, [sys.executable, *args])
     with (root/'calls.jsonl').open('a') as stream:
         stream.write(json.dumps([tool, args])+'\n')
@@ -235,19 +282,25 @@ def double_main():
     if tool == 'gum':
         calls = [json.loads(line) for line in (root/'calls.jsonl').read_text().splitlines()]
         if args[:1] == ['choose']:
-            lines = sys.stdin.read().splitlines()
+            data = sys.stdin.read()
+            # Grouped choices may include newlines before their hidden index.
+            lines = data.split('\x1e') if '--input-delimiter=\x1e' in args else data.splitlines()
             # The header's last line is the key hint; the rows above it are the
             # title, which scripts/ui.sh wraps to the terminal's width.
             def title(logged):
                 return ' '.join(logged[logged.index('--header')+1].rsplit('\n', 1)[0].split())
             header = title(args)
+            # Route by the current menu. Keep the full path for the visit log
+            # and the assertions that check each step.
+            menu = header.rsplit(' › ', 1)[-1]
             # A comma-separated choice list answers successive visits to one menu.
             choice_env = {'Pulsar Inference Stack': 'TOPOLOGY_GUM_HOME',
                           'Cluster': 'TOPOLOGY_GUM_CLUSTER',
                           'Help and troubleshooting': 'TOPOLOGY_GUM_HELP',
-                          'Advanced: single operations': 'TOPOLOGY_GUM_ADVANCED',
                           'Review discovered machines': 'TOPOLOGY_GUM_REVIEW',
-                          'Change membership': 'TOPOLOGY_GUM_CHANGE'}.get(header, 'TOPOLOGY_GUM_CHOICE')
+                          'Setup complete': 'TOPOLOGY_GUM_COMPLETE',
+                          'Archive storage': 'TOPOLOGY_GUM_ARCHIVES',
+                          'Change membership': 'TOPOLOGY_GUM_CHANGE'}.get(menu, 'TOPOLOGY_GUM_CHOICE')
             choices = os.environ.get(choice_env, '0').split(',')
             with (root/'menus.jsonl').open('a') as stream:
                 stream.write(json.dumps([header, lines])+'\n')
@@ -280,6 +333,11 @@ def double_main():
         # exit-status list answers successive confirmations.
         if os.environ.get('TOPOLOGY_CONCURRENT_SAVE') == '1' and args[-1].startswith('Save cluster membership with '):
             (root/'topology.json').write_bytes((root/'concurrent-topology.json').read_bytes())
+        if args[-1].startswith("Record these SSH identities?"):
+            if os.environ.get("TOPOLOGY_CHANGE_AT_TRUST") == "membership":
+                (root / "topology.json").write_bytes((root / "concurrent-topology.json").read_bytes())
+            elif os.environ.get("TOPOLOGY_CHANGE_AT_TRUST") == "config":
+                (root / "ssh-config").write_text("updated while reviewing")
         answers = os.environ.get('TOPOLOGY_CONFIRM_RC', '1').split(',')
         visits = sum(1 for name, logged in calls if name == 'gum' and logged[:1] == ['confirm']) - 1
         return int(answers[min(visits, len(answers)-1)])
@@ -298,11 +356,21 @@ def double_main():
         if str(rank) in os.environ.get('TOPOLOGY_UNREACHABLE', '').split(','):
             return 255
         command = args[-1]
+        if os.environ.get('TOPOLOGY_FLARE_EXPORT') and command == 'true':
+            return 0
+        if os.environ.get('TOPOLOGY_FLARE_EXPORT') and command.startswith('docker '):
+            return flare_docker_double(root, rank, shlex.split(command)[1:])
         if command.startswith('python3 '): action = 'python3'
         elif command.startswith('ping '): action = 'ping'
         elif command.startswith('docker ps '): action = 'docker'
         else: raise RuntimeError('unexpected remote operation')
     if action == 'python3':
+        if flare_local or tool == 'ssh' and args[-1].startswith('python3 -I -B - '):
+            if tool == 'ssh':
+                sys.stdin.read()
+            body = (root/f'flare-{rank}.json').read_text()
+            print(body)
+            return 1 if str(rank) == os.environ.get('TOPOLOGY_HOST_ERROR') else 0
         # A node that did not answer discovery but answers later queries.
         if (tool == 'ssh' and str(rank) in os.environ.get('TOPOLOGY_PROBE_UNREACHABLE', '').split(',')
                 and '--identity-only' not in args[-1]):
@@ -325,10 +393,73 @@ def double_main():
         words = args if tool == 'ping' else [word for word in shlex.split(args[-1])[1:] if not word.startswith(('>', '2>'))]
         return ping_double(root, rank, words)
     elif action == 'docker':
+        if os.environ.get('TOPOLOGY_FLARE_EXPORT'):
+            return flare_docker_double(root, rank, args)
         counter = root / 'docker-count'
         count = int(counter.read_text()) + 1 if counter.exists() else 1
         counter.write_text(str(count))
+        if count == int(os.environ.get('TOPOLOGY_DOCKER_INTERRUPT_AT', '0')):
+            return 130
+        if count == int(os.environ.get('TOPOLOGY_PARTIAL_DOCKER_AT', '0')):
+            print('fixture-container')
+            return 1
+        if count > int(os.environ.get('TOPOLOGY_DOCKER_UNAVAILABLE_AFTER', '1000000')):
+            return 1
         active_after = int(os.environ.get('TOPOLOGY_ACTIVE_AFTER', '1000000'))
         if os.environ.get('TOPOLOGY_ACTIVE') == str(rank) or count > active_after:
             print('fixture-container')
+    return 0
+
+
+def flare_docker_double(root, rank, args):
+    """Allow a named export or the exact fixture digest, with synthetic readback."""
+    mode = os.environ['TOPOLOGY_FLARE_EXPORT']
+    tag = 'example/flare:verified'
+    if args[:1] == ['info']:
+        return 0
+    if args[:3] == ['image', 'inspect', '--format']:
+        doc = json.loads((root/f'flare-{rank}.json').read_text())
+        if doc['image_status'] == 'inspected' and args[-1] in doc['image']['RepoDigests']:
+            print(json.dumps(doc['image']))
+            return 0
+        if doc['image_status'] == 'digest_only' and args[-1].startswith('sha256:'):
+            print(json.dumps(dict(Id=args[-1], Architecture='arm64', RepoTags=['mirror:local'])))
+            return 0
+        return 1
+    if args[:1] == ['pull']:
+        image = json.loads((root/'registry.json').read_text())
+        if args != ['pull', image['RepoDigests'][0]]:
+            raise RuntimeError('unexpected registry reference')
+        with (root/'pulled').open('a') as stream:
+            print(rank, file=stream)
+        target = root/f'flare-{rank}.json'
+        host = json.loads(target.read_text())
+        host.update(image=image, image_status='inspected')
+        target.write_text(json.dumps(host))
+        return 0
+    source = json.loads((root/'flare-0.json').read_text())['image']
+    if rank == 0 and args == ['image', 'inspect', source['RepoDigests'][0], tag]:
+        tagged = dict(source)
+        if mode == 'drift' and (root/'loaded').exists():
+            tagged['Id'] = 'sha256:' + 'e'*64
+        if mode == 'wrong-tag-config':
+            tagged['Config'] = dict(source['Config'], User='root')
+        print(json.dumps([source, tagged]))
+    elif rank and args == ['image', 'ls', '--all', '--quiet', '--no-trunc', tag]:
+        if mode == f'collision-{rank}':
+            print('sha256:' + 'f'*64)
+    elif rank == 0 and args == ['save', tag]:
+        print('verified export')
+    elif rank and args == ['load']:
+        if sys.stdin.read().strip() != 'verified export':
+            return 1
+        with (root/'loaded').open('a') as stream:
+            print(rank, file=stream)
+        if mode != 'lost-reference':
+            target = root/f'flare-{rank}.json'
+            host = json.loads(target.read_text())
+            host.update(image=source, image_status='inspected')
+            target.write_text(json.dumps(host))
+    else:
+        raise RuntimeError('unexpected image operation')
     return 0

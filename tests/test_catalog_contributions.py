@@ -102,9 +102,6 @@ class CatalogContributions(unittest.TestCase):
             draft['schema_version'] = version
             if version == 2:
                 draft['recipe']['required_snapshots'] = {}
-            # freeze emits a current-schema spec from either draft version, so both need the catalog flags
-            draft['recipe']['engine_args'] += ['--enable-auto-tool-choice', '--tool-call-parser', 'example_tools',
-                                               '--reasoning-parser', 'example_reasoning']
             spec = serving.freeze(draft, manifest if version == 1 else {'target': manifest})
             with self.subTest(schema=spec['schema_version']), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
@@ -119,9 +116,7 @@ class CatalogContributions(unittest.TestCase):
                 self.assertEqual(json.loads(path.read_bytes())['state'], 'candidate')
                 self.assertFalse((root / 'results').exists())
 
-    def test_catalog_member_without_parser_arguments_is_rejected(self):
-        # Every current catalog member must declare the tool-choice and parser engine
-        # arguments; schema-1 history (the fixture above) is readable but not re-admitted.
+    def test_auto_tool_choice_without_tool_parser_is_rejected(self):
         from release_spec import serving
         from release_spec.catalog_policy import CatalogPolicyError
         fixtures = ROOT / 'tests/fixtures/contracts'
@@ -129,6 +124,7 @@ class CatalogContributions(unittest.TestCase):
         draft = json.loads((fixtures / 'draft.json').read_text())
         draft['schema_version'] = 2
         draft['recipe']['required_snapshots'] = {}
+        draft['recipe']['engine_args'].append('--enable-auto-tool-choice')
         spec = serving.freeze(draft, {'target': manifest})
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

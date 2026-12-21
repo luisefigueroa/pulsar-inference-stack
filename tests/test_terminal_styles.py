@@ -90,6 +90,16 @@ class Cards(unittest.TestCase):
         self.assertIn("\x1b[1;94mFirst request:\x1b[0m\n\x1b[36mcurl --fail-with-body", styled)
 
 
+class DecisionRows(unittest.TestCase):
+    def test_styles_do_not_count_but_wrapped_literals_and_wide_names_do(self):
+        from scripts.terminal_format import screen_rows
+        self.assertEqual(screen_rows("\x1b[1m12345\x1b[0m\n\nok", 5), 3)
+        self.assertEqual(screen_rows("/" + "a" * 160, 80), 3)
+        self.assertEqual(screen_rows("1234界1234", 5), 3)
+        with self.assertRaises(ValueError):
+            screen_rows("one\x1b[2Jtwo", 80)
+
+
 class SameAsCommands(unittest.TestCase):
     """A command under Same as pastes as it is shown at every width."""
 
@@ -132,6 +142,21 @@ class SameAsCommands(unittest.TestCase):
         self.assertEqual(lines, ["  ./pulsar model move abababababab \\",
                                  "    --to '/mnt/Bob'\"'\"'s models' --yes"])
         self.assertEqual(shlex.split(" ".join(line.removesuffix(" \\") for line in lines)), argv)
+
+    def test_pager_width_keeps_a_machine_argument_together_on_a_32_column_terminal(self):
+        from scripts.terminal_format import TerminalWriter
+        self.assertEqual(TerminalWriter(width=28).width, 32)
+        argv = ["./pulsar", "start", "abababababab", "--node", "spark-1", "--dry-run"]
+        for style in ("always", "never"):
+            result = subprocess.run([sys.executable, "-m", "scripts.terminal_format", "--same-as", shlex.join(argv)],
+                                    cwd=ROOT, text=True, capture_output=True, timeout=60,
+                                    env=environment(COLUMNS="28", PULSAR_COLOR=style))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = ANSI.sub("", result.stdout).splitlines()
+            self.assertTrue(all(len(line) <= 28 for line in lines), lines)
+            self.assertTrue(all(line.endswith(" \\") for line in lines[:-1]))
+            text = " ".join(line.removesuffix(" \\") for line in lines)
+            self.assertEqual(shlex.split(text.removeprefix("Same as: ")), argv)
 
     def test_the_shell_menus_print_it_the_same_way_styled_or_plain(self):
         command = "./pulsar start abababababab --placement-nodes node-a,node-b,node-c,node-d --dry-run"

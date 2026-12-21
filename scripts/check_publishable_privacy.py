@@ -18,6 +18,7 @@ PUBLISHABLE_PREFIXES = (
     "results/",
     "bench/results/",
     "releases/",
+    "policy/",
 )
 PUBLISHABLE_EXACT = {"README.md", "SECURITY.md", "catalog-removals.json"}
 REDACTED_VALUES = {
@@ -160,7 +161,7 @@ def _staged_files(repo_root: pathlib.Path) -> list[tuple[str, bytes]]:
         "diff",
         "--cached",
         "--name-only",
-        "--diff-filter=ACMR",
+        "--diff-filter=ACMRT",
         "-z",
     )
     files: list[tuple[str, bytes]] = []

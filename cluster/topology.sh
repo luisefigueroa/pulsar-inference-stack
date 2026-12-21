@@ -66,6 +66,10 @@ load_cluster_topology() {
   _cluster_topology_reset
 
   if [ ! -f "$CLUSTER_TOPOLOGY_FILE" ]; then
+    if [ -n "${_PULSAR_SERVE_TOPOLOGY:-}" ]; then
+      echo "topology: the reviewed cluster is unavailable. Review a new plan." >&2
+      return 1
+    fi
     # No confirmed membership. Standalone single-node operation only;
     # legacy HEAD_IP/WORKER_IP environment variables never construct topology.
     CLUSTER_TOPOLOGY_LOADED=1
@@ -73,10 +77,11 @@ load_cluster_topology() {
   fi
 
   local rows
-  if ! rows=$(python3 "$_topology_repo/scripts/topology_manifest.py" rows "$CLUSTER_TOPOLOGY_FILE"); then
+  rows=$(python3 "$_topology_repo/scripts/topology_manifest.py" rows "$CLUSTER_TOPOLOGY_FILE") || {
+    [ "$?" != 130 ] || return 130
     echo "topology: invalid manifest $CLUSTER_TOPOLOGY_FILE" >&2
     return 1
-  fi
+  }
 
   local kind a b c d e f g h
   while IFS=$'\t' read -r kind a b c d e f g h; do
@@ -114,13 +119,22 @@ load_cluster_topology() {
     return 1
   fi
 
+  # The manifest loader validates this digest over all ordered nodes and links.
+  # Compare the actual rows this command will use, including after a lock wait.
+  if [[ -n ${_PULSAR_SERVE_TOPOLOGY:-} && $CLUSTER_TOPOLOGY_ID != "$_PULSAR_SERVE_TOPOLOGY" ]]; then
+    _cluster_topology_reset
+    echo "topology: the reviewed cluster changed. Review a new plan." >&2
+    return 1
+  fi
+
   if [ "$CLUSTER_TOPOLOGY_SSH_TRUSTED" = 1 ]; then
-    if ! python3 "$_topology_repo/scripts/topology_manifest.py" \
+    python3 "$_topology_repo/scripts/topology_manifest.py" \
         validate-ssh-config "$CLUSTER_TOPOLOGY_FILE" \
-        "$CLUSTER_SSH_CONFIG_FILE"; then
+        "$CLUSTER_SSH_CONFIG_FILE" || {
+      [ "$?" != 130 ] || return 130
       echo "topology: trusted SSH configuration is unavailable or stale" >&2
       return 1
-    fi
+    }
   fi
 
   CLUSTER_TOPOLOGY_LOADED=1

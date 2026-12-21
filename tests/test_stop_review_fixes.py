@@ -34,6 +34,99 @@ class Cluster(unittest.TestCase):
         self.cluster = ServiceCluster(Path(self.enterContext(tempfile.TemporaryDirectory())))
 
 
+class InterruptedOwnership(Cluster):
+    def test_stop_all_never_proceeds_to_the_next_machine_after_interruption(self):
+        c = self.cluster
+        plans = [c.plan(*c.spec(1, variant=index), [index]) for index in (3, 0)]
+        for plan in plans:
+            c.run(plan)
+        for operation in ('ps', 'sweep', 'inspect', 'rm'):
+            with self.subTest(operation=operation):
+                result = c.pulsar('stop', '--all', '--yes', SERVICE_FAIL_NODE=c.node_id(3),
+                                  SERVICE_FAIL_AT=operation)
+                self.assertEqual(c.removed(), [])
+                self.assertTrue(all(c.recorded(plan) for plan in plans))
+                self.assertEqual(result.returncode, 130, result.stderr)
+
+    def test_interrupted_final_check_keeps_the_record_for_a_retry(self):
+        c = self.cluster
+        spec, manifest = c.spec(2)
+        plan = c.plan(spec, manifest, [2, 0])
+        c.run(plan)
+        result = c.pulsar('stop', spec['spec_id'], SERVICE_FAIL_NODE=c.node_id(0), SERVICE_FAIL_AT='absence')
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertFalse(c.remaining())
+        self.assertTrue(c.recorded(plan))
+        self.assertEqual(c.pulsar('stop', spec['spec_id']).returncode, 0)
+        self.assertFalse(c.recorded(plan))
+
+    def test_a_listed_id_that_cannot_be_inspected_is_not_absent(self):
+        c = self.cluster
+        spec, manifest = c.spec(2)
+        plan = c.plan(spec, manifest, [2, 0])
+        c.run(plan)
+        for node in (0, 2):
+            for status in (1, 130):
+                with self.subTest(node=node, status=status):
+                    result = c.pulsar('stop', spec['spec_id'], SERVICE_FAIL_NODE=c.node_id(node),
+                                      SERVICE_FAIL_AT='inspect', SERVICE_FAIL_STATUS=str(status))
+                    self.assertEqual(c.removed(), [])
+                    self.assertTrue(c.recorded(plan))
+                    self.assertEqual(result.returncode, status, result.stderr)
+
+    def check_interruption(self, *, order, stop_all, fail_in='container_all_candidate_is_safe'):
+        c = self.cluster
+        spec, manifest = c.spec(len(order))
+        plans = [c.plan(spec, manifest, order)]
+        c.run(plans[0])
+        if stop_all:
+            # An interrupted remote sweep must also leave the local machine alone.
+            plans.append(c.plan(*c.spec(1, variant=1), [0]))
+            c.run(plans[-1])
+        hook = c.root / 'interrupt.sh'
+        mark = c.root / 'interrupted'
+        hook.write_text(r'''
+. "$SERVICE_REPO/scripts/lib.sh"
+python3() {
+  command python3 "$@" || return $?
+  [ ! -e "$INTERRUPTED" ] || return 0
+  # Interrupt the selected read once, after the command printed its result.
+  case "${FUNCNAME[1]:-}" in
+    container_ownership_fields) [ "${FUNCNAME[2]:-}" = "$FAIL_IN" ] || return 0 ;;
+    recorded_service_ownership|container_launch_plan_field) [ "${FUNCNAME[1]}" = "$FAIL_IN" ] || return 0 ;;
+    *) return 0 ;;
+  esac
+  touch "$INTERRUPTED"
+  return 130
+}
+''')
+        args = ('--all', '--yes') if stop_all else (spec['spec_id'],)
+        result = c.pulsar('stop', *args, BASH_ENV=str(hook), SERVICE_REPO=str(ROOT),
+                          INTERRUPTED=str(mark), FAIL_IN=fail_in)
+        self.assertTrue(mark.exists(), result.stderr)
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(c.removed(), [])
+        self.assertTrue(all(c.recorded(plan) for plan in plans))
+
+    def test_named_stop_preserves_an_interrupted_label_check(self):
+        self.check_interruption(order=[0], stop_all=False)
+
+    def test_stop_all_leaves_later_containers_after_an_interrupted_local_check(self):
+        self.check_interruption(order=[0], stop_all=True)
+
+    def test_stop_all_leaves_later_machines_after_an_interrupted_remote_check(self):
+        self.check_interruption(order=[3], stop_all=True)
+
+    def test_stop_all_does_not_consume_fields_from_an_interrupted_read(self):
+        self.check_interruption(order=[0], stop_all=True, fail_in='remove_all_stack_managed_local')
+
+    def test_stop_all_aborts_when_the_saved_ownership_check_is_interrupted(self):
+        self.check_interruption(order=[3], stop_all=True, fail_in='recorded_service_ownership')
+
+    def test_named_stop_keeps_both_recorded_ranks_when_the_label_read_is_interrupted(self):
+        self.check_interruption(order=[2, 1], stop_all=False, fail_in='container_launch_plan_field')
+
+
 class StopReadsTheRecordsUnderItsLock(Cluster):
     def test_a_record_saved_between_the_two_reads_is_stopped_on_its_nodes(self):
         import json

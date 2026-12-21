@@ -18,6 +18,7 @@ whether a Pulsar service runs and passes the answers to `render` and `apply`.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -113,13 +114,15 @@ def plan(repo_root: Path, topology: Path, ssh_config: Path, overlay: Path) -> di
     for name in (saved_observations.INVENTORY_NAME, saved_observations.BUDGET_NAME,
                  saved_observations.CHANGES_NAME):
         paths[name] = saved_observations.record_path(repo_root, name)
-    status, nodes = _membership(topology)
     remove = []
     for name, label in REMOVED:
         path = Path(paths[name])
         digest = _digest(path)
         remove.append({"name": name, "label": label, "path": str(path), "present": digest is not None,
                        "sha256": digest})
+    # The names shown for confirmation must describe the membership we hashed.
+    status, nodes = _membership(topology)
+    _require_unchanged(remove)
     return {
         "schema_version": SCHEMA_VERSION,
         "kind": KIND,
@@ -148,7 +151,43 @@ def _joined(names: list[str]) -> str:
     return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
 
 
-def render(document: dict, writer: TerminalWriter | None = None) -> None:
+def check_service_rows(document: dict) -> None:
+    """A successful but incomplete machine list cannot establish what was checked."""
+    services = document["services"]
+    if document["membership"] == "saved" and not document["checked_only_here"]:
+        complete = [row["hostname"] for row in services] == [node["hostname"] for node in document["nodes"]]
+    else:
+        complete = len(services) == 1
+    if not complete or any(row["state"] not in ("running", "none", "not-observed") for row in services):
+        raise ValueError("the service check does not cover the machines in the plan. Review the cluster again")
+
+
+def question(document: dict) -> str:
+    """Keep the identity, effect and limits of a menu review beside the answer."""
+    if document["membership"] == "saved":
+        names = [node["hostname"] for node in document["nodes"]]
+        target = _joined(names)
+    elif document["membership"] == "invalid":
+        target = "the invalid cluster configuration"
+    else:
+        target = "the remaining cluster records"
+    labels = {"membership": "membership", "ssh-config": "generated SSH configuration",
+              saved_observations.INVENTORY_NAME: "service inventory",
+              saved_observations.BUDGET_NAME: "storage budget",
+              saved_observations.CHANGES_NAME: "observed changes"}
+    remove = _joined([labels[item["name"]] for item in document["remove"] if item["present"]])
+    lines = [f"Forget {target} in this checkout?",
+             f"Make a private backup, then remove local {remove}.",
+             "Keep model files, archives, library records and settings. No service stops."]
+    if document.get("checked_only_here"):
+        lines.append("Only this machine was checked.")
+    unseen = [item["hostname"] for item in document["services"] if item["state"] == "not-observed"]
+    if unseen:
+        lines.append(f"Services unknown on {_joined(unseen)}.")
+    return "\n".join(lines)
+
+
+def render(document: dict, writer: TerminalWriter | None = None, *, menu: bool = False) -> None:
     out = writer or TerminalWriter()
 
     def field(label: str, value: str, markup: bool = False) -> None:
@@ -166,7 +205,12 @@ def render(document: dict, writer: TerminalWriter | None = None) -> None:
     running = [row["hostname"] for row in services if row["state"] == "running"]
     quiet = [row["hostname"] for row in services if row["state"] == "none"]
     unseen = [row["hostname"] for row in services if row["state"] == "not-observed"]
-    if running:
+    if running and menu:
+        hint = ("Review it from **Home → Running services…**."
+                if membership == "saved" and not document.get("checked_only_here")
+                else "Review the running containers on this machine with `docker ps`.")
+        field("Services", f"a Pulsar service runs on {_joined(running)}. {hint}", markup=True)
+    elif running:
         field("Services", f"a Pulsar service runs on {_joined(running)}; stop it first with "
                           "`./pulsar stop --all --yes`", markup=True)
     elif quiet:
@@ -214,10 +258,29 @@ def apply(document: dict, root: Path, clock=None) -> dict:
     file's own name: configured paths can share a file name, or have the name
     of the backup's list, `forgotten.json`. REMOVED's names are distinct, so
     no copy replaces another. The list gives each copy's original path."""
-    present = [item for item in document["remove"] if item["present"]]
-    for item in present:
+    records = {saved_observations.INVENTORY_NAME, saved_observations.BUDGET_NAME, saved_observations.CHANGES_NAME}
+    paths = {Path(item["path"]) for item in document["remove"] if item["name"] in records}
+    # A check may publish a new observation while Forget waits. Take all
+    # locks in path order before checking any file or removing membership.
+    with ExitStack() as locks:
+        for path in sorted(paths):
+            if path.parent.is_dir():
+                locks.enter_context(saved_observations.record_lock(path))
+        return _apply_locked(document, root, clock)
+
+
+def _require_unchanged(files: list[dict]) -> None:
+    for item in files:
         if _digest(Path(item["path"])) != item["sha256"]:
             raise ValueError(f"{item['path']} changed since the plan; review it and forget again")
+
+
+class BackupRefused(ValueError):
+    """Forget stopped before the first removal."""
+
+
+def _backup(document: dict, present: list[dict], root: Path, clock, pending: ExitStack) -> Path:
+    _require_unchanged(document["remove"])
     stamp = (clock or (lambda: datetime.now(timezone.utc)))().strftime("%Y%m%dT%H%M%SZ")
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     folder, suffix = root / f"{BACKUP_PREFIX}{stamp}", 1
@@ -228,26 +291,66 @@ def apply(document: dict, root: Path, clock=None) -> dict:
         except FileExistsError:
             suffix += 1
             folder = root / f"{BACKUP_PREFIX}{stamp}-{suffix}"
+    pending.callback(folder.rmdir)
     os.chmod(folder, 0o700)
     files = [{"name": item["name"], "path": item["path"], "file": item["name"], "sha256": item["sha256"]}
              for item in present]
     for copy in files:
         target = folder / copy["file"]
+        pending.callback(target.unlink, missing_ok=True)
         shutil.copyfile(copy["path"], target, follow_symlinks=False)
+        if _digest(target) != copy["sha256"]:
+            raise ValueError(f"{copy['name']} backup does not match the plan; review it and forget again")
         os.chmod(target, 0o600)
     manifest = {"schema_version": SCHEMA_VERSION, "kind": f"{KIND}-backup", "files": files}
-    (folder / "forgotten.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-    os.chmod(folder / "forgotten.json", 0o600)
-    records = {saved_observations.INVENTORY_NAME, saved_observations.BUDGET_NAME, saved_observations.CHANGES_NAME}
-    for item in present:
-        path = Path(item["path"])
-        if item["name"] in records:
-            with saved_observations.record_lock(path):
-                path.unlink(missing_ok=True)
-        else:
-            path.unlink(missing_ok=True)
+    listing = folder / ".pending"
+    pending.callback(listing.unlink, missing_ok=True)
+    listing.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    os.chmod(listing, 0o600)
+    # Membership and SSH configuration are separate from the observation locks.
+    _require_unchanged(document["remove"])
+    final = folder / "forgotten.json"
+    pending.callback(final.unlink, missing_ok=True)
+    listing.rename(final)
+    return folder
+
+
+def _apply_locked(document: dict, root: Path, clock) -> dict:
+    present = [item for item in document["remove"] if item["present"]]
+    # Two configured records may name the same path. Back up both names
+    # but check and remove each path only once.
+    targets = {item["path"]: item for item in present}
+    try:
+        # Discard only this attempt's copies on refusal. Once removal can
+        # start, keep the entire backup even if the first unlink fails.
+        with ExitStack() as pending:
+            folder = _backup(document, present, root, clock, pending)
+            _require_unchanged(document["remove"])
+            pending.pop_all()
+    except (OSError, ValueError) as exc:
+        raise BackupRefused(str(exc)) from exc
+    for index, item in enumerate(targets.values()):
+        # A later file can change while an earlier one is being removed.
+        # Report the backup that belongs to this attempt on partial failure.
+        try:
+            if index:
+                _require_unchanged([item])
+            Path(item["path"]).unlink()
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"could not remove {item['name']}. Check the private backup at {folder}. {exc}") from exc
     return {**document, "result": "forgotten", "backup": str(folder),
             "removed": [item["path"] for item in present]}
+
+
+def checked_backup(document: dict, result: dict) -> Path:
+    """Use a removal reply only when it describes this plan and its private backup."""
+    backup = Path(result["backup"])
+    removed = [item["path"] for item in document["remove"] if item["present"]]
+    if (backup.parent != Path(document["backup_root"]) or not backup.name.startswith(BACKUP_PREFIX)
+            or result != dict(document, result="forgotten", removed=removed, backup=str(backup))
+            or not (backup / "forgotten.json").is_file()):
+        raise ValueError("the removal reply does not match the Forget plan")
+    return backup
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -262,10 +365,14 @@ def main(argv: list[str] | None = None) -> int:
     rendering.add_argument("--services")
     rendering.add_argument("--checked-only-here", action="store_true")
     rendering.add_argument("--json", action="store_true")
+    rendering.add_argument("--menu", action="store_true")
+    rendering.add_argument("--question", action="store_true")
+    rendering.add_argument("--receipt", action="store_true")
     applying = sub.add_parser("apply")
     applying.add_argument("plan", type=Path)
     applying.add_argument("--services")
     applying.add_argument("--checked-only-here", action="store_true")
+    applying.add_argument("--report-refusal", action="store_true", help="exit 3 if the backup fails before removal")
     args = parser.parse_args(argv)
     try:
         if args.command == "plan":
@@ -276,14 +383,23 @@ def main(argv: list[str] | None = None) -> int:
         document["services"] = _services(args.services)
         document["checked_only_here"] = bool(args.checked_only_here)
         if args.command == "render":
-            if args.json:
+            if args.menu or args.question:
+                check_service_rows(document)
+            if args.receipt:
+                print(checked_backup(document, json.load(sys.stdin)))
+            elif args.json:
                 print(json.dumps(document, sort_keys=True))
+            elif args.question:
+                print(question(document))
             else:
-                render(document)
+                render(document, menu=args.menu)
             return 0
         result = apply(document, Path(document["backup_root"]))
         print(json.dumps(result, sort_keys=True))
         return 0
+    except BackupRefused as exc:
+        error_line(exc, tag="topology forget")
+        return 3 if args.report_refusal else 1
     except (OSError, ValueError, KeyError, TypeError) as exc:
         error_line(exc, tag="topology forget")
         return 1

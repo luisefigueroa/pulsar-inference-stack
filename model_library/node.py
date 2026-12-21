@@ -103,6 +103,72 @@ def adopt_view(request: dict, store: Store, root: Path, manifest: dict, identity
     return {'home': home, 'view': record}
 
 
+def staged_files(previous, view_identity, request, view_root, manifest, *, prepare):
+    """Inspect the recorded stage. Only Prepare can remove an incomplete expected file."""
+    import hashlib
+    import re
+    from .integrity import directory, file_at, file_names, metadata
+    if (any(previous.get(k)!=v for k,v in view_identity.items() if k!='schema_version')
+            or previous.get('schema_version',1)!=view_identity['schema_version']
+            or previous.get('rank')!=request['rank'] or previous.get('topology_id')!=request['topology_id']
+            or previous.get('pinned') is not False or previous.get('destination')!=str(view_destination(view_root, view_identity))):
+        raise StorageError(f"incomplete preparation differs at {previous.get('stage')!r}; inspect the transaction with "
+                               f"./pulsar model purge {view_identity['spec_id']} --plan --json before retrying")
+    stage=Path(previous['stage'])
+    if stage.parent!=view_root or not re.fullmatch(r'\.pending-[0-9a-f]{32}',stage.name):
+        raise StorageError('incomplete preparation escapes managed storage')
+    with directory(stage) as fd:
+        observed=os.fstat(fd)
+        if [observed.st_dev,observed.st_ino]!=previous['hub_identity']:
+            raise StorageError('incomplete preparation directory was replaced')
+    if previous['path']!=str(payload(stage,manifest)):
+        raise StorageError('incomplete preparation snapshot path differs')
+    root = payload(stage, manifest)
+    if request.get('flare_stage'):
+        from .flare_access import check_stage
+        check_stage(root, manifest)
+    expected = {item['path']: item for item in manifest['files']}
+    directories = {str(parent) for name in expected for parent in Path(name).parents}
+    complete = []
+    incomplete = []
+    replace_size = replace_allocated = 0
+    with directory(root) as fd:
+        try:
+            names = file_names(fd, allowed_directories=directories)
+        except StorageError as exc:
+            raise StorageError(f"pending stage {str(stage)!r}: {exc}") from exc
+        unexpected = sorted(set(names) - expected.keys())
+        if unexpected:
+            examples = ", ".join(ascii(name) for name in unexpected[:5])
+            raise StorageError(f"unrecognized files in pending staging at {str(root)!r}: {examples}; inspect before retrying")
+        for name in names:
+            with file_at(fd, name) as source:
+                info = os.fstat(source)
+                if info.st_nlink != 1:
+                    raise StorageError('pending staging contains a linked file')
+                matches = info.st_size == expected[name]['size']
+                if matches:
+                    with os.fdopen(os.dup(source), 'rb') as handle:
+                        matches = hashlib.file_digest(handle, 'sha256').hexdigest() == expected[name]['sha256']
+                if metadata(os.fstat(source)) != metadata(info):
+                    raise StorageError('pending file changed during verification')
+                if matches:
+                    complete.append(name)
+                else:
+                    replace_size += min(info.st_size, expected[name]['size'])
+                    replace_allocated += min(info.st_blocks * 512, expected[name]['size'])
+                    incomplete.append((name, metadata(info)))
+        if prepare:
+            for name, fingerprint in incomplete:
+                path = root / name
+                with directory(path.parent) as parent:
+                    if metadata(os.stat(path.name, dir_fd=parent, follow_symlinks=False)) != fingerprint:
+                        raise StorageError('pending file changed before retry')
+                    os.unlink(path.name, dir_fd=parent)
+                    os.fsync(parent)
+    return complete, {'replace_size': replace_size, 'replace_allocated': replace_allocated}
+
+
 def run(request: dict) -> dict:
     if sys.version_info < (3, 11):
         raise StorageError('node storage operations require Python 3.11 or newer')
@@ -127,16 +193,36 @@ def run(request: dict) -> dict:
     if (view_root/'.pulsar-node').is_symlink():
         raise StorageError('node state must not be an internal symlink')
     node_store = Store(view_root/'.pulsar-node')
-    read_operations = {'view-records', 'view-destination'}
+    read_operations = {'view-records', 'view-destination', 'review-flare-view', 'inspect-flare-copy'}
     owned_operations = {*read_operations, 'refresh-view', 'save-view', 'pin-view',
                         'forget-view', 'remove-staging', 'begin-view', 'publish-view',
-                        'bind-view', 'remove-view', 'adopt-view'}
+                        'bind-view', 'remove-view', 'adopt-view', 'grant-flare-view'}
     # Serialize sharing and final deletion on the physical node, including calls
     # from different controllers. A read of absent state must stay read-only.
     lock = (node_store.lock(exclusive=op not in read_operations) if op in owned_operations
             and (op not in read_operations or node_store.root.exists()) else nullcontext())
     with lock:
         return run_node(request, node_store, home_root, view_root)
+
+
+def check_flare_destination(root: Path):
+    """Check a new copy before any rank transfers bytes. Recheck at staging."""
+    from .flare_access import require_grant_identity
+    require_grant_identity()
+    require_serving_filesystem(root)
+    parent = root
+    while True:
+        try:
+            flags = os.statvfs(parent).f_flag
+            break
+        except FileNotFoundError:
+            if parent == parent.parent:
+                raise StorageError('Cannot inspect the Flare destination filesystem') from None
+            parent = parent.parent
+    if flags & os.ST_RDONLY:
+        raise StorageError('The Flare destination filesystem is read-only')
+    if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK, effective_ids=True):
+        raise StorageError('Cannot create a prepared copy in the Flare destination directory')
 
 
 def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path) -> dict:
@@ -245,22 +331,25 @@ def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path)
         from .source import verify_download
         result = verify_download(Path(request['path']), request['source'], expected_manifest=request.get('manifest'))
         return {'manifest': result}
-    if op == 'source-prepare':
-        from .source import prepare_download
-        return prepare_download(request['stage'], request['source'])
-    if op == 'source-clean':
-        from .source import clean_download_metadata
-        clean_download_metadata(request['stage'], request['source'])
-        return {'cleaned': True}
-    if op == 'begin-source':
-        require_serving_filesystem(home_root)
-        from .source import validate_source
-        source = validate_source(request['source'])
-        stage = begin_staging(home_root/'pulsar-homes')
-        path = stage/'snapshots'/source['snapshot_revision']
-        ensure_directory(path)
-        return {'stage': str(stage), 'path': str(path)}
+    if op in ('begin-source', 'acquisition-record', 'acquisition-transfer', 'acquisition-publish'):
+        from .acquisition import operate
+        return operate(request, home_root, node_store)
     manifest = verify_manifest(request['manifest'])
+    if op == 'inspect-flare-copy':
+        from .flare_access import review
+        record = request['record']
+        if record.get('kind') == 'pulsar-home':
+            validate_home(record)
+        else:
+            validate_view(record)
+        try:
+            needed = review(record, manifest, home_root, view_root)
+        except StorageError as exc:
+            return {'error': str(exc)}
+        return {'needs_grant': needed}
+    if op in ('review-flare-view', 'grant-flare-view'):
+        from .flare_access import prepare
+        return prepare(request, node_store, home_root, view_root, manifest)
     view_identity = {'schema_version':request.get('view_schema',1), 'spec_id':request.get('spec_id'),
                      'node_id':request.get('node_id'), 'snapshot_manifest_id':manifest['manifest_id']}
     if op == 'view-destination':
@@ -272,10 +361,23 @@ def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path)
         try:
             dest.lstat()
         except FileNotFoundError:
-            return {'path': str(dest), 'state': 'missing', 'recorded': destination_recorded(node_store, dest)}
+            if request.get('flare_stage'):
+                check_flare_destination(view_root)
+            result = {'path': str(dest), 'state': 'missing', 'recorded': destination_recorded(node_store, dest)}
+            previous = node_store.get('transactions', view_record_key(view_identity))
+            if previous and 'rank' in request:
+                complete, sizes = staged_files(previous, view_identity, request, view_root, manifest, prepare=False)
+                complete = set(complete)
+                result.update(sizes)
+                result['retained_bytes'] = sum(item['size'] for item in manifest['files'] if item['path'] in complete)
+            return result
         result = {'path': str(dest), 'state': 'present', 'recorded': destination_recorded(node_store, dest)}
         if request.get('adopt') is True and not result['recorded']:
             reason = adoption_mismatch(dest, manifest)
+            if not reason and request.get('flare_stage'):
+                from .flare_access import access_needed, require_grant_identity
+                require_grant_identity()
+                result['needs_grant'] = access_needed(payload(dest, manifest), manifest)
             result['adoptable'] = reason is None
             if reason:
                 result['mismatch'] = reason
@@ -288,10 +390,18 @@ def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path)
         if read_json(hub/'manifest.json')!=manifest: raise StorageError('existing home manifest differs')
         return {'exists': True, 'hub_path': str(hub),
                 'verification': verify_tree(payload(hub,manifest), manifest, full=True)}
+    if op == 'inspect':
+        # File set and sizes only; the caller's publication hashes the copy.
+        from .integrity import inspect_tree
+        return {'inspection': inspect_tree(request['path'], manifest)}
     if op == 'verify':
         if request.get('for_runtime') is True: require_serving_filesystem(request['path'])
-        return {'verification': verify_tree(request['path'], manifest,
-                    stamp=request.get('stamp'), full=request.get('full', True))}
+        stamp = verify_tree(request['path'], manifest,
+                            stamp=request.get('stamp'), full=request.get('full', True))
+        if request.get('flare_access'):
+            from .flare_access import require_access
+            require_access(Path(request['path']), manifest, stamp=stamp)
+        return {'verification': stamp}
     if op == 'begin-home':
         require_serving_filesystem(home_root)
         dest = location(home_root,manifest)
@@ -306,7 +416,10 @@ def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path)
         checked = finish_staging(Path(request['stage']), destination, manifest)
         return {'home': home_record(manifest, request['node_id'], destination, checked)}
     if op == 'begin-view':
-        require_serving_filesystem(view_root)
+        if request.get('flare_stage'):
+            check_flare_destination(view_root)
+        else:
+            require_serving_filesystem(view_root)
         dest = view_destination(view_root,view_identity)
         if dest.exists() or dest.is_symlink():
             if destination_recorded(node_store, dest):
@@ -315,23 +428,8 @@ def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path)
                                + UNRECORDED_DESTINATION_FIX)
         previous = node_store.get('transactions',view_record_key(view_identity))
         if previous is not None:
-            from .integrity import directory
-            import re
-            if (any(previous.get(k)!=v for k,v in view_identity.items() if k!='schema_version')
-                    or previous.get('schema_version',1)!=view_identity['schema_version']
-                    or previous.get('rank')!=request['rank'] or previous.get('topology_id')!=request['topology_id']
-                    or previous.get('pinned') is not False or previous.get('destination')!=str(dest)):
-                raise StorageError('incomplete preparation differs; inspect before retrying')
-            stage=Path(previous['stage'])
-            if stage.parent!=view_root or not re.fullmatch(r'\.pending-[0-9a-f]{32}',stage.name):
-                raise StorageError('incomplete preparation escapes managed storage')
-            with directory(stage) as fd:
-                observed=os.fstat(fd)
-                if [observed.st_dev,observed.st_ino]!=previous['hub_identity']:
-                    raise StorageError('incomplete preparation directory was replaced')
-            if previous['path']!=str(payload(stage,manifest)):
-                raise StorageError('incomplete preparation snapshot path differs')
-            return previous
+            complete, _ = staged_files(previous, view_identity, request, view_root, manifest, prepare=True)
+            return {**previous, 'complete_files': complete}
         stage=begin_staging(dest.parent)
         ensure_directory(payload(stage,manifest))
         result={**({'schema_version':2} if request.get('view_schema')==2 else {}),
@@ -341,10 +439,16 @@ def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path)
                 'pinned':False,'kind':'pulsar-preparation-staging',
                 'hub_identity':[stage.stat().st_dev,stage.stat().st_ino]}
         node_store.put('transactions',view_record_key(view_identity),result)
+        if request.get('flare_stage'):
+            from .flare_access import check_stage
+            check_stage(payload(stage, manifest), manifest)
         return result
     if op == 'publish-view':
         require_serving_filesystem(view_root)
         dest=view_destination(view_root,view_identity)
+        if request.get('flare_stage'):
+            from .flare_access import check_stage
+            check_stage(payload(Path(request['stage']), manifest), manifest)
         checked=finish_staging(Path(request['stage']),dest,manifest,reuse_verification=True)
         from .local import prepared_record
         home=home_record(manifest,request['node_id'],dest,checked)
@@ -367,16 +471,21 @@ def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path)
         return {'stage':str(stage),'destination':str(dest),'path':str(payload(stage,manifest))}
     if op == 'publish-archive':
         dest=location(request['archive_root'],manifest,archive=True)
-        finish_staging(Path(request['stage']),dest,manifest,archive=True)
-        return verify_archive(request['archive_root'],manifest)
+        # Publication hashes the archive before the rename and confirms it after.
+        stamp=finish_staging(Path(request['stage']),dest,manifest,archive=True,reuse_verification=True)
+        return verify_archive(request['archive_root'],manifest,stamp=stamp)
     if op == 'archive':
         root = Path(request['archive_root'])
         if not root.is_dir():
             raise StorageError('configured archive location must already exist')
-        hub,_stamp=copy_snapshot(Path(request['path']),root,manifest,archive=True)
-        return {**verify_archive(root,manifest),'hub_path':str(hub)}
+        # copy_snapshot has already hashed the published or existing archive.
+        hub,stamp=copy_snapshot(Path(request['path']),root,manifest,archive=True)
+        return {**verify_archive(root,manifest,stamp=stamp),'hub_path':str(hub)}
     if op == 'archive-verify':
         return verify_archive(request['archive_root'],manifest)
+    if op == 'archive-inspect':
+        from .local import inspect_archive
+        return inspect_archive(request['archive_root'],manifest)
     if op == 'restore':
         hub,stamp=restore(request['archive_root'],home_root,manifest)
         return {'home':home_record(manifest,request['node_id'],hub,stamp)}

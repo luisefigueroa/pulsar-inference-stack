@@ -180,6 +180,25 @@ def _check_check(check: Any) -> dict:
     return check
 
 
+def review_key(record: dict | None) -> str:
+    """Bind a menu answer to membership and the discovery shown, including machine names.
+
+    A repeat observation or a health check alone does not change the decision.
+    The saved signature has a different purpose: carrying an answer to later checks.
+    """
+    seen = {key: value for key, value in (record or {}).items() if key not in ("observed_at", "check")}
+    return hashlib.sha256(json.dumps(seen, sort_keys=True).encode()).hexdigest()
+
+
+def reviewed_discovery(repo: Path, topology_id: str | None, reviewed: str | None) -> dict:
+    """Only the reviewed change can justify stopping services to save membership."""
+    record = load_changes(record_path(repo, CHANGES_NAME))
+    if (not record or record["topology_id"] != topology_id or record["result"] != "changed"
+            or review_key(record) != reviewed):
+        raise ValueError("cluster changes no longer match. Review the machines again.")
+    return record
+
+
 def changes_signature(record: dict) -> str:
     """What a discovery saw, without its time: machines found, members that
     did not answer or were rejected, and members that changed. A kept answer
@@ -230,12 +249,14 @@ def save_changes(body: Any, path: Path, *, clock: Callable[[], str] = utc_now) -
     return True
 
 
-def keep_changes(path: Path, *, clock: Callable[[], str] = utc_now) -> dict:
+def keep_changes(path: Path, *, reviewed: str | None = None, clock: Callable[[], str] = utc_now) -> dict:
     """Record that the members that did not answer are only down: the menu
     keeps them and does not ask again until a discovery sees other changes."""
     path = Path(path)
     with record_lock(path):
         record = load_changes(path)
+        if reviewed is not None and review_key(record) != reviewed:
+            raise ValueError("discovery changed. Review the machines again before keeping them.")
         unanswered = [item["node_id"] for item in (record or {}).get("missing") or [] if not item.get("answered")]
         if record is None or record["result"] != "changed" or not unanswered:
             raise ValueError("the saved cluster changes name no member that did not answer")
@@ -411,8 +432,8 @@ def main(argv: list[str] | None = None) -> int:
                           ("save-cluster-changes", "save one discovery's changes noticed from stdin")):
         save = sub.add_parser(command, help=text)
         save.add_argument("--path", help="save here instead of the default path")
-    sub.add_parser("keep-cluster-changes",
-                   help="keep the members that did not answer: they are only down")
+    keep = sub.add_parser("keep-cluster-changes", help="keep the members that did not answer: they are only down")
+    keep.add_argument("--reviewed", help="require the discovery and membership shown by the menu")
     sub.add_parser("save-cluster-check", help="save one cluster check's findings from stdin").add_argument(
         "--path", help="save here instead of the default path")
     carry = sub.add_parser("carry-cluster-changes",
@@ -433,7 +454,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "keep-cluster-changes":
         # The menu asked; a record that cannot hold the answer is an error it shows.
         try:
-            keep_changes(record_path(args.repo_root, CHANGES_NAME))
+            keep_changes(record_path(args.repo_root, CHANGES_NAME), reviewed=args.reviewed)
         except (ValueError, OSError) as exc:
             error_line(exc, tag="saved observations")
             return 1

@@ -50,6 +50,10 @@ class TopologyError(ValueError):
     pass
 
 
+class TopologyPlatformError(TopologyError):
+    """The platform reference prevents validation of saved membership."""
+
+
 def fail(message: str) -> None:
     raise TopologyError(message)
 
@@ -740,7 +744,7 @@ def validate_manifest(
     try:
         expected_gpu = load_current_platform()["gpu_name"]
     except PlatformReferenceError as exc:
-        fail(str(exc))
+        raise TopologyPlatformError(str(exc)) from exc
     for rank, node in enumerate(nodes):
         node_id = clean_text(node.get("node_id"), f"nodes[{rank}].node_id")
         if node_id in node_ids:
@@ -999,12 +1003,12 @@ def render(document: dict[str, Any], skipped_ssh: int = 0, in_review: bool = Fal
             f"{skipped_ssh} advertised {address_word} could not be checked "
             "with saved keys",
         )
-        field(
-            "Help",
-            "These are usually unrelated devices. If a GB10 is missing, "
-            + ("choose Add a machine by hostname or IP below." if in_review
-               else "set up key-based SSH and rerun with --candidate HOST."),
-        )
+        next_step = "set up key-based SSH and rerun with --candidate HOST."
+        if in_review:
+            add = ("Look for a machine by address…" if os.environ.get("PULSAR_MENU_PARENT", "").startswith("Home › ")
+                   else "Add a machine by hostname or IP")
+            next_step = f"choose {add} below."
+        field("Help", f"These are usually unrelated devices. If a GB10 is missing, {next_step}")
 
 
 def render_save(document: dict[str, Any], destination: str) -> None:

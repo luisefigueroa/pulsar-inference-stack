@@ -30,6 +30,31 @@ OUTCOMES = ("pass", "fail", "info", "not_run")
 NOT_RUN = "not checked: an earlier blocker ended the checks"
 
 
+def complete_dry_run(result: dict, *, expected_nodes: int | None = None) -> bool:
+    """Only a startable configuration can pass a readiness gate."""
+    return checks_passed(result, expected_nodes=expected_nodes) and result.get("preview_only", False) is False
+
+
+def checks_passed(result: dict, *, expected_nodes: int | None = None) -> bool:
+    """Report check coverage separately from permission to launch."""
+    try:
+        count = result["effective_spec"]["recipe"]["geometry"]["nodes"]
+    except (KeyError, TypeError):
+        return False
+    if (type(count) is not int or count < 1 or (expected_nodes is not None and count != expected_nodes)
+            or result.get("lifecycle_action") != "dry-run"):
+        return False
+    checks = result.get("checks")
+    if not isinstance(checks, list) or not all(
+            isinstance(item, dict) and isinstance(item.get("id"), str)
+            and item.get("outcome") in ("pass", "info") for item in checks):
+        return False
+    expected = set(CHECK_IDS)
+    if count == 1:
+        expected -= {"fabric", "preflight"}
+    return {item["id"] for item in checks} == expected
+
+
 def read(path: str | Path) -> list[dict]:
     """Recorded checks in order, then each expected check not recorded as not_run.
 
@@ -87,6 +112,7 @@ def main(argv: list[str] | None = None) -> int:
     record.add_argument("id", choices=CHECK_IDS)
     record.add_argument("message")
     record.add_argument("--node")
+    record.add_argument("--deferred", action="store_true")
     show = sub.add_parser("checklist", help="print the recorded checks as one line")
     show.add_argument("--checks-file", required=True)
     args = parser.parse_args(argv)
@@ -109,6 +135,8 @@ def main(argv: list[str] | None = None) -> int:
     # Terminal styling never reaches JSON.
     message = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", args.message)
     value = {"id": args.id, "outcome": args.outcome, "node": args.node or None, "message": " ".join(message.split())}
+    if args.deferred:
+        value["deferred"] = True
     with open(target, "a", encoding="utf-8") as stream:
         stream.write(json.dumps(value, sort_keys=True) + "\n")
     return 0

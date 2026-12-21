@@ -84,6 +84,31 @@ class FileInventory(unittest.TestCase):
         self.assertNotIn("preparation_spec_id", by_path[str(download)])
         self.assertEqual({item["kind"] for item in by_path.values()}, {"incomplete"})
 
+    def test_unlinked_preparation_stays_visible_and_does_not_count_twice(self):
+        from model_library.file_discovery import MISSING_STAGE
+        from model_library.state import view_record_key
+        spec = "a" * 64
+        root = self.view_root
+        path = root / (".pending-" + "1" * 32)
+        tx = dict(kind="pulsar-preparation-staging", node_id="n0", spec_id=spec, pinned=False,
+                  snapshot_manifest_id=self.manifest["manifest_id"], hub_identity=[7, 123],
+                  stage=str(path), destination=str(root / spec))
+        records = Store(root / ".pulsar-node")
+        records.put("transactions", view_record_key(tx), tx)
+        records.put("transactions", "e" * 64, dict(tx, stage=str(self.home_root / path.name)))
+        records.put("transactions", "c" * 64, dict(tx, stage=str(root / (".pending-" + "2" * 32)),
+                                                    destination=str(root / ("b" * 64))))
+        unlinked, = self.scan()["unidentified"]
+        self.assertEqual(unlinked, {"kind": "incomplete", "reason": MISSING_STAGE, "path": str(path),
+                                    "preparation_spec_id": spec,
+                                    "preparation_snapshot_manifest_id": self.manifest["manifest_id"]})
+        self.assertFalse(path.exists())
+        path.mkdir()
+        linked, = self.scan()["unidentified"]
+        self.assertEqual(linked["preparation_spec_id"], spec)
+        self.assertNotEqual(linked["reason"], MISSING_STAGE)
+        self.assertEqual(len(records.records("transactions")), 3)
+
     def test_empty_missing_roots_and_unreadable_roots_are_distinct(self):
         empty = self.scan()
         self.assertEqual({scope["status"] for scope in empty["scopes"]}, {"not-found"})
@@ -317,6 +342,26 @@ class Page(unittest.TestCase):
         with patch.dict(os.environ, {"PULSAR_COLOR": "never"}, clear=True):
             render(document, writer=TerminalWriter(width=width, stream=output), **options)
         return output.getvalue()
+
+    def test_only_review_discard_when_cleanup_has_started(self):
+        info = dict(model_id="fixture/model", snapshot_revision="a" * 40, acquisition_id="b" * 32, phase="discarding")
+        item = dict(path="/fixture/pulsar-homes/.pending-" + info["acquisition_id"], kind="incomplete", acquisition=info)
+        document = self.document([self.node("1", unidentified=[item])], [])
+        for remaining in (False, True):
+            if remaining:
+                info.update(cleanup_scope="record_only", stage_state="absent")
+            for width in (32, 44, 100):
+                text = self.text(document, width)
+                flat = " ".join(text.split())
+                self.assertNotIn("--recover", flat)
+                self.assertIn("--discard-acquisition ID --node NODE --plan", flat)
+                self.assertIn(info["acquisition_id"], text)
+                self.assertEqual("Only the acquisition record remains." in flat, remaining)
+                if remaining:
+                    self.assertIn("Interrupted download cleanup", text)
+                    self.assertIn(info["model_id"], text)
+                    self.assertTrue(all(len(line) <= width or line == info["snapshot_revision"]
+                                        for line in text.splitlines()))
 
     def test_words_fill_the_cells_at_100_columns_and_the_key_explains_only_what_is_shown(self):
         text = self.text(self.shared_model(), 100)
@@ -670,6 +715,8 @@ class PurgeEstimate(unittest.TestCase):
         self.assertNotIn("frees", self.run_main(document, "choices"))
         page = " ".join(self.run_main(document, "render", "--snapshot", target["snapshot_manifest_id"]).split())
         self.assertIn("is blocked: pinned on alpha-3 (its draft snapshot).", page)
+        home = self.run_main(document, "render", "--management", "--snapshot", target["snapshot_manifest_id"])
+        self.assertIn("protected on alpha-3 (its draft file set). Choose Remove protection first.", " ".join(home.split()))
         # Without the draft's pin the target's figure stands.
         draft["locations"][0]["bindings"], draft["locations"][0]["pinned"] = [self.binding()], False
         self.assertIn("— frees 102 GiB", self.run_main(document, "choices"))
@@ -740,6 +787,73 @@ class PurgeEstimate(unittest.TestCase):
                     contextlib.redirect_stdout(output):
                 self.assertEqual(main([command, "--file", str(path), *arguments]), 0)
         return output.getvalue()
+
+    def test_home_file_inventory_keeps_similar_file_sets_and_specs_distinct_at_32_columns(self):
+        first, second = (self.entry(self.copy("1")) for _ in range(2))
+        for value, suffix in ((first, "a"), (second, "b")):
+            value.update(model_id="organization/very-long-model-name-" + suffix,
+                         snapshot_manifest_id="1" * 12 + suffix * 52)
+        specs = ["2" * 12 + char * 52 for char in "ef"]
+        first["cleanup_spec_ids"] = specs
+        first["locations"] = [self.copy("1", self.binding(specs[0]))]
+        first["catalog_specs"] = [{"spec_id": spec, "model_id": first["model_id"], "snapshot": "target"}
+                                  for spec in specs]
+        document = Page.document(self.nodes(), [first, second])
+        choices = self.run_main(document, "choices", "--management", columns=32).splitlines()
+        self.assertEqual(len(choices), 2)
+        for line, value in zip(choices, (first, second)):
+            key = value["snapshot_manifest_id"]
+            self.assertTrue(line.startswith(f"{key}\t[{key[:13]}] {value['model_id']} @ aaaaaaaa"), line)
+            self.assertTrue(line.endswith(f"\t{key[:13]}"), line)
+        args = ("--management", "--snapshot", first["snapshot_manifest_id"])
+        rows = self.run_main(document, "recipes", *args, columns=32).splitlines()
+        self.assertEqual(rows, [f"{spec}\tSpec [{spec[:13]}] — target\t{spec[:13]}" for spec in specs])
+        details = self.run_main(document, "render", *args, columns=32)
+        self.assertIn(first["model_commit"], "".join(details.split()))
+        self.assertIn(first["snapshot_manifest_id"], "".join(details.split()))
+        prose = " ".join(details.split())
+        self.assertIn(f"Removing serving copies for [{specs[0][:13]}] would free", prose)
+        self.assertIn(f"No serving copies of this file set are recorded for [{specs[1][:13]}]", prose)
+
+        first["locations"][0]["container_references"] = [self.service(specs[1])]
+        blocker = purge_line(first, specs[0], self.nodes(), management=True)
+        self.assertIn(f"Removing serving copies for [{specs[0][:13]}] is blocked", blocker)
+        self.assertIn(f"Stop {first['model_id']} [{specs[1][:13]}] first", blocker)
+
+    def test_home_overview_keeps_the_file_set_prefix_in_tables_and_narrow_layouts(self):
+        for shared in (12, 63):
+            entries = [self.entry(self.copy("1")) for _ in range(2)]
+            for entry, digit in zip(entries, "ab"):
+                entry["snapshot_manifest_id"] = "9" * shared + digit * (64 - shared)
+            document = Page.document(self.nodes(), entries)
+            for width in (32, 44, 80, 120):
+                with self.subTest(shared=shared, width=width):
+                    report = self.run_main(document, "render", "--management", "--menu", columns=width)
+                    self.assertTrue(all(len(line) <= width for line in report.splitlines()), report)
+                    if width == 120 and shared == 12:
+                        self.assertIn("Model snapshot", report)
+                    for entry in entries:
+                        prefix = entry["snapshot_manifest_id"][:shared + 1]
+                        self.assertIn(prefix, "".join(report.split()))
+
+    def test_home_recipe_prefixes_include_specs_from_other_file_sets(self):
+        specs = ["2" * 12 + digit * 52 for digit in "ef"]
+        entries = []
+        for spec, digit in zip(specs, "ab"):
+            entry = self.entry(self.copy("1", self.binding(spec)))
+            entry.update(snapshot_manifest_id=digit * 64, cleanup_spec_ids=[spec],
+                         catalog_specs=[{"spec_id": spec, "model_id": entry["model_id"], "snapshot": "target"}])
+            entries.append(entry)
+        entries[0]["locations"][0]["container_references"] = [self.service(specs[1])]
+        document = Page.document(self.nodes(), entries)
+        for entry, spec in zip(entries, specs):
+            args = ("--management", "--snapshot", entry["snapshot_manifest_id"])
+            recipe = self.run_main(document, "recipes", *args, columns=32)
+            self.assertEqual(recipe, f"{spec}\tSpec [{spec[:13]}] — target\t{spec[:13]}\n")
+            report = " ".join(self.run_main(document, "render", *args, columns=32).split())
+            self.assertIn(f"Removing serving copies for [{spec[:13]}]", report)
+            if entry is entries[0]:
+                self.assertIn(f"Stop fixture/Model [{specs[1][:13]}] first", report)
 
     def test_snapshot_page_and_choice_say_what_purge_would_free(self):
         entry = self.entry(self.copy("1", kind="home"), self.copy("2"))

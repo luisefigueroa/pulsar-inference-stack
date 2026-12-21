@@ -31,6 +31,8 @@ def _path(value: Any) -> str:
     except ValueError as exc:
         raise StorageError(str(exc)) from exc
     parts = PurePosixPath(path).parts
+    if "/".join(parts) != path or not path.isprintable():
+        raise StorageError("source file path is not canonical")
     # hf --local-dir owns this metadata namespace. Never discard a repository's
     # real files to make its inventory fit the downloader's bookkeeping.
     if path == ".cache" or parts[:2] == (".cache", "huggingface"):
@@ -54,6 +56,8 @@ def validate_source(source: Any) -> dict:
         require_commit(source["snapshot_revision"], path="source.snapshot_revision")
     except ValueError as exc:
         raise StorageError(str(exc)) from exc
+    if source["model_id"].startswith("-") or not source["model_id"].isprintable():
+        raise StorageError("invalid repository identifier for download")
     rows = source["files"]
     if not isinstance(rows, list) or not rows:
         raise StorageError("source inventory must contain all repository files")
@@ -120,6 +124,16 @@ def compare_inventory_to_manifest(source: dict, expected_manifest: dict) -> None
             raise StorageError("upstream LFS digest differs from the selected spec")
 
 
+def file_digests(fd: int, size: int) -> tuple[str, str]:
+    """Read one file once for both the snapshot manifest and the Hub inventory."""
+    sha256 = hashlib.sha256()
+    git = hashlib.sha1(f"blob {size}\0".encode("ascii"))
+    while chunk := os.read(fd, 4 * 1024 * 1024):
+        sha256.update(chunk)
+        git.update(chunk)
+    return sha256.hexdigest(), git.hexdigest()
+
+
 def verify_download(path: str | Path, source: dict, expected_manifest: dict | None = None) -> dict:
     source = validate_source(source)
     if expected_manifest is not None:
@@ -136,15 +150,10 @@ def verify_download(path: str | Path, source: dict, expected_manifest: dict | No
                 before = metadata(os.fstat(fd))
                 if before[3] != item["size"]:
                     raise StorageError(f"downloaded file size differs: {item['path']}")
-                sha256 = hashlib.sha256()
-                git = hashlib.sha1(f"blob {item['size']}\0".encode("ascii"))
-                while chunk := os.read(fd, 4 * 1024 * 1024):
-                    sha256.update(chunk)
-                    git.update(chunk)
+                digest, git = file_digests(fd, item["size"])
                 if metadata(os.fstat(fd)) != before:
                     raise StorageError("downloaded file changed while verifying")
-                digest = sha256.hexdigest()
-                if ("git_oid" in item and git.hexdigest() != item["git_oid"]):
+                if ("git_oid" in item and git != item["git_oid"]):
                     raise StorageError(f"downloaded Git blob differs from upstream object: {item['path']}")
                 if "sha256" in item and digest != item["sha256"]:
                     raise StorageError(f"downloaded LFS content differs from upstream object: {item['path']}")
@@ -185,6 +194,10 @@ def prepare_download(stage: str | Path, source: dict) -> dict:
     with directory(snapshot) as fd:
         if os.listdir(fd):
             raise StorageError("acquisition payload is not empty; use an explicit recovery operation")
+    return download_paths(stage, snapshot)
+
+
+def download_paths(stage: Path, snapshot: Path) -> dict:
     cache = stage / ".download-cache"
     for name in ("hub", "xet", "assets", "tmp"):
         ensure_directory(cache / name)

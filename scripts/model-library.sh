@@ -45,6 +45,9 @@ Options:
   --placement-nodes LIST  Ordered confirmed nodes for prepare/info/check
   --manifest FILE       Retained source manifest for lab storage
   --model-id ORG/NAME --model-commit COMMIT   Acquire only, before any spec: download, verify and record the home
+  --recover ID          Resume a recorded download on --node after checking retained files
+  --discard-acquisition ID   Discard the unfinished download or finish its cleanup on --node
+  --review-token TOKEN  Match the reviewed grant or recovery plan with --yes
   --manifest-out FILE   Save the resulting verified source manifest
   --plan                Preview; do not change model files or records
   --yes                 Confirm a model-byte or retention mutation
@@ -53,6 +56,7 @@ Options:
   --full                Force full SHA-256 verification instead of reuse
   --verification-jobs N  Prepared-copy workers (default 3; one per node)
   --adopt-unrecorded    Prepare: take over an unrecorded copy if every file hashes
+  --grant-flare-access  Prepare only. Let the Flare user read snapshots, including the serving home.
 
 Archive location is explicit PULSAR_COLD_ROOT. Configure an existing
 location with ./pulsar configure archive-root. No archive deletion exists.
@@ -66,9 +70,25 @@ SPEC_ID="" SPEC_FILE="${PULSAR_SPEC_FILE:-}" MANIFEST_FILE="" MODEL_ID="" REVISI
 SNAPSHOT="" SNAPSHOTS_JSON="" VIEW_SCHEMA=1
 NODE="" PLACEMENT_NODES="" YES=0 PLAN=0 JSON=0 FULL=0 MANIFEST_OUT="" ADOPT_UNRECORDED=0
 VERIFICATION_JOBS=3
+GRANT_FLARE_ACCESS=0
 PREPARE_VERIFICATION_DIR=""
+RECOVERY_ACTION="" ACQUISITION_ID="" REVIEW_TOKEN="" RECOVERY_OPTIONS=" " RECOVERY_CONFLICT=0
 while [ $# -gt 0 ]; do
   case "$1" in
+    --recover|--discard-acquisition|--review-token|--node|--manifest-out|--plan|--yes|--json)
+      if [[ "$RECOVERY_OPTIONS" == *" $1 "* ]]; then RECOVERY_CONFLICT=1; fi
+      RECOVERY_OPTIONS+="$1 " ;;
+    *) RECOVERY_CONFLICT=1 ;;
+  esac
+  case "$1" in
+    --recover|--discard-acquisition)
+      [ -z "$RECOVERY_ACTION" ] && [[ "${2:-}" =~ ^[0-9a-f]{32}$ ]] || usage_die "select one valid acquisition ID"
+      if [ "$1" = --recover ]; then RECOVERY_ACTION=recover; else RECOVERY_ACTION=discard; fi
+      ACQUISITION_ID="$2"; shift ;;
+    --review-token)
+      [ -z "$REVIEW_TOKEN" ] || usage_die "supply --review-token only once"
+      [[ "${2:-}" =~ ^[0-9a-f]{64}$ ]] || usage_die "supply the exact review token from --plan"
+      REVIEW_TOKEN="$2"; shift ;;
     --snapshot|--spec-file|--manifest|--model-id|--model-commit|--revision|--node|--placement-nodes|--manifest-out|--verification-jobs)
       [ $# -ge 2 ] || usage_die "$1 needs a value"
       case "$1" in
@@ -87,6 +107,7 @@ while [ $# -gt 0 ]; do
     --json) JSON=1 ;;
     --full) FULL=1 ;;
     --adopt-unrecorded) ADOPT_UNRECORDED=1 ;;
+    --grant-flare-access) GRANT_FLARE_ACCESS=1 ;;
     --for-launch) ;;
     --discard-unpromoted) : ;; # Compatibility: --yes confirms every home removal.
     --backend) [ "${2:-}" = copy ] || usage_die "--backend accepts only copy (local-file preparation)"; shift ;;
@@ -98,9 +119,24 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+if [ "$OP" = prepare ] && [ -n "$REVIEW_TOKEN" ]; then
+  [[ -z $RECOVERY_ACTION && $GRANT_FLARE_ACCESS = 1 && $PLAN = 0 && $YES = 1 && -z ${_PULSAR_STORAGE_REVIEW:-} ]] \
+    || usage_die "a Flare grant review requires --grant-flare-access --yes and one --review-token"
+  _PULSAR_STORAGE_REVIEW="$REVIEW_TOKEN"
+elif [ -n "$RECOVERY_ACTION$REVIEW_TOKEN" ]; then
+  [ "$OP" = acquire ] && [ -n "$ACQUISITION_ID" ] && [ -n "$NODE" ] && [ -z "$SPEC_FILE" ] &&
+    [ "$RECOVERY_CONFLICT" = 0 ] || usage_die "acquisition recovery requires one action, --node and no other source options"
+  if [ "$PLAN" = 1 ]; then
+    [ -z "$REVIEW_TOKEN$MANIFEST_OUT" ] || usage_die "preview without a review token or manifest output"
+  else
+    [ "$YES" = 1 ] && [ -n "$REVIEW_TOKEN" ] || usage_die "first use --plan, then confirm with --review-token TOKEN --yes"
+    [ "$RECOVERY_ACTION" = recover ] || [ -z "$MANIFEST_OUT" ] || usage_die "discard cannot export a manifest"
+  fi
+fi
 case "$OP" in help|-h|--help) usage; exit 0 ;; esac
 [ -z "$PLACEMENT_NODES" ] || case "$OP" in prepare|info|check) : ;; *) usage_die "--placement-nodes applies only to prepare, info and check" ;; esac
 [ "$ADOPT_UNRECORDED" = 0 ] || [ "$OP" = prepare ] || usage_die "--adopt-unrecorded applies only to prepare"
+[ "$GRANT_FLARE_ACCESS" = 0 ] || [ "$OP" = prepare ] || usage_die "--grant-flare-access applies only to prepare"
 [[ "$VERIFICATION_JOBS" =~ ^[1-9][0-9]*$ ]] || usage_die "--verification-jobs requires a positive integer"
 [ "$YES" -eq 0 ] || [ "$PLAN" -eq 0 ] || usage_die "--plan and --yes are separate operations"
 case "$OP" in acquire|prepare|info|check|move|restore|archive|pin|unpin|purge|remove|budget|files) ;; *) usage_die "unknown operation: $OP" ;; esac
@@ -148,6 +184,9 @@ if [ "$OP" != budget ] && [ "$OP" != files ]; then
     resolve_selected || die "selected spec or manifest is invalid"
   fi
 fi
+if [ "$GRANT_FLARE_ACCESS" = 1 ] && [ "${SERVING_ENGINE:-}" != flare ]; then
+  usage_die "--grant-flare-access requires a Flare recipe"
+fi
 if [ -n "$SNAPSHOT" ]; then
   case "$OP:$ARCHIVE_ACTION" in acquire:|restore:|move:|remove:|archive:*) ;; *) usage_die "$OP always covers the complete recipe; omit --snapshot" ;; esac
 elif [ "$VIEW_SCHEMA" = 2 ]; then
@@ -156,6 +195,11 @@ fi
 case "$OP" in
   prepare|info|check|pin|unpin|purge) [ -n "$SPEC_ID" ] || usage_die "$OP requires a spec id" ;;
 esac
+# A reviewed menu operation must acquire its own lock. An inherited variable
+# alone does not show that this process holds the exclusive lock.
+if [ -n "${_PULSAR_STORAGE_REVIEW:-}" ]; then
+  [ -z "${PULSAR_MODEL_LIBRARY_LOCK_FD:-}" ] || die "A reviewed storage step must acquire its own lock."
+fi
 # Preview commands and archive verification never write model-library records.
 if [ "$PLAN" -eq 0 ] && [ "$OP" != files ]; then
   case "$OP:$ARCHIVE_ACTION" in
@@ -166,7 +210,7 @@ if [ "$PLAN" -eq 0 ] && [ "$OP" != files ]; then
   esac
 fi
 case "$OP" in
-  acquire) acquire_model ;;
+  acquire) if [ -n "$RECOVERY_ACTION" ]; then recover_acquisition; else acquire_model; fi ;;
   prepare) prepare_model ;;
   info) result=$(prepared_info) || exit $?; emit_result "$result" ;;
   check) check_rc=0; check_model || check_rc=$?; check_result "$check_rc" ;;

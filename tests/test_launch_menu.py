@@ -67,6 +67,61 @@ class LaunchMenu(unittest.TestCase):
         self.assertEqual(actions, [["pulsar", "image", "check", spec, "--node", "fixture-node"]])
         self.assertEqual(questions, "")
 
+    def test_browse_names_the_reviewed_digest_source_and_destination_and_defaults_to_no(self):
+        fixture = catalog_tests.Catalog()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        spec, result, actions, choices, questions = fixture.browse(
+            ["<enter>", "Advanced operations…", "Launch options…", "Stage serving image", "fixture-host",
+             "Pull from registry", "Back", "Back", "Back", "Back"], confirms=["<enter>"])
+        self.assertIn("Stage serving image\nPull from registry\nCopy from this machine\nBack\n", choices)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Pull from the registry to fixture-host?", questions)
+        self.assertIn("@sha256:", questions)
+        self.assertEqual(actions, [["pulsar", "image", "stage", spec, "--node", "fixture-node",
+                                    "--pull", "--plan", "--json"]])
+
+    def test_browse_requires_a_complete_image_review_and_propagates_interruption(self):
+        for mode in ("stamp", "review", "preview"):
+            with self.subTest(mode=mode):
+                fixture = catalog_tests.Catalog()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                fixture.UI += r'''
+python3() {
+  if [[ ${2:-} = scripts.image_review ]]; then
+    if [[ $REVIEW_MODE = stamp ]]; then
+      command python3 "$@" | head -n 1
+      return
+    fi
+    command python3 "$@"
+    return 130
+  elif [[ ${2:-} = model_library.catalog_menu && ${3:-} = image-plan && $REVIEW_MODE = preview ]]; then
+    command python3 "$@"
+    return 130
+  fi
+  command python3 "$@"
+}
+'''
+                _, result, actions, _, questions = fixture.browse(
+                    ["<enter>", "Advanced operations…", "Launch options…", "Stage serving image", "fixture-host",
+                     "<enter>", "Back", "Back", "Back", "Back"], confirms=["yes"],
+                    env_extra=lambda spec: {"REVIEW_MODE": mode})
+                self.assertEqual(result.returncode, 0 if mode == "stamp" else 130, result.stderr)
+                self.assertEqual(questions, "")
+                self.assertEqual(len(actions), 1)
+                self.assertIn("--plan", actions[0])
+
+    def test_same_digest_in_another_repository_cannot_be_approved(self):
+        _, result, actions, _, questions = self.shortcut(
+            "Stage serving image", "Pull exact digest from registry",
+            launch={"image": "example.invalid/another@sha256:" + "b" * 64}, confirms=["yes"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("does not name the selected catalog spec and serving image", result.stderr)
+        self.assertEqual(questions, "")
+        self.assertEqual(len(actions), 1)
+        self.assertIn("--plan", actions[0])
+
     def test_pull_stages_only_after_preview_and_confirmation(self):
         spec, result, actions, _, questions = self.shortcut(
             "Stage serving image", "Pull exact digest from registry", confirms=["yes"])
@@ -80,11 +135,51 @@ class LaunchMenu(unittest.TestCase):
 
     def test_copy_never_adds_registry_fallback(self):
         spec, result, actions, _, questions = self.shortcut(
-            "Stage serving image", "Copy serving image from this node", confirms=["yes"])
+            "Stage serving image", "Copy serving image from this node", confirms=["yes"],
+            nodes={"controller": "this-host", "fixture-node": "fixture-host"})
         self.assertEqual(result.returncode, 0, result.stderr)
         command = ["pulsar", "image", "stage", spec, "--node", "fixture-node"]
         self.assertEqual(actions, [command + ["--plan", "--json"], command + ["--yes"]])
         self.assertIn("Copy the serving image", questions)
+
+    def test_browse_cannot_approve_copying_a_missing_image_from_this_machine_to_itself(self):
+        fixture = catalog_tests.Catalog()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        spec, result, actions, _, questions = fixture.browse(
+            ["<enter>", "Advanced operations…", "Launch options…", "Stage serving image", "fixture-host",
+             "Copy from this machine", "Back", "Back", "Back", "Back"], confirms=["yes"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(questions, "")
+        self.assertIn("This machine lacks the pinned image", " ".join(result.stdout.split()))
+        self.assertEqual(actions, [["pulsar", "image", "stage", spec, "--node", "fixture-node", "--plan", "--json"]])
+
+    def test_browse_copy_identifies_a_remote_destination_with_a_repeated_hostname(self):
+        fixture = catalog_tests.Catalog()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        spec, result, actions, _, questions = fixture.browse(
+            ["<enter>", "Advanced operations…", "Launch options…", "Stage serving image", "same [remote]",
+             "Copy from this machine", "Back", "Back", "Back", "Back"], confirms=["yes"],
+            nodes={"controller": "same", "remote": "same"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Rank 0 same [remote]: will stage", " ".join(result.stdout.split()))
+        self.assertIn("Copy from this machine to same [remote]?", questions)
+        command = ["pulsar", "image", "stage", spec, "--node", "remote"]
+        self.assertEqual(actions, [command + ["--plan", "--json"], command + ["--yes"]])
+
+    def test_browse_rejects_an_image_preview_with_both_a_result_and_an_error(self):
+        fixture = catalog_tests.Catalog()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        spec, result, actions, _, questions = fixture.browse(
+            ["<enter>", "Advanced operations…", "Launch options…", "Stage serving image", "fixture-host",
+             "Pull from registry", "Back", "Back", "Back", "Back"], confirms=["yes"],
+            launch={"image_envelope": {"error": {"message": "incomplete inspection"}}})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(questions, "")
+        self.assertEqual(actions, [["pulsar", "image", "stage", spec, "--node", "fixture-node",
+                                    "--pull", "--plan", "--json"]])
 
     def test_declined_staging_does_not_apply(self):
         _, result, actions, _, _ = self.shortcut(
@@ -158,6 +253,15 @@ class LaunchMenu(unittest.TestCase):
         self.assertIn("Accept the reduced free-memory headroom", questions)
         self.assertIn("all other blockers still prevent start", questions)
 
+    def test_enter_declines_the_memory_warning_confirmation(self):
+        spec, result, actions, _, questions = self.run_menu(
+            ["#0", "Start", "fixture-host", "Back", "Back"], confirms=["yes", "<enter>"],
+            launch={"start_rc": 1, "blockers": ["memory_warning"]})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Accept the reduced free-memory headroom", questions)
+        self.assertIn("Start was not retried.", result.stdout)
+        self.assertEqual(actions, [["pulsar", "start", spec, "--node", "fixture-node"]])
+
     def test_declined_warning_is_not_remembered_as_permission(self):
         spec, result, actions, _, _ = self.run_menu(
             ["#0", "Start", "fixture-host", "Start", "fixture-host", "Back", "Back"],
@@ -181,6 +285,13 @@ class LaunchMenu(unittest.TestCase):
 
     def offered(self, choices, title):
         return choices.split(title + "\n", 1)[1].split("\n\n", 1)[0].splitlines()
+
+    def test_enter_after_a_refusal_skips_all_remedies(self):
+        spec, result, actions, choices, questions = self.refused(["image_missing"], "<enter>", "Back", "Back")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Stage serving image\nBack\n", choices)
+        self.assertEqual(actions, [["pulsar", "start", spec, "--node", "fixture-node"]])
+        self.assertEqual(len(questions.splitlines()), 1)
 
     def test_refused_start_offers_one_choice_per_operation_from_the_recorded_codes(self):
         _, result, actions, choices, _ = self.refused(
@@ -385,6 +496,16 @@ class LaunchMenu(unittest.TestCase):
         self.assertIn(f"experiment-model [{conf[:12]}] on fixture-host?", asked)
         self.assertTrue(asked.endswith(menu.OUTSIDE_CATALOG), asked)
 
+    def test_enter_after_a_fix_does_not_request_another_start(self):
+        stop = "Stop experiment-model on fixture-host (port 8000 · 89 GiB)"
+        _, result, actions, choices, questions = self.in_the_way(
+            ["#0", "Start", "fixture-host", stop, "<enter>", "Back", "Back"],
+            confirms=["yes", "yes"], conf="c" * 64, served="experiment-model")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lists(choices, self.REFUSED_LIST)[1][0], "Start again")
+        self.assertEqual([action[:2] for action in actions].count(["pulsar", "start"]), 1)
+        self.assertEqual(len(questions.splitlines()), 2)
+
     def test_declining_start_again_changes_nothing_more(self):
         conf = "c" * 64
         stop = "Stop experiment-model on fixture-host (port 8000 · 89 GiB)"
@@ -583,6 +704,19 @@ class LaunchPresentation(unittest.TestCase):
                     self.assertTrue(menu.render_image_plan(row, response, names, mode=mode, width=100))
                 self.assertIn(f"Rank 1    node-b: {expected}", output.getvalue())
                 self.assertIn("Rank 0    node-a: already present", output.getvalue())
+
+    def test_missing_local_reference_prevents_copy_even_if_remote_machines_need_it(self):
+        row, response = self.image_plan()
+        plan = response["result"]
+        plan["mode"] = "stream-from-controller"
+        names = {0: "local-host", 1: "remote-a", 2: "remote-b"}
+        for state in ("missing", "other-name"):
+            with self.subTest(state=state), patch("sys.stdout", io.StringIO()) as output:
+                plan["ranks"][0]["state"] = state
+                self.assertFalse(menu.render_image_plan(row, response, names, mode=plan["mode"], width=44))
+                self.assertNotIn("will stage", output.getvalue())
+                self.assertIn("registry", output.getvalue())
+                self.assertTrue(all(len(line) <= 44 for line in output.getvalue().splitlines()))
 
     def test_preview_refuses_a_different_spec_image_or_unknown_rank(self):
         row, response = self.image_plan()

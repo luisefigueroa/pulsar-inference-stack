@@ -4,6 +4,8 @@ library fixture (tests/support/model_library_fixture.py); nothing contacts a
 node."""
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,6 +23,25 @@ class PreparedOrder(unittest.TestCase):
         self.f.candidate(2)
         result = self.f.run('prepare', '--placement-nodes', 'node-2,node-3', '--yes', spec=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_models_check_uses_the_reviewed_machine_order_after_interruption(self):
+        # Use the same public command, full ID and hostnames as Check model files.
+        f = self.f
+        spec = f.spec['spec_id']
+        shutil.copy2(ROOT / 'pulsar', f.repo / 'pulsar')
+        shutil.copyfile(f.spec_path, f.repo / 'releases' / f'{spec}.json')
+        env = dict(f.env, _PULSAR_SERVE_TOPOLOGY=f.topology['topology_id'])
+        first, second = [node['hostname'] for node in f.topology['nodes'][2:]]
+        for pair, expected in ((f'{first},{second}', 0), (f'{second},{first}', 1)):
+            with self.subTest(pair=pair):
+                result = subprocess.run(['./pulsar', 'models', 'check', spec, '--placement-nodes', pair],
+                                        cwd=f.repo, env=env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                text = ' '.join(result.stdout.split())
+                if expected == 0:
+                    self.assertIn('2 of 2 required ranks', text)
+                else:
+                    self.assertIn('required prepared copy is missing or placement changed', text)
 
     def test_the_other_order_needs_prepare_again(self):
         f = self.f

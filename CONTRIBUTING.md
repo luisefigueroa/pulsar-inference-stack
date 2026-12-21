@@ -59,14 +59,17 @@ any provenance you cannot establish.
 
 ## Propose a serving spec
 
-vLLM-based specs generally have the quickest path to merge because they use
-Stack's established serving integration. Proposals using
+Check `result.serving_engines.<name>.catalog_supported` in
+`./pulsar contract --json`. The [catalog admission policy](docs/CONTRIBUTIONS.md#catalog-admission)
+accepts vLLM. Flare is a private serving prototype. A successful freeze or
+launch cannot enable publication. Proposals to integrate
 [SGLang](https://docs.sglang.io/),
 [TensorRT-LLM](https://nvidia.github.io/TensorRT-LLM/), or other established
 inference engines are also welcome.
 
-Identify the engine and its version, and describe any Stack integration needed
-to validate, launch, observe, and stop the proposed recipe. Agree on that scope
+Identify the engine and its version. Describe the required validation, image
+and model distribution, access controls, launch, observation, Stop and recovery.
+Identify the fixed settings, defaults and supported operator changes. Agree on that scope
 with the maintainer before substantial implementation. Required integration
 must be in place before the contribution can be accepted.
 
@@ -77,6 +80,11 @@ the choice and identify the upstream model and revision, the quantization method
 and the publisher and exact revision of the resulting weights. All weight sources
 follow the same validation requirements below.
 
+Supply an accessible image repository and immutable digest. Identify the
+package publisher, signing requirements and applicable terms where relevant.
+Use [one-launch settings](docs/CONTRACT.md#one-launch-settings) for supported
+operator changes. These changes need no additional catalog entry.
+
 Contributors proposing a new or changed serving spec must provide the spec and
 supporting evidence of at least minimal validation and testing on their own
 DGX environment. Describe the exact configuration tested, the DGX hardware and
@@ -85,7 +93,10 @@ Share compact, redacted evidence through the agreed issue and fork or patch.
 
 Acceptance requires the maintainer's subsequent validation of accuracy,
 stability, performance, and throughput to pass before the PR is accepted.
-Contributor testing provides the starting evidence for that review. Follow the
+Contributor testing provides the starting evidence for that review. Technical
+admission checks alone cannot establish those results. A speculative decoding
+switch also needs a [separate review of both effective recipes](docs/CONTRIBUTIONS.md#speculative-mode-reviews).
+Follow the
 [catalog contribution guide](docs/CONTRIBUTIONS.md) for the public spec and
 evidence format.
 
