@@ -2588,7 +2588,7 @@ def main(argv: list[str] | None = None) -> int:
     for command in (listing, previews, compose_):
         command.add_argument("--archive-location", choices=sorted(ARCHIVE_LOCATION))
     for name in ("render", "steps", "choices", "facts", "model", "stop-request", "prepare-only", "stage-review",
-                 "checked-membership", "before-stop", "prepared-files"):
+                 "checked-membership", "before-stop", "restart-ports", "prepared-files"):
         sub.add_parser(name).add_argument("--plan", required=True)
     sub.choices["prepared-files"].add_argument("--files", type=Path, required=True)
     precheck = sub.choices["before-stop"].add_mutually_exclusive_group()
@@ -2826,6 +2826,11 @@ def main(argv: list[str] | None = None) -> int:
             print(clean(stages[0]["question"]))
         elif args.command == "model":
             print(clean(plan["model_id"]))
+        elif args.command == "restart-ports":
+            if plan.get("engine") == "flare":
+                from scripts.serve_recovery import wait_for_restart_ports
+                checked_membership(plan, names, args.repo_root)
+                wait_for_restart_ports(plan, args.repo_root, TerminalWriter(width=width))
         elif args.command == "before-stop":
             from scripts.serve_recovery import before_stop, reviewed_start
             stop_request(plan)

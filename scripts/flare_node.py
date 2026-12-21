@@ -70,9 +70,10 @@ def storage(view_root):
             "free_bytes": space.f_bavail * space.f_frsize, "read_only": bool(space.f_flag & os.ST_RDONLY)}
 
 
-def tcp_in_use(port):
-    """A passive observation. No bind, connect or requests to an existing service."""
+def tcp_port_state(port):
+    """Distinguish TIME_WAIT only when both TCP tables are complete."""
     complete = True
+    closing = False
     for name in ("tcp", "tcp6"):
         lines = (read("/proc/net/" + name) or "").splitlines()
         if not lines or "local_address" not in lines[0]:
@@ -82,8 +83,18 @@ def tcp_in_use(port):
             if len(fields) < 4 or not re.fullmatch(r"[0-9A-Fa-f]+:[0-9A-Fa-f]{4}", fields[1]):
                 complete = False
             elif int(fields[1].split(":")[1], 16) == port:
-                return True
-    return False if complete else None
+                if fields[3] != "06":  # Linux TCP_TIME_WAIT
+                    return "busy"
+                closing = True
+    if closing:
+        return "closing" if complete else "busy"
+    return "free" if complete else "unknown"
+
+
+def tcp_in_use(port):
+    """A passive observation. A closing connection still occupies its port."""
+    state = tcp_port_state(port)
+    return None if state == "unknown" else state != "free"
 
 
 def route(request):

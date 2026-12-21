@@ -923,6 +923,14 @@ run_plan() {
   total=${#indexes[@]}
   for index in "${indexes[@]}"; do
     kind=${kinds[$index]} rc=0 verdict=same reason="" file_review=""
+    if [[ $stopped = 1 && $kind = start && $MODE = restart ]]; then
+      # The reviewed Stop succeeded. Wait before reading membership and
+      # the reviewed Start command again. Never issue a second Start.
+      serve_plan restart-ports --plan "$PLAN" || {
+        rc=$? failed=$index halted="the port check after Stop did not finish"
+        break
+      }
+    fi
     if [ -n "$SERVE_PATH" ]; then
       membership=$(reviewed_membership) || {
         rc=$?

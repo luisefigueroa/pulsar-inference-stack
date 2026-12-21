@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 
 from model_library.catalog import start_support
 from model_library.catalog_menu import guided_recipe
@@ -181,6 +182,42 @@ def verify_restart(plan, observation, root):
         raise ValueError("The recorded Flare service changed. Review Restart again.")
     confirm_observation(launch, observation, plan["flare_replay"]["containers"])
     return launch["plan_id"]
+
+
+def wait_for_restart_ports(plan, root, writer):
+    """After the reviewed Stop, wait only for Flare's rank-zero sockets in TIME_WAIT."""
+    from scripts.flare_node import tcp_port_state
+
+    if not plan.get("restart") or not plan.get("flare_replay"):
+        raise ValueError("Review the Flare restart again.")
+    launch = _verified_replay(plan, root)
+    ports = (launch["port"], launch["master_port"])
+    # A Flare replay always places rank zero on this machine. Check both ports
+    # again on every poll. Start must still perform all its own admission checks.
+    timeout = 75
+    deadline = time.monotonic() + timeout
+    announced = False
+    while True:
+        closing = []
+        for port in ports:
+            state = tcp_port_state(port)
+            if state == "closing":
+                closing.append(str(port))
+            elif state == "busy":
+                raise ValueError(f"Port {port} is in use.")
+            elif state != "free":
+                raise ValueError(f"Cannot check port {port}.")
+        if not closing:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError(f"Timed out waiting for port {closing[0]}.")
+        if not announced:
+            target = "port " if len(closing) == 1 else "ports "
+            writer.emit(f"Waiting up to {timeout} seconds for Flare connections to close on {target}" +
+                        " and ".join(closing) + ".")
+            announced = True
+        time.sleep(min(1, remaining))
 
 
 def before_stop(plan, placement, document, rc, *, root=ROOT):

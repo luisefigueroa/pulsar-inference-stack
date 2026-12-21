@@ -1161,6 +1161,16 @@ else:"""))
         self.assertEqual(json.loads(log.read_text())[0], "preview")
         self.assertEqual(self.ran(), [])
 
+    def test_interrupted_post_stop_port_check_never_issues_start(self):
+        log = self.reviewed_stops()
+        self.fixture("start-plan", start_blocked("service_exists"), rc=1)
+        result = self.run_menu(["Restart service", "yes"], "--restart", OTHER, PULSAR_MENU_PARENT="Home",
+                               FAIL_READ="restart-ports", FAIL_READ_RC="130", **self.fail_plan_read())
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertEqual([json.loads(line)[0] for line in log.read_text().splitlines()], ["preview", "apply"])
+        self.assertEqual((self.fixtures / "failed-read").read_text().splitlines(), ["scripts.serve_plan restart-ports"])
+        self.assertEqual(self.ran(), [])
+
     def test_restart_checks_the_files_even_when_the_running_service_blocks_the_dry_run(self):
         log = self.reviewed_stops()
         self.fixture("start-plan", start_blocked("service_exists"), rc=1)
