@@ -142,7 +142,9 @@ raise SystemExit(supervise_node(work,_pulsar_control.fileno(),_pulsar_token,leas
         program,ready,completed=self.program('quiet',duration=.65,lease=.25)
         process=self.node(program);self.ready(ready,process)
         while process.poll() is None:
-            try: process.stdin.write(b'.');process.stdin.flush()
+            # Match the transport. A buffered flush can fail at worker exit
+            # and leave the same heartbeat pending for close() to retry.
+            try: self.assertEqual(os.write(process.stdin.fileno(),b'.'),1)
             except BrokenPipeError: break
             time.sleep(.05)
         process.stdin.close();process.stdin=None
