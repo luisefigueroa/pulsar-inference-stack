@@ -550,7 +550,12 @@ that answered but no longer qualifies still blocks the save. Each node left out
 is asked once more who it is, at its saved address: if it answers with its own
 machine ID, the save is refused (run discovery again); if another machine
 answers there, as after a reinstall, that machine is checked for running
-services like any node, and joins as a new node after the saved ones.
+services like any node, and joins as a new node after the saved ones. If
+something answers there but cannot be identified, because SSH on this machine
+does not trust its host key, it refuses SSH access, or its identity check fails,
+the save is refused too, naming the node: Pulsar cannot ask it whether a service
+runs there. Fix SSH access to it, or run discovery again. Only a node that SSH
+cannot reach at all is left out.
 Nodes that answer are checked for running Pulsar services as before, and a
 running one still blocks. The output names each node left out and says that it
 could not be asked whether a Pulsar service runs there. The storage impact
