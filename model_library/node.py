@@ -479,6 +479,9 @@ def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path)
         return {**verify_archive(root,manifest,stamp=stamp),'hub_path':str(hub)}
     if op == 'archive-verify':
         return verify_archive(request['archive_root'],manifest)
+    if op == 'archive-inspect':
+        from .local import inspect_archive
+        return inspect_archive(request['archive_root'],manifest)
     if op == 'restore':
         hub,stamp=restore(request['archive_root'],home_root,manifest)
         return {'home':home_record(manifest,request['node_id'],hub,stamp)}
