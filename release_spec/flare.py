@@ -15,8 +15,15 @@ from .schema import (ENGINE_PREVIEW_DRAFT_KIND as DRAFT_KIND, ENGINE_PREVIEW_KIN
                      FLARE_SPEC_CHECK_KIND as SPEC_CHECK_KIND,
                      require_public_string, require_sha256_hex)
 
-VERSION = "0.7.4"
-# NVIDIA/hyperflare-inference v0.7.4, selene-manager/deploy/seccomp-io-uring.json.
+VERSION = "0.7.4"  # Default for existing draft producers.
+SUPPORTED_VERSIONS = (VERSION, "0.7.7")
+# Published image and parent from docs/IMAGE_PROVENANCE_FLARE_0_7_4.md.
+# Other operator-supplied pins still require an independent provenance check.
+IMAGES_0_7_4 = (
+    "sha256:6abe3c591dd89b3a56ce0fa95005e7e2a43ffff8c6cfd4515bdb5f6522cd17ce",
+    "sha256:bd3bd9b6784e32013de241ade355f104a8b4fb10fa26ec50a91c47592bc9b2fb",
+)
+# Both upstream tags carry identical selene-manager/deploy/seccomp-io-uring.json bytes.
 SECCOMP_SHA256 = "40bd80bd0c7a67076ea6e89a174518f338fe54e4bc05f640c371a911d2fcb652"
 PROXY_ABIS = (9, 10, 11, 14, 15)
 SCHEMA_VERSION = 1
@@ -95,7 +102,8 @@ def _validate_engine(engine: dict) -> None:
         validate_cache(cache_setting(engine), path + ".kv_cache_limit")
         if limit["mode"] == flare_requirements.KV_CACHE_LIMIT:
             serving.invalid(path + ".kv_cache_limit", "omit the default memory mode")
-    for field, expected in (("name", "flare"), ("version", VERSION), ("transport", "ring"), ("relay", "proxy")):
+    serving.choice(engine["version"], SUPPORTED_VERSIONS, path + ".version")
+    for field, expected in (("name", "flare"), ("transport", "ring"), ("relay", "proxy")):
         serving.choice(engine[field], (expected,), f"{path}.{field}")
     core = serving.closed(engine["core"], CORE_FIELDS, path + ".core")
     for field in ("core_id", "publisher_key_sha256"):
@@ -103,11 +111,16 @@ def _validate_engine(engine: dict) -> None:
     for field, pattern in (
         ("publisher_namespace", NAMESPACE),
         ("deployment_id", r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"),
-        ("model_id", r"[A-Za-z0-9][A-Za-z0-9_.-]{0,255}"),
     ):
         key = f"{path}.core.{field}"
         if not re.fullmatch(pattern, require_public_string(core[field], path=key)):
             serving.invalid(key, "expected a portable identifier")
+    # The signed serving name can include an owner. Keep the whole name as one API and CLI value.
+    key = f"{path}.core.model_id"
+    name = require_public_string(core["model_id"], path=key)
+    if (len(name) > 256 or name.count("/") > 1
+            or not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", part) for part in name.split("/"))):
+        serving.invalid(key, "expected a portable name or owner/name of at most 256 characters")
     limit = serving.integer(core["max_concurrency"], path + ".core.max_concurrency", 1)
     if limit >= 2**64:
         serving.invalid(path + ".core.max_concurrency", "out of range for Flare")
@@ -122,7 +135,10 @@ def _validate_engine(engine: dict) -> None:
     if depth not in depths:
         serving.invalid(path + ".mtp_draft_tokens", "the core does not declare this exact draft depth")
     alpha = engine["adaptive_verification_alpha"]
-    if not depth:
+    if engine["version"] == "0.7.7":
+        if alpha is not None:
+            serving.invalid(path + ".adaptive_verification_alpha", "Flare 0.7.7 removed this option. Use null.")
+    elif not depth:
         if alpha is not None:
             serving.invalid(path + ".adaptive_verification_alpha", "must be null when speculation is disabled")
     elif (not isinstance(alpha, str) or not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.[0-9]*[1-9])?", alpha)
@@ -206,6 +222,8 @@ def _check_profile(raw: bytes, manifest: dict, core: dict) -> tuple[str, str]:
 def _portable(raw, model):
     engine = copy.deepcopy(raw["engine"])
     _validate_engine(engine)
+    if engine["version"] == "0.7.7" and raw["image_digest"] in IMAGES_0_7_4:
+        serving.invalid("recipe.image_digest", "this image contains Flare 0.7.4")
     files = {item["path"] for item in model["snapshot_manifest"]["files"] if item["size"] > 0}
     _validate_layout(files, engine["core"], "manifest.files")
     geometry = _canonical_geometry(raw["geometry"], path="recipe.geometry")
@@ -294,7 +312,7 @@ def _depths(rank: dict, path: str) -> set[int]:
 
 
 def check_inspection(recipe: dict, report: dict) -> dict:
-    """Check a saved Flare 0.7.4 inspection for consistency. No signature or file is read here."""
+    """Check a saved Flare inspection for consistency. No signature or file is read here."""
     core = recipe["engine"]["core"]
     count = recipe["geometry"]["nodes"]
     files = {f["path"]: f["size"] for f in recipe["model"]["snapshot_manifest"]["files"]}

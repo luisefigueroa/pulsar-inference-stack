@@ -144,7 +144,7 @@ def diagnostic_argv(plan, index, operation):
 
 
 def _inspection_facts(saved, index):
-    """Read only comparable fields from Flare 0.7.4's verified deployment (runtime_core/describe.rs)."""
+    """Read only comparable fields from the verified Flare deployment (runtime_core/describe.rs)."""
     def section(parent, name):
         value = parent.get(name)
         if value is None:
@@ -201,7 +201,8 @@ def verify_diagnostics(plan, directory, target):
         index = row["rank"]
         doctor = serving.load_json(directory / f"doctor-{index}")
         if not flare_prerequisites._doctor_matches(doctor, row["placement"], platform):
-            raise ValueError(f"rank {index} Flare diagnostics failed")
+            message = flare_prerequisites.doctor_message(doctor, "Flare diagnostics failed")
+            raise ValueError(f"rank {index} {message}")
         gpu_ids.add(doctor["gpus"][0]["uuid"].strip().lower())
         saved = serving.load_json(directory / f"inspect-{index}")
         binding, _ = flare.inspection_binding(recipe, saved, recipe["package"]["publisher_name"])

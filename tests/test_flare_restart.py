@@ -14,10 +14,13 @@ from tests import test_flare_serving
 
 
 class FlareRestart(unittest.TestCase):
+    version = "0.7.4"
+
     def setUp(self):
         f = self.f = test_flare_serving.FlareServing()
         self.addCleanup(f.doCleanups)
-        f.setUp()
+        f.setUp(version=self.version)
+        self.assertEqual(f.spec["recipe"]["engine"]["version"], self.version)
         self.cluster = f.cluster
         self.stack = self.cluster.install()
         self.release = self.cluster.releases / (f.name + ".json")
@@ -194,3 +197,7 @@ class FlareRestart(unittest.TestCase):
         self.f.refused(self.before_stop())
         self.assertEqual(self.cluster.remaining(), before)
         self.assertFalse(self.cluster.removed())
+
+
+class FlareRestart077(FlareRestart):
+    version = "0.7.7"
