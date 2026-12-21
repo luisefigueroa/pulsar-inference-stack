@@ -2311,8 +2311,11 @@ needs, which the operator approves once.
    the plan while any of its containers runs or the inventory could not say.
    Containers Pulsar did not start that have all exited hold no port and no
    GPU memory, so the plan names them in a note, leaves them alone and stays
-   runnable. Start checks the port and memory itself. Pulsar also reports
-   other GPU processes. **Prepare without starting** does not start or stop
+   runnable. Start checks the port and memory itself. A planned Stop answers
+   Start's memory refusal or warning only when the stopped service runs on a
+   serving node: the service **Switch to another model…** leaves, when it runs
+   elsewhere, frees no memory there, so the plan stays blocked. Pulsar also
+   reports other GPU processes. **Prepare without starting** does not start or stop
    services. It can prepare files while another service uses the API port.
    Steps whose preview cannot run yet (Prepare before a home exists, Start
    after a blocking check) are named as estimates. A memory warning that
