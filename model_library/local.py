@@ -141,12 +141,19 @@ def prepared_record(home: dict, *, spec_id: str, topology_id: str, rank: int,
     return validate_view(record)
 
 
-def verify_archive(root: str | Path, manifest: dict) -> dict:
+def verify_archive(root: str | Path, manifest: dict, *, stamp: dict | None = None) -> dict:
+    """Check an archive against its manifest.
+
+    Without ``stamp`` this is a full content audit. A caller that has just
+    published or fully hashed the archive in the same operation passes that
+    verification stamp instead: the files are then confirmed by identity and
+    metadata, and any change since that hash triggers a full hash again.
+    """
     manifest = verify_manifest(manifest)
     hub = location(root, manifest, archive=True)
     if read_json(hub / 'manifest.json') != manifest:
         raise StorageError('archive manifest differs from the selected spec')
-    verify_tree(payload(hub, manifest), manifest, full=True)
+    verify_tree(payload(hub, manifest), manifest, stamp=stamp, full=stamp is None)
     return {'schema_version': 1, 'kind': 'pulsar-archive-verification',
             'snapshot_manifest_id': manifest['manifest_id'], 'verified': True,
             'file_count': manifest['file_count'], 'total_bytes': manifest['total_bytes']}

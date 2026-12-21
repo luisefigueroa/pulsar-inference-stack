@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -395,6 +396,98 @@ class IntegrityTests(unittest.TestCase):
         self.assertTrue(stage.is_dir())
         self.assertEqual((stage / 'payload').read_bytes(), b'candidate')
         self.assertEqual((dest / 'keep').read_bytes(), b'concurrent')
+
+
+def record_hashes(*modules):
+    """Record the method of every tree verification made through these modules."""
+    from model_library import integrity
+    methods = []
+
+    def verify(*args, **kwargs):
+        result = integrity.verify_tree(*args, **kwargs)
+        methods.append(result['method'])
+        return result
+    patches = [patch(f'{module}.verify_tree', new=verify) for module in modules]
+    return methods, patches
+
+
+class ArchiveHashPasses(unittest.TestCase):
+    """Publishing an archive hashes the destination tree in full once, before the
+    rename; the check after it and the archive verification result reuse it."""
+
+    def request(self, operation, **extra):
+        return dict(operation=operation, manifest=self.manifest, home_root=str(self.base/'home'),
+                    view_root=str(self.base/'views'), archive_root=str(self.archive), **extra)
+
+    def run_counted(self, request):
+        from model_library import node
+        methods, patches = record_hashes('model_library.local')
+        with contextlib.ExitStack() as stack:
+            for active in patches:
+                stack.enter_context(active)
+            return node.run(request), methods
+
+    def setUp(self):
+        IntegrityTests.setUp(self)
+        self.archive = self.base/'archive'
+        self.archive.mkdir()
+
+    def check_result(self, result):
+        self.assertEqual({k: result[k] for k in ('schema_version', 'kind', 'snapshot_manifest_id', 'verified',
+                                                 'file_count', 'total_bytes')},
+                         {'schema_version': 1, 'kind': 'pulsar-archive-verification',
+                          'snapshot_manifest_id': self.manifest['manifest_id'], 'verified': True,
+                          'file_count': self.manifest['file_count'],
+                          'total_bytes': self.manifest['total_bytes']})
+
+    def test_archive_operation_does_not_hash_the_published_archive_again(self):
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                if fallback:
+                    self.archive = self.base/'fallback-archive'
+                    self.archive.mkdir()
+                with (patch('model_library.integrity._renameat2_no_replace', return_value=False)
+                      if fallback else contextlib.nullcontext()):
+                    result, methods = self.run_counted(self.request('archive', path=str(self.source)))
+                self.assertEqual(methods, ['sha256', 'metadata', 'metadata'])
+                self.check_result(result)
+                self.assertEqual(result['hub_path'], str(location(self.archive, self.manifest, archive=True)))
+
+    def test_existing_archive_is_hashed_once(self):
+        copy_snapshot(self.source, self.archive, self.manifest, archive=True)
+        result, methods = self.run_counted(self.request('archive', path=str(self.source)))
+        self.assertEqual(methods, ['sha256', 'metadata'])
+        self.check_result(result)
+
+    def test_publish_archive_does_not_hash_the_published_archive_again(self):
+        from model_library import node
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                self.archive = self.base/f'archive-{fallback}'
+                self.archive.mkdir()
+                stage = node.run(self.request('begin-archive'))
+                copy_files(self.source, Path(stage['path']), self.manifest, archive=True)
+                with (patch('model_library.integrity._renameat2_no_replace', return_value=False)
+                      if fallback else contextlib.nullcontext()):
+                    result, methods = self.run_counted(self.request('publish-archive', stage=stage['stage']))
+                self.assertEqual(methods, ['sha256', 'metadata', 'metadata'])
+                self.check_result(result)
+
+    def test_archive_check_without_a_stamp_is_a_full_audit(self):
+        copy_snapshot(self.source, self.archive, self.manifest, archive=True)
+        result, methods = self.run_counted(self.request('archive-verify'))
+        self.assertEqual(methods, ['sha256'])
+        self.check_result(result)
+
+    def test_change_after_the_stamp_is_hashed_and_refused(self):
+        hub, stamp = copy_snapshot(self.source, self.archive, self.manifest, archive=True)
+        weights = payload(hub, self.manifest)/'weights.bin'
+        original = weights.stat()
+        time.sleep(0.05)  # let ctime advance past a coarse filesystem clock
+        weights.write_bytes(b'Fixture weights')
+        os.utime(weights, ns=(original.st_atime_ns, original.st_mtime_ns))
+        with self.assertRaisesRegex(StorageError, 'SHA-256'):
+            verify_archive(self.archive, self.manifest, stamp=stamp)
 
 if __name__=='__main__':
     unittest.main()
