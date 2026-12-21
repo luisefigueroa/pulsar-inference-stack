@@ -1160,9 +1160,10 @@ commands take no `--placement-nodes`, and a suggested start keeps it.
 
 ### Review a Flare installation
 
-The Flare 0.7.4 prototype starts a [frozen schema-2 spec](CONTRACT.md#freeze-a-candidate-offline)
+The Flare prototype starts a [frozen schema-2 spec](CONTRACT.md#freeze-a-candidate-offline)
 from a local file. A draft, inspection or host report cannot start a service.
-Check `result.serving_engines.flare` in `./pulsar contract --json`.
+Check `result.serving_engines.flare.supported_versions` in `./pulsar contract --json`.
+Use the [version-specific draft settings](CONTRACT.md#offline-flare-preview) for the selected image.
 This Stack reports `catalog_supported: false`. **Browse catalog…** and
 **Serve a model…** cannot select a local file. Use the CLI for this installation.
 

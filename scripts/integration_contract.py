@@ -86,6 +86,7 @@ def contract() -> dict:
                                          'speculative_decoding': 'reviewed_pair_only'},
                                      'catalog_supported': catalog_policy.CATALOG_SUPPORTED['vllm']},
                             'flare': {'default': False, 'version': flare.VERSION, 'stage': 'prototype',
+                                      'supported_versions': list(flare.SUPPORTED_VERSIONS),
                                       'spec_schema_versions': [2], 'launch_plan_schema_version': 7,
                                       'launch_plan_schema_versions': [7, 8],
                                       'launch_settings': {
@@ -118,6 +119,7 @@ def contract() -> dict:
                                       'catalog_supported': catalog_policy.CATALOG_SUPPORTED['flare'],
                                       'replace_supported': False}},
         'engine_previews': {'flare': {'version': flare.VERSION, 'schema_version': flare.SCHEMA_VERSION,
+                                      'supported_versions': list(flare.SUPPORTED_VERSIONS),
                                       'draft_kind': flare.DRAFT_KIND, 'kind': flare.PREVIEW_KIND,
                                       'plan_kind': FLARE_PLAN_KIND, 'plan_schema_version': flare.PLAN_SCHEMA_VERSION,
                                       'node_report_kind': flare.NODE_REPORT_KIND,

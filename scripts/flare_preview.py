@@ -73,9 +73,13 @@ def rank_template(preview: dict, index: int, address: str, devices: list[str] | 
         "--embedding-table-cache-size", str(engine["embedding_table_cache_bytes"]),
         "--embedding-table-resident-scales",
     ]
+    if engine["version"] == "0.7.7":
+        # Keep scheduler history out of the read-only home directory.
+        argv.append("--no-scheduler-cost-cache")
     if engine["mtp_draft_tokens"]:
-        argv.extend(["--mtp-adaptive-verification", "--mtp-adaptive-verification-alpha",
-                     engine["adaptive_verification_alpha"]])
+        argv.append("--mtp-adaptive-verification")
+        if engine["adaptive_verification_alpha"] is not None:
+            argv.extend(["--mtp-adaptive-verification-alpha", engine["adaptive_verification_alpha"]])
     mounts = {"local_snapshot": root, "rank_config": CONFIG, "site_trust_store": TRUST}
     if "api_key" in site_files(index):
         mounts["site_api_key"] = API_KEY
