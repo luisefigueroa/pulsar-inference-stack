@@ -238,7 +238,8 @@ def _renameat2_no_replace(src_fd: int, src_name: bytes, dest_fd: int, dest_name:
     raise StorageError(f"cannot publish snapshot without replacement: {os.strerror(code)}")
 
 
-def _move_tree_without_replacement(source_fd: int, destination_fd: int) -> None:
+def _move_tree_without_replacement(source_fd: int, destination_fd: int, *,
+                                   before_manifest=None) -> None:
     """Move an owned tree's entries into a directory this publication reserved.
 
     Directories move by rename, so each one and everything below it keep their
@@ -252,9 +253,15 @@ def _move_tree_without_replacement(source_fd: int, destination_fd: int) -> None:
     user that creates an empty directory of the same name inside the
     reservation, between the check and the rename, has that empty directory
     replaced.
+
+    ``before_manifest`` runs after every other entry has moved and before
+    ``manifest.json``, which makes the destination look published.
     """
     names = sorted(os.listdir(source_fd), key=lambda name: (name == 'manifest.json', name))
     for name in names:
+        if name == 'manifest.json' and before_manifest is not None:
+            before_manifest()
+            before_manifest = None
         observed = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
         if stat.S_ISDIR(observed.st_mode):
             try:
@@ -274,6 +281,8 @@ def _move_tree_without_replacement(source_fd: int, destination_fd: int) -> None:
             raise StorageError(f"staging contains a link or special file: {name}")
         os.fsync(destination_fd)
         os.fsync(source_fd)
+    if before_manifest is not None:
+        before_manifest()
 
 
 def _publish_reserved_destination(src_fd: int, src_name: str, dest_fd: int, dest_name: str) -> None:
@@ -290,8 +299,9 @@ def _publish_reserved_destination(src_fd: int, src_name: str, dest_fd: int, dest
     try:
         mode = stat.S_IMODE(os.fstat(source).st_mode)
         try:
-            # Owner-only until every entry has moved: other users cannot
-            # create names inside the reservation while it is filled.
+            # Owner-only while directories move in: other users cannot create
+            # names inside the reservation meanwhile. The staged mode returns
+            # before manifest.json makes the destination look published.
             os.mkdir(dest_name, 0o700, dir_fd=dest_fd)
         except FileExistsError as exc:
             raise StorageError(
@@ -301,10 +311,11 @@ def _publish_reserved_destination(src_fd: int, src_name: str, dest_fd: int, dest
             dest_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
             dir_fd=dest_fd,
         )
-        try:
-            _move_tree_without_replacement(source, destination)
+        def restore_mode():
             os.fchmod(destination, mode)
             os.fsync(destination)
+        try:
+            _move_tree_without_replacement(source, destination, before_manifest=restore_mode)
         finally:
             os.close(destination)
         os.rmdir(src_name, dir_fd=src_fd)

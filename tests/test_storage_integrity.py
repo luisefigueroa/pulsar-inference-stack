@@ -321,18 +321,42 @@ class IntegrityTests(unittest.TestCase):
         self.assertEqual((dest / 'snapshots' / 'keep').read_bytes(), b'intruder')
         self.assertEqual((stage / 'snapshots' / 'payload').read_bytes(), b'candidate')
 
-    def test_rename_no_replace_fallback_restores_the_staged_mode(self):
+    def test_rename_no_replace_fallback_restores_the_staged_mode_before_the_manifest(self):
         from model_library import integrity
         parent = self.base / 'mode'
         parent.mkdir()
         stage = parent / '.pending-stage'
         dest = parent / 'published'
         (stage / 'snapshots').mkdir(parents=True)
+        (stage / 'manifest.json').write_bytes(b'{}')
         os.chmod(stage, 0o775)
-        with patch.object(integrity, '_renameat2_no_replace', return_value=False):
+        real_link = os.link
+        modes = {}
+
+        def recording_link(src, dst, **kwargs):
+            modes[dst] = stat.S_IMODE(os.stat(dest).st_mode)
+            return real_link(src, dst, **kwargs)
+        with patch.object(integrity, '_renameat2_no_replace', return_value=False), \
+                patch.object(integrity.os, 'link', side_effect=recording_link):
             integrity.rename_no_replace(stage, dest)
+        self.assertEqual(modes, {'manifest.json': 0o775})
         self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o775)
         self.assertTrue((dest / 'snapshots').is_dir())
+
+    def test_rename_no_replace_fallback_without_the_staged_mode_never_looks_published(self):
+        from model_library import integrity
+        parent = self.base / 'mode-failure'
+        parent.mkdir()
+        stage = parent / '.pending-stage'
+        dest = parent / 'published'
+        (stage / 'snapshots').mkdir(parents=True)
+        (stage / 'manifest.json').write_bytes(b'{}')
+        with patch.object(integrity, '_renameat2_no_replace', return_value=False), \
+                patch.object(integrity.os, 'fchmod', side_effect=PermissionError(1, 'Operation not permitted')):
+            with self.assertRaisesRegex(StorageError, 'without replacement'):
+                integrity.rename_no_replace(stage, dest)
+        self.assertFalse((dest / 'manifest.json').exists())
+        self.assertEqual((stage / 'manifest.json').read_bytes(), b'{}')
 
     def test_rename_no_replace_fallback_refuses_concurrent_destination(self):
         from unittest.mock import patch
