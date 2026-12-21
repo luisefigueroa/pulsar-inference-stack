@@ -1684,6 +1684,30 @@ exec "$TEST_SSH" "$@"
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertEqual(f.path.read_bytes(), before)
 
+    def test_remove_missing_refuses_a_machine_that_answers_but_cannot_be_identified(self):
+        # fixture-rank-1 did not answer discovery, but something answers at its address.
+        # Pulsar cannot ask that machine whether a service runs there, so it does not
+        # leave it out: it names the machine and saves nothing.
+        cases = (({'TOPOLOGY_UNTRUSTED': 'alias-1'}, 'SSH on this machine does not trust its host key'),
+                 ({'TOPOLOGY_SSH_DENIED': 'alias-1'}, 'it refused SSH access from this machine'),
+                 ({'TOPOLOGY_PROBE_UNREACHABLE': '1', 'TOPOLOGY_IDENTITY_FAIL': '1'},
+                  'its identity check failed'))
+        for env, reason in cases:
+            with self.subTest(env=env):
+                f = self.three_nodes()
+                before = f.path.read_bytes(), f.config.read_bytes()
+                f.env.update(env)
+                result = f.run('topology', 'configure', '--yes', '--remove-missing')
+                self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+                text = ' '.join(result.stderr.split())
+                self.assertIn('fixture-rank-1 answers, but', text)
+                self.assertIn(reason, text)
+                self.assertEqual((f.path.read_bytes(), f.config.read_bytes()), before)
+                # Its Docker was never asked, and no other machine was left out.
+                docker = [args[args.index('--')+1] for tool, args in f.calls()
+                          if tool == 'ssh' and args[-1].startswith('docker ps ')]
+                self.assertNotIn('alias-1', docker)
+
     def test_remove_missing_keeps_the_running_service_guard_on_nodes_that_answer(self):
         f = self.three_nodes()
         before = f.path.read_bytes()
