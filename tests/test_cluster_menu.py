@@ -53,6 +53,7 @@ def saved_inventory():
 
 CLUSTER =["Cluster", "Check cluster health", "Settings… (archive location, API key)",
            "Forget this cluster…", "Back"]
+# A fixed instant for tests that also give the code under test their own clock (Records.now).
 NOW = datetime.now(timezone.utc)
 
 
@@ -153,7 +154,10 @@ wait_continue() {
         self.inventory = self.root / "saved/service-inventory.json"
 
     def save(self, record, minutes=2):
-        saved.save_changes(record, self.changes, clock=lambda: utc(NOW - timedelta(minutes=minutes)))
+        # The screens measure age on the real clock, so date the record from the time of the save,
+        # not from when this module was imported.
+        saved.save_changes(record, self.changes,
+                           clock=lambda: utc(datetime.now(timezone.utc) - timedelta(minutes=minutes)))
 
     def run_script(self, name, answers, **extra):
         self.answers.write_text("".join(f"{answer}\n" for answer in answers))
@@ -182,6 +186,14 @@ wait_continue() {
 
 
 class ClusterMenu(Harness):
+    def test_saved_records_are_dated_from_the_time_they_are_saved(self):
+        # Ages on screen come from the real clock: a module imported long ago must not age them.
+        import unittest.mock
+        with unittest.mock.patch.object(sys.modules[__name__], "NOW", NOW - timedelta(hours=1)):
+            self.save(body(), minutes=2)
+        observed = datetime.fromisoformat(json.loads(self.changes.read_text())["observed_at"].replace("Z", "+00:00"))
+        self.assertLess(abs(datetime.now(timezone.utc) - observed - timedelta(minutes=2)), timedelta(seconds=30))
+
     def test_the_frame_comes_from_saved_records_and_opening_probes_nothing(self):
         self.save(body(), minutes=120)
         result = self.run_script("cluster-menu.sh", ["Back"])
