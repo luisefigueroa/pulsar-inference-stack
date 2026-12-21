@@ -4,8 +4,19 @@
 # --pull-image grants pulling.
 set -euo pipefail
 if [ "${1:-}" = --help ] || [ "${1:-}" = -h ]; then
-  echo "Usage: pulsar image stage SPEC [--spec-file FILE] [--node NODE | --placement-nodes LIST] [--plan | --yes] [--pull | --pull-if-stream-incomplete | --export-tag repository:tag] [--json]"
-  echo "For Flare, see pulsar image stage --flare-plan --help."
+  python3 "$(dirname "${BASH_SOURCE[0]}")/terminal_format.py" <<'HELP'
+Usage: pulsar image stage SPEC [--spec-file FILE] [options] [--json]
+Review or stage the pinned serving image.
+
+  --plan  Preview the transfer. Flare previews a registry pull by default.
+  --pull  Pull the exact registry digest.
+  --export-tag repository:tag  Copy the verified controller tag without registry access.
+  --yes  Apply the transfer. For Flare, also specify --plan-id and either --pull or --export-tag.
+  --plan-id ID  Use the ID from the frozen Flare image staging preview.
+
+Only vLLM accepts --node NODE, --placement-nodes LIST or --pull-if-stream-incomplete.
+For Flare drafts, see pulsar image stage --flare-plan --help.
+HELP
   exit 0
 fi
 SCRIPT_NAME=sync-image
@@ -14,17 +25,20 @@ PLACEMENT_NODES=""
 case "${1:-}" in ""|-*) usage_die "image stage requires a spec ID; see ./pulsar image --help" ;; esac
 NAME="$1"; shift
 PULL=0 YES=0 PLAN=0 JSON=0 NODE_SELECTOR="" PULL_FALLBACK=0 EXPORT_TAG=""
+PLAN_ID=""
+spec_file_seen=0 tag_seen=0
 # The operator's selection and transfer flags, repeated in a suggested --plan command.
 selection_flags=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    --placement-nodes|--export-tag|--node|--spec-file)
+    --placement-nodes|--export-tag|--node|--spec-file|--plan-id)
       case "${2:-}" in ""|-*) usage_die "$1 requires a value" ;; esac
       case "$1" in
         --placement-nodes) PLACEMENT_NODES="$2" ;;
-        --export-tag) EXPORT_TAG="$2" ;;
+        --export-tag) EXPORT_TAG="$2"; tag_seen=$((tag_seen+1)) ;;
+        --plan-id) [ -z "$PLAN_ID" ] || usage_die "supply --plan-id only once"; PLAN_ID="$2" ;;
         --node) NODE_SELECTOR="$2" ;;
-        --spec-file) export PULSAR_SPEC_FILE="$2" ;;
+        --spec-file) export PULSAR_SPEC_FILE="$2"; spec_file_seen=$((spec_file_seen+1)) ;;
       esac
       selection_flags+=("$1" "$2"); shift ;;
     --pull) PULL=1; selection_flags+=("$1") ;;
@@ -40,6 +54,20 @@ done
 [ -z "$EXPORT_TAG" ] || { [ "$PULL" = 0 ] && [ "$PULL_FALLBACK" = 0 ]; } \
   || usage_die "named export and registry pulling are separate modes"
 load_conf "$NAME"
+if [ "${SERVING_ENGINE:-}" = flare ]; then
+  [[ -z $PLACEMENT_NODES && -z $NODE_SELECTOR && $PULL_FALLBACK = 0 && -z ${_PULSAR_IMAGE_REVIEW:-} ]] \
+    || usage_die "Flare requires the saved ring and a separate image staging plan. No fallback is available."
+  [[ $spec_file_seen -le 1 && $tag_seen -le 1 ]] || usage_die "select only one spec file and export tag"
+  [[ $PULSAR_EFFECTIVE_SPEC_ID = "$NAME" ]] || die "Flare image staging requires the selected frozen recipe."
+  if [ "$YES" = 1 ]; then
+    [[ $PLAN_ID =~ ^[0-9a-f]{64}$ && ( $PULL = 1 || -n $EXPORT_TAG ) ]] \
+      || usage_die "Flare requires --yes --plan-id ID and either --pull or --export-tag repository:tag."
+  else
+    [[ $PLAN = 1 && -z $PLAN_ID ]] || usage_die "Preview Flare image staging with --plan before using --yes --plan-id ID."
+  fi
+  exec python3 -m scripts.flare_stage "$NAME" "$CONF_PATH" "$PLAN_ID" "$EXPORT_TAG" "$JSON"
+fi
+[ -z "$PLAN_ID" ] || usage_die "--plan-id applies only to a frozen Flare spec"
 [ "$NODES" != 1 ] || [ -z "$PLACEMENT_NODES" ] || usage_die "--placement-nodes requires a multi-node spec; use --node"
 export_image="$IMAGE"
 source_image_id=""

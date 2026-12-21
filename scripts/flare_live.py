@@ -13,8 +13,8 @@ import tempfile
 from model_library.filesystem import NETWORK_FILESYSTEMS
 from model_library.planning import storage_reserve
 from release_spec import flare, flare_requirements as requirements
-from scripts import flare_prerequisites
-from scripts import document_cli, flare_node, flare_plan, topology_manifest
+from scripts import flare_prerequisites, flare_preview
+from scripts import document_cli, flare_node, flare_plan, launch_review, release_consumer, topology_manifest
 from scripts.terminal_format import TerminalWriter, emit_status
 
 
@@ -154,10 +154,10 @@ def _report(directory, plan, node, report, *, observations=None):
     count = facts["gpu"]["compute_processes"]
     if count is not None and (count > 0 or facts["gpu"]["count"] == 1):
         service["gpu_idle"] = count == 0
-    # A running unrelated container alone cannot identify a conflicting service.
+    # Only a complete Docker observation can establish absence. GPU activity is checked separately.
     if facts["managed_containers"]:
         service["service_absent"] = False
-    elif facts["running_containers"] == facts["managed_containers"] == 0:
+    elif facts["managed_containers"] == 0 and facts["running_containers"] is not None:
         service["service_absent"] = True
     if index:
         service["route_to_rank_zero"] = facts["route_to_rank_zero"]
@@ -240,22 +240,53 @@ def host_checks(plan, nodes, links):
 
 def collect(argv, execute):
     parser = document_cli.DocumentParser(prog="pulsar flare check", allow_abbrev=False,
-        usage="%(prog)s --draft FILE --manifest FILE --publisher FILE --inspection FILE [options] [--json]",
+        usage="%(prog)s --spec ID [--spec-file FILE] [--settings-file FILE] [--check-site] [--json]\n"
+              "       %(prog)s --draft FILE --manifest FILE --publisher FILE --inspection FILE [options] [--json]",
         description="Inspect four confirmed hosts. No downloads, launches or changes to trust. Keep JSON private.")
-    document_cli.flare_inputs(parser, planning=True, live=True)
+    document_cli.flare_inputs(parser, planning=True, live=True, allow_spec=True)
     parser.add_argument("--check-site", action="store_true",
                         help="Check site permissions, file metadata and user mapping without reading site files.")
     args = parser.parse_args(argv)
+    authoring = (args.draft, args.manifest, args.publisher, args.inspection)
+    if args.spec is not None:
+        if any(item is not None for item in (*authoring, args.image_inspection, args.seccomp_profile)):
+            parser.error("choose --spec or the draft inputs separately")
+        if not re.fullmatch("[0-9a-f]{64}", args.spec):
+            parser.error("--spec requires a complete 64-character spec ID")
+        if args.spec_file == "":
+            parser.error("--spec-file requires a file path")
+        if args.settings_file == "":
+            parser.error("--settings-file requires a file path")
+        spec = load_frozen(args.spec, args.spec_file)
+        settings = launch_review.load_settings(args.settings_file) if args.settings_file is not None else None
+        return observe_spec(spec, execute, check_site=args.check_site, settings=settings)
+    if args.spec_file is not None:
+        parser.error("--spec-file requires --spec ID")
+    if args.settings_file is not None:
+        parser.error("--settings-file requires --spec ID")
+    if not all(authoring):
+        parser.error("supply --spec ID or all of --draft, --manifest, --publisher and --inspection")
     return observe(*document_cli.load_flare_plan_inputs(args), execute, check_site=args.check_site)
 
 
-def write_targets(directory, ring, plan, *, check_site=False):
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load_frozen(spec_id, spec_file=None):
+    spec = (release_consumer.load_release(ROOT, spec_id) if spec_file is None else
+            release_consumer.load_spec_file_for_id(spec_file, spec_id))
+    if spec["schema_version"] != 2 or "engine" not in spec["recipe"]:
+        raise ValueError("Expected a frozen Flare spec.")
+    return spec
+
+
+def write_targets(directory, ring, plan, *, check_site=False, reviewed_site=None):
     # Keep identity and ping targets bound to the same saved membership.
     (directory/"ring.json").write_text(json.dumps(ring))
     for row in plan["ranks"]:
         placement = row["placement"]
         target = {"rank": row["rank"], "image": plan["image"], "head": plan["ranks"][0]["placement"]["control_ip"],
-                  **({"site_metadata": True} if check_site else {}),
+                  **({"site_metadata": reviewed_site or True} if check_site else {}),
                   **({"site": row["site"]} if "site" in row else {}),
                   "api_port": plan["runtime"]["api_port"],
                   "rendezvous_port": plan["runtime"]["rendezvous_port"],
@@ -264,12 +295,37 @@ def write_targets(directory, ring, plan, *, check_site=False):
 
 
 def observe(inputs, files, execute, *, expected_plan=None, check_site=False):
+    return _observe(lambda ring: (flare_plan.compile_plan(*inputs, ring), None),
+                    files, execute, expected_plan, check_site)
+
+
+def observe_spec(spec, execute, *, expected_plan=None, check_site=False, settings=None):
+    """Use the same site overlay and placement rules as Start."""
+    entry = launch_review.site_entry(spec, ROOT)
+
+    def compile_plan(saved):
+        effective, bound, review = spec, entry, None
+        if settings is not None:
+            ring, _ = flare_preview.checked_ring(saved)
+            effective, bound, review = launch_review.review_profile(
+                spec, settings, entry, ring["topology_id"], [node["node_id"] for node in ring["nodes"]],
+                master_port=requirements.RENDEZVOUS_PORT, api_auth=True)
+        profile = release_consumer.spec_shell_values(effective, bound, effective["source"]["image_repository"])
+        targets = flare_plan.compile_frozen(effective, saved, api_port=int(profile["PORT"]),
+                                            selected_spec_id=spec["spec_id"])
+        return targets, review
+
+    return _observe(compile_plan, {}, execute, expected_plan, check_site)
+
+
+def _observe(compile_plan, files, execute, expected_plan, check_site):
     """Rebuild the plan from the confirmed ring before contacting any node."""
     saved = execute("scripts/topology.sh", ["show", "--json"], json_result=True)
     if saved.get("status") != "saved" or not saved.get("topology"):
         raise RuntimeError("Flare needs confirmed membership. Check ./pulsar topology show.")
     try:
-        plan = flare_plan.assess(*inputs, ring=saved, **files)
+        targets, review = compile_plan(saved)
+        plan = flare_plan.assess_plan(targets, saved, **files)
     except ValueError as exc:
         if getattr(exc, "field", "").startswith("topology") or isinstance(exc, topology_manifest.TopologyError):
             raise RuntimeError("Flare needs a verified four-node ring with enrolled SSH trust.") from exc
@@ -280,7 +336,9 @@ def observe(inputs, files, execute, *, expected_plan=None, check_site=False):
     started = now()
     with tempfile.TemporaryDirectory(prefix="pulsar-flare-check-") as scratch:
         directory = Path(scratch)
-        write_targets(directory, ring, plan, check_site=check_site)
+        # Keep the location used for the digest even if a child reloads the site environment.
+        reviewed_site = requirements.site_directory(os.environ.get("PULSAR_FLARE_DIR")) if review else None
+        write_targets(directory, ring, plan, check_site=check_site, reviewed_site=reviewed_site)
         observations = {} if check_site else None
         # This adapter leaves observations in scratch. Only the controller emits a report.
         execute("scripts/flare-check.sh", [directory, plan["topology_id"]], report=lambda _: False)
@@ -288,8 +346,17 @@ def observe(inputs, files, execute, *, expected_plan=None, check_site=False):
         nodes = [_report(directory, plan, node, report, observations=observations)
                  for node, report in zip(ring["nodes"], reports, strict=True)]
         links = fabric(directory, ring)
-    assessed = flare_plan.assess(*inputs, ring=saved, reports=reports, **files)
+    assessed = flare_plan.assess_plan(targets, saved, reports=reports, **files)
     extra = {}
+    if review is not None:
+        extra.update(launch_settings=review, settings_id=review["settings_id"])
+    if targets["kind"] == flare.SPEC_CHECK_KIND:
+        extra.update(kind=flare.SPEC_CHECK_KIND, schema_version=flare.SPEC_CHECK_SCHEMA_VERSION,
+                     selected_spec_id=plan["selected_spec_id"], effective_spec_id=plan["effective_spec_id"],
+                     ordered_node_ids=[row["node_id"] for row in reports],
+                     rank_configs=[{key: row[key] for key in ("rank", "rank_config_toml", "rank_config_sha256")}
+                                   for row in targets["ranks"]],
+                     seccomp_sha256=targets["runtime"]["seccomp_sha256"])
     hosts = host_checks(plan, nodes, links)
     if check_site:
         rows = [row for node in nodes for row in flare_prerequisites.site_rows(
@@ -299,7 +366,7 @@ def observe(inputs, files, execute, *, expected_plan=None, check_site=False):
             "schema_version": requirements.SITE_SCHEMA_VERSION, "checks": rows,
             "host_blocks": {row["id"]: list(flare_prerequisites.operations(row["id"])) for row in hosts},
         }
-    return {**extra, "schema_version": flare.CHECK_SCHEMA_VERSION, "kind": flare.CHECK_KIND,
+    return {"schema_version": flare.CHECK_SCHEMA_VERSION, "kind": flare.CHECK_KIND, **extra,
             "started_at": started, "finished_at": now(),
             "launch_supported": False, "plan_id": plan["plan_id"], "topology_id": plan["topology_id"],
             "recipe_id": plan["recipe_id"], "image": plan["image"], "snapshot_manifest_id": plan["snapshot_manifest_id"],
@@ -318,7 +385,18 @@ def render(result):
     checks = result["checks"] + result["host_checks"] + site
     failures = [row for row in checks if row["outcome"] == "fail"]
     missing = [row for row in checks if row["outcome"] == "not_run"]
-    writer.emit("Flare host check · Launch disabled", role="heading")
+    if result["kind"] == flare.SPEC_CHECK_KIND:
+        writer.emit("Flare host check", role="heading")
+        writer.field("Spec", result["selected_spec_id"][:12])
+        if "launch_settings" in result:
+            for line in launch_review.lines(result["launch_settings"], brief=True):
+                writer.emit(line)
+        writer.field("Inspection", "The spec contains memory subtotals only. Detailed inspection was not run.")
+        writer.field("API", "Inference requires a private key on rank 0.")
+        if not site:
+            writer.field("Site", "Not checked. Add --check-site to inspect file metadata.")
+    else:
+        writer.emit("Flare host check · Launch disabled", role="heading")
     writer.field("Package", result["model_id"])
     writer.field("Storage", f'{result["snapshot_bytes_per_node"] / flare_plan.GIB:.2f} GiB for each copy')
     links = result["fabric"]

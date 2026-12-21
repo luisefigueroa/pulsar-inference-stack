@@ -2,6 +2,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,10 @@ loader.loader.exec_module(checker)
 sys.path.insert(0, str(ROOT))
 from release_spec import serving
 from release_spec.catalog_policy import CatalogPolicyError
+from release_spec.speculative_modes import POLICY_PATH
+from tests.support.speculative_modes import on_spec, policy
+
+check_catalog = runpy.run_path(str(ROOT / 'scripts/check-catalog.py'))['check_catalog']
 
 EXAMPLE_ARGS = ['--enable-auto-tool-choice', '--tool-call-parser', 'example_tools',
                  '--reasoning-parser', 'example_reasoning']
@@ -64,6 +69,119 @@ class ChangedCatalog(unittest.TestCase):
         head = self.git('rev-parse', 'HEAD').strip()
         self.path.unlink()
         self.assertEqual(checker.check(self.root, base=self.base, head=head), 1)
+
+    def test_policy_only_change_with_duplicate_keys_fails_in_each_view(self):
+        path = self.root / POLICY_PATH
+        path.parent.mkdir()
+        path.write_text('{"pairs":[],"pairs":[]}')
+        with self.assertRaisesRegex(ValueError, 'duplicate JSON'):
+            check_catalog(self.root)
+        self.git('add', 'policy')
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, 'duplicate JSON'):
+            checker.check(self.root, staged=True)
+        self.git('commit', '-qm', 'Duplicate policy field')
+        with self.assertRaisesRegex(ValueError, 'duplicate JSON'):
+            checker.check(self.root, base=self.base, merge_base=True)
+
+    def assert_policy_rejected_in_git(self, message):
+        self.git('add', 'policy')
+        with self.assertRaisesRegex(ValueError, message):
+            checker.check(self.root, staged=True)
+        self.git('commit', '-qm', 'Invalid policy')
+        with self.assertRaisesRegex(ValueError, message):
+            checker.check(self.root, base='HEAD^')
+
+    def test_policy_directory_must_not_be_a_symlink(self):
+        (self.root / 'policy').symlink_to('releases')
+        with self.assertRaisesRegex(ValueError, 'must be a directory'):
+            check_catalog(self.root)
+        self.assert_policy_rejected_in_git('must be a directory')
+
+    def test_policy_file_must_not_be_a_symlink(self):
+        path = self.root / POLICY_PATH
+        path.parent.mkdir()
+        path.symlink_to('../other.json')
+        with self.assertRaisesRegex(ValueError, 'must be a regular file'):
+            check_catalog(self.root)
+        self.assert_policy_rejected_in_git('must be a regular file')
+
+    def test_policy_file_must_not_be_a_directory(self):
+        path = self.root / POLICY_PATH
+        path.mkdir(parents=True)
+        (path / 'file').write_text('{}')
+        with self.assertRaisesRegex(ValueError, 'must be a regular file'):
+            check_catalog(self.root)
+        self.assert_policy_rejected_in_git('must be a regular file')
+
+    def write_reviewed_pair(self):
+        selected = on_spec()
+        spec = self.root / 'releases' / (selected['spec_id'] + '.json')
+        spec.write_text(json.dumps(selected))
+        path = self.root / POLICY_PATH
+        path.parent.mkdir()
+        path.write_text(json.dumps(policy(selected)))
+        return spec, path
+
+    def stage_review(self):
+        spec, path = self.write_reviewed_pair()
+        self.git('add', 'releases')
+        self.git('commit', '-qm', 'Default catalog selection')
+        self.git('add', 'policy')
+        return spec, path
+
+    def test_review_uses_unchanged_selection_in_the_target_view(self):
+        spec, path = self.stage_review()
+        self.assertTrue(check_catalog(self.root)['verified'])
+        spec.write_text('invalid worktree spec')
+        path.write_text('invalid worktree policy')
+        self.assertEqual(checker.check(self.root, staged=True), 0)
+        self.git('commit', '-qm', 'Review speculative modes')
+        head = self.git('rev-parse', 'HEAD').strip()
+        self.git('add', '.')
+        self.assertEqual(checker.check(self.root, base='HEAD^', head=head), 0)
+
+    def test_untracked_spec_cannot_satisfy_a_policy_only_change(self):
+        self.write_reviewed_pair()
+        self.assertTrue(check_catalog(self.root)['verified'])
+        self.assert_policy_rejected_in_git('missing from the catalog')
+
+    def test_duplicate_review_fails_in_each_view(self):
+        _, path = self.stage_review()
+        document = json.loads(path.read_text())
+        document['pairs'] *= 2
+        path.write_text(json.dumps(document))
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            check_catalog(self.root)
+        self.assert_policy_rejected_in_git('duplicate')
+
+    def test_review_with_wrong_effective_id_fails_in_each_view(self):
+        _, path = self.stage_review()
+        document = json.loads(path.read_text())
+        pair = document['pairs'][0]
+        pair['off']['spec_id'] = pair['on']['spec_id']
+        path.write_text(json.dumps(document))
+        with self.assertRaisesRegex(ValueError, 'effective spec ID'):
+            check_catalog(self.root)
+        self.assert_policy_rejected_in_git('effective spec ID')
+
+    def test_recorded_removal_requires_revoking_the_review(self):
+        spec, path = self.stage_review()
+        self.git('commit', '-qm', 'Review speculative modes')
+        base = self.git('rev-parse', 'HEAD').strip()
+        spec.unlink()
+        self.write_ledger({**self.removal(), 'spec_id': spec.stem})
+        self.git('add', '-A')
+        with self.assertRaisesRegex(ValueError, 'recorded as removed'):
+            checker.check(self.root, staged=True)
+        self.git('commit', '-qm', 'Remove selection with review still present')
+        with self.assertRaisesRegex(ValueError, 'recorded as removed'):
+            checker.check(self.root, base=base)
+        path.unlink()
+        self.git('add', '-A')
+        self.assertEqual(checker.check(self.root, staged=True), 0)
+        self.git('commit', '-qm', 'Also revoke review')
+        self.assertEqual(checker.check(self.root, base=base), 0)
 
     def test_new_historical_spec_is_rejected(self):
         self.git('rm', '-q', str(self.old))

@@ -16,8 +16,12 @@ from tests.support.topology_fixture import Fixture, ring_probes, shuffled
 from tests.test_flare_preview import package, inspection, snapshot
 
 
-def inputs(sharded=False):
+def inputs(sharded=False, *, version="0.7.4"):
     draft, manifest, publisher = package(sharded=sharded)
+    draft["recipe"]["engine"]["version"] = version
+    if version == "0.7.7":
+        draft["recipe"]["engine"]["adaptive_verification_alpha"] = None
+        draft["recipe"]["image_digest"] = "sha256:" + "7" * 64
     saved = inspection(draft, manifest, publisher)
     saved["core"]["envelope_sha256"] = "e" * 64
     saved["core"]["publisher"]["name"] = "Example"
@@ -27,10 +31,10 @@ def inputs(sharded=False):
     return draft, manifest, publisher, saved
 
 
-def image_inspection():
+def image_inspection(digest="sha256:" + "b" * 64):
     return {
         "Os": "linux", "Architecture": "arm64", "Id": "sha256:" + "a" * 64,
-        "RepoDigests": ["example/flare@sha256:" + "b" * 64], "Descriptor": {"digest": "sha256:" + "b" * 64},
+        "RepoDigests": ["example/flare@" + digest], "Descriptor": {"digest": digest},
         "Config": {"User": "flare", "Entrypoint": ["/usr/local/bin/flare"], "Cmd": ["--help"],
                    "Env": ["PRIVATE=do-not-echo"]},
     }
@@ -98,6 +102,114 @@ class FlarePlan(unittest.TestCase):
         arguments.update(options)
         return flare_plan.assess(*self.inputs, **arguments)
 
+    def test_077_binds_image_version_arguments_and_memory_on_all_ranks(self):
+        from tests.test_flare_runtime import plan_inputs
+
+        for sharded in (False, True):
+            data = inputs(sharded, version="0.7.7")
+            spec = flare.freeze(*data)
+            digest = spec["recipe"]["image_digest"]
+            original = flare.freeze(*inputs(sharded))
+            self.assertNotEqual(spec["spec_id"], original["spec_id"])
+            self.assertEqual(spec["recipe"]["package"], original["recipe"]["package"])
+            preview = flare_preview.preview(*data[:3], ring=self.ring)
+            plan = flare_plan.compile_plan(*data, ring=self.ring)
+            frozen = flare_plan.compile_frozen(spec, self.ring, api_port=8000)
+            self.assertEqual(plan["engine_version"], "0.7.7")
+            self.assertEqual(frozen["engine_version"], "0.7.7")
+            self.assertEqual(plan["image"], "example/flare@" + digest)
+            facts, prepared = plan_inputs(spec, self.ring)
+            launch = container_runtime.build_plan(spec, spec["spec_id"], facts, prepared)
+            for i in range(4):
+                compiled = plan["ranks"][i]
+                args = compiled["argv"]
+                self.assertEqual(args, preview["ranks"][i]["argv"] + ["--core-cache", flare_plan.CORE_CACHE])
+                self.assertEqual(args, frozen["ranks"][i]["argv"])
+                self.assertEqual(compiled["placement"], frozen["ranks"][i]["placement"])
+                self.assertEqual(compiled["read_only_mount_targets"], frozen["ranks"][i]["read_only_mount_targets"])
+                self.assertEqual(compiled["memory"]["subtotal_bytes"], spec["recipe"]["package"]["memory_subtotals"][i])
+                self.assertEqual(args[args.index("--rank") + 1], str(i))
+                self.assertEqual(args[args.index("--embedding-table-storage") + 1], "disk")
+                self.assertEqual(args[args.index("--kv-cache-limit") + 1], "memory")
+                self.assertEqual(args[args.index("--mtp-draft-tokens") + 1], "7" if sharded else "5")
+                self.assertIn("--roce-proxy", args)
+                self.assertIn("--no-scheduler-cost-cache", args)
+                self.assertIn("--mtp-adaptive-verification", args)
+                self.assertNotIn("--mtp-adaptive-verification-alpha", args)
+                cmd = container_runtime.docker_argv(launch, i, include_secrets=False)
+                self.assertEqual(cmd[cmd.index(plan["image"]) + 1:], args[1:] + ["--offline"])
+
+    def test_077_rejects_retired_options_wrong_images_and_unsupported_versions(self):
+        draft, *rest = inputs(version="0.7.7")
+        engine = draft["recipe"]["engine"]
+        for version in ("0.7.5", "0.7.6", "0.7.8", "latest", None, False):
+            with self.subTest(version=version), self.assertRaisesRegex(ReleaseSpecError, "engine.version"):
+                engine["version"] = version
+                flare.freeze(draft, *rest)
+        engine["version"] = "0.7.7"
+        for depth in (0, 5):
+            engine.update(mtp_draft_tokens=depth, adaptive_verification_alpha="1")
+            with self.assertRaisesRegex(ReleaseSpecError, "adaptive_verification_alpha"):
+                flare.freeze(draft, *rest)
+        engine.update(mtp_draft_tokens=0, adaptive_verification_alpha=None)
+        plain = flare.freeze(draft, *rest)
+        old = copy.deepcopy(plain["recipe"])
+        old["engine"]["version"] = "0.7.4"
+        self.assertNotEqual(plain["spec_id"], serving.spec_id(old))
+        for row in flare_plan.compile_plan(draft, *rest)["ranks"]:
+            self.assertNotIn("--mtp-adaptive-verification", row["argv"])
+            self.assertNotIn("--mtp-adaptive-verification-alpha", row["argv"])
+        self.assertEqual(len(flare.IMAGES_0_7_4), 2)
+        for digest in flare.IMAGES_0_7_4:
+            draft["recipe"]["image_digest"] = digest
+            with self.assertRaisesRegex(ReleaseSpecError, "image_digest"):
+                flare.freeze(draft, *rest)
+            changed = dict(plain["recipe"], image_digest=digest)
+            with self.assertRaisesRegex(ReleaseSpecError, "image_digest"):
+                serving.verify_spec(dict(plain, recipe=changed, spec_id=serving.spec_id(changed)))
+
+    def test_077_saved_reports_stay_bound_and_warnings_block(self):
+        self.inputs = inputs(version="0.7.7")
+        image = image_inspection(self.inputs[0]["recipe"]["image_digest"])
+        plan = self.assess(image=image)
+        self.assertNotEqual(plan["plan_id"], self.base["plan_id"])
+        with self.assertRaisesRegex(ReleaseSpecError, "plan_id"):
+            self.assess(self.reports, image=image)
+        reports = node_reports(plan, self.cluster)
+        for report in reports:
+            report["image"] = [image]
+        self.assertTrue(self.assess(reports, image=image)["preflight"]["offline_checks_passed"])
+        reports[3]["doctor"]["checks"][1]["status"] = "warn"
+        failed = self.assess(reports, seccomp=b"wrong filter")
+        check, = [c for c in failed["preflight"]["checks"] if c["id"] == "doctor" and c["rank"] == 3]
+        self.assertIn("warning", check["message"])
+        for key in ((3, "doctor"), (None, "image"), (None, "seccomp")):
+            self.assertEqual(outcomes(failed)[key], "fail")
+        self.assertFalse(failed["preflight"]["offline_checks_passed"])
+
+    def test_077_requires_per_rank_layers_and_consistent_inspection(self):
+        draft, manifest, profile, saved = inputs(sharded=True, version="0.7.7")
+        for path, value in (
+            (("core", "companions"), saved["core"]["companions"][:-1]),
+            (("core", "publisher", "fingerprint"), "f" * 64),
+            (("ranks", 2, "architecture"), [12, 0]),
+            (("ranks", 3, "roce", "rank"), 2),
+            (("ranks", 0, "execution_graphs"), []),
+        ):
+            altered = copy.deepcopy(saved)
+            row = altered
+            for key in path[:-1]:
+                row = row[key]
+            row[path[-1]] = value
+            with self.subTest(path=path), self.assertRaises(ReleaseSpecError):
+                flare.freeze(draft, manifest, profile, altered)
+        with self.assertRaisesRegex(ReleaseSpecError, "profile bytes"):
+            flare.freeze(draft, manifest, profile + b" ", saved)
+        files = [row for row in manifest["files"] if "/layer-" not in row["path"]]
+        files.append(dict(path="weights/shard-00/engram-0-weights.safetensors", size=10, sha256="c" * 64))
+        with self.assertRaisesRegex(ReleaseSpecError, "missing or empty Flare payload"):
+            flare.compile_recipe(draft, snapshot(files), profile)
+
     def test_shared_requirements_preserve_existing_spec_and_plan_ids(self):
         from tests.test_flare_runtime import plan_inputs
 
@@ -106,6 +218,8 @@ class FlarePlan(unittest.TestCase):
         self.assertEqual(self.base["recipe_id"], "8541856106f8df3ba25d146e878ae6cbfff7dc541767cfa8152a7d79bec61cc5")
         self.assertEqual(spec["spec_id"], "54d5e5e78ddcd4d6538b1abaf179d682eafa732d911d9191c97394149034694f")
         self.assertEqual(self.base["plan_id"], "0533e243072f278e4241b6913e5f9b18c8e81b0ab868eed26602ea2b1d9b0d1a")
+        frozen = flare_plan.compile_frozen(spec, self.ring, api_port=8000)
+        self.assertEqual(canonical_json_digest(frozen), "8f2b6aa8402701f88ef168d8a7ffade09ea88368392bf531a545846ed1431e7e")
         facts, prepared = plan_inputs(spec, self.ring)
         plan = container_runtime.build_plan(spec, spec["spec_id"], facts, prepared)
         self.assertEqual(plan["plan_id"], "19a9a46d09b94628b856b1731b91fff99c5eaa9c0c3ac72402fdf86eeb526590")
@@ -571,6 +685,7 @@ class FlarePlan(unittest.TestCase):
         plan = self.cli(*args)
         first = node_reports(plan, self.cluster)[0]
         first["runtime"]["io_uring_setup"] = False
+        first["doctor"]["checks"].append({"status": "warn", "actual": "do-not-echo"})
         self.write("report.json", first)
         for width in (32, 44, 80):
             self.cluster.env.update(COLUMNS=str(width), NO_COLOR="1")
@@ -584,6 +699,7 @@ class FlarePlan(unittest.TestCase):
                     self.assertIn("Blocked", result.stdout)
                     self.assertIn("FAIL", result.stdout)
                     self.assertIn("Rank 0", result.stdout)
+                    self.assertIn("warning", result.stdout)
                     self.assertIn("ago", result.stdout)
                     self.assertNotIn("READY", result.stdout)
                 else:

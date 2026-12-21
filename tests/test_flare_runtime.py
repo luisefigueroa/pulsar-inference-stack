@@ -86,6 +86,9 @@ class FlareRuntime(unittest.TestCase):
         contract = json.loads(self.cluster.run("contract", "--json").stdout)["result"]
         self.assertFalse(contract["engine_previews"]["flare"]["launch_supported"])
         adapter = contract["serving_engines"]["flare"]
+        for entry in (adapter, contract["engine_previews"]["flare"]):
+            self.assertEqual(entry["version"], "0.7.4")
+            self.assertEqual(entry["supported_versions"], ["0.7.4", "0.7.7"])
         self.assertEqual((adapter["version"], adapter["launch_plan_schema_version"]), ("0.7.4", 7))
         self.assertEqual(adapter["snapshot_access"], {
             "prepare_option": "--grant-flare-access", "uid": flare_node.CONTAINER_UID,
@@ -127,6 +130,120 @@ class FlareRuntime(unittest.TestCase):
         with self.assertRaises(ValueError):
             runtime.build_plan(second, self.spec["spec_id"], self.facts, self.prepared, selected_spec=self.spec)
 
+    def preview(self, **settings):
+        from tests.test_launch_settings import resolve
+        effective, site = resolve(self.spec, **settings)
+        facts = dict(self.facts, lifecycle_action="dry-run", port=site.get("api_port", 8000))
+        return runtime.build_plan(effective, self.spec["spec_id"], facts, self.prepared, selected_spec=self.spec)
+
+    def test_edited_commands_agree_with_targets_on_every_rank(self):
+        self.assertEqual(self.build(lifecycle_action="dry-run")["schema_version"], 7)
+        port_only = self.preview(api_port=8123)
+        self.assertTrue(port_only["matches_selected_spec"])
+        self.assertEqual(port_only["schema_version"], 8)
+        for mode in ("memory", "concurrency", "context", "shared_tokens"):
+            limit = {"mode": mode}
+            if mode == "shared_tokens":
+                limit["tokens"] = 131072
+            saved = self.preview(api_port=8123, max_concurrency=3, kv_cache=limit)
+            self.assertEqual(runtime.validate_plan(saved), saved)
+            self.assertEqual(saved["schema_version"], 8)
+            self.assertFalse(saved["matches_selected_spec"])
+            target = flare_admission.targets(saved, self.ring)
+            self.assertEqual(target["runtime"], dict(api_port=8123, rendezvous_port=29800, stop_signal="SIGTERM"))
+            for rank, row in enumerate(target["ranks"]):
+                cmd = runtime.docker_argv(saved, rank, include_secrets=False)
+                self.assertEqual(cmd[cmd.index(target["image"]) + 1:],
+                                 [*row["argv"][1:], "--core-cache", flare_plan.CORE_CACHE, "--offline"])
+                self.assertEqual(cmd[cmd.index("--max-concurrency")+1], "3")
+                self.assertEqual(cmd[cmd.index("--kv-cache-limit")+1], str(limit.get("tokens", mode)))
+                self.assertEqual(cmd[cmd.index("--user")+1], "10001:10001")
+                self.assertIn("--verify-weights", cmd)
+                self.assertIn("--read-only", cmd)
+                self.assertEqual(cmd[cmd.index("--pull")+1], "never")
+                self.assertTrue(cmd[cmd.index("--rendezvous")+1].endswith(":29800"))
+                self.assertEqual(cmd.count("--api-key-file"), int(rank == 0))
+                self.assertEqual(cmd.count("--port"), int(rank == 0))
+                if not rank:
+                    self.assertEqual(cmd[cmd.index("--port")+1], "8123")
+                self.assertTrue(all(m["mode"] == "ro" for m in runtime.rank_spec(saved, rank)["mounts"]))
+
+    def test_preview_arguments_are_only_available_for_dry_runs(self):
+        import sys
+        path = self.root / "plan.json"
+        command = [sys.executable, "-m", "scripts.launch_plan", "docker-argv", str(path)]
+        for plan in (self.build(), self.preview(api_port=8123)):
+            path.write_text(json.dumps(plan))
+            for flags in ([], ["--preview"]):
+                result = subprocess.run([*command, *flags], text=True, capture_output=True, timeout=10)
+                allowed = (plan["lifecycle_action"] == "dry-run") == bool(flags)
+                self.assertEqual(result.returncode, 0 if allowed else 2, result.stderr)
+                if allowed:
+                    self.assertEqual(json.loads(result.stdout)[:2], ["docker", "run"])
+                else:
+                    self.assertFalse(result.stdout)
+
+    def test_only_validated_start_plans_can_be_saved_or_launched(self):
+        from model_library.state import Store
+        from scripts import service_state
+        store = Store(self.root / "records")
+        saved = self.preview(max_concurrency=1)
+        active = runtime.build_plan(saved["spec"], self.spec["spec_id"], self.facts, self.prepared,
+                                    selected_spec=self.spec)
+        self.assertEqual(active["lifecycle_action"], "start")
+        self.assertNotEqual(active["plan_id"], saved["plan_id"])
+        with self.assertRaises(ValueError):
+            runtime.validate_plan(dict(saved, lifecycle_action="start"))
+        for operation in (service_state.check_save, service_state.save):
+            with self.assertRaisesRegex(ValueError, "dry run"):
+                operation(store, saved)
+        for namespace in ("service-plans", "services"):
+            self.assertFalse(store.records(namespace))
+        for rank in range(4):
+            with self.assertRaisesRegex(ValueError, "dry run"):
+                runtime.docker_argv(saved, rank)
+        self.assertFalse(flare_api.confirm(saved, {}))
+        edited = saved["flare_settings"]
+        ranks = copy.deepcopy(saved["ranks"])
+        ranks[1]["hub_path"] = "/tmp/../alternate"
+        for field, value in (("schema_version", 7), ("api_auth", False), ("port", 8100), ("master_port", 8100),
+                             ("ranks", ranks), ("ranks", saved["ranks"][::-1]), ("served_name", "alias"),
+                             ("lifecycle_action", "replace"), ("mode_review_sha256", "a"*64),
+                             ("spec_id", self.spec["spec_id"]), ("flare_settings", {}),
+                             ("flare_settings", dict(edited, max_concurrency=True)),
+                             ("flare_settings", dict(edited, api_key="fixture"))):
+            changed = {**saved, field: value}
+            changed.pop("plan_id")
+            changed["plan_id"] = canonical_json_digest(changed)
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                runtime.validate_plan(changed)
+        facts = dict(self.facts, lifecycle_action="dry-run")
+        self.inputs[3]["core"]["envelope_sha256"] = "f" * 64
+        for other in (flare.freeze(*self.inputs), dict(saved["spec"], state="released"),
+                      dict(saved["spec"], source={"image_repository": "elsewhere/other"})):
+            with self.assertRaises(ValueError):
+                runtime.build_plan(other, self.spec["spec_id"], facts, self.prepared, selected_spec=self.spec)
+        moved = copy.deepcopy(saved)
+        moved["ranks"][2]["ssh_host"] = "different"
+        with self.assertRaisesRegex(ValueError, "rank 2"):
+            flare_admission.targets(moved, self.ring)
+
+    def test_api_compares_reported_concurrency_with_the_effective_value(self):
+        plan = self.preview(api_port=8123, max_concurrency=1)
+        for value, accepted in ((1, True), (True, False), (32, False), (None, False), ("1", False)):
+            sample = responses()
+            metadata = sample["models"]["body"]["data"][0]["flare"]
+            if value is None:
+                del metadata["max_concurrency"]
+            else:
+                metadata["max_concurrency"] = value
+            sequence = [sample["health"], {"status_code": 401}, sample["models"]]
+            with (self.subTest(value=value), patch.object(flare_api.http.client, "HTTPConnection") as http,
+                  patch.object(flare_api, "_response", side_effect=sequence),
+                  patch.object(flare_node, "api_key", return_value="fixture")):
+                self.assertIs(flare_api.check(plan), accepted)
+                http.assert_called_once_with(plan["ranks"][0]["control_ip"], 8123, timeout=3)
+
     def test_recomputed_digest_does_not_override_policy(self):
         for field, value in (("api_auth", False), ("schema_version", 3), ("port", 8001), ("master_port", 29500),
                              ("served_name", "other"), ("flare_dir", "/etc/../test"), ("flare_dir", "/test,a"),
@@ -159,9 +276,35 @@ class FlareRuntime(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 flare_admission.targets(self.build(ranks=ranks), self.ring)
         overlay = dict(port=8000, served_name=self.plan["served_name"])
-        for alternate in (dict(port=8001), dict(served_name="alias"), dict(placement={"node_id": "other"})):
+        changed = release_consumer.spec_shell_values(self.spec, {**overlay, "port": 8001}, "example/vllm")
+        self.assertEqual((changed["PORT"], changed["FLARE_RENDEZVOUS_PORT"]), ("8001", "29800"))
+        for alternate in (dict(port=29800), dict(port=65536), dict(port=False),
+                          dict(served_name="alias"), dict(placement={"node_id": "other"})):
             with self.assertRaises(ValueError):
                 release_consumer.spec_shell_values(self.spec, {**overlay, **alternate}, "example/vllm")
+
+    def test_signed_model_name_preserves_one_optional_owner(self):
+        for version in flare.SUPPORTED_VERSIONS:
+            data = inputs(sharded=True, version=version)
+            original = flare.freeze(*data)
+            name = "example-team/Model_v1.2"
+            data[0]["recipe"]["engine"]["core"]["model_id"] = name
+            with self.subTest(version=version), self.assertRaisesRegex(ReleaseSpecError, "inspection.model.model_id"):
+                flare.freeze(*data)
+            data[3]["model"]["model_id"] = name
+            spec = flare.freeze(*data)
+            self.assertNotEqual(spec["spec_id"], original["spec_id"])
+            self.assertEqual(spec["recipe"]["model"]["model_id"], "example/prepared")
+            plan = runtime.build_plan(spec, spec["spec_id"], *plan_inputs(spec, self.ring))
+            self.assertEqual(plan["served_name"], name)
+            args = runtime.docker_argv(plan, 0, include_secrets=False)
+            self.assertEqual(args[args.index("--served-model-name") + 1], name)
+            sample = responses()
+            card = sample["models"]["body"]["data"][0]
+            card.update(id=name, root=name)
+            self.assertTrue(flare_preview.preview(*data[:3], responses=sample)["api_sample"]["matches"])
+            card["root"] = "Model_v1.2"
+            self.assertIn("model_mismatch", flare_preview.preview(*data[:3], responses=sample)["api_sample"]["failures"])
 
     def test_command_matches_the_plan_without_secrets_or_trust_flags(self):
         with patch.dict(os.environ, {"VLLM_API_KEY": "vllm-marker", "HF_TOKEN": "hf-marker", "API_KEY": "marker"}):
@@ -317,12 +460,15 @@ class FlareRuntime(unittest.TestCase):
             (self.root / f"inspect-{rank}").write_text(json.dumps(self.inputs[-1]))
         flare_admission.verify_diagnostics(self.plan, self.root, target)
         peer = reports[-1]["doctor"]
-        for field, value, expected in (("all_verified", False, "rank 3"),
+        warning = {"status": "warn", "actual": "private-marker"}
+        for field, value, expected in (("checks", [*peer["checks"], warning], "rank 3.*warning"),
+                                       ("all_verified", False, "rank 3"),
                                        ("gpus", reports[1]["doctor"]["gpus"], "distinct GPUs")):
             with self.subTest(field=field):
                 (self.root / "doctor-3").write_text(json.dumps({**peer, field: value}))
-                with self.assertRaisesRegex(ValueError, expected):
+                with self.assertRaisesRegex(ValueError, expected) as error:
                     flare_admission.verify_diagnostics(self.plan, self.root, target)
+                self.assertNotIn("private-marker", str(error.exception))
 
     def test_readback_refuses_user_security_filter_and_writable_cache_changes(self):
         image = image_inspection()
@@ -402,6 +548,100 @@ class FlareRuntime(unittest.TestCase):
             self.assertIn("FLARE_API_KEY", card)
             self.assertIn(" -H @- ", card)
             self.assertIn("--noproxy '*'", card)
+
+    def _diagnostic_files(self):
+        reports = node_reports(flare_plan.assess(*self.inputs, ring=self.ring), self.cluster)
+        for rank, report in enumerate(reports):
+            (self.root / f"doctor-{rank}").write_text(json.dumps(report["doctor"]))
+            (self.root / f"inspect-{rank}").write_text(json.dumps(self.inputs[-1]))
+
+    def test_diagnostics_compare_only_known_signed_details_across_ranks(self):
+        self._diagnostic_files()
+        target = flare_admission.targets(self.plan, self.ring)
+        saved = copy.deepcopy(self.inputs[-1])
+        saved["frontend"] = {"prompt_encoder": "DEEPSEEK_V41", "tools": {"kind": "DSML"},
+                             "reasoning": {"kind": "THINK_TAGS", "open": "private marker"}}
+        saved["model"].update(max_sequence_tokens=131072, prefill_chunk_size=4096)
+        saved["sampling_defaults"] = {"temperature": 1.0, "top_k": 20,
+                                      "ranges": {"temperature": {"min": 0.7, "max": 1.0}, "top_k": None}}
+        # Rank zero has no optional details. Rank two cannot confirm the parsers.
+        (self.root / "inspect-1").write_text(json.dumps(saved))
+        partial = dict(saved, frontend={"tools": None, "reasoning": {"kind": "UNKNOWN"}})
+        (self.root / "inspect-2").write_text(json.dumps(partial))
+        peer = copy.deepcopy(saved)
+        peer["frontend"]["reasoning"]["open"] = "different private marker"
+        (self.root / "inspect-3").write_text(json.dumps(peer))
+        self.assertIsNone(flare_admission.verify_diagnostics(self.plan, self.root, target))
+        for path, value in (
+            ("frontend.tools.kind", "PRIVATE_TOOL"), ("frontend.reasoning.kind", "PRIVATE_REASONING"),
+            ("frontend.prompt_encoder", "PRIVATE_ENCODER"), ("model.max_sequence_tokens", 65536),
+            ("model.prefill_chunk_size", 8192), ("sampling_defaults.ranges.temperature.min", 0.5),
+            ("sampling_defaults.top_k", 10), ("sampling_defaults.temperature", 0.8),
+        ):
+            with self.subTest(path=path):
+                changed = copy.deepcopy(peer)
+                *keys, field = path.split(".")
+                row = changed
+                for key in keys:
+                    row = row[key]
+                row[field] = value
+                (self.root / "inspect-3").write_text(json.dumps(changed))
+                with self.assertRaisesRegex(ValueError, "rank 3.*conflict") as error:
+                    flare_admission.verify_diagnostics(self.plan, self.root, target)
+                self.assertNotIn("private", str(error.exception).lower())
+                self.assertNotIn(str(value), str(error.exception))
+
+    def test_reported_sampling_defaults_must_be_valid_when_ranges_are_present(self):
+        bounds = {"temperature": {"min": 0.7, "max": 1.0}}
+        report = {"model": {}, "sampling_defaults": {"ranges": bounds}}
+        self.assertEqual(flare_admission._inspection_facts(report, 2), {"temperature": (0.7, 1.0)})
+        for value in (0.1, 1.1, True, "untrusted"):
+            report["sampling_defaults"]["temperature"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "invalid Flare temperature default"):
+                flare_admission._inspection_facts(report, 2)
+
+    def test_diagnostics_check_binding_before_parser_details_and_keep_reports_private(self):
+        self._diagnostic_files()
+        path = self.root / "plan"
+        path.write_text(json.dumps(self.plan))
+        saved = copy.deepcopy(self.inputs[-1])
+        saved["frontend"] = {"tools": {"kind": ["private marker"]}}
+        for envelope, expected in (("a" * 64, "signed package differs"),
+                                   (saved["core"]["envelope_sha256"], "invalid Flare tools")):
+            with self.subTest(expected=expected):
+                saved["core"]["envelope_sha256"] = envelope
+                (self.root / "inspect-1").write_text(json.dumps(saved))
+                result = subprocess.run(
+                    ["python3", "-B", "-m", "scripts.flare_admission", "verify", path, self.cluster.path, self.root],
+                    cwd=Path(__file__).resolve().parents[1], env=self.cluster.env,
+                    timeout=10, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(expected, result.stderr)
+                self.assertNotIn("private", result.stderr)
+                self.assertNotIn(envelope, result.stderr)
+
+    def test_diagnostics_apply_reported_prefill_floor_to_shared_tokens(self):
+        self._diagnostic_files()
+        self.inputs[0]["recipe"]["engine"]["kv_cache_limit"] = {
+            "schema_version": 1, "mode": "shared_tokens", "tokens": 4096,
+        }
+        spec = flare.freeze(*self.inputs)
+        facts, prepared = plan_inputs(spec, self.ring)
+        facts.update(lifecycle_action="dry-run", flare_dir=str(self.root))
+        plan = runtime.build_plan(spec, spec["spec_id"], facts, prepared)
+        target = flare_admission.targets(plan, self.ring)
+        for chunk, error in ((None, None), (4096, None), (4097, "prefill"), (True, "prefill"), (0, "prefill")):
+            with self.subTest(chunk=chunk):
+                saved = copy.deepcopy(self.inputs[-1])
+                if chunk is not None:
+                    saved["model"]["prefill_chunk_size"] = chunk
+                (self.root / "inspect-3").write_text(json.dumps(saved))
+                if error:
+                    with self.assertRaisesRegex(ValueError, error):
+                        flare_admission.verify_diagnostics(plan, self.root, target)
+                else:
+                    flare_admission.verify_diagnostics(plan, self.root, target)
 
 
 class FlareHostPreflight(unittest.TestCase):

@@ -1,4 +1,4 @@
-"""Resolve a single, strictly decoded launch settings document without site I/O.
+"""Resolve typed launch settings against the selected recipe and reviewed mode policy.
 
 A missing setting inherits the exact recipe tokens. A missing parser has no
 reviewed choices, so it has no control. An existing parser can be retained or
@@ -6,9 +6,10 @@ removed. Automatic tool choice requires a tool parser after all edits.
 """
 from __future__ import annotations
 
+import copy
 import re
 
-from . import serving
+from . import flare, serving
 from .catalog_policy import AUTO, AUTO_SWITCHES, OPTION
 from .schema import FORBIDDEN_ENGINE_FLAGS, ReleaseSpecError, require_public_string
 from .serving import invalid
@@ -105,7 +106,10 @@ def _supported(selected):
 
 
 def defaults(selected: dict) -> dict:
-    """Return typed vLLM settings only. Site defaults belong to the deployment."""
+    """Return typed recipe settings. Site defaults belong to the deployment."""
+    if "engine" in selected.get("recipe", {}):
+        engine = selected["recipe"]["engine"]
+        return {"max_concurrency": engine["max_concurrency"], "kv_cache": flare.cache_setting(engine)}
     if not _supported(selected):
         return {}
     try:
@@ -141,15 +145,33 @@ def _constraints(selected, values):
     return result
 
 
-def controls(selected: dict) -> dict:
+def controls(selected: dict, *, edits=None, pairs=None) -> dict:
     """Describe editable fields for a verified selection. Ambiguous recipes stay locked."""
+    if "engine" in selected.get("recipe", {}):
+        core = selected["recipe"]["engine"]["core"]
+        return {"api_port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                "max_concurrency": {"type": "integer", "minimum": 1, "maximum": min(MAX_COUNT, core["max_concurrency"])},
+                "kv_cache": {"type": "cache", "modes": list(flare.CACHE_MODES),
+                             "minimum": 1, "maximum": flare.MAX_SHARED_TOKENS}}
     if not _supported(selected):
         return {}
     try:
         values, _ = _read(selected)
     except serving.SpecValidationError:
         return {}
-    return _constraints(selected, values)
+    controls = _constraints(selected, values)
+    from . import speculative_modes
+    if pairs is None:
+        pairs = speculative_modes.reviews_for(selected)
+    if pairs:
+        try:
+            other = {k: v for k, v in (edits or {}).items() if k not in SITE and k != "speculative_decoding"}
+            effective, _ = resolve_execution(selected, other)
+        except ValueError:
+            return controls  # Allow the operator to correct a partially edited combination.
+        if effective["spec_id"] in pairs:
+            controls["speculative_decoding"] = {"type": "mode", "choices": ["on", "off"]}
+    return controls
 
 
 def _number(value, maximum, path):
@@ -217,6 +239,12 @@ def _tokens(name, value):
 
 def resolve(selected: dict, document: dict) -> tuple[dict, dict]:
     """Return a canonical effective spec and only the site fields supplied by the caller."""
+    effective, site, _, _ = resolve_review(selected, document)
+    return effective, site
+
+
+def resolve_review(selected, document):
+    """Use one policy snapshot for the resolved mode, choices and review ID."""
     selected = serving.verify_spec(selected)
     serving.closed(document, {"kind", "schema_version", "selected_spec_id", "settings"}, "launch_settings")
     if (document["kind"] != KIND or type(document["schema_version"]) is not int
@@ -227,12 +255,61 @@ def resolve(selected: dict, document: dict) -> tuple[dict, dict]:
     edits = document["settings"]
     if not isinstance(edits, dict):
         invalid("settings", "expected an object")
+    mode = edits.get("speculative_decoding")
     if "speculative_decoding" in edits:
-        invalid("settings.speculative_decoding", "locked without a reviewed mode pair")
-    if not edits:
-        return selected, {}
+        serving.choice(mode, ("on", "off"), "settings.speculative_decoding")
+        edits = {k: v for k, v in edits.items() if k != "speculative_decoding"}
+    effective, site = resolve_execution(selected, edits) if edits else (selected, {})
+    from . import speculative_modes
+    pairs = speculative_modes.reviews_for(selected)
+    pair = pairs.get(effective["spec_id"])
+    if mode is not None:
+        if not pair:
+            invalid("settings.speculative_decoding", "speculative decoding is locked. No reviewed pair matches "
+                    "these execution settings. Restore the original mode or undo the other edits.")
+        if mode == "off":
+            effective = speculative_modes.plain_spec(effective)
+            if effective["spec_id"] != pair[0]:
+                invalid("settings.speculative_decoding", "the plain recipe differs from its review")
+    return effective, site, pairs, pair[1] if pair else None
+
+
+def _resolve_flare(selected, edits):
+    constraints = controls(selected)
+    for key, value in edits.items():
+        if key == "context_tokens":
+            invalid("settings.context_tokens", "Flare has a shared cache and cannot set a per-request context")
+        if key not in constraints:
+            invalid("settings." + key, "unsupported Flare setting")
+        if key == "kv_cache":
+            flare.validate_cache(value, "settings.kv_cache")
+        elif key == "api_port":
+            flare.validate_api_port(value)
+        else:
+            _validate(key, value, constraints[key])
+    site = {"api_port": edits["api_port"]} if "api_port" in edits else {}
+    effective = copy.deepcopy(selected)
+    engine = effective["recipe"]["engine"]
+    if "max_concurrency" in edits:
+        engine["max_concurrency"] = edits["max_concurrency"]
+    if "kv_cache" in edits:
+        cache = edits["kv_cache"]
+        if cache["mode"] == "memory":
+            engine.pop("kv_cache_limit", None)
+        else:
+            engine["kv_cache_limit"] = {"schema_version": flare.CACHE_SCHEMA_VERSION, **cache}
+    if effective == selected:
+        return selected, site
+    effective.update(spec_id=serving.spec_id(effective["recipe"]), state="candidate", review=None)
+    return serving.verify_spec(effective), site
+
+
+def resolve_execution(selected, edits):
+    """Derive the on-side recipe without consulting policy, also used to validate pairs."""
+    if "engine" in selected["recipe"]:
+        return _resolve_flare(selected, edits)
     if not _supported(selected):
-        invalid("settings", "launch edits are unavailable for Flare and guarded recipes")
+        invalid("settings", "launch edits are unavailable for guarded recipes")
 
     values, spans = _read(selected)
     constraints = _constraints(selected, values)

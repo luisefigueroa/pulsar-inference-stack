@@ -25,7 +25,7 @@ print(json.dumps({"views":views,"transactions":node["transactions"]}))
 }
 
 # Check the same document as --plan, after the command's own final checks.
-# Direct commands have no menu decision to match.
+# A Flare grant can also supply the reviewed fingerprint on the command line.
 check_storage_review() {
   local current
   [ -n "${_PULSAR_STORAGE_REVIEW:-}" ] || return 0
@@ -229,7 +229,8 @@ move_home() {
     phase 2 3 "copying the home to $(human_node_name "$target_rank")"
     stage=$(model_node "$target_rank" "$(model_node_request begin-home)") || die "destination already has files; inspect before reuse or movement"
     . "$REPO_DIR/scripts/model-transfer.sh"
-    model_transfer "$source_rank" "$(json_fields "$HOME_JSON" path)" "$target_rank" "$(json_fields "$stage" path)" "$MANIFEST_JSON" || die "move transfer incomplete; original home remains"
+    # publish-home hashes the received home in full before accepting it.
+    model_transfer "$source_rank" "$(json_fields "$HOME_JSON" path)" "$target_rank" "$(json_fields "$stage" path)" "$MANIFEST_JSON" inventory publication || die "move transfer incomplete; original home remains"
     result=$(model_node "$target_rank" "$(model_node_request publish-home stage "$(json_fields "$stage" stage)" node_id "$target_node")") || die "new home was not published"
   fi
   "$REPO_DIR/scripts/guard-storage.sh" --node "$(json_fields "$HOME_JSON" node_id)" --path "$(json_fields "$HOME_JSON" hub_path)" --json >/dev/null || die "source acquired a reference; both verified copies remain for explicit recovery"

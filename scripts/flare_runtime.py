@@ -5,7 +5,7 @@ import ipaddress
 from pathlib import PurePosixPath
 import re
 
-from release_spec import flare
+from release_spec import flare, launch_settings
 from release_spec.flare_requirements import FILES, GID, UID, USER, site_directory
 from release_spec.immutable_io import parse_strict_json
 from release_spec.normalize import canonical_json_digest
@@ -21,12 +21,25 @@ NO_NEW_PRIVILEGES = "no-new-privileges=true"
 def bind(plan, facts):
     """Only one Flare geometry and transport are supported by this adapter."""
     recipe = plan["spec"]["recipe"]
-    if (plan["selected_spec"] != plan["spec"] or "memory_estimate" in facts
-            or plan["lifecycle_action"] not in ("start", "dry-run")):
-        raise ValueError("Flare requires an exact spec and a separate stop before restart")
+    selected = plan["selected_spec"]
+    if "memory_estimate" in facts or plan["lifecycle_action"] not in ("start", "dry-run"):
+        raise ValueError("Flare requires its own memory checks and a separate stop before restart")
     if (plan["served_name"] != recipe["engine"]["core"]["model_id"]
-            or plan["port"] != flare_preview.API_PORT or plan["master_port"] != flare_preview.RENDEZVOUS_PORT):
-        raise ValueError("Flare requires the pinned model name and ports")
+            or plan["master_port"] != flare_preview.RENDEZVOUS_PORT):
+        raise ValueError("Flare requires the pinned model name and rendezvous port")
+    flare.validate_api_port(plan["port"])
+    changed = (selected != plan["spec"] or plan["port"] != flare_preview.API_PORT
+               or "kv_cache_limit" in recipe["engine"])
+    if changed:
+        # Re-derive the entire document, including the source and package. The
+        # effective ID alone does not cover the image repository or review.
+        values = launch_settings.defaults(plan["spec"])
+        defaults = launch_settings.defaults(selected)
+        edits = {k: v for k, v in values.items() if v != defaults[k]}
+        expected, _ = launch_settings.resolve_execution(selected, edits)
+        if expected != plan["spec"]:
+            raise ValueError("Flare settings cannot change the package, source or fixed recipe fields")
+        plan["flare_settings"] = {**values, "api_port": plan["port"]}
     root = site_directory(facts.get("flare_dir"))
     if plan["home_node_id"] not in {row["node_id"] for row in plan["ranks"]}:
         raise ValueError("Flare requires a confirmed home on the four-node ring")
@@ -45,7 +58,7 @@ def bind(plan, facts):
         if (any(c in row["hub_path"] for c in ',"') or str(hub) != row["hub_path"] or hub == PurePosixPath(root)
                 or hub in PurePosixPath(root).parents or PurePosixPath(root) in hub.parents):
             raise ValueError("Flare needs separate, unambiguous snapshot and site mount paths")
-    plan.update(schema_version=7, flare_dir=root, api_auth=True,
+    plan.update(schema_version=8 if changed else 7, flare_dir=root, api_auth=True,
                 container_name="flare-cluster-" + plan["selected_spec_id"])
 
 
@@ -53,7 +66,7 @@ def template(plan, rank):
     recipe = plan["spec"]["recipe"]
     preview = {"recipe": recipe, "publisher_profile": flare.profile_name(recipe["engine"]["core"])}
     return flare_preview.rank_template(preview, rank, plan["ranks"][0]["control_ip"],
-                                       sorted(plan["ranks"][rank]["hcas"].split(",")))
+                                       sorted(plan["ranks"][rank]["hcas"].split(",")), api_port=plan["port"])
 
 
 def snapshot_source(plan, rank):

@@ -13,6 +13,8 @@ from the Stack checkout; replace angle-bracket placeholders before using them.
 - [Configure topology and storage](#configure-topology-and-storage)
 - [Browse and check](#browse-and-check)
 - [Obtain, prepare and start](#obtain-prepare-and-start)
+  - [Review a Flare installation](#review-a-flare-installation)
+  - [Recipe identity and deployment settings](#recipe-identity-and-deployment-settings)
 - [Send your first API request](#send-your-first-api-request)
 - [Inspect a running service](#inspect-a-running-service)
 - [Use Pulsar from an agent](#use-pulsar-from-an-agent)
@@ -39,7 +41,8 @@ that checkout. Catalog browsing and document commands need no configured cluster
 | Inter-node operations | OpenSSH, rsync, iproute2, working key-based SSH login, and confirmed control and RoCE endpoints as required by the recipe |
 | Node receiving a download | A modern `hf` CLI and local Hub authentication when the source requires it |
 
-Pulsar enrolls SSH host identities; it does not install remote login keys.
+For a frozen Flare spec, also check the [four-node installation requirements](#review-a-flare-installation).
+Pulsar enrolls SSH host identities. You must set up key-based login on each peer.
 Choose a recipe whose hardware geometry matches the available confirmed nodes.
 Inspect storage with `./pulsar model budget` after setup and with each operation's
 preview before copying files.
@@ -117,7 +120,7 @@ JSON fields, and container labels retain their existing names. The menu's
 | Term | Meaning |
 | --- | --- |
 | spec | The serving specification you select: a catalog spec published under `releases/`, or a candidate passed with `--spec-file`. Shown as its spec ID or a 12-character prefix. |
-| recipe | The spec's execution configuration: image, engine arguments, container and geometry. An override produces a modified recipe. |
+| recipe | The spec's execution configuration includes the model files, image, engine settings, container and geometry. Changing that configuration produces a modified recipe. |
 | model files | The model's bytes, verified against the spec's snapshot manifest. |
 | snapshot | An exact set of model files from one model commit. Its manifest lists the files, sizes, and hashes used to verify that set. |
 | home | The one verified source copy of a snapshot, on a confirmed member. |
@@ -135,8 +138,8 @@ JSON fields, and container labels retain their existing names. The menu's
 | changes noticed | The machines, addresses and links that differed from saved membership at the last discovery. Check cluster health saves its findings alongside the discovery results. Cluster… → Review detected changes… shows the differences. Membership changes only after confirmation. |
 | SSH trust | The SSH host identities Pulsar records for each member after you confirm them. Pulsar does not install login keys; key-based SSH login must already work. |
 | fabric | The RoCE (RDMA) links between nodes, which multi-node recipes need. `./pulsar topology check` tests every pair of cabled nodes. |
-| full mesh | A cluster in which every node is cabled to every other. Three machines in a loop are a full mesh. A multi-node recipe serves on the first nodes in saved order, or on any nodes named with `--placement-nodes`, in that order. |
-| ring | A closed loop of four or more nodes, each cabled to exactly two neighbours. Nodes that are not neighbours share no direct link. Pulsar saves a ring as a ring, with its nodes in cable order. A one-node recipe serves on any of its nodes that has the recipe's files. A copy of model files to a node that is not a neighbour passes through the neighbours between them, each hop on its own cable. A recipe needs every pair of its nodes cabled, so a two-node recipe serves on this node and its neighbour at rank 1, or on any two neighbours named with `--placement-nodes`, which Serve a model… asks for, and a recipe on three or more nodes does not start on a ring, unless its spec sets `NCCL_ALGO=Ring`: such a recipe passes data around a closed loop of its nodes and serves on the whole ring, in cable order or named with `--placement-nodes` in any order that follows the cables, in either direction and from any node. |
+| full mesh | A cluster in which every node connects directly to every other node. Three machines in a loop form a full mesh. Multi-node vLLM recipes use the first nodes in saved order or the nodes you name with `--placement-nodes`. |
+| ring | A closed loop of four or more nodes. Each node connects directly to two neighbours. Pulsar saves the nodes in cable order. Copies to other nodes pass through neighbours. A one-node recipe can use any prepared node. A two-node recipe uses neighbours. Larger vLLM recipes need `NCCL_ALGO=Ring` and the whole loop in cable order. Flare requires exactly four nodes in saved order. |
 | cable | One physical connection between two neighbours. On a ring each cable carries two links. |
 | neighbour | A node at the other end of one of this node's cables. |
 
@@ -219,8 +222,8 @@ choose **What the labels mean**. JSON output keeps its own values
 | Serve: needs …; the cluster has … | The recipe serves on more nodes than the cluster has, so it cannot be served here. |
 | Serve: needs every machine cabled to every other machine; the cluster is a ring | Each machine in a *ring* connects directly to its two *neighbours*. This recipe requires a direct cable between every pair of serving machines. Start cannot run it here. |
 | Serve: needs … cabled in a closed loop; the ring has … | The recipe passes data around a closed loop of its nodes, each cabled to the next and the last to the first: its spec sets `NCCL_ALGO=Ring`. On a *ring* three or more machines form such a loop only when they are all of its machines, so a recipe on more than two and fewer than all of them does not start here. |
-| Serve: Flare needs the verified four-machine ring in its saved order with two rails per link | Confirm the complete ring, each machine's identity and both network connections on each cable. Keep the saved order. |
-| Serve: files ready · Flare access and site checks still required | The saved check covers model files. Check read access for user 10001, the site configuration, trust and the private API key separately. |
+| Serve: Flare needs the verified four-machine ring in its saved order with two rails per link | This label applies to a Flare catalog entry. Catalog publication for Flare is disabled. Check a frozen spec with `pulsar flare check`. |
+| Serve: files ready · Flare access and site checks still required | For a Flare catalog entry, a saved file check cannot establish site readiness. Check access, trust and the private API key separately. |
 | Serve: size unknown | The recipe's spec file could not be read, so how much would be copied or downloaded is not known. |
 | Services: issues, others unknown | A service ran only in part or had a problem. An incomplete inventory leaves other services unknown. Open **Running services…** for details. |
 | Services: containers remain | The last inventory found exited or stopped containers. Open **Running services…** to inspect them. |
@@ -422,16 +425,15 @@ its two *neighbours*; its ranks follow the cables from this node, and a later
 discovery keeps their direction while the cables still match. Anything else,
 such as an open chain or a ring with a dead *cable*, is saved as the largest
 group in which every node is cabled to every other, and the report names each
-machine that answered but was left out, with the reason. Start needs every
-pair of a recipe's nodes cabled, with at least the links the recipe needs. On a
-ring a two-node recipe starts on this node and its neighbour at rank 1, or on
-two neighbours named with `--placement-nodes` (see [Start on named
-nodes](#start-on-named-nodes)); a recipe on three or more nodes does not start,
-because some of its nodes share no link. Start names those two machines, and the Serve list and **Why will a
-model not start?** say the same. Stop never depends on the shape.
+machine that answered but was left out, with the reason.
 
-A recipe whose ranks pass data around a closed loop, each to the next and the
-last back to the first, declares it in its own spec: exactly one `NCCL_ALGO`
+By default, vLLM requires a direct cable between each pair of serving nodes.
+On a ring, a two-node recipe uses this machine and its neighbour at rank 1 by default.
+You can [name any two neighbours](#start-on-named-nodes).
+A larger recipe with this requirement cannot start on a ring.
+Start identifies the first pair without a cable.
+
+A vLLM recipe can request a closed loop with exactly one `NCCL_ALGO`
 entry in `container_env` whose whole value is `Ring`, in any case. Any other
 value, such as `Ring,Tree`, keeps the rule above. Start then needs only each of
 the recipe's nodes cabled to the next and the last to the first, in role order.
@@ -442,6 +444,9 @@ a cable, are refused, and Start names the first two machines in role order that
 share no cable. Each rank uses the
 adapters on both of its cables, and preflight checks only the pairs of the
 loop. On a full mesh such a recipe starts like any other.
+
+[Flare](#review-a-flare-installation) requires a four-node ring in saved order.
+Keep the original membership until Stop confirms that all four containers are gone.
 
 Copies of model files follow the cables. Prepare, Move, Archive and Restore
 copy to or from a node that is not this node's neighbour through the
@@ -632,9 +637,11 @@ instead of reporting archives as not configured.
 
 ## Browse and check
 
-Browse the catalog before or after configuring a cluster. A schema-valid spec
-under `releases/` is a catalog member; state and review metadata do not gate
-membership or serving. Reading the catalog does not probe nodes.
+Browse the catalog before or after configuring a cluster. Reading it does not probe nodes.
+Pulsar lists verified specs in `releases/` whose filenames match their complete spec IDs.
+[Catalog admission](CONTRIBUTIONS.md#catalog-admission) also checks the engine policy.
+State, review and measurements do not control membership or serving.
+A local `--spec-file` selection leaves the catalog unchanged.
 
 Commands typed by a person accept a unique catalog spec ID prefix of at least
 12 characters, as `models list` shows it, and print the complete ID they
@@ -683,6 +690,13 @@ measurement dates. Saved file checks retain their age, and the summary explicitl
 that it has not observed the live service. Each recorded home and prepared copy
 shows when it was last verified, and a blocker naming a rank's recorded copy
 gives that age, so an old record can be weighed against the check.
+
+For a catalog spec, inspect `serving_requirements` in the entry from
+`./pulsar models show <spec-id> --json`. Check the engine, placement,
+authentication and defaults. An unknown value gives no assurance about runtime behavior.
+`start_supported` describes Stack support. A [dry run](#check-prerequisites-and-start)
+checks the selected machines. Use [launch settings](#recipe-identity-and-deployment-settings)
+to review changes for one launch.
 
 ### Read published results and compare recipes
 
@@ -771,7 +785,8 @@ remaining local storage for it with `--spec-file` and its retained document.
 
 ## Obtain, prepare and start
 
-These procedures use a current catalog spec with ordinary launch support.
+These procedures use a vLLM catalog spec with ordinary launch support.
+For a local Flare spec, follow [Review a Flare installation](#review-a-flare-installation).
 Replace `<spec-id>` with its complete ID and `<node>` with a confirmed hostname
 or node ID. Run one action at a time, and continue only after its result is
 understood. A spec with a guard uses [guarded serving](GUARDED_SERVING.md).
@@ -1098,9 +1113,9 @@ removed in CLI contract 2.
 
 #### Start on named nodes
 
-A multi-node recipe starts in the default node order: rank N on the node saved
-at position N, this node first. It can also start on saved nodes you name, one
-per rank, in role order; the first node named runs the API:
+A multi-node vLLM recipe normally places rank N on the node at saved
+position N, with this machine first. You can also name one node per rank
+in role order. The first node runs the API.
 
 ```sh
 ./pulsar start <spec-id> --placement-nodes <node>,<node>[,<node>…]
@@ -1131,10 +1146,9 @@ the spec is recorded on other nodes, in another order or under an earlier saved
 cluster, it refuses (`service_recorded_elsewhere`) and names those nodes and
 `./pulsar stop <spec-id>`, which stops that service or clears a record whose
 containers are gone. A failed multi-node start retires its service's record
-once it confirmed every container gone (below), so it blocks nothing. A record of the same service that is kept does not block a retry on
-the same nodes. `--replace` replaces a service on the
-default node order only: with a placement off it, stop the service, then start
-it.
+after it confirms every container is gone. You can retry on the same nodes.
+`--replace` requires the default node order. For other placements, review
+and stop the existing service before a new Start.
 
 The service's API is on its first node. Start checks health, sends its test
 completion and reports `url` at that node's own control address, and uses the
@@ -1144,37 +1158,147 @@ goes only to the first node, in the command that starts its container. Status
 and stop find the service from its record: suggested `status` and `stop`
 commands take no `--placement-nodes`, and a suggested start keeps it.
 
+### Review a Flare installation
+
+The Flare prototype starts a [frozen schema-2 spec](CONTRACT.md#freeze-a-candidate-offline)
+from a local file. A draft, inspection or host report cannot start a service.
+Check `result.serving_engines.flare.supported_versions` in `./pulsar contract --json`.
+Use the [version-specific draft settings](CONTRACT.md#offline-flare-preview) for the selected image.
+This Stack reports `catalog_supported: false`. **Browse catalog…** and
+**Serve a model…** cannot select a local file. Use the CLI for this installation.
+
+Use the Stack checkout on the controller. [Confirm membership and SSH trust](#confirm-membership-and-ssh-trust)
+for exactly four GB10 nodes in saved ring order. Each cable needs two RoCE links.
+Use IPv4 for control and RoCE on separate networks. Keep rank zero on the controller.
+Each node needs one GPU, local storage and the same absolute path for the site directory.
+Keep the spec, site files, reports and logs private.
+
+Set `SPEC` to the complete selected spec ID in `candidate.json`.
+Verify the file before the [live host check](CONTRACT.md#check-a-frozen-flare-spec).
+
+```sh
+./pulsar spec verify --file candidate.json --json
+./pulsar flare check --spec "$SPEC" --spec-file candidate.json --check-site --json
+```
+
+Read [the results for every rank](CONTRACT.md#reading-a-live-report), including failures and skipped checks.
+A successful command can report blockers. `--check-site` inspects metadata only.
+Repeat this check after configuring the site.
+Resolve each blocker before the operation it affects. Keep `--spec-file candidate.json`
+on the following image, model and Start commands.
+
+1. [Configure each node](CONTRACT.md#prepare-the-site-separately) with its own rank configuration,
+   the required system call filter and the publisher trust record.
+   Review the signer and terms separately. Pulsar cannot accept them for you.
+   Only rank zero needs the private API key. Limit network access to the HTTP service.
+2. [Preview image staging](CONTRACT.md#from-a-frozen-spec) for the pinned image.
+   Choose a registry pull or a verified tag from rank zero.
+   Review the missing ranks. For an approved transfer, pass the staging
+   preview's `result.plan_id` with `--plan-id` and `--yes`. The host check has a different plan ID.
+   Repeat the preview after a partial transfer.
+3. [Acquire or restore](#acquire-or-restore-every-required-snapshot) the complete target snapshot on a confirmed home node.
+   [Preview Prepare](CONTRACT.md#prepare-flare-snapshot-access) for all four ranks without `--node`.
+   Check each `flare_access` action, including the serving home.
+   The preview leaves readiness unchanged. For an eligible plan with only `verify` actions,
+   [apply Prepare without grants](CONTRACT.md#prepare-flare-snapshot-access) after approval.
+   If a copy needs a grant, confirm that host user 10001 should read those files.
+   Preview `--grant-flare-access` separately. Review the paths and permissions before approval.
+   Apply an approved grant with `--grant-flare-access --yes`.
+   Pass the preview's `result.review_token` with `--review-token` to require the same plan.
+   Without a token, approval applies to the current eligible plan.
+   An interruption can leave partial grants. Inspect each affected node before another preview.
+4. [Review any launch changes](CONTRACT.md#preview-flare-launch-settings).
+   You can change the API port, concurrency within the signed limit and the cache shared by requests and draft storage.
+   The model name, parsers and speculative decoding stay fixed.
+   This adapter has no per-request context control.
+   If you use a settings file, compare the settings IDs from `flare check` and the Start dry run.
+   Follow [the settings review](#recipe-identity-and-deployment-settings) before Start.
+5. [Check and start](CONTRACT.md#check-start-and-recover) with the selected spec.
+   A dry run checks site contents, prepared files, images and host memory.
+   Other containers can keep running if none has the Pulsar managed label and all serving GPUs are idle.
+   Check their resource needs first. An idle application can later claim GPU or host memory.
+   Menu Restart still requires only the recorded Flare container on each rank before Stop.
+   Only an authorized Start runs container diagnostics and checks a completion.
+   Start cannot grant access, pull an image, replace a service, bypass preflight or override memory checks.
+
+#### Inspect and recover a Flare service
+
+Keep a Stack installation that can read both private launch plan schemas.
+The original configuration uses schema 7. Stack uses schema 8 for a port
+other than 8000, a changed effective recipe or a nondefault cache mode.
+Both use the same [inspection and Stop commands](CONTRACT.md#check-start-and-recover).
+Use the full selected ID even when the effective ID differs.
+Pulsar reads the recorded plan. You do not need the original settings file for inspection or Stop.
+
+- Check `./pulsar inventory --json` after an interruption or failure.
+  A failed launch attempts cleanup. An interruption can leave a partial service.
+  Restore access to any missing node before deciding what remains.
+- Use `./pulsar observe "$SPEC" --full --json` to verify the effective recipe, files and four containers.
+  Check `./pulsar status "$SPEC" --json` for health, authentication and model discovery.
+  Require both `result.verified` and `result.healthy` to be true before using the [Flare request example](#send-a-flare-request).
+  A running service can have a URL even when the API check fails.
+- For services outside the catalog, **Running services…** offers a refresh, logs and an eligible Stop.
+  Use `./pulsar logs "$SPEC"` to inspect the recorded containers from the CLI.
+  **Restart…** requires a catalog selection. Review a separate Stop before a fresh launch.
+- Use `./pulsar stop "$SPEC" --json` only after confirming ownership and permission to stop.
+  All four original nodes must answer, even if a rank never started.
+  A retained service record blocks Start. If Stop fails, refresh inventory and review the remaining containers again.
+  Stop retires the record after it confirms absence. It keeps the model files.
+
 ### Recipe identity and deployment settings
 
-Start checks the model files, image, recipe, geometry, placement, capacity
-and ownership. The deployment overlay sets site defaults, including the port
-and served name.
+The selected spec identifies the original recipe. The effective spec identifies
+the recipe that Start uses. Execution changes create a new effective spec ID.
+Changing only the API port or a vLLM served name preserves that ID.
+The deployment overlay provides site defaults. Explicit launch settings take precedence.
+The private launch plan records the resolved deployment settings.
+The catalog and published measurements stay unchanged.
+
+For vLLM, check `serving_requirements.mutable_controls` and `serving_requirements.constraints.settings`
+in the [catalog entry](#read-recipe-details). The available controls depend on the recipe.
+Guarded trials and historical specs have no launch editor.
 
 For a supported vLLM recipe, open **Serve a model… → Change plan… →
-Launch settings…**. Select context, concurrency, cache size, port or served
-name. **Advanced settings…** shows available batch, caching and parser
-controls. **Review launch** checks the combination. Inspect the changes,
-effective spec ID and pending checks before you start. **Cancel** discards
+Launch settings…**. Check the available context, concurrency, cache per GPU,
+port and served name. **Advanced settings…** can include batch, caching,
+parser and automatic tool choice controls. **Review launch** checks the
+combination. Inspect the changes, effective spec ID and pending checks before Start. **Cancel** discards
 the current edit. **Reset changes** restores the recipe and site defaults.
 A fresh Serve always starts from these defaults.
 
-Use [one-launch settings](CONTRACT.md#one-launch-settings) for the same
-review from the command line. Keep the settings file until Start completes.
+Speculative decoding proposes tokens for the main model to verify.
+**Advanced settings… → Speculative decoding…** requires a
+[reviewed pair](CONTRACT.md#reviewed-speculative-decoding) for the exact execution settings.
+This checkout ships an empty [review list](../policy/speculative-modes.json), so the switch stays locked.
+Without a match, leave the recipe default in place.
+For a matching pair, **On** uses the fixed algorithm and **Off** selects plain decoding.
+A context edit can remove the match. Restore **On** or undo that edit.
+A port or served name change preserves the match.
+
+Follow the [vLLM](CONTRACT.md#one-launch-settings) or [Flare](CONTRACT.md#preview-flare-launch-settings)
+procedure for command-line settings. Add `--settings-file FILE --dry-run --json`
+to the Start command for your selected spec and placement.
+Review the resolved settings, effective ID, checks and pending checks.
+Keep the same `--settings-file` and omit `--dry-run` for an approved Start.
+Pass the complete `result.settings_id` with `--settings-id`, even if the file repeats the defaults.
+Repeat the preview if the settings, deployment, policy or node order changes.
+A matching ID grants no approval and cannot establish cache capacity.
+
+For vLLM, use [legacy overrides](CONTRACT.md#legacy-overrides) separately from launch settings.
+Do not combine `--override-file` with `--settings-file`.
 With `--replace`, Start can defer a port that the recorded service uses.
 Check the listener before replacement. Another process could still hold
 the port after removal and prevent the new launch. Review any separate
 Stop first. Restart can replay only a matching recipe and
 endpoint. Use a fresh Serve to review changes.
 
-A changed execution recipe gets a new effective ID. Port and served name
-changes affect only the private launch plan. The catalog entry and its
-measurements stay unchanged. The legacy `--override-file` option remains
-available separately. Observation checks the recorded configuration.
-A Stack commit change alone requires no restart.
+Observation checks the recorded configuration. A Stack commit change alone requires no restart.
 
 ## Send your first API request
 
-Use the `url` and `served` values printed by a successful ordinary start.
+For Flare, follow [Send a Flare request](#send-a-flare-request).
+
+For vLLM, use the `url` and `served` values printed by a successful ordinary start.
 `./pulsar status <spec-id> --node <node>` also reports the observed API URL.
 The URL already includes `/v1`; the model name is the served name, not the spec
 ID. Use a client machine that can reach that endpoint. The loopback URL below
@@ -1215,7 +1339,27 @@ qualification result. A connection failure calls for checking the reported
 endpoint and live status; an HTTP authentication error calls for checking that
 the client and running service use the same key. See [troubleshooting](#troubleshooting).
 
+### Send a Flare request
+
+For Flare, verify the [recorded service](#inspect-and-recover-a-flare-service) first.
+Use the rank-zero control address and the core model name from the verified service.
+Set `PULSAR_API_URL` to the URL from `./pulsar status "$SPEC"`, including `/v1`.
+If you read `api_url` from Status JSON, append `/v1` once.
+Make the rank-zero key available privately as `FLARE_API_KEY` on the client.
+Replace `SERVED_MODEL` with the core model name.
+
+```sh
+printf 'Authorization: Bearer %s\n' "${FLARE_API_KEY:?Set the Flare API key in this shell}" | \
+  curl --disable --noproxy '*' --fail-with-body --silent --show-error -H @- \
+  "${PULSAR_API_URL:?Set the verified API URL}/completions" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"SERVED_MODEL","prompt":"Write one sentence about the Moon.","max_tokens":32}'
+```
+
 ## Inspect a running service
+
+For a distributed service, omit `--node` from Status.
+For a frozen Flare spec, use the [recorded service checks](#inspect-and-recover-a-flare-service).
 
 ```sh
 ./pulsar status <spec-id> --node <node> --json
@@ -1225,8 +1369,9 @@ the client and running service use the same key. See [troubleshooting](#troubles
 ```
 
 `status` leads with its answer, for example `spec 139908cf23bb: running and
-healthy on spark-1; recipe and files verified`. It asks the service's API
-`/health` once. When the complete observation is unavailable, such as for a
+healthy on spark-1; recipe and files verified`.
+For vLLM, it requests `/health` once.
+When the complete observation is unavailable, such as for a
 service started before launch records existed, it reports the inventory's view
 and says it is not verified, and why. It tells "no service exists" apart from
 "a node could not be observed".
@@ -1239,8 +1384,7 @@ one container, even of a multi-node service, and `--follow` keeps printing one
 container's new output until Ctrl-C. It exits 1 when no container of the spec
 exists and 3 when a node could not be observed; the other nodes' logs are still
 printed. It has no `--json` form; `status --json` reports the service's state.
-A failed multi-node start removes its containers, so only the logs that start
-printed remain.
+When a failed multi-node start removes its containers, only the logs that Start printed remain.
 
 `inventory` lists each service with one section per container, headed by its
 node's hostname. A multi-node service's nodes are listed in role order, each
@@ -1254,6 +1398,8 @@ Pulsar checks that the inventory matches the launch record before offering
 the service needs a key. **Check health** requests the API's current status.
 **View logs** opens the container output. **Verify running service** checks
 the running service and its files against the recorded launch.
+These health, connection and verification actions require a catalog entry.
+For services outside the catalog, use the CLI to check status and verify the recorded service.
 
 **Restart…**, **Switch to another model…** and **Stop service…** each require
 a separate review of the services and machines to stop.
@@ -1345,6 +1491,10 @@ home menu's Serving line.
 configuration and continuity on every rank, using normal metadata-based file
 verification. Add `--full` to request a fresh full content audit. Archive
 verification and verification of newly copied bytes remain full audits.
+Creating, publishing or migrating an archive hashes its files in full as part
+of publication and records that result as the archive's verification instead
+of hashing the published archive again. `model archive verify` hashes the
+archive in full.
 Prepared-copy inspection in `model info`, `model check` and `observe` uses up to
 three verification workers, with at most one per physical node. The batch covers
 homes and prepared copies for every required snapshot; shared references to the
@@ -1370,8 +1520,11 @@ qualification or determine whether the serving runtime changed.
 ### Sample resources
 
 `pulsar resources --service-id ID --jsonl` samples private node/container metrics.
-To begin before launch, use `--spec-file FILE` and, for a one-node recipe,
-optional `--node NODE`; it never starts the model. Container metrics remain
+To sample before launch, pass the original `--spec-file FILE` and the same
+`--node NODE` or ordered `--placement-nodes LIST` as Start. For launch settings,
+also pass `--settings-file FILE --settings-id ID` from the Start dry run.
+Use legacy `--override-file FILE` separately. Repeat the dry run if the review
+changes. Sampling never starts the model. Container metrics remain
 unavailable until the matching owned recipe appears. Stop the stream to end
 sampling; model services are unaffected. Each node's sampler runs until then:
 if one ends on its own, such as when its SSH session drops, the stream writes
@@ -1448,6 +1601,10 @@ for each required snapshot using its declared name.
 
 Recipes using identical model bytes share one snapshot archive. Movement
 verifies existing bytes or a transfer before changing the home record.
+A move, restore or archive copy to another node checks the source's file
+list and sizes before sending, without reading the files. The received copy
+is hashed in full before it is published as a home or archive; if its bytes
+differ, nothing is published and the original home remains.
 Archives and restoration run in the foreground; failures remain explicit.
 No background archive-job or receipt-recovery service is required.
 
@@ -1492,8 +1649,14 @@ These choices require a matching file scan. **Back** is selected first.
 After controller loss, use a fresh public stack checkout, configure the
 archive location and confirmed topology, select the catalog spec and restore.
 The restored bytes must match the spec manifest before local records are
-rebuilt. Prepare and start are subsequent explicit operations. Restoration
-requires neither the private workbench nor access to Hugging Face.
+rebuilt. Restoration first checks the archive's manifest, file list and file
+sizes, without reading the files. It does not hash the archive separately:
+a copy on the controller's node compares every byte with the manifest, and
+the new home is hashed in full before it is published on any node, so a
+damaged archive never becomes a home. Use `./pulsar model archive verify` to
+audit the archive itself. Prepare and start are subsequent explicit
+operations. Restoration requires neither the private workbench nor access to
+Hugging Face.
 
 ```sh
 ./pulsar model restore <spec-id> --snapshot target --node <node> --plan
@@ -1505,7 +1668,7 @@ file count and full payload size, the destination home root and observed free
 space there. Restore plans a full snapshot copy with no existing bytes reused.
 The displayed disk space after copying is an estimate, without filesystem
 overhead or a reservation. Failure to observe free space leaves capacity
-unknown; it does not bypass or replace archive verification, home-absence checks
+unknown; it does not bypass or replace the archive check, home-absence checks
 or the explicit confirmation before restoration.
 
 The nodes' homes can outlive the controller's records: a separate controller
@@ -1590,8 +1753,11 @@ Omit `--node` for a multi-node service: it stops on all its nodes together.
 For a guarded trial, follow its
 [owned stop procedure](GUARDED_SERVING.md#observe-and-stop).
 
-Start places a multi-node service in the default node order: rank N on the
-node saved at position N of membership, this node first. Stop finds such a
+[Flare Stop](#inspect-and-recover-a-flare-service) requires the original saved ring.
+If membership changes, Pulsar keeps the Flare record and refuses removal.
+
+By default, vLLM places rank N on the node at saved position N, with
+this machine first. Stop finds such a
 service's containers there by their labels. A service whose saved launch
 record places it on other nodes is stopped on exactly the nodes that record
 names. Stop first checks that every confirmed node answers. On each recorded
@@ -1604,7 +1770,7 @@ retired, and the output says so. A container with the service's name but
 another launch plan is left and named, and `--node` is refused for such a
 service.
 
-A record saved under an earlier saved cluster, a one-node or multi-node
+For vLLM, a record saved under an earlier saved cluster, a one-node or multi-node
 service's or a guarded trial's whose controller has exited, names containers
 whose labels name that cluster, so Pulsar never removes them. Stop looks on
 every node of the current cluster for the recorded container: its recorded
@@ -1863,6 +2029,9 @@ output. Investigate the reported condition before retrying. The table starts
 with inspection; flags that allow downloads, replacement, or a memory warning
 remain explicit decisions.
 
+The image, memory and launch examples below assume vLLM. For Flare, check the [installation](#review-a-flare-installation).
+If a Flare service might remain, [recover it](#inspect-and-recover-a-flare-service) before changing membership.
+
 | Symptom | First check | Next action |
 | --- | --- | --- |
 | A model will not start | **Help and troubleshooting… → Diagnose startup problems…**, or `./pulsar start SPEC --dry-run` | Review each blocker. Use an available correction or follow the guidance for problems outside Pulsar. |
@@ -1890,7 +2059,10 @@ For JSON codes and exit statuses, see [the contract](CONTRACT.md#error-codes-and
 
 ### What start reports after a refusal or failure
 
-Start checks the topology first, then runs every independent check (image,
+For Flare, follow [Inspect and recover a Flare service](#inspect-and-recover-a-flare-service).
+A failed Flare readiness check can trigger cleanup even after the API answers.
+
+For vLLM, Start checks the topology first, then runs every independent check (image,
 existing service, model files, memory, port) before it reports. It prints one
 line per blocker with the affected node and one next step that can be pasted as
 written, for example
@@ -2960,8 +3132,8 @@ Each operation keeps its own preview and confirmation.
   `•` shown but not blocking, and `–` not run because an earlier blocker ended
   the checks. `start --json` reports the same list as `checks`.
 - **Check serving image** runs `image check` on the selected serving nodes.
-- **Stage serving image** previews `image stage` before confirmation. Choose
-  between pulling the exact catalog digest from its registry and copying the
+- **Stage serving image** previews `image stage` before confirmation.
+  For vLLM, choose between pulling the exact catalog digest from its registry and copying the
   serving image from this node. Copying never silently falls back to a pull.
   Staging does not start or replace a service or select a different image.
   From Browse catalog, the confirmation names the exact image, source and
@@ -3109,8 +3281,12 @@ invalidate that proof. Each new prepared copy is fully hashed before accepting
 staging; planning, source checks, the final rename and all-rank readiness can
 reuse valid results. Changed metadata triggers full hashing; corruption fails
 verification. Reuse preserves the timestamp of the last actual full hash. The
-temporary preparation cache is removed on exit. A publication fallback that
-changes directory identity also requires another full scan. Metadata reuse
+temporary preparation cache is removed on exit. On a filesystem without an
+atomic no-replace rename, such as NFSv3, publication reserves the destination
+and renames the staged directories into it, which keeps their identity, so
+reuse still applies. Any change of directory identity requires another full
+scan. A new archive is hashed in full before publication; the check after it
+reuses that result while the files are unchanged. Metadata reuse
 does not detect silent corruption that leaves metadata unchanged; use
 `./pulsar model info <spec-id> --full` for a full content audit.
 
@@ -3148,7 +3324,7 @@ bold and the menu accent, menu choices in bold, [terms](#terms) in the accent,
 commands, options and paths in cyan, and placeholders such as `SPEC`
 underlined. Each command's `--help` styles its usage lines and option names
 the same way and leaves descriptions plain; help that Python's argparse
-formats, for `contract`, `resources` and contributor subcommands such as
+formats, for `contract` and contributor subcommands such as
 `evidence verify`, stays plain. Check results mark what needs attention:
 `warn` in yellow, `FAIL` and `NOT READY` in bold red, `READY` in bold green;
 `ok` stays plain. `./pulsar doctor` groups its checks under this node, cluster
@@ -3252,13 +3428,14 @@ catalog membership and from a running service.
 
 ## Maintainer experiments and migration
 
-The private workbench may pass an explicit `--spec-file` candidate to the
-same storage and serving boundaries without adding a catalog entry. The
-maintainer approves each variant before launch. Candidates that fail or leave
-baseline criteria incomplete remain available to the maintainer. Publication
-adds the maintainer-selected schema-valid spec and any packaged compact evidence
-through a reviewed PR. State, review, and evidence do not authorize or block
-catalog membership or serving.
+Stack owns spec verification, model storage, preparation, image staging and the service lifecycle.
+Use `--spec-file` for local preparation and launch. This leaves the catalog unchanged.
+Workbench owns drafts, experiment records, qualification and contribution export.
+The maintainer approves each experiment variant before launch.
+Operators need only Stack for the procedures in this guide.
+The maintainer decides which contributions to publish.
+[Catalog admission](CONTRIBUTIONS.md#catalog-admission) checks the engine policy separately from spec verification.
+Neither a successful launch nor catalog publication establishes qualification.
 
 Existing bytes may be brought forward with the explicit verified-reuse
 migration tool, `scripts/migrate-model-storage.sh --help`. Preview first.

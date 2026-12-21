@@ -187,7 +187,7 @@ case "$*" in
     key=start-plan ;;
   "model acquire "*) key=acquire ;;
   "model restore "*) key=restore ;;
-  "model prepare "*) key=prepare ;;
+  "model prepare "*) key=prepare; printf '%s\n' "${_PULSAR_STORAGE_REVIEW:-}" >"$FIXTURES/prepare.review" ;;
   "image stage "*) key=image ;;
   "stop --all --yes") key=stop-all ;;
   "stop "*) key=stop ;;

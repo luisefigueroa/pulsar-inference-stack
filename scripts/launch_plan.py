@@ -158,13 +158,17 @@ def main(argv=None):
     parser.add_argument('file')
     parser.add_argument('--rank',type=int,default=0)
     parser.add_argument('--detach',action='store_true')
+    parser.add_argument('--preview',action='store_true')
     parser.add_argument('--require-rdma',action='store_true')
     args=parser.parse_args(argv)
     try:
         document=json.loads(Path(args.file).read_text())
         if args.command=='validate': result=validate_launch_plan(document)
         elif args.command=='rank-spec': result=rank_container_spec(document,args.rank)
-        elif args.command=='docker-argv': result=rank_docker_argv(document,args.rank,detach=args.detach)
+        elif args.command=='docker-argv':
+            if args.preview and (not isinstance(document, dict) or document.get("lifecycle_action") != "dry-run"):
+                raise ValueError("command previews require a dry-run plan")
+            result=rank_docker_argv(document,args.rank,detach=args.detach,include_secrets=not args.preview)
         else: result=serving_rank_probe_from_node_probe(document,args.rank,require_rdma=args.require_rdma)
         print(json.dumps(result,sort_keys=True,indent=2))
         return 0

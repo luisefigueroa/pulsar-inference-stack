@@ -355,15 +355,28 @@ class FlarePreparation(unittest.TestCase):
         self.assertFalse(preview['eligible'])
         self.assertIn('--grant-flare-access', preview['blockers'][0])
         self.assertEqual([a['flare_access'] for a in preview['actions']], ['grant'] * 4)
+        self.assertEqual(preview['actions'][0]['flare_grant'],
+                         dict(path=self.home['path'], is_home_view=True, uid=10001, files='r--', directories='r-x'))
+        for i in range(1, 4):
+            self.assertEqual(preview['actions'][i]['flare_grant'],
+                             dict(path=str(payload(Path(f'/n{i}'), self.manifest)), is_home_view=False,
+                                  uid=10001, files='r--', directories='r-x'))
         args['grant_flare_access'] = True
         self.assertTrue(preparation_plan(**args)['eligible'])
         obs[1]['containers'] = [{'mounts': ['/n1']}]
         self.assertIn('container mounts', preparation_plan(**args)['blockers'][0])
+        self.assertNotIn('flare_grant', preparation_plan(**args)['actions'][1])
         obs[1]['containers'] = []
+        obs[1]['destination']['recorded'] = True
+        self.assertFalse(preparation_plan(**args)['eligible'])
+        obs[1]['destination']['retained_bytes'] = 0
+        self.assertTrue(preparation_plan(**args)['eligible'])
+        obs[1]['destination']['recorded'] = False
         args['views'].append({**self.view, 'spec_id': 'f' * 64})
         self.assertIn('shared', preparation_plan(**args)['blockers'][0])
         obs[0]['flare_access'] = {'needs_grant': False}
         self.assertEqual(preparation_plan(**args)['actions'][0]['flare_access'], 'verify')
+        self.assertNotIn('flare_grant', preparation_plan(**args)['actions'][0])
         obs[0]['flare_access'] = {'error': 'unexpected permission'}
         self.assertIn('unexpected permission', preparation_plan(**args)['blockers'][0])
 
@@ -477,12 +490,27 @@ class FlarePreparationCLI(unittest.TestCase):
         self.assertEqual(attributes(self.home), [])
         preview = self.public('prepare', '--plan', option)
         self.assertEqual(preview.returncode, 0, preview.stderr)
-        self.assertTrue(json.loads(preview.stdout)['result']['eligible'])
+        reviewed = json.loads(preview.stdout)['result']
+        self.assertTrue(reviewed['eligible'])
+        self.assertEqual([a['flare_grant'] for a in reviewed['actions']],
+                         [a['flare_grant'] for a in blocked['actions']])
+        self.assertEqual(reviewed['actions'][0]['flare_grant']['path'], str(self.home))
+        self.assertEqual(f.events('transfer'), [])
+        self.assertEqual(attributes(self.home), [])
+        self.assertNotIn('review_token', blocked)
+        token = reviewed['review_token']
+        self.assertRegex(token, '^[a-f0-9]{64}$')
+        for args in (['--plan', option], ['--yes'], ['--yes', option, '--review-token', token]):
+            error = self.public('prepare', *args, '--review-token', token)
+            self.assertEqual(error.returncode, 2, error.stderr)
+        drift = self.public('prepare', '--yes', option, '--review-token', 'a' * 64)
+        self.assertNotEqual(drift.returncode, 0)
+        self.assertIn('changed after review', drift.stderr + drift.stdout)
         self.assertEqual(f.events('transfer'), [])
         self.assertEqual(attributes(self.home), [])
         f.cfg['node_fault'] = dict(operation='review-flare-view', rank=3)
         f.save()
-        failed = f.run('prepare', '--yes', option, spec=True)
+        failed = f.run('prepare', '--yes', option, '--review-token', token, spec=True)
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn('Cannot verify Flare access', failed.stderr)
         self.assertNotIn('grant-flare-view', [e['operation'] for e in f.events('node-operation')])
@@ -490,6 +518,10 @@ class FlarePreparationCLI(unittest.TestCase):
         transfers = f.events('transfer')
         self.assertTrue(transfers)
         self.assertTrue(all('--chmod=Du=rwx,Dgo=,Fu=rw,Fgo=' in e['options'] for e in transfers))
+        stale = self.public('prepare', '--yes', option, '--review-token', token)
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn('changed after review', stale.stderr + stale.stdout)
+        self.assertEqual(attributes(self.home), [])
         f.cfg['node_fault'] = dict(operation='grant-flare-view', rank=2)
         f.save()
         failed = f.run('prepare', '--yes', option, spec=True)
@@ -506,6 +538,7 @@ class FlarePreparationCLI(unittest.TestCase):
         self.assertEqual(info.returncode, 0, info.stderr)
         ranks = json.loads(info.stdout)['result']['ranks']
         self.assertEqual(len(ranks), 4)
+        self.assertEqual([item['flare_grant']['path'] for item in reviewed['actions']], [r['path'] for r in ranks])
         for row in ranks:
             root = Path(row['path'])
             for path in (root, *root.rglob('*')):

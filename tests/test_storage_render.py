@@ -34,14 +34,23 @@ class StorageRendering(unittest.TestCase):
 
     def test_flare_preview_distinguishes_grants_from_permission_checks(self):
         document = dict(kind='pulsar-preparation-plan', eligible=False,
-                        actions=[dict(rank=0, node_id='one', action='home-view', flare_access='grant'),
+                        actions=[dict(rank=0, node_id='one', action='reuse', flare_access='grant',
+                                      flare_grant=dict(path=PATH, is_home_view=True, uid=10001,
+                                                       files='r--', directories='r-x')),
                                  dict(rank=1, node_id='two', action='reuse', flare_access='verify')],
                         blockers=['one: Flare user 10001 needs read access. Preview again with --grant-flare-access.'])
-        _, text = self.display(document, 'prepare')
+        output, text = self.display(document, 'prepare')
         self.assertIn('Let user 10001 read files and list and enter directories.', text)
+        self.assertIn('Home', text)
+        self.assertIn(PATH, ''.join(output.split()))
+        self.assertIn('Files r--, directories including the root r-x.', text)
         self.assertIn('Verify existing Flare access for user 10001.', text)
         self.assertIn('--grant-flare-access', text)
         self.assertIn('blocked', text)
+        token = 'a' * 64
+        output, text = self.display(dict(document, review_token=token, eligible=True, blockers=[]), 'prepare')
+        self.assertIn(token, ''.join(output.split()))
+        self.assertIn('--review-token', text)
 
     def test_removal_preview_explains_archive_independent_recovery_at_44_columns(self):
         _, flat = self.display(dict(kind='pulsar-home-removal-plan', eligible=True, home=HOME,

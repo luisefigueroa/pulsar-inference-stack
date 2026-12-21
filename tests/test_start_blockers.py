@@ -642,6 +642,7 @@ class StartScenarios(unittest.TestCase):
         result, codes = self.start("--skip-preflight", image="ok", nodes=2, busy_port=29500)
         self.assertEqual(codes, ["port_in_use", "port_in_use"])
         self.assertIn("(port 29500)", self.records[1]["message"])
+        self.assertEqual([row["port"] for row in self.records], [8000, 29500])
 
     def test_a_port_that_could_not_be_checked_is_not_said_to_be_in_use(self):
         result, codes = self.start(image="ok", unchecked_port=8000)

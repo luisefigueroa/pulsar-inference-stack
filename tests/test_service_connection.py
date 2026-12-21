@@ -29,6 +29,39 @@ class Connection(Scenario):
         self.health.assert_called_once_with(f"http://{plan['ranks'][0]['control_ip']}:8000", authenticate=False)
         self.assertEqual(access.current(c.root, spec["spec_id"], result["endpoint"], doc), selected)
 
+    def test_flare_port_change_keeps_the_recorded_address_and_public_health(self):
+        from scripts.container_runtime import PREFIX
+        from tests.test_service_indexes import flare_launch
+
+        c = self.cluster
+        plan = flare_launch(c, api_port=8123)
+        conf = plan["selected_spec_id"]
+        service_state.save(c.store, plan)
+        containers = c.run(plan)
+        doc = inventory(c)
+        selected = access.connection(c.root, conf, doc)
+        url = "http://" + c.nodes[0]["control"]["ip"] + ":8123"
+        self.assertEqual(selected["api_url"], url)
+        self.assertEqual(selected["container_ids"], [row["id"] for row in containers])
+        self.assertEqual(selected["plan_id"], plan["plan_id"])
+        self.assertEqual(selected["engine"], "flare")
+        self.assertTrue(access.check_health(c.root, conf, selected, doc)["healthy"])
+        self.health.assert_called_once_with(url, authenticate=False)
+        lines = "\n".join(connect_card.card(selected))
+        self.assertIn(url + "/v1/completions", lines)
+        self.assertIn("FLARE_API_KEY", lines)
+        self.assertNotIn("VLLM_API_KEY", lines)
+        for auth in (False, None):
+            self.assertEqual(connect_card.card(dict(selected, api_auth=auth)), [])
+
+        # The service summary still claims ownership. Recheck the actual labels.
+        for key, value in (("engine", "other"), ("world-size", "1")):
+            changed = copy.deepcopy(doc)
+            changed["services"][0]["ranks"][0]["labels"][PREFIX + key] = value
+            with self.subTest(key=key), self.assertRaises(access.Unverified):
+                access.check_health(c.root, conf, selected, changed)
+        self.health.assert_called_once()
+
     def test_an_unrelated_unmanaged_group_needs_no_catalog_id(self):
         spec, _, _ = self.service(1, [0])
         c = self.cluster

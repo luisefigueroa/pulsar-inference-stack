@@ -11,7 +11,7 @@ from model_library.file_inventory import id_width
 from model_library.state import Store, checked_id
 from scripts.container_runtime import PLAN_LABEL, PREFIX, SELECTED_SPEC_LABEL, SPEC_LABEL
 from scripts.inventory_menu import SPEC_ID, failed_probe_summary, launch_label, rank_order
-from scripts.service_state import recorded_bindings
+from scripts.service_state import recorded_bindings, recorded_ownership
 from scripts.service_status import StatusError, check_inventory
 
 
@@ -205,12 +205,30 @@ def service_scope(service, inventory, machines, records, action, *, instance=Non
     require(selected == service.get("selected_spec_id") and effective == expected
             and ((selected is None and effective is None and plan is None)
                  or (selected == conf and effective)), "the selected and effective recipes cannot be verified")
-    if action == "restart":
-        require(effective == conf, "ordinary Start cannot reproduce this service")
-    if any(c["name"].startswith("flare-cluster-") or c["labels"].get(PREFIX + "engine") == "flare"
-           for c in containers):
+    flare = any(c["name"].startswith("flare-cluster-") or c["labels"].get(PREFIX + "engine") == "flare"
+                for c in containers)
+    if flare:
         require(active and active[0]["container_name"].startswith("flare-cluster-"),
                 "Flare requires its active launch record")
+        order = [m["node_id"] for m in sorted(machines.values(), key=lambda m: m["index"])]
+        require(len({c["id"] for c in containers}) == len(containers) and all(
+            recorded_ownership(c, position=c["position"], topology_id=inventory["topology_id"],
+                               node_ids=order, bindings=active) == (True, "") for c in containers),
+            "the saved launch record and observed Flare containers differ")
+        if action == "restart":
+            # Restart replays the recorded settings. Its separate Stop must
+            # still see every original role and the recorded port.
+            port = ranks[0].get("observed_api_port")
+            require(service.get("state") == "running" and service.get("complete") is True
+                    and service.get("observability") == "complete" and placement == order
+                    and service.get("observed_ranks") == ["0", "1", "2", "3"]
+                    and type(service.get("expected_nodes")) is int and service["expected_nodes"] == 4
+                    and service.get("matches_selected_spec") is (effective == conf)
+                    and all(r.get("running") is True and r.get("stale") is False for r in ranks)
+                    and type(port) is int and port == active[0].get("port"),
+                    "Restart requires all four running Flare containers and the recorded API port")
+    elif action == "restart":
+        require(effective == conf, "ordinary Start cannot reproduce this service")
     if partial:
         placement = partial_placement(service, ranks, inventory, machines, active[0] if active else None)
     if active:

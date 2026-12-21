@@ -47,7 +47,7 @@ Options:
   --model-id ORG/NAME --model-commit COMMIT   Acquire only, before any spec: download, verify and record the home
   --recover ID          Resume a recorded download on --node after checking retained files
   --discard-acquisition ID   Discard the unfinished download or finish its cleanup on --node
-  --review-token TOKEN  Use the same action's --plan token with --yes
+  --review-token TOKEN  Match the reviewed grant or recovery plan with --yes
   --manifest-out FILE   Save the resulting verified source manifest
   --plan                Preview; do not change model files or records
   --yes                 Confirm a model-byte or retention mutation
@@ -86,6 +86,7 @@ while [ $# -gt 0 ]; do
       if [ "$1" = --recover ]; then RECOVERY_ACTION=recover; else RECOVERY_ACTION=discard; fi
       ACQUISITION_ID="$2"; shift ;;
     --review-token)
+      [ -z "$REVIEW_TOKEN" ] || usage_die "supply --review-token only once"
       [[ "${2:-}" =~ ^[0-9a-f]{64}$ ]] || usage_die "supply the exact review token from --plan"
       REVIEW_TOKEN="$2"; shift ;;
     --snapshot|--spec-file|--manifest|--model-id|--model-commit|--revision|--node|--placement-nodes|--manifest-out|--verification-jobs)
@@ -118,7 +119,11 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-if [ -n "$RECOVERY_ACTION$REVIEW_TOKEN" ]; then
+if [ "$OP" = prepare ] && [ -n "$REVIEW_TOKEN" ]; then
+  [[ -z $RECOVERY_ACTION && $GRANT_FLARE_ACCESS = 1 && $PLAN = 0 && $YES = 1 && -z ${_PULSAR_STORAGE_REVIEW:-} ]] \
+    || usage_die "a Flare grant review requires --grant-flare-access --yes and one --review-token"
+  _PULSAR_STORAGE_REVIEW="$REVIEW_TOKEN"
+elif [ -n "$RECOVERY_ACTION$REVIEW_TOKEN" ]; then
   [ "$OP" = acquire ] && [ -n "$ACQUISITION_ID" ] && [ -n "$NODE" ] && [ -z "$SPEC_FILE" ] &&
     [ "$RECOVERY_CONFLICT" = 0 ] || usage_die "acquisition recovery requires one action, --node and no other source options"
   if [ "$PLAN" = 1 ]; then

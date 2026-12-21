@@ -542,6 +542,7 @@ MENUS = {
     # The machine question of a one-node recipe, and the pair question of a two-node recipe on a ring.
     ("serve-menu.sh", '"$title"'): ["tests.test_serve_menu", "tests.test_serve_pair_question"],
     ("serve-menu.sh", '"Stop, save, then continue"'): ["tests.test_serve_menu"],
+    ("serve-menu.sh", '"Review Flare permissions"'): ["tests.test_serving_requirements.Requirements"],
     ("serve-menu.sh", '"Change the plan"'): ["tests.test_serve_menu"],
     ("serve-menu.sh", '"Which machine should keep the files?"'): ["tests.test_serve_menu"],
     ("serve-menu.sh", '"Compare with another recipe"'): ["tests.test_serve_menu"],

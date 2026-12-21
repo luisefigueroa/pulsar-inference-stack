@@ -17,11 +17,16 @@ from release_spec import serving
 from release_spec.memory_estimate import validate_frozen as validate_memory_estimate
 from release_spec.normalize import canonical_json_digest
 
-PLAN_SCHEMA_VERSION = 7
+PLAN_SCHEMA_VERSION = 8
 SELECTED_SPEC_LABEL = "io.pulsar.gb10.selected-spec-id"
 SPEC_LABEL = "io.pulsar.gb10.spec-id"
 PLAN_LABEL = "io.pulsar.gb10.launch-plan"
 PREFIX = "io.pulsar.gb10."
+
+
+def is_flare_plan(plan):
+    """Identify the engine of an already validated launch plan."""
+    return plan["schema_version"] in (7, 8)
 
 
 def fail(message):
@@ -87,20 +92,51 @@ def prepared_snapshots(spec, prepared, topology_id):
     return members
 
 
+_BINDING_FIELDS = ('schema_version', 'kind', 'spec_id', 'topology_id', 'snapshot_manifest_id', 'revision',
+                   'home_node_id')
+_RANK_BINDING_FIELDS = ('rank', 'node_id', 'hub_path', 'path', 'snapshot_manifest_id')
+
+
+def launch_binding(spec, prepared, topology_id):
+    """The part of a verified prepared set that a launch plan binds.
+
+    Storage verification has already checked every file; the plan needs only
+    each snapshot's identity, home and per-rank location. The result has the
+    shape validate_plan rebuilds, and its size does not grow with file count.
+    """
+    members = prepared_snapshots(spec, prepared, topology_id)
+
+    def bound(member):
+        return {**{key: member[key] for key in _BINDING_FIELDS},
+                'ranks': [{key: row[key] for key in _RANK_BINDING_FIELDS if key in row} for row in member['ranks']]}
+
+    if spec['schema_version'] == 2:
+        return bound(members['target'])
+    return {**{key: prepared[key] for key in ('schema_version', 'kind', 'spec_id', 'topology_id')},
+            'snapshots': {name: bound(member) for name, member in members.items()}}
+
+
 def check_launch_policy(selected, effective, catalog_root=None):
     """New launches check both catalogs, even when selected with --spec-file."""
     if selected["spec_id"] == effective["spec_id"]:
         return
+    from release_spec import speculative_modes
     from release_spec.decoding_lock import check_decoding
-    root = Path(__file__).resolve().parents[1] / "releases"
+    root = speculative_modes.ROOT / "releases"
     active = catalog_root or os.environ.get("PULSAR_RELEASES_ROOT") or root
-    for catalog in {root, Path(active)}:
-        check_decoding(selected, effective, catalog)
+    reviews = {check_decoding(selected, effective, catalog) for catalog in {root, Path(active)}}
+    reviews.discard(None)
+    if len(reviews) > 1:
+        fail("speculative decoding review changed during selection")
+    return next(iter(reviews), None)
 
 
 def build_plan(spec, selected_spec_id, facts, prepared, *, selected_spec=None):
     plan = _build_plan(spec, selected_spec_id, facts, prepared, selected_spec=selected_spec)
-    check_launch_policy(plan["selected_spec"], plan["spec"])
+    review = check_launch_policy(plan["selected_spec"], plan["spec"])
+    if review:
+        plan["mode_review_sha256"] = review
+        plan["plan_id"] = canonical_json_digest({k: v for k, v in plan.items() if k != "plan_id"})
     return plan
 
 
@@ -198,14 +234,11 @@ def _build_plan(spec, selected_spec_id, facts, prepared, *, selected_spec=None):
 
 
 def validate_plan(plan):
-    if not isinstance(plan, dict) or type(plan.get("schema_version")) is not int or plan["schema_version"] not in (3, 4, 5, 6, 7):
+    if not isinstance(plan, dict) or type(plan.get("schema_version")) is not int or plan["schema_version"] not in (3, 4, 5, 6, 7, 8):
         fail("unsupported launch-plan schema")
     spec = serving.verify_spec(plan["spec"])
-    expected_version = (7 if "engine" in spec["recipe"] else
-                        6 if spec["recipe"]["container"].get("guard") else
-                        5 if "memory_estimate" in plan else spec["schema_version"] + 1)
-    if plan["schema_version"] != expected_version:
-        fail("launch-plan schema differs from spec schema")
+    # The reconstruction below chooses the unique schema for these inputs.
+    # Flare retains schema 7 for original plans and 8 for edited launches.
     if plan.get("spec_id") != spec["spec_id"]:
         fail("launch plan spec identity differs")
     body = {key: value for key, value in plan.items() if key != "plan_id"}
@@ -241,7 +274,14 @@ def validate_plan(plan):
     if "engine" not in spec["recipe"]:
         rebuilt["api_auth"] = plan["api_auth"]
     rebuilt.pop("plan_id")
-    if rebuilt != body:
+    if "mode_review_sha256" in plan:
+        if plan["matches_selected_spec"] or "engine" in spec["recipe"] or "guard_run_id" in plan:
+            fail("unexpected speculative decoding review")
+        rebuilt["mode_review_sha256"] = digest(plan["mode_review_sha256"], "mode_review_sha256")
+    if rebuilt["schema_version"] != plan["schema_version"]:
+        fail("launch-plan schema differs from spec schema")
+    # Python equality alone would allow true in a recorded setting that expects 1.
+    if rebuilt != body or (is_flare_plan(plan) and canonical_json_digest(rebuilt) != plan["plan_id"]):
         fail("launch plan differs from its validated inputs")
     return plan
 
@@ -295,7 +335,11 @@ def environment(plan, rank):
 def docker_argv(plan, rank, *, detach=False, include_secrets=True):
     spec = rank_spec(plan, rank)
     if include_secrets:
-        check_launch_policy(plan["selected_spec"], plan["spec"])
+        if is_flare_plan(plan) and plan["lifecycle_action"] != "start":
+            fail("A Flare dry run cannot start containers")
+        review = check_launch_policy(plan["selected_spec"], plan["spec"])
+        if review != plan.get("mode_review_sha256"):
+            fail("speculative decoding review changed. Repeat the launch review.")
     recipe = plan["spec"]["recipe"]
     c = recipe["container"]
     guard = c.get("guard")

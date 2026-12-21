@@ -13,7 +13,7 @@ import shutil
 import stat
 import uuid
 
-from .integrity import (StorageError, atomic_json, directory, file_at, file_names,
+from .integrity import (StorageError, atomic_json, directory, file_at, file_names, inspect_tree,
                         metadata, read_json, rename_no_replace, verify_manifest, verify_tree)
 from .state import ensure_directory, now, validate_home, validate_view
 
@@ -117,7 +117,10 @@ def copy_snapshot(source: Path, root: str | Path, manifest: dict, *, archive: bo
     stage = begin_staging(destination.parent, archive=archive)
     try:
         copy_files(source, payload(stage, manifest), manifest, archive=archive)
-        stamp = finish_staging(stage, destination, manifest, archive=archive)
+        # An archive is hashed in full before publication; the check after it
+        # confirms the same unchanged files, and hashes again if any changed.
+        stamp = finish_staging(stage, destination, manifest, archive=archive,
+                               reuse_verification=archive)
     except Exception as exc:
         raise StorageError(f'snapshot was not published; incomplete staging remains at {stage}: {exc}') from exc
     return destination, stamp
@@ -138,19 +141,46 @@ def prepared_record(home: dict, *, spec_id: str, topology_id: str, rank: int,
     return validate_view(record)
 
 
-def verify_archive(root: str | Path, manifest: dict) -> dict:
+def verify_archive(root: str | Path, manifest: dict, *, stamp: dict | None = None) -> dict:
+    """Check an archive against its manifest.
+
+    Without ``stamp`` this is a full content audit. A caller that has just
+    published or fully hashed the archive in the same operation passes that
+    verification stamp instead: the files are then confirmed by identity and
+    metadata, and any change since that hash triggers a full hash again.
+    """
     manifest = verify_manifest(manifest)
     hub = location(root, manifest, archive=True)
     if read_json(hub / 'manifest.json') != manifest:
         raise StorageError('archive manifest differs from the selected spec')
-    verify_tree(payload(hub, manifest), manifest, full=True)
+    verify_tree(payload(hub, manifest), manifest, stamp=stamp, full=stamp is None)
     return {'schema_version': 1, 'kind': 'pulsar-archive-verification',
             'snapshot_manifest_id': manifest['manifest_id'], 'verified': True,
             'file_count': manifest['file_count'], 'total_bytes': manifest['total_bytes']}
 
 
+def inspect_archive(root: str | Path, manifest: dict) -> dict:
+    """Check an archive's manifest, file set and sizes without reading file contents.
+
+    Restoration runs this before staging, so a missing, extra or truncated file
+    fails early. It does not check contents: the copy that follows compares
+    every byte with the manifest, and the new home is hashed in full before
+    publication, so a damaged archive never becomes a published home.
+    """
+    manifest = verify_manifest(manifest)
+    hub = location(root, manifest, archive=True)
+    if read_json(hub / 'manifest.json') != manifest:
+        raise StorageError('archive manifest differs from the selected spec')
+    inspect_tree(payload(hub, manifest), manifest)
+    return {'schema_version': 1, 'kind': 'pulsar-archive-inspection',
+            'snapshot_manifest_id': manifest['manifest_id'], 'contents_checked': False,
+            'file_count': manifest['file_count'], 'total_bytes': manifest['total_bytes']}
+
+
 def restore(root: str | Path, home_root: str | Path, manifest: dict) -> tuple[Path, dict]:
-    verify_archive(root, manifest)
+    # The copy hashes every archive byte against the manifest; a full audit
+    # first would read the archive twice.
+    inspect_archive(root, manifest)
     source = payload(location(root, manifest, archive=True), manifest)
     return copy_snapshot(source, home_root, manifest)
 

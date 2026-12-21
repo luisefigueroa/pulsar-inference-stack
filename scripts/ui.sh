@@ -816,6 +816,15 @@ check_start_before_stop() {
   verdict=$("${check[@]}" --preview-rc "$rc" <<<"$preview") || return $?
   case "$verdict" in
     ready) return 0 ;;
+    verify-flare)
+      local observed launch
+      observed=$(spin "Verifying all Flare containers and files before Stop…" \
+        "$REPO_DIR/pulsar" observe "${request[0]}" --full --json) || return $?
+      launch=$("${check[@]}" --observation <<<"$observed") || return $?
+      [[ $launch =~ ^[a-f0-9]{64}$ ]] || return 1
+      spin "Checking the Flare installation before Stop…" bash "$REPO_DIR/scripts/flare-preflight.sh" \
+        "${PULSAR_MODEL_LIBRARY_DIR:-$REPO_DIR/.model-library}/service-plans/$launch.json" before-stop || return $?
+      "${check[@]}" >/dev/null || return $? ;;
     weights)
       spin "Checking the prepared files before Stop…" bash -c 'exec "$@" </dev/null >/dev/null 2>&1' _ \
         "$REPO_DIR/scripts/check-weights.sh" "${request[@]:0:base}" || {

@@ -6,7 +6,7 @@ import json
 import math
 
 from release_spec import flare, serving
-from release_spec.flare_requirements import API_PORT, FILES, GID, KV_CACHE_LIMIT, PLATFORM, RENDEZVOUS_PORT, UID, site_files
+from release_spec.flare_requirements import API_PORT, FILES, GID, PLATFORM, RENDEZVOUS_PORT, UID, site_files
 from scripts import topology_manifest as topology
 from scripts.terminal_format import TerminalWriter
 
@@ -50,7 +50,9 @@ def checked_ring(document: dict) -> tuple[dict, list[list[str]]]:
         raise serving.SpecValidationError("topology", "malformed four-node IPv4 ring") from exc
 
 
-def rank_template(preview: dict, index: int, address: str, devices: list[str] | None) -> dict:
+def rank_template(preview: dict, index: int, address: str, devices: list[str] | None,
+                  *, api_port: int = API_PORT) -> dict:
+    flare.validate_api_port(api_port)
     recipe = preview["recipe"]
     engine = recipe["engine"]
     core = engine["core"]
@@ -58,6 +60,7 @@ def rank_template(preview: dict, index: int, address: str, devices: list[str] | 
     manifest_id = model["snapshot_manifest"]["manifest_id"]
     # Each target represents one complete prepared snapshot on this rank.
     root = "/pulsar/snapshots/" + manifest_id
+    cache = flare.cache_setting(engine)
     argv = [
         "/usr/local/bin/flare", "--config", CONFIG, "run", root + "/model.safetensors",
         "--prestaged", "--rank", str(index), "--rendezvous", f"{address}:{RENDEZVOUS_PORT}",
@@ -66,17 +69,21 @@ def rank_template(preview: dict, index: int, address: str, devices: list[str] | 
         "--publisher-keys", root + "/" + preview["publisher_profile"], "--trust-store", TRUST,
         "--max-concurrency", str(engine["max_concurrency"]),
         "--mtp-draft-tokens", str(engine["mtp_draft_tokens"]),
-        "--kv-cache-limit", KV_CACHE_LIMIT, "--embedding-table-storage", "disk",
+        "--kv-cache-limit", str(cache.get("tokens", cache["mode"])), "--embedding-table-storage", "disk",
         "--embedding-table-cache-size", str(engine["embedding_table_cache_bytes"]),
         "--embedding-table-resident-scales",
     ]
+    if engine["version"] == "0.7.7":
+        # Keep scheduler history out of the read-only home directory.
+        argv.append("--no-scheduler-cost-cache")
     if engine["mtp_draft_tokens"]:
-        argv.extend(["--mtp-adaptive-verification", "--mtp-adaptive-verification-alpha",
-                     engine["adaptive_verification_alpha"]])
+        argv.append("--mtp-adaptive-verification")
+        if engine["adaptive_verification_alpha"] is not None:
+            argv.extend(["--mtp-adaptive-verification-alpha", engine["adaptive_verification_alpha"]])
     mounts = {"local_snapshot": root, "rank_config": CONFIG, "site_trust_store": TRUST}
     if "api_key" in site_files(index):
         mounts["site_api_key"] = API_KEY
-        argv.extend(["--host", address, "--port", str(API_PORT), "--served-model-name", core["model_id"],
+        argv.extend(["--host", address, "--port", str(api_port), "--served-model-name", core["model_id"],
                      "--api-key-file", API_KEY, "--no-advertise"])
     # TOML accepts this JSON array of validated ASCII interface names.
     config = None if devices is None else "[roce]\ndevices = " + json.dumps(devices) + "\n"

@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from release_spec import flare
 from scripts import container_runtime, flare_plan, service_verification
@@ -45,7 +46,7 @@ class Connection(http.client.HTTPConnection):
     sock = None
 
     def __init__(self, address, port, timeout):
-        assert address == os.environ["SERVICE_HEALTHY"] and port == 8000 and timeout == 3
+        assert address == os.environ["SERVICE_HEALTHY"] and port == int(os.environ.get("FIXTURE_API_PORT", "8000")) and timeout == 3
 
     def request(self, method, path, body, headers):
         auth = headers.get("Authorization")
@@ -80,7 +81,8 @@ http.client.HTTPConnection = Connection
 
 def public_health(opener, request, *, timeout):
     assert timeout == 3 and request.get_method() == "GET"
-    assert request.full_url == "http://" + os.environ["SERVICE_HEALTHY"] + ":8000/health"
+    port = os.environ.get("FIXTURE_API_PORT", "8000")
+    assert request.full_url == "http://" + os.environ["SERVICE_HEALTHY"] + ":" + port + "/health"
     assert not request.has_header("Authorization")
     with (root / "trace.log").open("a") as f:
         print("api GET /health public", file=f)
@@ -110,7 +112,7 @@ if sys.argv[0] == "-m" or sys.argv[0].endswith("service_status.py"):
 '''
 
 
-def install(cluster):
+def install(cluster, *, version="0.7.4"):
     root = cluster.root
     stack = cluster.install()
     # Use actual all-rank readback. Only collection of host facts is replaced.
@@ -127,11 +129,11 @@ def install(cluster):
     cluster.env.update(SERVICE_FLARE="1", SERVICE_HEALTHY=cluster.nodes[0]["control"]["ip"],
                        SERVICE_STACK=str(stack), PULSAR_FLARE_DIR=str(site), PYTHONPATH=str(doubles),
                        VLLM_API_KEY="vllm-private", API_KEY="site-private")
-    data = inputs(sharded=True)
+    data = inputs(sharded=True, version=version)
     spec = flare.freeze(*data)
     (root / "spec.json").write_text(json.dumps(spec))
     plan = flare_plan.assess(*data, ring=cluster.topology)
-    image = image_inspection()
+    image = image_inspection(spec["recipe"]["image_digest"])
     image["Id"] = "sha256:" + "e" * 64
     image["Config"]["Env"] = []
     (root / "flare-image.json").write_text(json.dumps(image))
@@ -160,16 +162,31 @@ def install(cluster):
 
 
 class FlareServing(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, *, version="0.7.4"):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
         self.cluster = ServiceCluster(self.root)
-        self.spec = install(self.cluster)
+        self.spec = install(self.cluster, version=version)
         self.name = self.spec["spec_id"]
 
     def start(self, *args, **env):
         return self.cluster.start(self.name, "--spec-file", str(self.root / "spec.json"), *args, **env)
+
+    def edited_start(self, *args, **env):
+        from tests.test_launch_settings import document
+        self.cluster.env["FIXTURE_API_PORT"] = "8123"
+        sample = responses()
+        sample["models"]["body"]["data"][0]["flare"]["max_concurrency"] = 8
+        (self.root / "responses").write_text(json.dumps(sample))
+        path = self.root / "settings.json"
+        edits = document(self.spec, max_concurrency=8, api_port=8123,
+                         kv_cache={"mode": "shared_tokens", "tokens": 131072})
+        path.write_text(json.dumps(edits))
+        flags = ("--settings-file", str(path))
+        dry = self.start(*flags, "--dry-run", "--json")
+        self.success(dry)
+        return self.start(*flags, "--settings-id", json.loads(dry.stdout)["result"]["settings_id"], *args, **env)
 
     def menu(self, script, *args, **env):
         stack = self.cluster.install()
@@ -200,7 +217,123 @@ class FlareServing(unittest.TestCase):
         self.assertFalse(any(args[0] == "run" for _, args in self.cluster.calls()["docker"]))
         self.assertFalse(any(line.startswith("api ") for line in self.cluster.trace()))
 
+    def test_cluster_dry_run_prints_both_plan_formats_without_launching(self):
+        from tests.test_launch_settings import resolve
+        edited, _ = resolve(self.spec, kv_cache={"mode": "context"})
+        path = self.root / "preview-spec.json"
+        for spec in (self.spec, edited):
+            with self.subTest(spec=spec["spec_id"]):
+                path.write_text(json.dumps(spec))
+                result = self.menu("../cluster/start-cluster.sh", spec["spec_id"], "--spec-file", str(path),
+                                   "--dry-run")
+                self.success(result)
+                self.assertIn("RANKS", result.stdout)
+                self.assertEqual(result.stdout.count("docker run "), 4)
+                self.assertIn("API key file on rank 0", result.stdout)
+                self.assertFalse(self.cluster.store.records("services") or self.cluster.remaining())
+                self.assertFalse(any("diagnostic " in line for line in self.cluster.trace()))
+                self.assertFalse(any(cmd[0] == "run" for _, cmd in self.cluster.calls()["docker"]))
+
+    def test_edited_dry_run_uses_the_reviewed_ports_and_never_writes_a_service(self):
+        self.check_edited_preview()
+
+    def check_edited_preview(self):
+        from tests.test_launch_settings import document
+        from scripts import launch_review
+        path = self.root / "settings.json"
+        edits = document(self.spec, max_concurrency=8, api_port=8123,
+                         kv_cache={"mode": "shared_tokens", "tokens": 131072})
+        path.write_text(json.dumps(edits))
+        args = ("--settings-file", str(path), "--json")
+        plan = self.root / "preview.json"
+        result = self.start(*args, "--dry-run", PULSAR_LAUNCH_PLAN_OUT=str(plan))
+        self.success(result)
+        outcome = json.loads(result.stdout)["result"]
+        saved = container_runtime.validate_plan(json.loads(plan.read_text()))
+        self.assertEqual(outcome["api_port"], 8123)
+        self.assertEqual(saved["schema_version"], 8)
+        self.assertEqual(saved["port"], 8123)
+        self.assertEqual(saved["master_port"], 29800)
+        self.assertEqual(outcome["effective_spec"], saved["spec"])
+        self.assertEqual(outcome["spec_id"], saved["spec_id"])
+        self.assertNotEqual(outcome["spec_id"], self.name)
+        stack = self.cluster.install()
+        with patch.dict("os.environ", PULSAR_FLARE_DIR=self.cluster.env["PULSAR_FLARE_DIR"]):
+            review = launch_review.review(self.spec, edits, launch_review.site_entry(self.spec, stack),
+                                          saved["topology_id"], [r["node_id"] for r in saved["ranks"]], 29800)
+        self.assertEqual(outcome["launch_settings"], review)
+        self.assertNotIn("preview_only", review)
+        self.assertTrue(review["api_auth"])
+        self.assertEqual(outcome["settings_id"], review["settings_id"])
+        self.assertEqual([msg for msg in self.cluster.trace() if msg.startswith("port ")],
+                         ["port 8123 on local", "port 29800 on local"])
+        blocked = self.start(*args, "--dry-run", SERVICE_BUSY_PORT="8123:local")
+        self.refused(blocked)
+        self.assertIn("port_in_use", blocked.stdout)
+        self.assertEqual(json.loads(blocked.stdout)["error"]["settings_id"], outcome["settings_id"])
+        for flags in ((), ("--settings-id", "f"*64), ("--settings-id", "f"*64, "--dry-run")):
+            result = self.start(*args, *flags)
+            self.refused(result)
+            self.assertIn("settings_id" if flags else "settings-id", result.stderr + result.stdout)
+        self.assertEqual(self.cluster.remaining(), [])
+        self.assertFalse(any(args[0] == "run" for _, args in self.cluster.calls()["docker"]))
+        self.assertFalse(any(line.startswith("api ") for line in self.cluster.trace()))
+
+    def test_defaults_in_a_settings_file_still_require_a_dry_run(self):
+        from tests.test_launch_settings import document
+        path = self.root / "defaults.json"
+        path.write_text(json.dumps(document(self.spec, api_port=8000, kv_cache={"mode": "memory"})))
+        args = ("--settings-file", str(path), "--json")
+        result = self.start(*args, "--dry-run")
+        self.success(result)
+        data = json.loads(result.stdout)["result"]
+        self.assertTrue(data["matches_selected_spec"])
+        self.refused(self.start(*args))
+        self.assertFalse(any(args[0] == "run" for _, args in self.cluster.calls()["docker"]))
+        self.success(self.start(*args, "--settings-id", data["settings_id"]))
+        self.assertEqual(self.cluster.store.records("service-plans")[0]["schema_version"], 7)
+
+    def test_site_port_without_settings_uses_the_site_default(self):
+        from scripts.release_consumer import default_overlay
+        overlay = default_overlay()
+        path = self.root / "alternate-site.json"
+        overlay["defaults"]["port"] = 29800
+        path.write_text(json.dumps(overlay))
+        result = self.start("--json", PULSAR_OVERLAY_PATH=str(path))
+        self.refused(result)
+        self.assertIn("rendezvous port", result.stdout + result.stderr)
+        self.assertFalse(self.cluster.calls()["docker"])
+        overlay["defaults"]["port"] = 8181
+        path.write_text(json.dumps(overlay))
+        for flags in (("--dry-run",), ()):
+            result = self.start(*flags, "--json", PULSAR_OVERLAY_PATH=str(path), FIXTURE_API_PORT="8181")
+            self.success(result)
+            data = json.loads(result.stdout)["result"]
+            self.assertEqual(data["api_port"], 8181)
+            self.assertTrue(data["matches_selected_spec"])
+        self.assertIn("port 8181 on local", self.cluster.trace())
+
+    def test_reviewed_port_taken_between_start_checks_and_launch(self):
+        with (self.root / "start-env.sh").open("a") as script:
+            script.write('\nif [[ ${0##*/} = start-cluster.sh ]]; then SERVICE_BUSY_PORT=8123:local; fi\n')
+        result = self.edited_start("--json")
+        self.refused(result)
+        detail, = json.loads(result.stdout)["error"]["details"]
+        self.assertEqual((detail["blocker"], detail["port"]), ("port_in_use", 8123))
+        self.assertFalse(self.cluster.store.records("services") or self.cluster.remaining())
+
+    def test_extended_cache_spec_uses_the_new_plan_even_at_defaults(self):
+        from tests.test_launch_settings import resolve
+        spec, _ = resolve(self.spec, kv_cache={"mode": "context"})
+        (self.root / "spec.json").write_text(json.dumps(spec))
+        self.name = spec["spec_id"]
+        self.success(self.start("--json"))
+        self.assertEqual(self.cluster.store.records("service-plans")[0]["schema_version"], 8)
+
     def test_start_observe_status_and_stop(self):
+        self.check_lifecycle()
+
+    def check_lifecycle(self):
         receipt = self.root / "started.ids"
         result = self.start("--json", _PULSAR_START_IDS_OUT=str(receipt))
         self.success(result)
@@ -556,6 +689,26 @@ container_launch_plan_field() {
         self.assertFalse(self.cluster.remaining())
         self.assertFalse(self.cluster.store.records("services"))
 
+    def test_same_ring_record_with_no_containers_blocks_preview_and_diagnostics(self):
+        from scripts.service_state import save
+        from tests.test_flare_runtime import plan_inputs
+        facts, prepared = plan_inputs(self.spec, self.cluster.topology)
+        plan = container_runtime.build_plan(self.spec, self.name, facts, prepared)
+        save(self.cluster.store, plan)
+        for args in (("--dry-run",), ()):
+            with self.subTest(args=args):
+                result = self.start(*args, "--json")
+                self.refused(result)
+                detail, = json.loads(result.stdout)["error"]["details"]
+                self.assertEqual(detail["blocker"], "service_exists")
+                self.assertIn("record", detail["message"])
+                self.assertTrue(self.cluster.recorded(plan))
+                self.assertFalse(any("diagnostic " in line for line in self.cluster.trace()))
+                self.assertFalse(self.cluster.remaining())
+        self.success(self.cluster.pulsar("stop", self.name, "--json"))
+        self.assertFalse(self.cluster.store.records("services"))
+        self.success(self.start("--dry-run", "--json"))
+
     def test_interrupted_start_stop_refuses_uncertain_ownership_then_retries(self):
         self.refused(self.start(SERVICE_AFTER_RANK="2", SERVICE_AFTER_RANK_DOES="interrupt"))
         owned = self.cluster.remaining()
@@ -624,6 +777,39 @@ container_launch_plan_field() {
         self.assertFalse(any(args[0] == "run" for _, args in self.cluster.calls()["docker"]))
         self.assertFalse(self.cluster.store.records("services"))
 
+    def test_unmanaged_peer_survives_start_and_stop(self):
+        self.check_unmanaged_peer()
+
+    def check_unmanaged_peer(self):
+        peer = {"node": self.cluster.node_id(2), "id": "f" * 64, "name": "unrelated",
+                "labels": {}, "state": "running"}
+        self.cluster.containers = [peer]
+        self.cluster.write()
+        path = self.root / "host-data" / "host-2"
+        host_data = dict(json.loads(path.read_text()), running_containers=1)
+        path.write_text(json.dumps(host_data))
+        self.success(self.start("--dry-run", "--json"))
+        self.assertEqual(self.cluster.remaining(), [peer])
+        self.success(self.start("--json"))
+        self.assertIn(peer, self.cluster.remaining())
+        self.success(self.cluster.pulsar("stop", self.name, "--json"))
+        self.assertEqual(self.cluster.remaining(), [peer])
+        self.assertEqual(len(self.cluster.removed()), 4)
+
+    def test_unmanaged_peer_does_not_bypass_start_checks(self):
+        path = self.root / "host-data" / "host-2"
+        baseline = dict(json.loads(path.read_text()), running_containers=1)
+        for managed, processes, reason in [(1, 0, "service_absent"), (None, 0, "service_absent"),
+                                           (0, 1, "gpu_idle"), (0, None, "gpu_idle")]:
+            with self.subTest(managed=managed, processes=processes):
+                row = dict(baseline, managed_containers=managed,
+                           gpu=dict(baseline["gpu"], compute_processes=processes))
+                path.write_text(json.dumps(row))
+                result = self.start("--dry-run", "--json")
+                self.refused(result)
+                self.assertIn(f"rank 2 {reason}", json.loads(result.stdout)["error"]["details"][0]["message"])
+        self.assertFalse(any(args[0] == "run" for _, args in self.cluster.calls()["docker"]))
+
     def test_low_memory_on_one_peer_prevents_start(self):
         path = self.root / "host-data" / "host-2"
         changed = json.loads(path.read_text())
@@ -645,3 +831,35 @@ container_launch_plan_field() {
         self.assertIn("rank 3 snapshot_access", details[0]["message"])
         self.assertIn("model.safetensors", details[0]["message"])
         self.assertFalse(any(args[0] == "run" for _, args in self.cluster.calls()["docker"]))
+
+
+class FlareServing077(unittest.TestCase):
+    """Repeat the CLI and ownership checks with an independent 0.7.7 installation."""
+
+    def setUp(self):
+        self.fixture = FlareServing()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.setUp(version="0.7.7")
+        self.assertEqual(self.fixture.spec["recipe"]["engine"]["version"], "0.7.7")
+
+    def test_edited_preview(self):
+        self.fixture.check_edited_preview()
+
+    def test_lifecycle(self):
+        self.fixture.check_lifecycle()
+
+    def test_unmanaged_peer(self):
+        self.fixture.check_unmanaged_peer()
+
+    def test_warning_blocks_start_without_disclosing_report(self):
+        f = self.fixture
+        path = f.root / f"doctor-{f.cluster.node_id(3)}.json"
+        report = json.loads(path.read_text())
+        report["all_verified"] = False
+        report["checks"].append({"status": "warn", "actual": "private-marker"})
+        path.write_text(json.dumps(report))
+        result = f.start("--json")
+        f.refused(result)
+        self.assertIn("doctor reported a warning", result.stderr)
+        self.assertNotIn("private-marker", result.stdout + result.stderr)
+        self.assertFalse(f.cluster.calls()["runs"])

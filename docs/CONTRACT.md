@@ -53,7 +53,10 @@ Optional [memory estimates](MEMORY_ESTIMATES.md) supply reviewed resident-weight
 inputs for an exact effective spec. They affect admission calculations and the
 recorded launch plan, not recipe identity or evidence of physical fit.
 
-An explicit multi-node `--placement-nodes NODE_ID,NODE_ID` is operational input,
+For Flare, keep all four confirmed members in verified saved ring order.
+Do not select a subset or reorder ranks. See [installation review](OPERATIONS.md#review-a-flare-installation).
+
+For vLLM, explicit multi-node `--placement-nodes NODE_ID,NODE_ID` is operational input,
 not recipe data. It selects ordered confirmed members for preparation, file and
 image checks, guarded dry-run/run, and pre-launch resource sampling. An
 ordinary `start` accepts it for a multi-node recipe whose named nodes are saved
@@ -100,6 +103,9 @@ Generate a preview draft. The command prints the draft directly without `--json`
 
 Save the draft as `draft.json`. Fill in its empty fields.
 
+- Set `recipe.engine.version` to a value in `engine_previews.flare.supported_versions`.
+  The example and the contract's `version` field keep the 0.7.4 default.
+  For older contracts without the list, use only the advertised `version`.
 - Use the prepared Flare repository and its full commit for `recipe.model`.
   The snapshot manifest must describe that package, including the public profile.
 - Leave `source.image_repository` and `recipe.image_digest` null to check
@@ -108,11 +114,16 @@ Save the draft as `draft.json`. Fill in its empty fields.
 - Copy the core ID, deployment ID, model ID, publisher namespace and public key
   fingerprint from a trusted [Flare inspection](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/docs/cli-design.md#53-flare-inspect).
   The fingerprint is the SHA-256 digest of the raw 32-byte public key.
+  Keep the signed `recipe.engine.core.model_id` exactly as reported, including any `owner/` prefix.
+  Stack accepts `name` or `owner/name` up to 256 characters in total. Each part starts with an ASCII letter or digit.
+  Subsequent characters can also include dots, underscores and hyphens. Stack serves this name unchanged.
   Set the layer count, embedding table count and core concurrency limit.
 - List the supported multi-token prediction (MTP) draft depths in increasing
   order. Include zero only for a core with a plain decode graph.
-  Choose one listed depth. Use a positive decimal string without trailing
-  fractional zeros for adaptive verification. Use `null` at depth zero.
+  Choose one listed depth. At depth zero, set `adaptive_verification_alpha` to `null`.
+  At positive depths, 0.7.4 requires a positive decimal string without trailing fractional zeros.
+  Flare 0.7.7 [removed the alpha option](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.7/flare-cli/src/cli.rs).
+  Use `null` at all depths for 0.7.7. Positive depths still enable adaptive verification.
   The draft defaults are examples. Check them against the selected package.
 
 Use the original public profile bytes. Development packages use
@@ -123,7 +134,7 @@ Use the original public profile bytes. Development packages use
   --publisher publisher.json --json
 ```
 
-The preview supports [Flare 0.7.4 prestaged cores](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/docs/multi-host.md#prestaged-cores)
+The preview supports [prestaged cores](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/docs/multi-host.md#prestaged-cores)
 on four GB10 nodes with tensor parallelism 4 and pipeline parallelism 1.
 Each rank needs a complete read-only snapshot. The directory check covers
 rank files, layers and whole or sharded embedding tables. The template uses
@@ -236,7 +247,9 @@ The response contains the following information.
   The check creates no preparation record and cannot satisfy any rank's snapshot check.
 
 The storage total covers four complete copies before caches and overhead.
-The memory subtotal sums device allocations, mapped host allocations, whole-table scales and the configured row cache.
+The memory subtotal sums device allocations, mapped host allocations, whole-table scales and the configured embedding cache.
+With [Flare 0.7.7 disk storage](https://github.com/NVIDIA/hyperflare-inference/pull/1147), complete tables may occupy part of this cache.
+Count the budget once. The `row_cache_bytes` field records that budget. It cannot predict which tables fit.
 [All-rank inspections](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/helios/src/runtime_core/describe.rs#L800-L835)
 sum scale bytes across shards. The planner excludes those scales and marks `excludes_sharded_scales` on each affected rank.
 Available memory and any nonzero container limit must exceed the known subtotal.
@@ -255,12 +268,12 @@ Never put API key contents, credentials or private keys in a report.
 | --- | --- |
 | `probe` | Stack node probe, schema 1 or 2. Node identity, control interface, hardware, Docker and the four planned links must match. |
 | `image` | Saved Docker inspection on this node. The reference image alone cannot confirm local presence. |
-| `doctor` | Saved [Flare 0.7.4 diagnostics](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/docs/cli-design.md#54-flare-doctor) for GPU 0 with the rank configuration. Require distinct GPU IDs and a passing `spark.cx7` check covering the planned links. |
+| `doctor` | Saved [Flare diagnostics](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/docs/cli-design.md#54-flare-doctor) for GPU 0 with the rank configuration. Require distinct GPU IDs and a passing `spark.cx7` check covering the planned links. |
 | `snapshot` | Complete local manifest ID, model commit, file count, total bytes, `verification` set to `sha256` after full hashing, filesystem type and readability by user 10001. Include the verified envelope digest and signature result. |
 | `runtime` | Container user and group, both locked memory limits (`-1` for unlimited), driver and RDMA access, writable core cache and SHA-256 of the readable rank configuration. Include the filter digest, three `io_uring` results and a separate disk read. |
 | `trust` | Existing [trusted entry](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/flare/src/trust.rs#L637-L665) with name, namespace, fingerprint, hexadecimal public key and identity. Include store readability and prior acceptance of the terms. |
 | `mem_available_bytes` | Available unified memory in bytes on this node. |
-| `service` | Idle GPU, no conflicting service and permission to bind a dynamic TCP port. Rank zero needs free API and rendezvous ports and a readable, nonempty key file. Each peer needs a route to rank zero. |
+| `service` | Idle GPU, no running container with the Pulsar managed label and permission to bind a dynamic TCP port. Rank zero needs free API and rendezvous ports and a readable, nonempty key file. Each peer needs a route to rank zero. |
 
 Save each report as a separate JSON object. Repeat `--node-report FILE` on the original command for each rank.
 Duplicate ranks, stale plan IDs and conflicting node identities reject the input.
@@ -279,6 +292,33 @@ Use `flare check` to inspect the confirmed four-node ring before any transfer or
 Keep its output private. The reports identify machines, control addresses and network interfaces.
 Use [the offline planner](#offline-flare-plan) to work without node access.
 
+### Check a frozen Flare spec
+
+Set `SPEC` to the complete `spec_id` in [the frozen candidate](#freeze-a-candidate-offline).
+Keep the matching file with each command. The public catalog has no Flare entries.
+Use the second form to add the site metadata check.
+
+```sh
+./pulsar flare check --spec "$SPEC" --spec-file candidate.json --json
+./pulsar flare check --spec "$SPEC" --spec-file candidate.json --check-site --json
+```
+
+The frozen path uses the verified spec, its image repository and the saved ring.
+It needs no original authoring files. Discover this format under
+`result.serving_engines.flare.spec_check` in `./pulsar contract --json`.
+The `pulsar-flare-spec-check` report uses schema 1.
+Its `plan_id` binds the selected and effective IDs, package, topology, ordered ranks, ports and exact image.
+Host observations and optional site results do not change that ID.
+Read `ordered_node_ids` and `rank_configs` in rank order.
+Each configuration describes the expected file on one machine. It contains no observed site data.
+Use `seccomp_sha256` to check the expected system call filter.
+The spec supplies four memory subtotals. The detailed package inspection remains `not_run`.
+A saved package digest cannot establish a new inspection.
+
+### Check a draft
+
+Do not combine these authoring files with `--spec`.
+
 ```sh
 ./pulsar flare check --draft draft.json --manifest snapshot.json \
   --publisher publisher.json --inspection inspection.json \
@@ -286,8 +326,8 @@ Use [the offline planner](#offline-flare-plan) to work without node access.
 ```
 
 The last two files are optional reference checks. They cannot establish the state of a node.
-The command requires a pinned image and the same saved inspection as `spec plan`.
-It rejects `--topology`, `--snapshot` and `--node-report`.
+Draft checks require a pinned image and the same saved inspection as `spec plan`.
+Both selectors reject `--topology`, `--snapshot` and `--node-report`.
 Only the current Stack installation supplies confirmed membership and SSH trust.
 The command validates the saved ring and SSH configuration before contacting a peer.
 It checks each node's identity before the detailed host probe.
@@ -302,8 +342,7 @@ It never installs software, pulls images, downloads weights, accepts terms, chan
 
 Use the same inputs as the host check. Add `--check-site` when authorized to inspect site metadata.
 The default check and image staging skip this inspection. Both work without site configuration.
-The optional check still requires the draft, manifest, publisher profile and package inspection.
-Run it before acquisition when those inputs are already available.
+Either selector supports this check before acquisition. Choose the frozen selector when only the spec is available.
 
 Discover support in `pulsar contract --json` under `result.serving_engines.flare.prerequisites`.
 Version 1 names `offline` (`spec.plan`), `host_inspection` (`flare.check`), `preparation_preview`
@@ -342,13 +381,14 @@ Full validation can also reject invalid formats or mismatched contents. Diagnost
 
 `--json` returns the standard envelope. A completed check returns `ok: true` even with failures.
 Read `result.checks`, `result.host_checks` and, when requested, `result.site_checks.checks`. Each has an outcome of `pass`, `fail` or `not_run`.
-The result kind is `pulsar-flare-check`, schema 1. It has no serving spec ID.
+Draft checks return `pulsar-flare-check`, schema 1, without a serving spec ID.
+[Frozen checks](#check-a-frozen-flare-spec) carry both serving IDs.
 Without `--json`, a failed condition exits 1. An incomplete check without a failed condition exits 3.
 Both `launch_supported` and `offline_checks_passed` stay false for these host observations.
 
 - `nodes` records each rank's status and host facts. `observed` means a host returned a valid report. Individual facts can remain null.
 - `node_reports` contains four [planner inputs](#saved-flare-node-reports) bound to the same plan.
-  Save each object separately. Replay them with `spec plan --topology FILE` and four `--node-report FILE` options.
+  For a draft, save each object separately. Replay them with `spec plan --topology FILE` and four `--node-report FILE` options.
   Supply the same package and reference files. Compare the plan ID and `preflight.checks` with the live result.
   Only `flare check` evaluates `host_checks` and `fabric`.
 - `image_status` distinguishes `inspected`, `missing`, `digest_only` and `unknown`.
@@ -360,8 +400,11 @@ Both `launch_supported` and `offline_checks_passed` stay false for these host ob
   It uses the configured prepared-copy directory or its nearest existing parent. It neither reserves space nor verifies files.
   With a separate copy budget, a known shortfall fails. Otherwise the allowance remains unknown until `pulsar model budget` checks usage.
 - `gpu_architecture` checks for one GPU with compute capability 12.1. GPU activity counts visible compute processes.
-  A running container with the managed label blocks the service check. Unclassified containers leave service absence unknown.
-  Use `pulsar inventory` to verify ownership. The host check grants no authority to stop a service.
+  A running container with the Pulsar managed label sets `service_absent` to false.
+  Complete Docker counts with zero managed containers set it to true, even when other containers run.
+  Incomplete counts cannot establish absence. Start also requires a confirmed idle GPU on every rank.
+  These checks cannot exclude later GPU use by an idle container. Use `pulsar inventory` to review other workloads.
+  The host check grants no authority to stop a service.
 - `roce` checks the selected ConnectX-7 devices, their active ports, IPv4 addresses and host device files.
   The probe follows [Flare's address selection](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/helios/src/execution/roce_fabric.rs#L494-L541).
   It checks address index 3 first, then the lowest eligible index on each adapter.
@@ -378,7 +421,45 @@ Recheck changing conditions before any later action. A saved report cannot estab
 
 ### Stage a Flare image
 
-Use `result.plan_id` from `flare check` and the same input files.
+#### From a frozen spec
+
+Use the full selected spec ID and the private file together.
+Check `result.serving_engines.flare.image_stage` in `./pulsar contract --json`.
+Choose one preview. The default preview checks the local nodes for an exact registry pull.
+The export preview requires an existing rank-zero tag in the pinned repository.
+
+```sh
+./pulsar image stage "$SPEC" --spec-file candidate.json --plan --json
+./pulsar image stage "$SPEC" --spec-file candidate.json --export-tag "$EXPORT_TAG" --plan --json
+```
+
+Read `target_ranks`, `image`, `mode` and `export_reference` before approval.
+An empty target list needs no action. The preview does not contact the registry.
+Each destination must have a confirmed identity and an observable image store.
+Stack refuses a digest under another name, conflicting export tags and inconsistent local image IDs.
+It checks Linux ARM64, the exact reference, entry point, user, stop signal and container configuration.
+An absent image can only be checked after transfer.
+
+Set `STAGE_ID` to the selected staging preview's `result.plan_id`.
+The separate `flare_plan_id` identifies the host plan.
+The staging ID also covers the transfer source, observed image identity and exact missing ranks.
+After explicit approval, use only the matching command.
+
+```sh
+./pulsar image stage "$SPEC" --spec-file candidate.json --pull --plan-id "$STAGE_ID" --yes --json
+./pulsar image stage "$SPEC" --spec-file candidate.json --export-tag "$EXPORT_TAG" --plan-id "$STAGE_ID" --yes --json
+```
+
+A pull uses the exact repository and digest on each missing node, including rank zero.
+An export copies from rank zero to missing peers. Neither operation switches source.
+Stack checks the plan again before transfer and inspects all four nodes afterward.
+A failure can leave partial transfers. Inspect the current state with a new preview before retrying.
+A successful stage provides no launch or trust approval.
+Discover these options under `serving_engines.flare.image_stage`.
+
+#### From a draft
+
+Use `result.plan_id` from the draft `flare check` and the same input files.
 Choose an existing rank-zero tag in the pinned repository.
 Preview the operation before you approve any transfer.
 
@@ -402,10 +483,33 @@ It cannot establish launch readiness.
 
 ## Flare serving prototype
 
-Check `serving_engines.flare` in `./pulsar contract --json` before use.
-This adapter targets Flare 0.7.4 on exactly four GB10 nodes in saved ring order.
-It uses one GPU per node, TP4, PP1, two rails per link and the CPU proxy relay.
+Check `result.serving_engines.flare` in `./pulsar contract --json` before use.
+`catalog_supported: false` keeps [catalog admission](CONTRIBUTIONS.md#catalog-admission) closed.
+The draft preview and offline plan cannot establish eligibility to serve.
+This adapter targets Flare 0.7.4 and 0.7.7 on exactly four GB10 nodes in saved ring order.
+Check `serving_engines.flare.supported_versions` before freezing a candidate.
+Use a separate image digest for each runtime. Review its build provenance before use.
+Stack rejects the [known 0.7.4 image and parent](IMAGE_PROVENANCE_FLARE_0_7_4.md) for 0.7.7.
+A digest alone cannot establish the runtime version of another image.
+The 0.7.7 template disables persistent scheduler history to keep the home directory read-only.
+Both versions use the same [system call filter](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.7/selene-manager/deploy/seccomp-io-uring.json).
+Both require complete per-rank TP4 layer files. Packages with shared TP3 and TP4 shards remain unsupported.
+The adapter uses one GPU per node, TP4, PP1, two rails per link and the CPU proxy relay.
 It supports private candidates only. It provides no qualification, catalog entry or publication approval.
+
+Follow the [installation review](OPERATIONS.md#review-a-flare-installation) in order.
+Use the frozen candidate for the [host check](#check-a-frozen-flare-spec).
+Configure [site files](#prepare-the-site-separately) independently.
+Review [image staging](#from-a-frozen-spec), [snapshot access](#prepare-flare-snapshot-access)
+and [Start](#check-start-and-recover) separately. Each review covers a different action.
+
+| Review | Use the value from that operation's preview | Apply option |
+| --- | --- | --- |
+| Frozen image staging | `result.plan_id` from `image stage --plan` | `--plan-id` |
+| Prepare with access grants | `result.review_token` from `model prepare --grant-flare-access --plan` | Optional `--review-token` to require that exact plan |
+| Start with a settings file | `result.settings_id` from `start --dry-run` | `--settings-id` even for explicit defaults |
+
+None of these values grants authority. Repeat the affected review after a mismatch.
 
 ### Freeze a candidate offline
 
@@ -426,8 +530,59 @@ The schema-2 recipe uses `engine` and `package` in place of vLLM arguments and e
 The spec ID covers the manifest, image digest, geometry, container settings and typed engine configuration.
 It also covers the publisher name, envelope digest, proxy ABI and four memory subtotals.
 The engine fixes the verified offline execution mode and the container policy below.
-Change a recipe by freezing a new candidate. Start refuses overrides, replacement, image pulls, memory overrides and skipped preflight.
-Deployment settings must preserve the core model ID, API port 8000 and the original rank order.
+Start refuses arbitrary overrides, replacement, image pulls, memory overrides and skipped preflight.
+Keep the core model ID and original rank order. Start defaults to API port 8000.
+Use [Flare settings previews](#preview-flare-launch-settings) to check another port, concurrency or shared cache budget.
+
+### Preview Flare launch settings
+
+Read `result.serving_engines.flare.launch_settings` in `./pulsar contract --json`.
+Require `preview_only: false` and `review_option: --settings-id` before starting an edited configuration. Use a frozen spec and its full ID.
+The following checks contact the selected hosts. Keep their results private.
+
+```sh
+printf '{"kind":"pulsar-launch-settings","schema_version":1,"selected_spec_id":"%s","settings":{"api_port":8123,"max_concurrency":4,"kv_cache":{"mode":"shared_tokens","tokens":131072}}}\n' "$SPEC" > settings.json
+./pulsar flare check --spec "$SPEC" --spec-file candidate.json --settings-file settings.json --json
+./pulsar start "$SPEC" --spec-file candidate.json --settings-file settings.json --dry-run --json
+```
+
+Omit a field to keep its recipe or site default. Explicit settings take precedence.
+
+| Field | Accepted values and scope |
+| --- | --- |
+| `api_port` | Rank zero accepts ports 1 through 65535 except 29800. The rendezvous port stays fixed at 29800. A port change preserves the spec ID. |
+| `max_concurrency` | Use a positive integer within the signed limit. The same value applies on all four ranks. |
+| `kv_cache` | Use `{"mode":"memory"}`, `{"mode":"context"}`, `{"mode":"concurrency"}` or `{"mode":"shared_tokens","tokens":131072}`. Stack accepts 1 through 2147483647 shared tokens. |
+
+The [Flare cache](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/docs/cli-design.md#runtime-memory-limits)
+includes draft storage. Requests share the budget. Page rounding and the prepared prefill chunk can limit usable capacity.
+A preview cannot verify capacity. Flare has no per-request `context_tokens` setting here.
+The package fixes parser behavior. The adapter locks speculative decoding and rejects other edits.
+
+Compare `launch_settings` and `settings_id` in both results.
+The review binds the site directory, source, settings, ordered machines, topology and ports.
+It excludes credentials and changing host observations. Repeat the review if a binding changes.
+A settings ID does not authorize execution. Image staging has its own review and accepts no settings file.
+
+Changing concurrency or cache changes the effective spec ID.
+The recipe keeps `engine.max_concurrency`. A nondefault cache adds `engine.kv_cache_limit`
+with `schema_version: 1` and the fields from `kv_cache`.
+Omit the extension for the original `memory` mode. Unchanged configurations keep their schema-7 plans.
+A changed port, effective recipe or nondefault cache produces a private schema-8 plan.
+Stack reconstructs the permitted changes before it accepts that plan.
+
+A dry run cannot create a service record or start a container.
+To start with a settings file, review the dry run and use its matching `settings_id`.
+This includes files that repeat defaults. Without a file, Start uses the selected recipe and site port.
+
+```sh
+./pulsar start "$SPEC" --spec-file candidate.json --settings-file settings.json --settings-id "$SETTINGS_ID" --json
+```
+
+`serving_engines.flare.launch_plan_schema_versions` lists both readable formats.
+The singular `launch_plan_schema_version` describes the original format.
+Observation, logs and Stop use the recorded plan.
+Keep a checkout that reads both formats until you stop all schema-8 services.
 
 ### Prepare Flare snapshot access
 
@@ -440,6 +595,7 @@ Anyone who can act as that user can read the granted files through an accessible
 ./pulsar model prepare "$SPEC" --spec-file candidate.json --grant-flare-access --plan --json
 ```
 
+Check `result.serving_engines.flare.grant_review` for token support.
 Both previews leave model files unchanged. Inspect `result.eligible`, `blockers` and each action's `flare_access`.
 
 | Value | Meaning |
@@ -448,7 +604,26 @@ Both previews leave model files unchanged. Inspect `result.eligible`, `blockers`
 | `grant` | The serving copy needs access. This includes the home when it serves a rank. Without the option the plan is blocked. |
 | `blocked` | Stack cannot safely change access. Inspect that node's reported blocker before retrying. |
 
-Only after approving an eligible plan, replace `--plan` with `--yes`. Keep `--grant-flare-access` if the plan needs any grants.
+The preview records no readiness. If the plan is eligible and all actions say `verify`,
+apply the approved plan without a grant option or token. Prepare rechecks the copies and records readiness.
+
+```sh
+./pulsar model prepare "$SPEC" --spec-file candidate.json --yes
+```
+
+If any action needs a grant, use the separate grant preview above.
+Each `grant` action includes `flare_grant` with the snapshot path, serving home flag, user ID and exact file and directory rights.
+Check each affected copy. An eligible grant preview returns `result.review_token`.
+Set `TOKEN` to that value to require the same files, nodes, routes and permissions at apply time.
+
+```sh
+./pulsar model prepare "$SPEC" --spec-file candidate.json --grant-flare-access --review-token "$TOKEN" --yes
+```
+
+A changed plan blocks the reviewed action before any copy or grant.
+Without a token, the existing `--grant-flare-access --yes` authorizes the current eligible plan.
+For a private file, use the CLI. The catalog Serve menu cannot select that file.
+If a new home needs access after acquisition or restore, review Prepare again.
 This option applies only to Flare Prepare. An adoption or a change of rank alone never authorizes a grant.
 The option gives user 10001 read access to files and read and search access to directories, including the mount root.
 It never grants write access, execution of files, or access to the owning group or other users.
@@ -479,7 +654,7 @@ Use nonempty single-link regular files up to 64 KiB.
 
 | File | Requirement |
 | --- | --- |
-| `flare.toml` | On each node, save that rank's `rank_config_toml` from the ring-bound offline plan exactly, including its final newline. |
+| `flare.toml` | On each node, save its `rank_config_toml` from the frozen check’s `rank_configs` or the offline plan. Preserve its final newline. |
 | `seccomp-io-uring.json` | Use the exact [NVIDIA v0.7.4 system call filter](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/selene-manager/deploy/seccomp-io-uring.json). |
 | `trust.toml` | Flare must already remember acceptance of the signer and applicable terms on that node. The trusted entry must match the package name, namespace, key and fingerprint. |
 | `api-key` | Rank zero only. Supply one nonempty printable ASCII token without spaces, up to 4096 bytes. Allow no access by others outside the owner and group. |
@@ -517,7 +692,9 @@ Only run Start with authority to execute the image and the signed package.
    They receive no API key. The inspector has no network.
    Before inspection, the container checks access to the full mounted tree as user 10001.
    Rank reports must match the signed package, devices and distinct GPUs.
-3. Stack saves a private schema-7 launch plan. Rank zero starts first, then the three peers join.
+   Stack compares reported parser kinds, prompt encoder, token limits and sampling details across ranks.
+   Missing details remain unknown. Investigate conflicting values before retrying. Errors omit the raw reports.
+3. Stack saves a private schema-7 or schema-8 launch plan. Rank zero starts first, then the three peers join.
    Each container uses `--prestaged --offline --verify-weights`, read-only inputs and root, unlimited locked memory and a 64 MiB writable [temporary cache](https://docs.docker.com/engine/storage/tmpfs/).
    Docker drops all capabilities and prevents privilege escalation. Only rank zero mounts the API key file.
 4. After public health responds, Start verifies the four container IDs, recorded plan, effective spec, mounts and runtime settings.
@@ -525,19 +702,33 @@ Only run Start with authority to execute the image and the signed package.
    It then verifies the authenticated model ID, root, concurrency and sampling metadata.
    One short completion must return nonempty text without overriding temperature. This check gives no quality or throughput result.
 
+Use the full selected ID for both plan formats, even if the effective ID changed.
+Keep all observations private.
+
 ```sh
 ./pulsar inventory --json
-./pulsar observe "$SPEC" --json
+./pulsar observe "$SPEC" --full --json
 ./pulsar status "$SPEC" --json
 ./pulsar logs "$SPEC"
+```
+
+Full observation includes `launch_plan_id` and per-rank `container_id`.
+Status checks health, authentication and model discovery without generating tokens.
+Require both `result.verified` and `result.healthy` to be true before sending a request.
+Inventory alone never authorizes a Flare key or health request.
+For a service outside the catalog, use the CLI for status and observation.
+The menu offers logs, refresh and eligible Stop actions. It withholds Connect,
+health, verification, Restart and Switch for that selection.
+
+For a private restart, retain the candidate and reviewed settings.
+Confirm ownership and obtain Stop approval before running the following command.
+
+```sh
 ./pulsar stop "$SPEC" --json
 ```
 
-Observe includes `launch_plan_id` and per-rank `container_id`. Status checks health and model discovery without generating tokens.
-Inventory alone never authorizes a Flare key or health request. Use `FLARE_API_KEY` for the Connect card's client example.
-The service menu uses the recorded rank-zero control address. Its separate health check calls public `/health` without credentials.
-Verification also matches the observed launch plan, endpoint and four container IDs to the selected service.
-Keep all observations private.
+Confirm removal. Review a fresh Start with the same file, placement and intended settings.
+Flare has no in-place replacement. A failed new Start cannot restore the previous service.
 
 A failed start rolls back the container IDs it received. An interrupt leaves the recorded service available for inspection and Stop.
 If cleanup is uncertain, check Inventory and retry Stop with the complete spec ID.
@@ -672,10 +863,12 @@ and model mounts when available.
 
 ### One-launch settings
 
-For a supported vLLM spec, read `serving_requirements.mutable_controls` and
-`constraints.settings` in `./pulsar models show "$SPEC" --json`. The integration
-contract advertises `serving_engines.vllm.launch_settings`. Each spec limits
-the available fields. Flare, guarded trials and historical specs have no editor.
+For a supported vLLM spec, inspect `entries[].serving_requirements` in
+`./pulsar models show "$SPEC" --json`. Read `mutable_controls` and
+`constraints.settings` there. The integration contract advertises
+`result.serving_engines.vllm.launch_settings`. Each spec limits
+the available fields. Guarded trials and historical specs have no editor.
+Flare has separate [preview controls](#preview-flare-launch-settings).
 
 Use the complete selected spec ID. Keep settings free of credentials and paths.
 This example changes the API port for one launch.
@@ -705,6 +898,7 @@ Unknown fields, duplicate keys, null values and mixed override formats fail.
 | `kv_cache` | `{"mode":"auto"}` or `{"mode":"bytes_per_gpu","bytes":1073741824}`. Explicit bytes take priority. Automatic sizing retains the recipe's GPU memory utilization. |
 | `api_port`, `served_name` | Integer port 1–65535 or a single public model alias. Each changes the private launch plan only. |
 | `prefix_caching`, `automatic_tool_choice` | Boolean when supported. Automatic tool choice requires a tool parser. |
+| `speculative_decoding` | String `"on"` or `"off"` only for a [reviewed pair](#reviewed-speculative-decoding). |
 | `tool_parser`, `reasoning_parser` | The listed parser name or `{"enabled":false}`. Disable automatic tool choice in the same edit when necessary. |
 
 Counts are at most 2³¹−1 and bytes at most 2⁶³−1. Integers exclude booleans.
@@ -720,8 +914,10 @@ and leave `pending_checks`. Prerequisite failures after resolution include
 the review and checks in `error`. Correct the blockers and repeat the review.
 
 Repeating all defaults preserves the recipe ID, argument order and metadata.
-Changing execution settings derives a candidate with its own ID. Catalog
-measurements apply to the selected recipe.
+Changing execution settings derives a candidate with its own ID.
+Changing only the port or supported served name preserves that ID and
+changes the deployment. Neither change edits the selected catalog file.
+Use measurements only for the exact recipe and recorded conditions.
 
 The review ID binds the settings, selected source, policy, effective recipe,
 deployment, cluster and ordered nodes. It excludes key contents, timestamps
@@ -732,12 +928,38 @@ plan assigns that port to the same role and the running head matches
 the plan. Start checks both ports again after removal. Any other busy
 port or failed probe blocks removal. Review any separate Stop first.
 
+### Reviewed speculative decoding
+
+Speculative decoding proposes tokens for the main model to verify. For a
+reviewed vLLM pair, On uses the selected algorithm and all its parameters.
+Off removes only that speculative configuration. The shipped policy
+currently lists no approved pairs. A named draft snapshot
+cannot be left unused. Recipes with no On configuration have no switch.
+The Flare adapter keeps speculative decoding fixed.
+
+Check `result.launch_settings.launch_controls.speculative_decoding` in a
+settings preview. A matching pair offers only `on` and `off`. To turn it off,
+include `"speculative_decoding": "off"` in the settings object. Omit the
+field to inherit the selected recipe. An explicit mode requires a review for
+the exact execution settings after other edits. A port or served name change
+preserves the pair. Changing context can require a different pair.
+
+The settings ID binds the matching record through `mode_review_sha256`.
+A changed record requires another preview. A missing or invalid policy
+leaves the original recipe available and locks the switch. An alternate
+launch records the review digest in its private plan. Start rechecks the
+digest before constructing the container command. Observation and Stop
+use the recorded plan even after review removal.
+
+See [review records](CONTRIBUTIONS.md#speculative-mode-reviews) for the
+approval and evidence requirements.
+
 ### Legacy overrides
 
-Do not combine `--override-file` with `--settings-file`. Speculative decoding
-stays fixed for catalog launches, including a catalog ID selected through
-`--spec-file`. A different draft, method or depth cannot be selected at launch.
-This restriction leaves observation and Stop of historical launches available.
+Do not combine `--override-file` with `--settings-file`. A catalog override
+can preserve the speculative configuration or select the exact reviewed
+plain recipe. This also applies to catalog IDs selected through `--spec-file`.
+A different draft, method, depth or verification setting requires another recipe.
 
 For vLLM, `pulsar start SPEC --override-file overrides.json` accepts a typed partial object
 over `engine_args`, `container_env`, and `container`. Arrays replace arrays;
@@ -796,12 +1018,21 @@ Execution operations independently check their live prerequisites.
 | `logs SPEC [--node NODE \| --rank N] [--tail N] [--follow]` | Print recent output of an owned service's containers, including exited ones; human text only, no `--json`. Exits 1 when none exists and 3 when a node could not be observed |
 | `observe --service-id ID` | Verify all ranks and actual container configuration without mutation |
 | `resources --service-id ID --jsonl` | Stream private diagnostics for a recorded service |
-| `resources --spec-file FILE [--node NODE] [--override-file FILE] --jsonl` | Start node sampling before launch; attach only to the matching owned recipe |
+| `resources --spec-file FILE [--node NODE \| --placement-nodes LIST] [--override-file FILE \| --settings-file FILE --settings-id ID] --jsonl` | Start node sampling before launch; attach only to the matching owned recipe |
 | `policy show baseline-v1` / `policy show baseline-v2` | Read the selected fixed policy and digest; the human form explains each gate |
 | `evidence measurement/evaluate/verify/summary` | Construct and assess compact evidence, independently of catalog membership |
 | `contribution verify --package DIR` | Validate the exact package, identities, hashes, catalog engine policy and publication privacy |
 | `privacy check`, `privacy commits` | Check publication files or commit metadata |
 | `selftest` | Run deterministic repository checks |
+
+For edited prelaunch sampling, check that the engine's
+`launch_settings.operations` includes `resources`. Pass the selected spec,
+placement, settings file and `settings_id` from the Start dry run. Stack
+checks the review before emitting the stream header. The version 1 header
+adds `selected_spec_id` and `settings_id` for this mode. Its `spec_id` names
+the effective recipe. The `service_id` still identifies the selected spec on
+the ordered nodes. A matching label cannot prove the API port or live settings.
+Use `observe` after launch to verify the service.
 
 `model files --json` returns `kind: "pulsar-model-file-inventory"` and
 `schema_version: 1` inside the standard result envelope. It is read-only and
@@ -1194,10 +1425,11 @@ schema 1, existing fields, spec IDs and launch plans unchanged.
 - `defaults` records declared values or an unknown status with its reason.
   vLLM argument values retain their original spelling and units. Context
   and batch limits count tokens. An explicit vLLM cache size applies per GPU.
-  Flare's cache limit names a mode. Its concurrency cannot exceed the signed
+  Flare's cache limit names a mode or a shared token count. Its concurrency cannot exceed the signed
   limit. A spec without recorded context or parser information gives no
   assurance about those settings.
 - `mutable_controls` lists supported [one-launch settings](#one-launch-settings).
+  Flare lists the API port, concurrency and shared cache controls here.
   `constraints` lists limits, site settings, checks and unsupported actions. The object
   contains no site paths, machine identities, credentials or live observations.
 
@@ -1314,9 +1546,9 @@ privacy root that is not a regular directory, or that holds a symlink, is
 instead of `prerequisite_failed` with the report as text; a check that cannot
 run is the new `check_incomplete` (exit 3). A `model` operation without a spec,
 or with `--snapshot` where it does not apply or missing where a schema-3 recipe
-needs it, is a `usage_error` instead of `prerequisite_failed`. `image stage SPEC` without
-`--yes` or `--plan` refuses with exit 1 after checking the nodes and names
-them; its usage mistakes are `usage_error`. `--help` never fails. A `resources`
+needs it, is a `usage_error` instead of `prerequisite_failed`. For vLLM, `image stage SPEC` without
+`--yes` or `--plan` refuses with exit 1 after checking the nodes and names them.
+Flare requires an explicit preview or apply operation. Usage mistakes are `usage_error`. `--help` never fails. A `resources`
 stream whose sampler ended names its rank and exits 1 instead of 3. New start
 blocker `start_interrupted`.
 
@@ -1359,6 +1591,7 @@ before relying on a command or format.
 | `baseline_policies`, `baseline_policy_digest` | Supported baseline suites and their fixed policy digests. The legacy field names baseline-v1's digest. |
 | `catalog` | The maintainer decides membership (`authority`). Admission version 1 (`admission_schema_version`) adds `engine-policy` to `required_checks`. State, review, evidence and launch compatibility remain independent. |
 | `serving_engines.<name>.catalog_supported` | Whether the engine supports catalog publication. This is true for vLLM and false for the Flare prototype. |
+| `serving_engines.flare.launch_settings` | [Launch controls](#preview-flare-launch-settings), cache units, review option and changed plan schema. |
 | `diagnostics` | Optional assessments; they never change catalog membership. |
 | `error_codes`, `exit_statuses` | The tables above. An `exit_status` is an integer, or the string `128+signal`. |
 | `start_blocker_codes` | The codes `start --json` reports in `error.details`, described below. |
@@ -1399,6 +1632,9 @@ code from `start_blocker_codes` in the contract), `stage`, `node` (hostname) and
   `./pulsar stop` and `note` names those nodes. `note` carries any
   explanation. Suggested start commands repeat the flags start was given, such
   as `--dry-run` or `--pull-image`, and add only the flag the fix is about.
+
+- `port_in_use` includes the integer `port` that failed the check. Earlier clients may omit this field.
+  Flare Restart requires this evidence before deferring an occupied port check.
 
 - `cleanup` is set on a failed multi-node launch's record: `removed` when every
   rank's container was observed absent afterwards, and `unconfirmed` when one

@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from scripts import connect_card, service_status
+from scripts.container_runtime import is_flare_plan
 from scripts.inventory_menu import rank_order
 from scripts.service_verification import Unverified, identify
 from scripts.terminal_format import TerminalWriter
@@ -26,7 +27,7 @@ def connection(root, conf, document):
             or node.get("control_ip") != str(plan["ranks"][0]["control_ip"])
             or address.is_multicast or address.is_unspecified or (not node["local"] and address.is_loopback)):
         raise Unverified("The API machine address is unavailable or conflicts with the recorded address.")
-    flare = plan["schema_version"] == 7
+    flare = is_flare_plan(plan)
     if flare:
         # Flare binds the control address even when rank zero is local.
         from scripts.flare_api import endpoint

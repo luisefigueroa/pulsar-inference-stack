@@ -46,6 +46,25 @@ class IntegrationContract(unittest.TestCase):
         self.assertEqual(engine['snapshot_access'], {
             'prepare_option': '--grant-flare-access', 'uid': fixed.UID, 'files': fixed.FILE_ACCESS,
             'directories': fixed.DIRECTORY_ACCESS})
+        self.assertEqual(engine['grant_review'], {
+            'option': '--review-token', 'field': 'review_token', 'required': False})
+        self.assertEqual(engine['spec_check'], {
+            'operation': 'flare.check', 'selector': '--spec', 'spec_file_option': '--spec-file',
+            'kind': 'pulsar-flare-spec-check', 'schema_version': 1})
+        self.assertEqual(engine['launch_plan_schema_version'], 7)
+        self.assertEqual(engine['launch_plan_schema_versions'], [7, 8])
+        self.assertEqual(engine['launch_settings'], {
+            'kind': 'pulsar-launch-settings', 'schema_version': 1,
+            'file_option': '--settings-file', 'preview_only': False,
+            'operations': ['flare.check', 'start', 'resources'], 'review_option': '--settings-id',
+            'fields': ['api_port', 'kv_cache', 'max_concurrency'],
+            'cache_modes': ['memory', 'context', 'concurrency', 'shared_tokens'], 'cache_scope': 'shared_tokens',
+            'kv_cache_limit_schema_version': 1, 'changed_plan_schema_version': 8})
+        self.assertEqual(engine['image_stage'], {
+            'operation': 'image.stage', 'selector': 'SPEC', 'review_option': '--plan-id',
+            'sources': ['--pull', '--export-tag']})
+        self.assertIn('resources', contract['serving_engines']['vllm']['launch_settings']['operations'])
+        self.assertTrue({'flare.check', 'image.stage', 'resources'} <= set(engine['operations']))
         requirements = engine['prerequisites']
         self.assertEqual(requirements, {
             'schema_version': 1, 'offline': 'spec.plan', 'host_inspection': 'flare.check',

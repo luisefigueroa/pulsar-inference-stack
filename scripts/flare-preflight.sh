@@ -19,6 +19,10 @@ check_flare() {
 }
 check_flare targets
 bash "$REPO_DIR/scripts/flare-check.sh" "$work" "$topology_id"
+if [[ $mode = before-stop ]]; then
+  check_flare before-stop "$MIN_OS_BUFFER_GIB"
+  exit 0
+fi
 check_flare hosts "$MIN_OS_BUFFER_GIB"
 case "$mode" in
   hosts) exit 0 ;;

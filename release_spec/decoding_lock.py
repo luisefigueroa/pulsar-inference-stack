@@ -1,4 +1,4 @@
-"""Keep catalog decoding fixed when resolving a new launch.
+"""Keep catalog decoding fixed except for an exactly reviewed plain recipe.
 
 Call with verified selected and effective specs. Historical plan validation
 must stay independent of the current catalog.
@@ -44,7 +44,7 @@ def _indirect(value):
     return False
 
 
-def _configuration(args: list[str]) -> str:
+def _configuration(args: list[str], *, consumed=None) -> str:
     """Compare a JSON object or distinct dotted fields, without editing argv."""
     config = None
     fields = set()
@@ -68,6 +68,10 @@ def _configuration(args: list[str]) -> str:
         value = inline if equals else following
         if not value or not value.strip() or OPTION.match(value):
             _reject()
+        if consumed is not None:
+            consumed.add(index)
+            if not equals:
+                consumed.add(index + 1)
         if not dot:
             if config is not None:
                 _reject()
@@ -102,7 +106,19 @@ def _environment(recipe: dict) -> list[str]:
             if _DECODING.search(item.partition("=")[0].lower().replace("_", "-"))]
 
 
-def check_decoding(selected: dict, effective: dict, catalog_root: Path) -> None:
+def plain_arguments(recipe: dict) -> list[str]:
+    """Remove exactly the same validated option spans that the override lock compares."""
+    args = recipe["engine_args"]
+    consumed = set()
+    config = json.loads(_configuration(args, consumed=consumed))
+    if not config or _environment(recipe) or "--" in args:
+        serving.invalid("recipe.engine_args", "no unambiguous speculative configuration to disable")
+    if recipe.get("required_snapshots"):
+        serving.invalid("recipe.required_snapshots", "disabling speculation would orphan a named snapshot")
+    return [value for index, value in enumerate(args) if index not in consumed]
+
+
+def check_decoding(selected: dict, effective: dict, catalog_root: Path) -> str | None:
     """A catalog spec remains locked when selected through a private file."""
     if selected["spec_id"] == effective["spec_id"]:
         return
@@ -122,7 +138,8 @@ def check_decoding(selected: dict, effective: dict, catalog_root: Path) -> None:
     if "engine" in before or "engine" in after:
         for key in ("core", "mtp_draft_tokens", "adaptive_verification_alpha"):
             if before.get("engine", {}).get(key) != after.get("engine", {}).get(key):
-                serving.invalid("recipe.engine." + key, _LOCKED)
+                from .speculative_modes import alternate_digest
+                return alternate_digest(selected, effective)
         return
     if _environment(before) != _environment(after):
         serving.invalid("recipe.container_env", _LOCKED)
@@ -133,4 +150,5 @@ def check_decoding(selected: dict, effective: dict, catalog_root: Path) -> None:
     except (ValueError, RecursionError):
         _reject()
     if changed:
-        _reject()
+        from .speculative_modes import alternate_digest
+        return alternate_digest(selected, effective)

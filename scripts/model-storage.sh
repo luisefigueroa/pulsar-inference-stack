@@ -620,8 +620,14 @@ stage_catalog_image() {
   if [ "$BROWSE_PAGE" = 1 ]; then
     title="Stage serving image" pull_label="Pull from registry" copy_label="Copy from this machine"
   fi
-  choice=$(_UI_MENU_PATH="${PICKER_PATH:+$PICKER_PATH › $title}" _UI_KEEP_PARENT="$PICKER_KEEP" \
-    choose_index "$title" "$pull_label" "$copy_label" "Back") || return $?
+  if [[ $VIEW = *$'\nimage-review\tflare\n'* ]]; then
+    # Flare requires a separate, source-specific approval. The preview directs
+    # operators to the CLI instead of offering an unnamed controller copy.
+    choice=0
+  else
+    choice=$(_UI_MENU_PATH="${PICKER_PATH:+$PICKER_PATH › $title}" _UI_KEEP_PARENT="$PICKER_KEEP" \
+      choose_index "$title" "$pull_label" "$copy_label" "Back") || return $?
+  fi
   case "$choice" in
     0) mode=(--pull); verb=Pull; mode_name=pull-exact-digest ;;
     1) verb=Copy; mode_name=stream-from-controller ;;

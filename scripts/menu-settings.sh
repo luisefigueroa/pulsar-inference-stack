@@ -15,7 +15,8 @@
 _pulsar_menu_settings=$(
   . "$REPO_DIR/scripts/lib.sh" >/dev/null 2>&1 || exit 1
   for _pulsar_name in PULSAR_MODEL_LIBRARY_DIR CLUSTER_TOPOLOGY_FILE PULSAR_SERVICE_INVENTORY_FILE \
-      PULSAR_STORAGE_BUDGET_FILE PULSAR_CLUSTER_CHANGES_FILE PULSAR_RELEASES_ROOT PULSAR_OVERLAY_PATH MASTER_PORT; do
+      PULSAR_STORAGE_BUDGET_FILE PULSAR_CLUSTER_CHANGES_FILE PULSAR_RELEASES_ROOT PULSAR_OVERLAY_PATH \
+      PULSAR_FLARE_DIR MASTER_PORT; do
     [ -z "${!_pulsar_name+x}" ] || printf 'export %s=%q\n' "$_pulsar_name" "${!_pulsar_name}"
   done
 ) && eval "$_pulsar_menu_settings"

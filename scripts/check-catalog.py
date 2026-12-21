@@ -5,7 +5,7 @@ No private checkout, model bytes, GPU, Docker, or network access is required.
 Catalog membership is the maintainer's decision. Evidence and current launch
 compatibility are separate diagnostics and do not gate this check. Specs
 recorded in catalog-removals.json must have no remaining catalog or results/
-files.
+files. Reviewed speculative modes must bind to current catalog selections.
 """
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ sys.path.insert(0, str(STACK_ROOT))
 from release_spec import load_spec
 from release_spec.catalog_policy import validate_catalog_spec
 from release_spec.catalog_removals import LEDGER_PATH, parse_removals
+from release_spec.speculative_modes import check_policy
 
 
 class CatalogError(ValueError):
@@ -81,6 +82,7 @@ def check_catalog(repo_root: str | Path) -> dict:
         for policy in policies:
             if (policy / spec_id).exists() or (policy / spec_id).is_symlink():
                 raise CatalogError(f'results/{policy.name}/{spec_id}: evidence remains for a removed spec')
+    check_policy(root)
     return {'schema_version': 1, 'kind': 'pulsar-catalog-verification', 'verified': True,
             'spec_count': len(specs), 'declared_evidence_count': declared_evidence_count}
 

@@ -853,6 +853,7 @@ load_spec_profile() {
   # shellcheck disable=SC1090
   eval "$output"
   export PULSAR_EFFECTIVE_SPEC_ID
+  if [ -n "${_PULSAR_MODE_REVIEW:-}" ]; then export _PULSAR_MODE_REVIEW; fi
   if [ -n "${_PULSAR_SETTINGS_JSON:-}" ]; then export _PULSAR_SETTINGS_PROFILE; fi
   CONF_SOURCE=spec
   CONF_PATH="${PULSAR_SPEC_FILE:-$releases_root/${spec_id}.json}"
@@ -1806,6 +1807,7 @@ load_docker_argv_from_plan() {
   local json
   local -a argv_flags=(docker-argv "$plan_file" --rank "$rank")
   [ "$detach" = 1 ] && argv_flags+=(--detach)
+  [ "${5:-0}" = 1 ] && argv_flags+=(--preview)
   json=$(python3 "$REPO_DIR/scripts/launch_plan.py" "${argv_flags[@]}") \
     || die "launch-plan: docker argv failed for rank $rank"
   local -n dest_ref="$dest"
@@ -1871,14 +1873,23 @@ print(json.dumps(ranks))
 '
     fi
   )
+  # The verified model records travel on file descriptor 3 through a pipe:
+  # with per-file verification they exceed what Linux accepts in one
+  # environment entry (128 KiB). Standard input carries the program.
+  printf '%s' "$PULSAR_PREPARED_SET_JSON" |
   PULSAR_PLAN_ACTION="$action" PULSAR_PLAN_RANKS_JSON="$ranks_json" \
   CONF_PATH="$CONF_PATH" CONF_NAME="$CONF_NAME" PORT="$PORT" SERVED_NAME="$SERVED_NAME" \
-  CLUSTER_TOPOLOGY_ID="$CLUSTER_TOPOLOGY_ID" PULSAR_PREPARED_SET_JSON="$PULSAR_PREPARED_SET_JSON" \
+  CLUSTER_TOPOLOGY_ID="$CLUSTER_TOPOLOGY_ID" \
   MASTER_PORT="${FLARE_RENDEZVOUS_PORT:-${MASTER_PORT:-29500}}" PULSAR_FLARE_DIR="${PULSAR_FLARE_DIR:-}" \
-  python3 - "$dest" <<'PYCODE'
+  python3 - "$dest" 3<&0 <<'PYCODE'
 import json, os, pathlib, sys
 from release_spec.serving import load_spec, load_json, apply_overrides
-from scripts.container_runtime import build_plan
+from scripts.container_runtime import build_plan, launch_binding
+try:
+    with os.fdopen(3, encoding='utf-8') as stream:
+        prepared=json.load(stream)
+except (OSError, ValueError) as exc:
+    raise SystemExit(f'verified model records could not be read for the launch plan: {exc}')
 spec=load_spec(os.environ['CONF_PATH'])
 selected_document=spec
 selected=spec['spec_id']
@@ -1906,13 +1917,20 @@ if 'engine' in spec['recipe'] and os.environ.get('PULSAR_FLARE_DIR'):
 if os.environ.get('PULSAR_MEMORY_ESTIMATE_JSON'):
     from release_spec.memory_estimate import parse, validate_frozen
     facts['memory_estimate']=validate_frozen(parse(os.environ['PULSAR_MEMORY_ESTIMATE_JSON'].encode()),spec)
-plan=build_plan(spec,selected,facts,json.loads(os.environ['PULSAR_PREPARED_SET_JSON']),selected_spec=selected_document)
+plan=build_plan(spec,selected,facts,launch_binding(selected_document,prepared,facts['topology_id']),
+               selected_spec=selected_document)
+if plan.get('mode_review_sha256') != os.environ.get('_PULSAR_MODE_REVIEW'):
+    raise SystemExit('speculative decoding review changed. Repeat the launch review.')
 pathlib.Path(sys.argv[1]).write_text(json.dumps(plan,sort_keys=True,indent=2)+'\n')
 result_path=os.environ.get('PULSAR_LAUNCH_RESULT_FILE')
 if result_path:
     result=dict(service_id=plan['service_id'],
         selected_spec_id=selected,spec_id=plan['spec_id'],matches_selected_spec=plan['matches_selected_spec'],
         effective_spec=plan['spec'],lifecycle_action=plan['lifecycle_action'])
+    if 'engine' in plan['spec']['recipe']:
+        result['api_port']=plan['port']
+    if 'mode_review_sha256' in plan:
+        result['mode_review_sha256']=plan['mode_review_sha256']
     if 'memory_estimate' in plan:
         result['memory_estimate_id']=plan['memory_estimate']['estimate_id']
     pathlib.Path(result_path).write_text(json.dumps(result))
@@ -3180,6 +3198,10 @@ for row in plan["ranks"]:
     return 1
   fi
   if [ "$CLUSTER_TOPOLOGY_ID" != "$topology" ]; then
+    if [ "$flare" = 1 ]; then
+      error_line "Cannot verify the recorded Flare ring. The service record is kept. Check ./pulsar topology show"
+      return 1
+    fi
     stop_earlier_cluster_record "$spec" "$plan_id" "$name" "$run" "$rerun"
     return
   fi
@@ -3299,6 +3321,9 @@ for row in plan["ranks"]:
       || { error_line "removed $removed container(s) before $changed"; return 1; }
     probe=0
     ids=$(recorded_service_containers "${indexes[$i]}" "${absent_of[$i]}") || probe=$?
+    if [[ $flare = 1 && $probe = 0 && -z $ids ]]; then
+      ids=$(recorded_service_containers "${indexes[$i]}" "${filters_of[$i]}") || probe=$?
+    fi
     [ "$probe" != 130 ] || return 130
     if [ "$probe" != 0 ] || [ -n "$ids" ]; then
       if [ "$trial_run" != - ]; then

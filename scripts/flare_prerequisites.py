@@ -103,8 +103,16 @@ def _probe_matches(raw, node, placement, platform):
         return False
 
 
+def doctor_message(report, default="Flare diagnostics for GPU 0 and the four RoCE links"):
+    """Explain a warning without echoing private diagnostic text or identifiers."""
+    checks = report.get("checks") if isinstance(report, dict) else None
+    if isinstance(checks, list) and any(isinstance(c, dict) and c.get("status") == "warn" for c in checks):
+        return "Flare doctor reported a warning. Check the GPU and network before Start."
+    return default
+
+
 def _doctor_matches(report, placement, platform):
-    """Flare 0.7.4 can return ok with warnings and unverified checks."""
+    """Both versions can return ok with warnings and unverified checks."""
     if (not isinstance(report, dict) or report.get("platform") != OS or report.get("ok") is not True
             or report.get("all_verified") is not True or report.get("interconnect") != "single_gpu"
             or report.get("pcie_tp_checks_required") is not False):
@@ -151,7 +159,7 @@ def checks(plan, rank, node, platform, report):
         None if report["probe"] is None else _probe_matches(report["probe"], node, placement, platform))
     yield "image", "Local ARM64 image with the pinned digest and Flare entrypoint", (
         None if report["image"] is None else image_matches(plan, report["image"]))
-    yield "doctor", "Flare diagnostics for GPU 0 and the four RoCE links", (
+    yield "doctor", doctor_message(report["doctor"]), (
         None if report["doctor"] is None else _doctor_matches(report["doctor"], placement, platform))
     saved = report["snapshot"]
     yield "snapshot", "Full SHA-256 verification against the selected snapshot", _compare(saved, {
@@ -193,7 +201,7 @@ def checks(plan, rank, node, platform, report):
     yield "memory", f"Available memory above {subtotal} bytes before dynamic allocations", (
         None if available is None else serving.integer(available, "node_report.mem_available_bytes") > subtotal)
     service = report["service"]
-    yield "service", "Idle GPU with no conflicting service", (
+    yield "service", "Idle GPU with no running Pulsar-managed container", (
         _all_true(service, "service_absent", "gpu_idle"))
     yield "tcp-bind", "Permission to bind a temporary TCP port on all IPv4 interfaces", (
         _all_true(service, "ephemeral_tcp_bind"))

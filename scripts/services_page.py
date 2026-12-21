@@ -222,7 +222,7 @@ class Page:
 
     def restart_blocker(self, conf: str) -> str | None:
         """Why Restart… is not offered, or None: it needs a catalog recipe this
-        Stack can start, unmodified, that Stop can remove, on the nodes Start
+        Stack can reproduce, that Stop can remove, on the nodes Start
         would use again."""
         service, outside = self.service(conf)
         row = self.row(conf)
@@ -230,7 +230,8 @@ class Page:
             return "it was started outside this catalog"
         if service["stop_reason"]:
             return "Pulsar cannot stop it"
-        if service.get("modified"):
+        if service.get("modified") and not (self.from_home and self.repo_root is not None
+                                            and row.get("serving_requirements", {}).get("engine") == "flare"):
             return "it was started from a modified recipe"
         if self.from_home and service["catalog_conflict"]:
             return "the selected spec conflicts with the inventory"

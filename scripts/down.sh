@@ -60,16 +60,17 @@ recorded_rows() {
   python3 - "$PULSAR_MODEL_LIBRARY_DIR" "$TARGET" "$CLUSTER_TOPOLOGY_ID" "${CLUSTER_NODE_IDS[@]}" <<'PY_STOP'
 import sys
 from model_library.state import Store
-from scripts.container_runtime import validate_plan
+from scripts.container_runtime import is_flare_plan
+from scripts.service_state import recorded_plan
 store=Store(sys.argv[1]);target=sys.argv[2];topology=sys.argv[3];confirmed=sys.argv[4:]
 for row in store.records('services'):
     if target!='--all' and row['selected_spec_id']!=target:continue
-    plan=validate_plan(store.get('service-plans',row['plan_id']))
+    plan=recorded_plan(store, row)
     nondefault=len(plan['ranks'])>1 and [rank['node_id'] for rank in plan['ranks']]!=confirmed[:len(plan['ranks'])]
     # A record of an earlier saved cluster, one-node or multi-node, ordinary
     # or a guarded trial's, is cleared on its own path, never by the label sweep.
     nondefault=nondefault or plan['topology_id']!=topology
-    if nondefault or plan.get('guard_run_id') or plan['schema_version'] == 7:
+    if nondefault or plan.get('guard_run_id') or is_flare_plan(plan):
         hosts=', '.join(rank.get('hostname') or rank['node_id'] for rank in plan['ranks'])
         # '-' marks a plan without a guarded run; tab-separated read would drop an empty field.
         print('\t'.join([plan['plan_id'], plan.get('guard_run_id') or '-', plan['selected_spec_id'], hosts,

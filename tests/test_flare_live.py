@@ -8,10 +8,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from release_spec import flare_requirements as requirements
-from scripts import flare_live, flare_node, flare_plan, flare_prerequisites
+from release_spec import flare, flare_requirements as requirements
+from release_spec.normalize import canonical_json_digest
+from scripts import flare_live, flare_node, flare_plan, flare_prerequisites, launch_review, release_consumer
 from tests.support.topology_fixture import Fixture, ring_probes, shuffled
 from tests.test_flare_plan import inputs, image_inspection
+from tests.test_launch_settings import document
 
 
 def host(rank):
@@ -65,6 +67,250 @@ class LiveFlare(unittest.TestCase):
         envelope = json.loads(result.stdout)
         self.assertIs(envelope["ok"], not status)
         return envelope["error" if status else "result"]
+
+    def frozen(self, *, private=False):
+        spec = flare.freeze(*inputs())
+        self.args = ["--spec", spec["spec_id"]]
+        self.cluster.env["PULSAR_RELEASES_ROOT"] = str(self.root/"catalog")
+        if private:
+            self.write("candidate.json", spec)
+            self.args.extend(["--spec-file", "candidate.json"])
+        else:
+            (self.root/"catalog").mkdir()
+            self.write("catalog/" + spec["spec_id"] + ".json", spec)
+        return spec
+
+    def test_frozen_catalog_check_uses_only_the_spec_and_preserves_draft_replay(self):
+        draft = self.cli()
+        spec = self.frozen()
+        for name in ("draft", "manifest", "publisher", "inspection", "image-inspection"):
+            (self.root/name).unlink()
+        result = self.cli()
+        engine = json.loads(self.cluster.run("contract", "--json").stdout)["result"]["serving_engines"]["flare"]
+        self.assertEqual(result["kind"], engine["spec_check"]["kind"])
+        self.assertEqual(result["schema_version"], engine["spec_check"]["schema_version"])
+        self.assertEqual(result["selected_spec_id"], result["effective_spec_id"])
+        self.assertEqual(result["selected_spec_id"], spec["spec_id"])
+        self.assertEqual(result["ordered_node_ids"], [n["node_id"] for n in self.cluster.topology["nodes"]])
+        self.assertEqual(result["memory_subtotals"], spec["recipe"]["package"]["memory_subtotals"])
+        self.assertEqual(result["ports"], {"api_port": 8000, "rendezvous_port": 29800})
+        self.assertNotIn("launch_settings", result)
+        self.assertNotIn("settings_id", result)
+        self.assertNotIn("site_checks", result)
+        self.assertFalse(result["offline_checks_passed"])
+        self.assertFalse(result["launch_supported"])
+        self.assertNotEqual(result["plan_id"], draft["plan_id"])
+        for key in ("recipe_id", "image", "topology_id", "model_id", "snapshot_manifest_id", "host_checks"):
+            self.assertEqual(result[key], draft[key], key)
+        for key in ("inspection", "seccomp", "image"):
+            self.assertEqual(outcomes(result)[None, key], "not_run")
+        self.assertEqual(result["seccomp_sha256"], flare.SECCOMP_SHA256)
+        saved = flare_plan.compile_plan(*inputs(), self.cluster.topology)
+        for rank, report in enumerate(result["node_reports"]):
+            config = result["rank_configs"][rank]
+            self.assertEqual(config, {key: saved["ranks"][rank][key]
+                                      for key in ("rank", "rank_config_toml", "rank_config_sha256")})
+            self.assertEqual(report["plan_id"], result["plan_id"])
+            self.assertEqual(outcomes(result)[rank, "image"], "pass")
+        self.write("report", result)
+        verify = self.cluster.run("spec", "verify", "--file", "report", "--json", cwd=self.root)
+        self.assertEqual(verify.returncode, 2)
+        self.assertIn("Flare observation", verify.stdout)
+
+    def test_frozen_plan_excludes_host_facts_and_includes_the_locator(self):
+        spec = self.frozen(private=True)
+        before = self.cli()
+        self.save(1, dict(host(1), image=None, image_status="unknown"))
+        self.save(2, dict(host(2), image={}, image_status="missing"))
+        after = self.cli("--check-site")
+        self.assertEqual(after["plan_id"], before["plan_id"])
+        self.assertEqual(outcomes(after)[1, "image"], "not_run")
+        self.assertEqual(outcomes(after)[2, "image"], "fail")
+        spec["source"]["image_repository"] = "example/mirror"
+        self.write("candidate.json", spec)
+        moved = self.cli()
+        self.assertNotEqual(moved["plan_id"], before["plan_id"])
+        self.assertEqual(moved["selected_spec_id"], before["selected_spec_id"])
+        self.assertEqual(outcomes(moved)[0, "image"], "fail")
+
+    def test_frozen_settings_bind_the_review_and_host_probes_to_the_effective_recipe(self):
+        selected = self.frozen(private=True)
+        overlay = release_consumer.default_overlay()
+        overlay["defaults"]["port"] = 8111
+        self.write("overlay.json", overlay)
+        settings = document(selected, api_port=8123, max_concurrency=8,
+                            kv_cache={"mode": "shared_tokens", "tokens": 16384})
+        self.write("settings.json", settings)
+        self.args.extend(["--settings-file", "settings.json"])
+        self.cluster.env["PULSAR_FLARE_DIR"] = str(self.root/"missing")
+        self.save(0, dict(host(0), api_port_in_use=True))
+        result = self.cli("--check-site")
+        ring = self.cluster.topology
+        entry = release_consumer.overlay_for_spec(overlay, selected)
+        def expected(directory):
+            with patch.dict(os.environ, PULSAR_FLARE_DIR=directory):
+                return launch_review.review(selected, settings, entry, ring["topology_id"],
+                                            [node["node_id"] for node in ring["nodes"]], master_port=29800, api_auth=True)
+
+        directory = self.cluster.env["PULSAR_FLARE_DIR"]
+        review = expected(directory)
+        self.assertNotIn(directory, json.dumps(review))
+        self.assertNotEqual(review["settings_id"], expected(directory + "-other")["settings_id"])
+        self.assertEqual(result["launch_settings"], review)
+        self.assertEqual(result["settings_id"], review["settings_id"])
+        self.assertEqual(review["launch_defaults"]["api_port"], 8111)
+        self.assertEqual(result["ports"], {"api_port": 8123, "rendezvous_port": 29800})
+        self.assertIn("site_checks", result)
+        requests = [json.loads(base64.b64decode(args[-1].split()[-1]))
+                    for tool, args in self.cluster.calls() if tool == "ssh" and args[-1].startswith("python3 -I -B - ")]
+        self.assertEqual([(item["api_port"], item["site_metadata"]) for item in requests],
+                         [(8123, self.cluster.env["PULSAR_FLARE_DIR"])] * 3)
+        self.assertEqual(outcomes(result)[0, "ports"], "fail")
+        self.assertEqual(result["selected_spec_id"], selected["spec_id"])
+        self.assertNotEqual(result["effective_spec_id"], selected["spec_id"])
+        effective, _ = launch_review.resolved_profile(selected, settings, entry)
+        self.assertEqual(result["effective_spec_id"], effective["spec_id"])
+        targets = flare_plan.compile_frozen(effective, ring, api_port=8123, selected_spec_id=selected["spec_id"])
+        self.assertEqual(result["plan_id"], canonical_json_digest(targets))
+        reselected = flare_plan.compile_frozen(effective, ring, api_port=8123)
+        self.assertNotEqual(result["plan_id"], canonical_json_digest(reselected))
+        for rank, row in enumerate(targets["ranks"]):
+            self.assertEqual(result["node_reports"][rank]["plan_id"], result["plan_id"])
+            argv = row["argv"]
+            self.assertEqual(argv[argv.index("--max-concurrency") + 1], "8")
+            self.assertEqual(argv[argv.index("--kv-cache-limit") + 1], "16384")
+            if rank == 0:
+                self.assertEqual(argv[argv.index("--port") + 1], "8123")
+            else:
+                self.assertNotIn("--port", argv)
+        human = self.cluster.run("flare", "check", *self.args, cwd=self.root)
+        self.assertEqual(human.returncode, 1, human.stderr)
+        self.assertIn("8123 in use", human.stdout)
+        self.assertIn(result["effective_spec_id"][:12], human.stdout)
+        self.assertIn("Shared cache", human.stdout)
+        self.assertLessEqual(max(map(len, human.stdout.splitlines())), 44, human.stdout)
+
+    def test_settings_resolve_the_same_site_paths_as_the_shell(self):
+        spec = self.frozen(private=True)
+        settings = document(spec, max_concurrency=8)
+        self.write("settings.json", settings)
+        self.args.extend(["--settings-file", "settings.json", "--check-site"])
+        overlay = release_consumer.default_overlay()
+        overlay["defaults"]["port"] = 8123
+        self.write("alternate.json", overlay)
+        site = self.root / "absent-site"
+        envfile = Path(self.cluster.env["PULSAR_COLD_STORAGE_TEST_DOTENV"])
+        envfile.write_text(f'PULSAR_FLARE_DIR="{site}"\nPULSAR_OVERLAY_PATH="{self.root}/alternate.json"\n')
+        checked = self.cli()
+        self.assertEqual(checked["ports"]["api_port"], 8123)
+        self.assertNotIn(str(site), json.dumps(checked))
+        requests = [json.loads(base64.b64decode(args[-1].split()[-1]))
+                    for tool, args in self.cluster.calls() if tool == "ssh" and args[-1].startswith("python3 -I -B - ")]
+        self.assertEqual([r["site_metadata"] for r in requests], [str(site)] * 3)
+        ring = self.cluster.topology
+        with patch.dict(os.environ, PULSAR_FLARE_DIR=str(site)):
+            expected = launch_review.review(spec, settings, release_consumer.overlay_for_spec(overlay, spec),
+                                            ring["topology_id"], [node["node_id"] for node in ring["nodes"]], 29800)
+        self.assertEqual(checked["settings_id"], expected["settings_id"])
+
+    def test_frozen_port_only_preserves_spec_and_changes_probe_targets(self):
+        selected = self.frozen()
+        ring = self.cluster.topology
+        baseline = flare_plan.compile_frozen(selected, ring, api_port=8000)
+        saved = {"schema_version": 1, "kind": "pulsar-topology-observation", "status": "saved",
+                 "topology": ring, "nodes": [], "issues": []}
+        ports = []
+
+        def execute(script, args, **kwargs):
+            if script == "scripts/topology.sh":
+                return saved
+            self.assertEqual(script, "scripts/flare-check.sh")
+            for rank in range(4):
+                target = json.loads((args[0]/f"target-{rank}").read_text())
+                ports.append((target["api_port"], target["rendezvous_port"]))
+
+        with patch.dict(os.environ, self.cluster.env):
+            unchanged = flare_live.observe_spec(selected, execute, settings=document(selected))
+            result = flare_live.observe_spec(selected, execute, settings=document(selected, api_port=8123))
+        self.assertEqual(ports, [(8000, 29800)] * 4 + [(8123, 29800)] * 4)
+        self.assertEqual(unchanged["plan_id"], canonical_json_digest(baseline))
+        self.assertEqual(result["effective_spec_id"], selected["spec_id"])
+        self.assertEqual(result["recipe_id"], baseline["recipe_id"])
+        self.assertNotEqual(result["plan_id"], canonical_json_digest(baseline))
+
+    def test_frozen_settings_reject_invalid_inputs_before_probing(self):
+        self.assertEqual(self.cli("--settings-file", "settings.json", status=2)["code"], "usage_error")
+        selected = self.frozen()
+        flags = ["--settings-file", "settings.json"]
+        for bad in (["--settings-file", ""], flags * 2, ["--settings-id", "a"*64]):
+            self.assertEqual(self.cli(*bad, status=2)["code"], "usage_error")
+        for settings in (document(selected, max_concurrency=33), document(selected, context_tokens=4096),
+                         document(selected, api_port=29800), document(selected, served_name="custom"),
+                         dict(document(selected), selected_spec_id="a"*64), None):
+            with self.subTest(settings=settings):
+                self.write("settings.json", settings)
+                self.assertEqual(self.cli(*flags, status=2)["code"], "invalid_spec")
+        self.assertFalse(self.cluster.calls())
+
+    def test_frozen_selection_rejects_a_stale_plan_or_unsupported_overlay_before_probing(self):
+        spec = self.frozen()
+        ring = self.cluster.topology
+        saved = {"schema_version": 1, "kind": "pulsar-topology-observation", "status": "saved",
+                 "topology": ring, "nodes": [], "issues": []}
+        def execute(script, args, **kwargs):
+            self.assertEqual(script, "scripts/topology.sh")
+            return saved
+
+        with patch.dict(os.environ, self.cluster.env):
+            with self.assertRaisesRegex(RuntimeError, "plan changed"):
+                flare_live.observe_spec(spec, execute, expected_plan="b" * 64)
+        overlay = release_consumer.default_overlay()
+        overlay["defaults"]["port"] = 29800
+        self.write("overlay.json", overlay)
+        error = self.cli(status=2)
+        self.assertIn("rendezvous port", error["message"])
+        self.assertEqual(self.cluster.calls(), [])
+
+    def test_frozen_site_metadata_names_missing_files_on_the_correct_nodes(self):
+        self.frozen(private=True)
+        site = self.root/"site"
+        site.mkdir(mode=0o700)
+        rows = self.site_rows(site)
+        for rank in range(4):
+            for key in requirements.site_files(rank):
+                self.assertEqual(rows[rank, key]["reason"], "file_missing")
+        self.assertNotIn((1, "api_key"), rows)
+        self.assertEqual(rows[0, "api_key"]["blocks"], ["start"])
+        result = self.cluster.run("flare", "check", *self.args, "--check-site", cwd=self.root)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertLessEqual(max(map(len, result.stdout.splitlines())), 44, result.stdout)
+        text = " ".join(result.stdout.split())
+        self.assertIn("private key on rank 0", text)
+        self.assertIn("api-key", text)
+        self.assertIn("Detailed inspection was not run", text)
+        self.assertNotIn(str(site), text)
+        self.assertNotIn("without a key", text)
+        self.assertEqual(list(site.iterdir()), [])
+
+    def test_frozen_rejects_mixed_and_ambiguous_inputs_before_observation(self):
+        draft = self.args
+        spec = self.frozen(private=True)
+        sid = spec["spec_id"]
+        for bad in (draft, ["--spec", sid], ["--spec-file", "candidate.json"],
+                    ["--image-inspection", "absent"], ["--seccomp-profile", "absent"],
+                    ["--node", "0"], ["--placement-nodes", "wrong"], ["--yes"]):
+            with self.subTest(flags=bad):
+                self.assertEqual(self.cli(*bad, status=2)["code"], "usage_error")
+        for args in (["--spec", sid[:12]], ["--spec-file", "candidate.json"], [], ["--spec=" + sid[:12]]):
+            self.args = args
+            self.assertEqual(self.cli(status=2)["code"], "usage_error")
+        self.args = ["--spec", "a"*64, "--spec-file", "candidate.json"]
+        self.assertEqual(self.cli(status=2)["code"], "invalid_spec")
+        self.args[1] = sid
+        spec["recipe"]["package"]["memory_subtotals"][0] += 1
+        self.write("candidate.json", spec)
+        self.assertEqual(self.cli(status=2)["code"], "invalid_spec")
+        self.assertFalse(self.cluster.calls())
 
     def test_confirmed_hosts_only_no_changes_and_offline_replay(self):
         originals = [path.read_bytes() for path in (self.cluster.config, self.cluster.path)]
@@ -245,6 +491,7 @@ class LiveFlare(unittest.TestCase):
     def test_stage_rejects_other_plans_modes_and_placements(self):
         for args in ((), ("--plan", "--yes"), ("--yes", "--pull"), ("--yes", "--node", "rank-2"),
                      ("--yes", "--topology", "untrusted"), ("--yes", "--export-tag", "another/tag:bad"),
+                     ("--plan", "--settings-file", "unused"),
                      ("--yes", "--spec-file", "unused"), ("--yes", "--pull-if-stream-incomplete")):
             self.assertEqual(self.stage(*args, status=2)["code"], "usage_error")
         self.assertEqual(self.stage("--yes", plan_id="a"*64, status=1)["code"], "prerequisite_failed")
@@ -317,6 +564,26 @@ class LiveFlare(unittest.TestCase):
         calls = self.cluster.calls()
         self.assertEqual(sum(tool == "ssh" and args[-1].startswith("python3 -I") for tool, args in calls), 1)
         self.assertNotIn("ping", [tool for tool, _ in calls])
+
+    def test_unmanaged_containers_need_known_counts_and_an_idle_gpu(self):
+        self.frozen(private=True)
+        self.save(0, dict(host(0), running_containers=3))
+        self.save(1, dict(host(1), running_containers=None))
+        self.save(2, dict(host(2), running_containers=1, managed_containers=None))
+        self.save(3, dict(host(3), running_containers=2, managed_containers=1))
+        result = self.cli()
+        self.assertEqual([r["service"]["service_absent"] for r in result["node_reports"]],
+                         [True, None, None, False])
+        self.assertEqual([outcomes(result)[i, "service"] for i in range(4)],
+                         ["pass", "not_run", "not_run", "fail"])
+
+        for rank, count in enumerate((0, 1, None, 0)):
+            row = dict(host(rank), running_containers=1)
+            row["gpu"]["compute_processes"] = count
+            self.save(rank, row)
+        result = self.cli()
+        self.assertEqual([outcomes(result)[i, "service"] for i in range(4)],
+                         ["pass", "fail", "not_run", "pass"])
 
     def test_conflicts_low_capacity_failed_fabric_and_unknowns(self):
         self.cluster.env["TOPOLOGY_PING_FAIL"] = self.cluster.topology["links"][0]["rails"][0]["a"]["ip"]

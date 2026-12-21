@@ -9,6 +9,9 @@ import re
 from typing import Any
 
 CATALOG_SUPPORTED = {'vllm': True, 'flare': False}
+# Each reviewed entry binds runtime version, public repository and image digest.
+# A serving adapter or a registry tag alone cannot authorize publication.
+FLARE_CATALOG_IMAGES: frozenset[tuple[str, str, str]] = frozenset()
 PARSERS = {'--tool-call-parser', '--reasoning-parser'}
 AUTO = '--enable-auto-tool-choice'
 AUTO_SWITCHES = {AUTO, '--disable-auto-tool-choice', '--no-enable-auto-tool-choice'}
@@ -50,6 +53,17 @@ def _validate_vllm(args: list[str], label: str) -> None:
         raise CatalogPolicyError(f'{label}: {AUTO} requires --tool-call-parser NAME')
 
 
+def _validate_flare(spec: dict[str, Any], label: str) -> None:
+    recipe = spec['recipe']
+    engine = recipe['engine']
+    if engine['core']['publisher_namespace'] == 'local-development':
+        raise CatalogPolicyError(f'{label}: Flare catalog publication requires a non-development publisher')
+    image = (engine['version'], spec['source']['image_repository'], recipe['image_digest'])
+    if image not in FLARE_CATALOG_IMAGES:
+        raise CatalogPolicyError(
+            f'{label}: unreviewed Flare version, image repository or digest for catalog publication')
+
+
 def validate_catalog_spec(spec: dict[str, Any], *, label: str) -> None:
     """Apply the selected engine's policy after serving spec verification."""
     recipe = spec['recipe']
@@ -65,3 +79,5 @@ def validate_catalog_spec(spec: dict[str, Any], *, label: str) -> None:
     if not CATALOG_SUPPORTED[engine]:
         raise CatalogPolicyError(
             f'{label}: Flare catalog publication is unavailable until operator support is complete')
+    if engine == 'flare':
+        _validate_flare(spec, label)

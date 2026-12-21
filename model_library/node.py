@@ -390,6 +390,10 @@ def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path)
         if read_json(hub/'manifest.json')!=manifest: raise StorageError('existing home manifest differs')
         return {'exists': True, 'hub_path': str(hub),
                 'verification': verify_tree(payload(hub,manifest), manifest, full=True)}
+    if op == 'inspect':
+        # File set and sizes only; the caller's publication hashes the copy.
+        from .integrity import inspect_tree
+        return {'inspection': inspect_tree(request['path'], manifest)}
     if op == 'verify':
         if request.get('for_runtime') is True: require_serving_filesystem(request['path'])
         stamp = verify_tree(request['path'], manifest,
@@ -467,16 +471,21 @@ def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path)
         return {'stage':str(stage),'destination':str(dest),'path':str(payload(stage,manifest))}
     if op == 'publish-archive':
         dest=location(request['archive_root'],manifest,archive=True)
-        finish_staging(Path(request['stage']),dest,manifest,archive=True)
-        return verify_archive(request['archive_root'],manifest)
+        # Publication hashes the archive before the rename and confirms it after.
+        stamp=finish_staging(Path(request['stage']),dest,manifest,archive=True,reuse_verification=True)
+        return verify_archive(request['archive_root'],manifest,stamp=stamp)
     if op == 'archive':
         root = Path(request['archive_root'])
         if not root.is_dir():
             raise StorageError('configured archive location must already exist')
-        hub,_stamp=copy_snapshot(Path(request['path']),root,manifest,archive=True)
-        return {**verify_archive(root,manifest),'hub_path':str(hub)}
+        # copy_snapshot has already hashed the published or existing archive.
+        hub,stamp=copy_snapshot(Path(request['path']),root,manifest,archive=True)
+        return {**verify_archive(root,manifest,stamp=stamp),'hub_path':str(hub)}
     if op == 'archive-verify':
         return verify_archive(request['archive_root'],manifest)
+    if op == 'archive-inspect':
+        from .local import inspect_archive
+        return inspect_archive(request['archive_root'],manifest)
     if op == 'restore':
         hub,stamp=restore(request['archive_root'],home_root,manifest)
         return {'home':home_record(manifest,request['node_id'],hub,stamp)}

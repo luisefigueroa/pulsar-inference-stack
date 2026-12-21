@@ -115,11 +115,43 @@ class CatalogPolicy(unittest.TestCase):
                 self.check_paths(spec, reason)
 
     def test_flare_requires_catalog_support_but_no_vllm_flags(self):
-        spec = flare.freeze(*inputs())
-        self.assertNotIn('engine_args', spec['recipe'])
-        self.check_paths(spec, 'Flare catalog publication is unavailable')
+        for version in flare.SUPPORTED_VERSIONS:
+            with self.subTest(version=version):
+                spec = flare.freeze(*inputs(sharded=True, version=version))
+                self.assertNotIn('engine_args', spec['recipe'])
+                self.check_paths(spec, 'Flare catalog publication is unavailable')
+                image = (version, spec['source']['image_repository'], spec['recipe']['image_digest'])
+                with patch.object(catalog_policy, 'FLARE_CATALOG_IMAGES', frozenset({image})):
+                    self.check_paths(spec, 'Flare catalog publication is unavailable')
+                    with patch.dict(catalog_policy.CATALOG_SUPPORTED, flare=True):
+                        self.check_paths(spec)
+
+    def test_flare_review_binds_the_whole_image_in_every_admission_path(self):
+        spec = flare.freeze(*inputs(sharded=True, version='0.7.7'))
+        digest = spec['recipe']['image_digest']
+        source = spec['source']['image_repository']
+        image = ('0.7.7', source, digest)
+        other = 'sha256:' + 'a' * 64
+        # Matching each part of a different approved record is insufficient.
+        mismatch = {('0.7.4', source, digest), ('0.7.7', 'example/mirror', digest),
+                    ('0.7.7', source, other)}
         with patch.dict(catalog_policy.CATALOG_SUPPORTED, flare=True):
-            self.check_paths(spec)
+            for images in (set(), *({item} for item in sorted(mismatch)), mismatch):
+                with self.subTest(images=images), patch.object(
+                        catalog_policy, 'FLARE_CATALOG_IMAGES', frozenset(images)):
+                    self.check_paths(spec, 'unreviewed Flare')
+            with patch.object(catalog_policy, 'FLARE_CATALOG_IMAGES', frozenset({image})):
+                self.check_paths(spec)
+                # A locator change preserves spec identity and still needs its own review.
+                mirror = dict(spec, source={'image_repository': 'example/mirror'})
+                self.assertEqual(serving.verify_spec(mirror)['spec_id'], spec['spec_id'])
+                self.check_paths(mirror, 'unreviewed Flare')
+                development = flare.freeze(*inputs(version='0.7.7'))
+                self.check_paths(development, 'non-development publisher')
+                broken = copy.deepcopy(spec)
+                broken['recipe']['image_digest'] = other
+                self.check_paths(broken, 'spec_id')
+                self.check_paths(vllm([]))
 
     def test_mixed_unknown_and_forged_flare_recipes_fail_before_admission(self):
         original = flare.freeze(*inputs())

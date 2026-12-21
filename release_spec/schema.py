@@ -22,6 +22,7 @@ ENGINE_PREVIEW_DRAFT_KIND = "pulsar-engine-preview-draft"
 ENGINE_PREVIEW_KIND = "pulsar-engine-preview"
 FLARE_PLAN_KIND = "pulsar-flare-plan"
 FLARE_CHECK_KIND = "pulsar-flare-check"
+FLARE_SPEC_CHECK_KIND = "pulsar-flare-spec-check"
 FLARE_NODE_REPORT_KIND = "pulsar-flare-node-report"
 
 # Current spec states; schema-1 validation retains its historical values.
@@ -177,7 +178,7 @@ def fail(message: str) -> None:
 
 
 def reject_engine_preview(document: Any) -> None:
-    if isinstance(document, dict) and document.get("kind") in (FLARE_CHECK_KIND, FLARE_NODE_REPORT_KIND):
+    if isinstance(document, dict) and document.get("kind") in (FLARE_CHECK_KIND, FLARE_SPEC_CHECK_KIND, FLARE_NODE_REPORT_KIND):
         fail("A Flare observation cannot start a service or enter the catalog.")
     if isinstance(document, dict) and document.get("kind") == FLARE_PLAN_KIND:
         fail("A Flare plan is for offline checks only. Pulsar cannot start or publish it.")

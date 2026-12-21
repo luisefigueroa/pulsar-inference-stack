@@ -40,7 +40,7 @@ HELP
 case "${1:-}" in -h|--help) up_usage; exit 0 ;; esac
 
 NAME="${1:-}"
-unset PULSAR_OVERRIDE_FILE PULSAR_EFFECTIVE_SPEC_ID
+unset PULSAR_OVERRIDE_FILE PULSAR_EFFECTIVE_SPEC_ID _PULSAR_MODE_REVIEW
 unset PULSAR_MEMORY_ESTIMATE_JSON _PULSAR_SETTINGS_JSON _PULSAR_SETTINGS_ID _PULSAR_SETTINGS_PROFILE
 SETTINGS_FILE="" SETTINGS_ID=""
 [ -n "$NAME" ] || usage_die "usage: pulsar start SPEC_ID [options]; see ./pulsar start --help"
@@ -210,7 +210,7 @@ if [ -n "$SETTINGS_FILE" ]; then
   if [ "$NODES" = 1 ]; then review_nodes=("$SINGLE_NODE_ID")
   else review_nodes=("${SERVING_NODE_IDS[@]}"); fi
   _PULSAR_SETTINGS_ID=$(python3 -m scripts.launch_review bind "$CONF_PATH" "$CLUSTER_TOPOLOGY_ID" \
-    "$PORT" "$SERVED_NAME" "${MASTER_PORT:-29500}" "${review_nodes[@]}") || die "launch settings review failed"
+    "$PORT" "$SERVED_NAME" "${FLARE_RENDEZVOUS_PORT:-${MASTER_PORT:-29500}}" "${review_nodes[@]}") || die "launch settings review failed"
   export _PULSAR_SETTINGS_ID
 fi
 resolve_spec_decode "$SPEC_MODE"
@@ -232,6 +232,9 @@ if [ "$NODES" -eq 1 ]; then
 fi
 if [ "${PULSAR_EFFECTIVE_SPEC_ID:-$NAME}" != "$NAME" ]; then
   echo "│  Modified recipe: ${PULSAR_EFFECTIVE_SPEC_ID}"
+  if [ -n "${_PULSAR_MODE_REVIEW:-}" ]; then
+    echo "│  Speculative decoding off · paired review ${_PULSAR_MODE_REVIEW:0:12}"
+  fi
   echo "│  Selected spec: $NAME; its measurements are reference only"
 else
   echo "│  recipe=exact selected spec"
@@ -415,7 +418,7 @@ if [ "$img_rc" = 0 ]; then
   start_check pass image "${img_message:-pinned image verified on every serving rank}"
 elif [ "$SERVING_ENGINE" = flare ]; then
   start_check fail image "the pinned Flare image must be present on every node"
-  blocked image_check_failed --detail "Check all four local references. Use image stage --flare-plan for a named export."
+  blocked image_check_failed --detail "Check the four references with pulsar flare check --spec SPEC before reviewing image staging."
   stop_if_blocked
 else
   if [ -z "$img_state" ]; then
@@ -517,7 +520,7 @@ check_start_ports() {
       status_line "FAIL  port      $checked_port is in use on $(human_node_name "$index")"
       start_check fail port "$checked_port is in use" --node "$(human_node_name "$index")"
       blocked port_in_use --node "$(human_node_name "$index")" --node-id "${CLUSTER_NODE_IDS[$index]:-}" \
-        --detail "port $checked_port"
+        --busy-port "$checked_port" --detail "port $checked_port"
     else
       # Unknown is not in use: the node did not answer the check.
       status_line "FAIL  port      $checked_port could not be checked on $(human_node_name "$index")"
@@ -591,6 +594,18 @@ if [ "${#existing_hosts[@]}" -gt 0 ]; then
     stop_if_blocked
   fi
 else
+  if [ "$SERVING_ENGINE" = flare ] && ! python3 -c '
+import sys
+from model_library.state import Store
+from scripts.container_runtime import service_identifier
+service = service_identifier(sys.argv[2], sys.argv[3], sys.argv[4:])
+sys.exit(int(Store(sys.argv[1]).get("services", service) is not None))
+' "$PULSAR_MODEL_LIBRARY_DIR" "$NAME" "$CLUSTER_TOPOLOGY_ID" "${SERVING_NODE_IDS[@]}" 2>/dev/null; then
+    start_check fail service "a Flare service record needs review"
+    blocked service_exists --detail "the Flare service record could not be confirmed absent" \
+      --note "Check Inventory. Use Stop to verify all four machines before retrying."
+    stop_if_blocked
+  fi
   start_check pass service "no container of this spec exists on its serving nodes"
 fi
 
@@ -981,10 +996,11 @@ else
 fi
 # The menu's Connect card reads this (scripts/connect_card.py).
 if [ -n "${PULSAR_SERVICE_RESULT_FILE:-}" ]; then
-  python3 -c 'import json,sys; plan=json.load(open(sys.argv[1]))
+  python3 -c 'import json,sys; from scripts.container_runtime import is_flare_plan
+plan=json.load(open(sys.argv[1]))
 open(sys.argv[2],"w").write(json.dumps(dict(state="running",service_id=plan["service_id"],api_url=sys.argv[3],
     served_name=plan.get("served_name"),api_auth=plan.get("api_auth"),
-    **({"engine":"flare"} if plan["schema_version"] == 7 else {}))))' \
+    **({"engine":"flare"} if is_flare_plan(plan) else {}))))' \
     "$PLAN_FILE" "$PULSAR_SERVICE_RESULT_FILE" "$SERVICE_API_BASE" || true
 fi
 

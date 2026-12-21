@@ -38,6 +38,38 @@ class PublishablePrivacy(unittest.TestCase):
         self.assertNotEqual(result.returncode,0)
         self.assertIn('durable node',result.stderr)
 
+    def test_policy_files_receive_publication_checks_in_each_view(self):
+        directory = self.repo / 'policy'
+        directory.mkdir()
+        for name in ('speculative-modes.json', 'other.json'):
+            path = directory / name
+            path.write_text(json.dumps({'node_id': 'private-identity-fixture'}))
+        working = self.check()
+        subprocess.run(['git', 'add', 'policy'], cwd=self.repo, check=True)
+        for path in directory.iterdir():
+            path.write_text('{}')
+        self.assertEqual(self.check().returncode, 0)
+        for result in (working, self.check('--staged')):
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('durable node', result.stderr)
+            self.assertIn('policy/speculative-modes.json', result.stderr)
+            self.assertIn('policy/other.json', result.stderr)
+            self.assertNotIn('private-identity-fixture', result.stderr)
+
+    def test_policy_type_change_is_scanned_in_the_index(self):
+        path = self.repo / 'policy/speculative-modes.json'
+        path.parent.mkdir()
+        path.symlink_to('other.json')
+        subprocess.run(['git', 'add', 'policy'], cwd=self.repo, check=True)
+        subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                        'commit', '-qm', 'Symlink fixture'], cwd=self.repo, check=True)
+        path.unlink()
+        path.write_text(json.dumps({'node_id': 'private-identity-fixture'}))
+        subprocess.run(['git', 'add', 'policy'], cwd=self.repo, check=True)
+        result = self.check('--staged')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('durable node', result.stderr)
+
     def test_forced_staged_site_configuration_is_rejected_without_printing_value(self):
         path=self.repo/'.env'
         path.write_text('VLLM_API_KEY=custom-test-credential\n')

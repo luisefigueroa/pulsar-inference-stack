@@ -293,6 +293,7 @@ def main(argv: list[str] | None = None) -> int:
     record.add_argument("--node-id")
     record.add_argument("--rank", type=int)
     record.add_argument("--detail")
+    record.add_argument("--busy-port", type=int)
     record.add_argument("--start-flags", default="")
     record.add_argument("--home-node")
     record.add_argument("--state-root")
@@ -315,6 +316,10 @@ def main(argv: list[str] | None = None) -> int:
                     service_id=args.service_id or None, no_command=args.no_command, note=args.note,
                     after_replace=args.after_replace, unconfirmed=args.unconfirmed or None,
                     removed=args.removed)
+    if args.busy_port is not None:
+        if args.code != "port_in_use" or not 1 <= args.busy_port <= 65535:
+            parser.error("expected a valid busy port on port_in_use")
+        value["port"] = args.busy_port
     print(styled_human(value))
     target = os.environ.get("PULSAR_START_BLOCKERS_FILE")
     if target:

@@ -103,17 +103,23 @@ def serving_requirements(spec: dict) -> dict:
     if historical:
         result["constraints"] = {"launch_controls": "historical_spec"}
     elif engine:
+        from . import flare, launch_settings
         core = engine["core"]
+        editable = launch_settings.controls(spec)
+        cache = flare.cache_setting(engine)
         result.update(
+            mutable_controls=sorted(editable),
             authentication="required_rank_zero", snapshot_access=dict(FLARE_ACCESS),
             defaults={"port": _declared(fixed.API_PORT), "served_name": _declared(core["model_id"]),
                       "concurrency": _declared(engine["max_concurrency"]),
-                      "cache_limit": _declared(fixed.KV_CACHE_LIMIT),
+                      "cache_limit": _declared(cache.get("tokens", cache["mode"])),
                       "speculative_configured": _declared(engine["mtp_draft_tokens"] > 0),
                       "context_tokens": _unknown("runtime_limit_not_recorded"),
                       "tool_parser": _unknown("signed_deployment"), "reasoning_parser": _unknown("signed_deployment"),
                       "auto_tool_choice": _unknown("signed_deployment")},
-            constraints={"launch_controls": "fixed_flare_adapter", "max_concurrency": core["max_concurrency"],
+            constraints={"launch_controls": "typed_settings", "settings": editable,
+                         "cache_scope": "shared_tokens", "speculative_decoding": "locked",
+                         "max_concurrency": core["max_concurrency"],
                          "context_ceiling_tokens": _unknown("package_limit_not_recorded"),
                          "rendezvous_port": fixed.RENDEZVOUS_PORT, "relay": engine["relay"],
                          "site_checks": [*fixed.FILES, "snapshot_access"],
@@ -126,6 +132,7 @@ def serving_requirements(spec: dict) -> dict:
                       defaults={"port": _declared(DEFAULT_PORT), "served_name": _declared(identity["model_id"]),
                                 **_vllm_defaults(identity["engine_args"])},
                       constraints={"launch_controls": reason or ("typed_settings" if editable else "ambiguous_arguments"),
-                                   "settings": editable, "speculative_decoding": "locked",
+                                   "settings": editable,
+                                   "speculative_decoding": "reviewed_pair" if "speculative_decoding" in editable else "locked",
                                    "site_overlays": ["port", "served_name"]})
     return result

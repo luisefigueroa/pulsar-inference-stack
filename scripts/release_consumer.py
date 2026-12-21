@@ -317,9 +317,12 @@ def spec_shell_values(
         fail("spec identity.model_id is missing")
     if engine:
         defaults = requirements["defaults"]
-        if port != defaults["port"]["value"] or served_name != defaults["served_name"]["value"] or placement_node:
-            fail("Flare requires its core model name, port 8000 and the saved ring order")
-        variables.update(SERVING_ENGINE="flare", FLARE_RENDEZVOUS_PORT=str(requirements["constraints"]["rendezvous_port"]))
+        from release_spec.flare import validate_api_port
+        validate_api_port(port)
+        if served_name != defaults["served_name"]["value"] or placement_node:
+            fail("Flare requires its core model name and the saved ring order")
+        variables.update(SERVING_ENGINE="flare",
+                         FLARE_RENDEZVOUS_PORT=str(requirements["constraints"]["rendezvous_port"]))
     if isinstance(cache_root, str) and cache_root:
         variables["HF_CACHE"] = cache_root
     return variables
@@ -608,9 +611,13 @@ def cmd_shell_values(
         if os.environ.get('_PULSAR_SETTINGS_PROFILE', binding) != binding:
             fail('deployment changed after selection. Repeat the settings review.')
         entry = updated
+    mode_review = None
     if spec['schema_version'] in (2, 3):
         from scripts.container_runtime import check_launch_policy
-        check_launch_policy(selected_document, spec, _releases_root(repo_root, releases_root))
+        mode_review = check_launch_policy(selected_document, spec, _releases_root(repo_root, releases_root))
+        previous_review = os.environ.get('_PULSAR_MODE_REVIEW')
+        if previous_review is not None and previous_review != (mode_review or ''):
+            fail('speculative decoding review changed. Repeat the launch review.')
         previous = os.environ.get('PULSAR_EFFECTIVE_SPEC_ID')
         if previous and previous != spec['spec_id']:
             fail('effective recipe changed after selection; review the override again')
@@ -620,6 +627,8 @@ def cmd_shell_values(
     variables = spec_shell_values(
         spec, entry, repo, active_platform_id=active_platform_id or None
     )
+    if mode_review:
+        variables['_PULSAR_MODE_REVIEW'] = mode_review
     if binding:
         variables['_PULSAR_SETTINGS_PROFILE'] = binding
     variables['CONF_NAME'] = selected_spec_id

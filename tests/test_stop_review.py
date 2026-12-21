@@ -224,6 +224,68 @@ class Scope(Scenario):
             self.scope()
 
 
+class FlareRestart(Scenario):
+    def setUp(self):
+        super().setUp()
+        from scripts.service_state import save
+        from tests.test_service_indexes import flare_launch
+        from tests.test_service_verification import inventory
+
+        c = self.cluster
+        self.plan = flare_launch(c, api_port=8123, max_concurrency=8)
+        self.conf = self.plan["selected_spec_id"]
+        save(c.store, self.plan)
+        for peer in c.run(self.plan)[1:]:
+            peer["cmd"] = []  # Only rank zero serves the API.
+        self.records = recorded_bindings(c.store)
+        self.order = [node["node_id"] for node in c.nodes]
+        self.doc = inventory(c)
+
+    def scope(self, action="restart"):
+        return review.scope(self.doc, self.cluster.topology_id, self.order, self.records, action, [self.conf])
+
+    def test_restart_requires_the_active_modified_launch_and_exact_containers(self):
+        self.assertNotEqual(self.conf, self.plan["spec_id"])
+        target, = self.scope()["services"]
+        self.assertEqual(target["effective"], self.plan["spec_id"])
+        self.assertEqual(target["record"]["plan_id"], self.plan["plan_id"])
+        self.assertEqual([row["id"] for row in target["containers"]], [c["id"] for c in self.cluster.containers])
+        record, = self.records
+        for records in ([], [dict(record, spec_id=self.conf)], [dict(record, plan_id="b" * 64)]):
+            self.records = records
+            with self.subTest(records=records), self.assertRaises(review.Refusal):
+                self.scope()
+
+    def test_restart_refuses_partial_or_changed_service_but_stop_can_still_recover_it(self):
+        from tests.test_service_verification import inventory
+
+        service = self.doc["services"][0]
+        head = next(r for r in service["ranks"] if r["rank"] == "0")
+        for field, value in (("observed_api_port", 8000), ("observed_api_port", None), ("running", False)):
+            saved = head[field]
+            head[field] = value
+            with self.subTest(field=field), self.assertRaises(review.Refusal):
+                self.scope()
+            head[field] = saved
+        head["observed_api_port"] = 8000
+        self.scope("stop")
+        self.cluster.containers.pop()
+        self.doc = inventory(self.cluster)
+        with self.assertRaises(review.Refusal):
+            self.scope()
+        self.assertEqual(len(self.scope("stop")["services"][0]["containers"]), 3)
+
+    def test_engine_and_world_size_must_still_match_for_stop_and_restart(self):
+        labels = self.doc["services"][0]["ranks"][-1]["labels"]
+        for key, value in (("engine", "other"), ("world-size", "1")):
+            saved = labels[PREFIX + key]
+            labels[PREFIX + key] = value
+            for action in ("stop", "restart"):
+                with self.subTest(key=key, action=action), self.assertRaises(review.Refusal):
+                    self.scope(action)
+            labels[PREFIX + key] = saved
+
+
 class ReviewedStop(Scenario):
     def preview(self, *args):
         c = self.cluster

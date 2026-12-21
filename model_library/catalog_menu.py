@@ -1417,6 +1417,8 @@ def view_lines(row: dict, archive_location: str, *, after: str | None = None,
         lines.append("reference\tyes")
     if browse and not read_only and guided_recipe(row):
         lines.append("guided\tyes")
+    if "image-stage" in offered and row.get("serving_requirements", {}).get("engine") == "flare":
+        lines.append("image-review\tflare")
     list_width = (width or terminal_width()) - 2
     for action in offered:
         label = BROWSE_LABELS[action] if browse else option_label(action, suggested, list_width)
@@ -1781,6 +1783,12 @@ def render_image_plan(row: dict, response: dict, node_names: dict[int, str], *, 
         node = node_names[rank["topology_index"]]
         out.field(f"Rank {rank['rank']}", f"{node}: {actions[rank['state']]}")
     missing = any(rank["state"] != "ok" for rank in ranks)
+    if missing and row.get("serving_requirements", {}).get("engine") == "flare":
+        out.emit("Nothing was staged. Flare requires a separate command to approve the transfer.")
+        out.emit("Review the registry pull with")
+        out.emit_command(f"./pulsar image stage {row['spec_id']} --pull --plan")
+        out.emit("For a controller copy, replace `--pull` with `--export-tag repository:tag`.", markup=True)
+        return False
     out.emit("No service is started or replaced." if missing else "The serving image is already present; nothing to stage.")
     return missing
 

@@ -93,6 +93,13 @@ def _first_positional(args: list[str], start: int = 0) -> int | None:
 
 def spec_position(command: str, args: list[str]) -> tuple[int | None, str | None]:
     """Locate the spec argument and whether its operation requires the full ID."""
+    if command == "flare" and args[:1] == ["check"] and "--spec" in args:
+        index = args.index("--spec") + 1
+        return (index if index < len(args) else None), None
+    if command == "image" and args[:1] in (["check"], ["stage"]):
+        if len(args) > 1 and not args[1].startswith("-"):
+            return 1, "image " + args[0]
+        return None, None
     if command in ("start", "stop"):
         return (0 if args and not args[0].startswith("-") else None), None
     if command in ("status", "logs"):
