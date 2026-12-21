@@ -51,6 +51,10 @@ The [Pulsar Flare Linux ARM64 image](docs/IMAGE_PROVENANCE_FLARE_0_7_4.md) uses 
 NVIDIA and community contributors developed Flare. Pulsar added image notices and source directions.
 This standalone packaging record does not add a catalog entry.
 
+The [Pulsar Flare 0.7.7 Linux ARM64 packaging record](docs/IMAGE_PROVENANCE_FLARE_0_7_7.md) covers manifest
+`sha256:fce380424023efcd302023fef581f6528be429ccde767609f6ac9cea06d97b6c`.
+It identifies the notices and matching Debian sources. This record does not announce image availability or catalog admission.
+
 ## Model weights
 
 Model checkpoints are obtained separately from the publisher and are not
