@@ -1376,6 +1376,22 @@ else:"""))
             self.assertNotIn("spark-3", menu)
         self.assertEqual(self.ran(), [])
 
+    def test_switch_does_not_waive_a_memory_refusal_with_a_stop_on_another_machine(self):
+        # org/other runs on spark-3 only. Stopping it frees nothing on spark-1, so Start's
+        # memory refusal there must stay in the plan.
+        self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home={**HOME, "node_id": "n0"},
+                             local_state="ready"),
+                     checked(spec_id=OTHER, model_id="org/other", home=HOME, local_state="ready"))
+        self.inventory(inventory((OTHER, "running", ["w2"])))
+        self.fixture("prepare-plan", envelope(prepare_plan(("n0", "reuse"))))
+        self.fixture("image-plan", envelope(image_plan((0, "ok"))))
+        self.fixture("start-plan", start_blocked("memory_insufficient"), rc=1)
+        result = self.run_menu(["0", "0", "Cancel", "Back"], "--switch-from", OTHER)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("memory_insufficient found", " ".join(result.stdout.split()))
+        self.assertNotIn("Go ahead", sum(self.menus(), []))
+        self.assertEqual(self.ran(), [])
+
     def test_switch_replaces_the_service_in_place_while_another_machine_passes(self):
         # spark-1 is full only because of org/other, which Switch stops anyway: it stays on
         # offer beside the idle machines, and the new model replaces the old one there.

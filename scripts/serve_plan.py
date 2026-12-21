@@ -108,6 +108,7 @@ COVERED_BY = {"model_files_not_ready": ("register", "restore", "download", "prep
               "image_missing": ("image",),
               "port_in_use": ("stop",), "memory_insufficient": ("stop",), "memory_warning": ("stop",),
               "service_exists": ("stop",)}
+MEMORY_BLOCKERS = ("memory_insufficient", "memory_warning")
 ACTIVE = ("running", "partial", "degraded")
 FILE_STEPS = ("register", "restore", "download")
 PLAN_KIND = "pulsar-serve-plan"
@@ -643,6 +644,19 @@ def _card(parts: list[str], width: int) -> list[str]:
             lines.extend(textwrap.wrap(part, width, initial_indent=hang, subsequent_indent=hang,
                                        break_long_words=True, break_on_hyphens=False))
     return [line.replace(KEEP, " ") for line in lines]
+
+
+def runs_on(inventory: dict | None, conf: str, node_ids: list[str]) -> bool:
+    """Whether the inventory saw a rank of service CONF on one of NODE_IDS."""
+    nodes = (inventory or {}).get("nodes") or {}
+    for service in (inventory or {}).get("services") or []:
+        if not isinstance(service, dict) or service.get("conf") != conf:
+            continue
+        for rank in service.get("ranks") or []:
+            node = nodes.get(rank.get("node")) if isinstance(rank, dict) and isinstance(rank.get("node"), str) else None
+            if isinstance(node, dict) and node.get("node_id") in node_ids:
+                return True
+    return False
 
 
 def eligible_node_lines(row: dict, names: NodeNames, inventory: dict, checks: dict, width: int, catalog: list[dict],
@@ -1326,6 +1340,10 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
                 "changes": f"starts the service on {_list(hosts)}",
                 "command": ["./pulsar", "start", ref, *placement], "preview": None}
         kinds = {item["kind"] for item in steps}
+        # Memory is freed only by stopping a service that runs on a serving machine.
+        # Switch stops the service it leaves wherever it runs, which frees nothing here.
+        freeing = any(item["kind"] == "stop" and runs_on(inventory, item["facts"]["conf"], serving)
+                      for item in steps)
         checks = (start_result or start_error or {}).get("checks") or []
         if start is None:
             plan["notes"].append("Start's checks were not run yet; Start runs them when its turn comes.")
@@ -1336,7 +1354,8 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
                 blocked.append(f"Start's checks could not run: {clean(start_error.get('message') or 'unknown')}.")
             for record in records:
                 code = record.get("blocker")
-                if any(kind in kinds for kind in COVERED_BY.get(code, ())):
+                covered = any(kind in kinds for kind in COVERED_BY.get(code, ()))
+                if covered and (code not in MEMORY_BLOCKERS or freeing):
                     continue
                 message = clean(record.get("message") or code)
                 fix = clean(record.get("fix") or "")
