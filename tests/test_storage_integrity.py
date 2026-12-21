@@ -489,5 +489,65 @@ class ArchiveHashPasses(unittest.TestCase):
         with self.assertRaisesRegex(StorageError, 'SHA-256'):
             verify_archive(self.archive, self.manifest, stamp=stamp)
 
+
+class RestoreReadsTheArchiveOnce(unittest.TestCase):
+    setUp = IntegrityTests.setUp
+
+    def archived(self):
+        archive = self.base/'archive'
+        hub, _ = copy_snapshot(self.source, archive, self.manifest, archive=True)
+        return archive, payload(hub, self.manifest)
+
+    def test_inspection_checks_files_and_sizes_without_reading_contents(self):
+        from model_library.local import inspect_archive
+        archive, _ = self.archived()
+        with patch('model_library.integrity.os.read', side_effect=AssertionError('file contents read')):
+            result = inspect_archive(archive, self.manifest)
+        self.assertEqual((result['kind'], result['contents_checked']), ('pulsar-archive-inspection', False))
+
+    def test_inspection_refuses_a_wrong_file_set_size_or_manifest(self):
+        from model_library.local import inspect_archive
+        archive, files = self.archived()
+        weights = files/'weights.bin'
+        cases = (
+            ('file set', lambda: (files/'extra').write_bytes(b'x'), lambda: (files/'extra').unlink()),
+            ('file set', lambda: weights.rename(files/'moved'), lambda: (files/'moved').rename(weights)),
+            ('size differs', lambda: weights.write_bytes(b'short'), lambda: weights.write_bytes(b'fixture weights')),
+        )
+        for message, damage, repair in cases:
+            with self.subTest(message=message):
+                weights.chmod(0o644)
+                damage()
+                with self.assertRaisesRegex(StorageError, message):
+                    inspect_archive(archive, self.manifest)
+                repair()
+        other = dict(self.manifest, model_id='other/model')
+        with self.assertRaises(StorageError):
+            inspect_archive(archive, other)
+
+    def test_restore_hashes_the_archive_only_while_copying(self):
+        from model_library import integrity
+        archive, files = self.archived()
+        hashed = []
+
+        def verify(path, *args, **kwargs):
+            result = integrity.verify_tree(path, *args, **kwargs)
+            hashed.append((str(path), result['method']))
+            return result
+        with patch('model_library.local.verify_tree', new=verify):
+            target, stamp = restore(archive, self.base/'home', self.manifest)
+        self.assertFalse([path for path, method in hashed if path == str(files) and method == 'sha256'])
+        self.assertEqual(stamp['method'], 'sha256')
+        verify_tree(payload(target, self.manifest), self.manifest)
+
+    def test_restore_refuses_same_size_damage_and_publishes_no_home(self):
+        archive, files = self.archived()
+        weights = files/'weights.bin'
+        weights.chmod(0o644)
+        weights.write_bytes(b'Fixture weights')
+        with self.assertRaisesRegex(StorageError, 'hash differs'):
+            restore(archive, self.base/'home', self.manifest)
+        self.assertFalse(location(self.base/'home', self.manifest).exists())
+
 if __name__=='__main__':
     unittest.main()

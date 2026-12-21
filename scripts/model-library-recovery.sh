@@ -109,21 +109,24 @@ restore_model() {
   spec_ref=$(printf '%q ' "${selector[@]}"); spec_ref="${spec_ref% }"
   # A missing archive is not a mismatch: point to Download instead of to corruption.
   [ -d "$archive_path" ] || die "no archive of ${what:-the model files} in $PULSAR_COLD_ROOT; nothing was restored. Next: ./pulsar model acquire $spec_ref${SNAPSHOT:+ --snapshot $SNAPSHOT} --node $(human_node_name "$rank") --yes"
-  phase 1 4 "verifying the archive against the expected file hashes"
-  archive_verify >/dev/null || die "the archive of ${what:-the model files} in $PULSAR_COLD_ROOT does not match the spec's manifest; nothing was restored. Next: ./pulsar model archive verify $spec_ref shows the failing files"
+  # File set and sizes only: the copy compares every byte with the manifest, and
+  # the staged home is hashed in full before publication.
+  phase 1 4 "checking the archive's files and sizes"
+  local_node "$(model_node_request archive-inspect archive_root "$PULSAR_COLD_ROOT")" >/dev/null || die "the archive of ${what:-the model files} in $PULSAR_COLD_ROOT does not match the spec's manifest; nothing was restored. Next: ./pulsar model archive verify $spec_ref shows the failing files"
+  local damaged="if the archive's contents differ, ./pulsar model archive verify $spec_ref shows the failing files"
   phase 2 4 "staging on $(human_node_name "$rank")"
   stage=$(model_node "$rank" "$(model_node_request begin-home)") || die "restore staging failed"
   phase 3 4 "copying from the archive to $(human_node_name "$rank")"
   if [ "$rank" -eq 0 ]; then
-    python3 -c 'from model_library.local import copy_files; from pathlib import Path; import json,sys; copy_files(Path(sys.argv[1]),Path(sys.argv[2]),json.loads(sys.argv[3]))' "$archive_path" "$(json_fields "$stage" path)" "$MANIFEST_JSON" || die "restore copy failed"
+    python3 -c 'from model_library.local import copy_files; from pathlib import Path; import json,sys; copy_files(Path(sys.argv[1]),Path(sys.argv[2]),json.loads(sys.argv[3]))' "$archive_path" "$(json_fields "$stage" path)" "$MANIFEST_JSON" || die "restore copy failed; nothing was restored; $damaged"
   else
     . "$REPO_DIR/scripts/model-transfer.sh"
-    model_transfer 0 "$archive_path" "$rank" "$(json_fields "$stage" path)" "$MANIFEST_JSON" || die "restore transfer failed"
+    model_transfer 0 "$archive_path" "$rank" "$(json_fields "$stage" path)" "$MANIFEST_JSON" || die "restore transfer failed; nothing was restored; $damaged"
   fi
   existing=$(find_source_homes) || die "cannot recheck all-node home absence"
   [ "$(printf '%s' "$existing" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" -eq 0 ] || die "another home appeared; restore remains staged"
   phase 4 4 "publishing the home on $(human_node_name "$rank")"
-  result=$(model_node "$rank" "$(model_node_request publish-home stage "$(json_fields "$stage" stage)" node_id "${CLUSTER_NODE_IDS[$rank]}")") || die "restore publication failed"
+  result=$(model_node "$rank" "$(model_node_request publish-home stage "$(json_fields "$stage" stage)" node_id "${CLUSTER_NODE_IDS[$rank]}")") || die "restore publication failed; $damaged"
   result=$(save_home_result "$result" "$previous") || die "verified files were published but home registration failed; inspect before retrying"
   emit_result "$result"
 }

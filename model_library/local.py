@@ -159,8 +159,38 @@ def verify_archive(root: str | Path, manifest: dict, *, stamp: dict | None = Non
             'file_count': manifest['file_count'], 'total_bytes': manifest['total_bytes']}
 
 
+def inspect_archive(root: str | Path, manifest: dict) -> dict:
+    """Check an archive's manifest, file set and sizes without reading file contents.
+
+    Restoration runs this before staging, so a missing, extra or truncated file
+    fails early. It does not check contents: the copy that follows compares
+    every byte with the manifest, and the new home is hashed in full before
+    publication, so a damaged archive never becomes a published home.
+    """
+    manifest = verify_manifest(manifest)
+    hub = location(root, manifest, archive=True)
+    if read_json(hub / 'manifest.json') != manifest:
+        raise StorageError('archive manifest differs from the selected spec')
+    expected = [item['path'] for item in manifest['files']]
+    with directory(payload(hub, manifest)) as fd:
+        actual = file_names(fd)
+        if actual != expected:
+            missing = sorted(set(expected) - set(actual))
+            extra = sorted(set(actual) - set(expected))
+            raise StorageError(f"archive file set differs: missing={missing[:5]} extra={extra[:5]}")
+        for item in manifest['files']:
+            with file_at(fd, item['path']) as observed:
+                if os.fstat(observed).st_size != item['size']:
+                    raise StorageError(f"archive file size differs: {item['path']}")
+    return {'schema_version': 1, 'kind': 'pulsar-archive-inspection',
+            'snapshot_manifest_id': manifest['manifest_id'], 'contents_checked': False,
+            'file_count': manifest['file_count'], 'total_bytes': manifest['total_bytes']}
+
+
 def restore(root: str | Path, home_root: str | Path, manifest: dict) -> tuple[Path, dict]:
-    verify_archive(root, manifest)
+    # The copy hashes every archive byte against the manifest; a full audit
+    # first would read the archive twice.
+    inspect_archive(root, manifest)
     source = payload(location(root, manifest, archive=True), manifest)
     return copy_snapshot(source, home_root, manifest)
 

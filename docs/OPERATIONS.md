@@ -1492,8 +1492,8 @@ verification. Add `--full` to request a fresh full content audit. Archive
 verification and verification of newly copied bytes remain full audits.
 Creating, publishing or migrating an archive hashes its files in full as part
 of publication and records that result as the archive's verification instead
-of hashing the published archive again. `model archive verify` and restoration
-hash the archive in full.
+of hashing the published archive again. `model archive verify` hashes the
+archive in full.
 Prepared-copy inspection in `model info`, `model check` and `observe` uses up to
 three verification workers, with at most one per physical node. The batch covers
 homes and prepared copies for every required snapshot; shared references to the
@@ -1644,7 +1644,11 @@ These choices require a matching file scan. **Back** is selected first.
 After controller loss, use a fresh public stack checkout, configure the
 archive location and confirmed topology, select the catalog spec and restore.
 The restored bytes must match the spec manifest before local records are
-rebuilt. Prepare and start are subsequent explicit operations. Restoration
+rebuilt. Restoration first checks the archive's manifest, file list and file
+sizes, without reading the files. It does not hash the archive separately:
+the copy compares every byte with the manifest, and the new home is hashed in
+full before it is published, so a damaged archive never becomes a home. Use
+`./pulsar model archive verify` to audit the archive itself. Prepare and start are subsequent explicit operations. Restoration
 requires neither the private workbench nor access to Hugging Face.
 
 ```sh
@@ -1657,7 +1661,7 @@ file count and full payload size, the destination home root and observed free
 space there. Restore plans a full snapshot copy with no existing bytes reused.
 The displayed disk space after copying is an estimate, without filesystem
 overhead or a reservation. Failure to observe free space leaves capacity
-unknown; it does not bypass or replace archive verification, home-absence checks
+unknown; it does not bypass or replace the archive check, home-absence checks
 or the explicit confirmation before restoration.
 
 The nodes' homes can outlive the controller's records: a separate controller
