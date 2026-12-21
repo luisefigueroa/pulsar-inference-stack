@@ -126,6 +126,18 @@ Do not add vLLM arguments. Flare advertises `catalog_supported: false`.
 A private candidate can pass spec verification. Both catalog admission and
 contribution verification still refuse that engine.
 
+Opening the engine gate alone cannot admit a Flare recipe. Publication also
+requires a non-development publisher and an exact reviewed combination of
+runtime version, image repository and manifest digest in the
+[engine policy](../release_spec/catalog_policy.py). A mirror needs its own
+review even when the spec ID stays the same. The review list starts empty.
+Private serving and draft verification do not use this list.
+
+The offline check compares declared identities. It cannot verify registry
+access, attest to the publisher's identity or authenticate package bytes.
+Check image provenance and independent retrieval before approving an entry.
+Keep signature and trust checks in the serving workflow.
+
 Select additional tests for the changed behavior using
 [validation guidance](TESTING.md#select-checks-for-the-change). A catalog-only
 contribution needs its spec, package and applicable evidence checks; publication
