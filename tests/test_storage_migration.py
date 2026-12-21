@@ -1,4 +1,5 @@
 """One-time migration verifies bytes; legacy metadata never becomes authority."""
+import contextlib
 import copy
 import hashlib
 import json
@@ -84,6 +85,43 @@ class MigrationTests(unittest.TestCase):
         (self.hub / 'blobs/weights').write_bytes(b'changed')
         verify_archive(self.destination_root, self.manifest)
         self.assertEqual(self.metadata.read_bytes(), self.metadata_bytes)
+
+    def counted_apply(self, fallback=False):
+        from tests.test_storage_integrity import record_hashes
+        plan = self.plan()
+        methods, patches = record_hashes('model_library.local', 'model_library.migration')
+        with contextlib.ExitStack() as stack:
+            for active in patches:
+                stack.enter_context(active)
+            if fallback:
+                stack.enter_context(patch('model_library.integrity._renameat2_no_replace', return_value=False))
+            self.apply(plan)
+        return methods
+
+    def test_archive_migration_hashes_the_staged_copy_once_and_reuses_publication(self):
+        self.args['kind'] = 'archive'
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                self.args['destination_root'] = self.destination_root / f'fallback-{fallback}'
+                self.args['destination_root'].mkdir()
+                self.args['state_root'] = self.root / f'state-{fallback}'
+                # finish_staging: one full hash before and one after the rename;
+                # the archive record reuses the second.
+                self.assertEqual(self.counted_apply(fallback), ['sha256', 'sha256', 'metadata'])
+                record = Store(self.args['state_root']).get('archives', self.manifest['manifest_id'])
+                self.assertTrue(record['verified'])
+                self.assertEqual(record['kind'], 'pulsar-archive-verification')
+
+    def test_archive_migration_onto_an_existing_archive_reuses_its_check(self):
+        self.args['kind'] = 'archive'
+        self.apply()
+        self.assertEqual(self.plan()['method'], 'reuse-destination')
+        # The plan is checked again under the lock, then the destination is
+        # hashed once more before the record; the record reuses that hash.
+        self.assertEqual(self.counted_apply(), ['sha256', 'sha256', 'metadata'])
+
+    def test_home_migration_hashes_the_staged_copy_once_before_publication(self):
+        self.assertEqual(self.counted_apply(), ['sha256', 'sha256'])
 
     def test_source_change_since_preview_requires_another_review(self):
         plan = self.plan()

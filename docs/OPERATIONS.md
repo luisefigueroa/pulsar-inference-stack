@@ -1490,6 +1490,10 @@ home menu's Serving line.
 configuration and continuity on every rank, using normal metadata-based file
 verification. Add `--full` to request a fresh full content audit. Archive
 verification and verification of newly copied bytes remain full audits.
+Creating, publishing or migrating an archive hashes its files in full as part
+of publication and records that result as the archive's verification instead
+of hashing the published archive again. `model archive verify` and restoration
+hash the archive in full.
 Prepared-copy inspection in `model info`, `model check` and `observe` uses up to
 three verification workers, with at most one per physical node. The batch covers
 homes and prepared copies for every required snapshot; shared references to the

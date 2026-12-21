@@ -196,7 +196,7 @@ def apply(*, expected_plan_digest, guard, **arguments):
             try:
                 _materialize(plan['source_verification']['files'], payload(stage, manifest), manifest,
                              hardlink=plan['method'] == 'hardlink', archive=archive)
-                verify_tree(payload(stage, manifest), manifest, full=True)
+                # finish_staging hashes the staged copy in full before publication.
                 verify_legacy(Path(plan['legacy_hub']), Path(plan['legacy_snapshot']), manifest)
                 guard(plan['node_id'], paths)
                 stamp = finish_staging(stage, destination, manifest, archive=archive)
@@ -207,7 +207,8 @@ def apply(*, expected_plan_digest, guard, **arguments):
             guard(plan['node_id'], paths)
         store.save_manifest(manifest)
         if archive:
-            result = verify_archive(plan['destination_root'], manifest)
+            # Publication, or the check of a reused destination, has just hashed it.
+            result = verify_archive(plan['destination_root'], manifest, stamp=stamp)
             store.put('archives', manifest['manifest_id'], {**result, 'root': plan['destination_root'],
                       'node_id': plan['node_id'], 'verified_at': now()})
         else:
