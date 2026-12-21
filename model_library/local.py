@@ -117,7 +117,10 @@ def copy_snapshot(source: Path, root: str | Path, manifest: dict, *, archive: bo
     stage = begin_staging(destination.parent, archive=archive)
     try:
         copy_files(source, payload(stage, manifest), manifest, archive=archive)
-        stamp = finish_staging(stage, destination, manifest, archive=archive)
+        # An archive is hashed in full before publication; the check after it
+        # confirms the same unchanged files, and hashes again if any changed.
+        stamp = finish_staging(stage, destination, manifest, archive=archive,
+                               reuse_verification=archive)
     except Exception as exc:
         raise StorageError(f'snapshot was not published; incomplete staging remains at {stage}: {exc}') from exc
     return destination, stamp
