@@ -13,7 +13,7 @@ import shutil
 import stat
 import uuid
 
-from .integrity import (StorageError, atomic_json, directory, file_at, file_names,
+from .integrity import (StorageError, atomic_json, directory, file_at, file_names, inspect_tree,
                         metadata, read_json, rename_no_replace, verify_manifest, verify_tree)
 from .state import ensure_directory, now, validate_home, validate_view
 
@@ -171,17 +171,7 @@ def inspect_archive(root: str | Path, manifest: dict) -> dict:
     hub = location(root, manifest, archive=True)
     if read_json(hub / 'manifest.json') != manifest:
         raise StorageError('archive manifest differs from the selected spec')
-    expected = [item['path'] for item in manifest['files']]
-    with directory(payload(hub, manifest)) as fd:
-        actual = file_names(fd)
-        if actual != expected:
-            missing = sorted(set(expected) - set(actual))
-            extra = sorted(set(actual) - set(expected))
-            raise StorageError(f"archive file set differs: missing={missing[:5]} extra={extra[:5]}")
-        for item in manifest['files']:
-            with file_at(fd, item['path']) as observed:
-                if os.fstat(observed).st_size != item['size']:
-                    raise StorageError(f"archive file size differs: {item['path']}")
+    inspect_tree(payload(hub, manifest), manifest)
     return {'schema_version': 1, 'kind': 'pulsar-archive-inspection',
             'snapshot_manifest_id': manifest['manifest_id'], 'contents_checked': False,
             'file_count': manifest['file_count'], 'total_bytes': manifest['total_bytes']}

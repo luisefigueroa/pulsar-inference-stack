@@ -113,6 +113,29 @@ def file_names(root_fd: int, *, allowed_directories: set[str] | None = None) -> 
     return sorted(result)
 
 
+def inspect_tree(path: str | Path, manifest: dict) -> dict:
+    """Check a snapshot tree's file set and sizes without reading file contents.
+
+    This is not verification. Use it only before a copy whose destination is
+    hashed in full before publication, so missing or truncated files fail early.
+    """
+    manifest = verify_manifest(manifest)
+    expected = [f['path'] for f in manifest['files']]
+    with directory(Path(path)) as fd:
+        actual = file_names(fd)
+        if actual != expected:
+            missing = sorted(set(expected) - set(actual))
+            extra = sorted(set(actual) - set(expected))
+            raise StorageError(f"snapshot file set differs: missing={missing[:5]} extra={extra[:5]}")
+        for item in manifest['files']:
+            with file_at(fd, item['path']) as observed:
+                if os.fstat(observed).st_size != item['size']:
+                    raise StorageError(f"snapshot size differs: {item['path']}")
+    return {'schema_version': 1, 'kind': 'pulsar-snapshot-inspection',
+            'snapshot_manifest_id': manifest['manifest_id'], 'path': str(path),
+            'contents_checked': False}
+
+
 def verify_tree(path: str | Path, manifest: dict, *, stamp: dict | None = None,
                 full: bool = True) -> dict:
     manifest = verify_manifest(manifest)

@@ -258,7 +258,7 @@ with open(sys.argv[1],"w") as stream:
       model_node "$rank" "$(model_node_request save-view view: "$row")" >/dev/null || die "home view node record failed"
     else
       stage=$(model_node "$rank" "$(model_node_request begin-view spec_id "$SPEC_ID" node_id "$node" rank: "$slot" topology_id "$CLUSTER_TOPOLOGY_ID" "${flare_stage[@]}")") || die "prepared-copy staging failed"
-      model_transfer "$source_rank" "$source_path" "$rank" "$(json_fields "$stage" path)" "$MANIFEST_JSON" "$source_stamp" publication "$(json_fields "$stage" complete_files)" || \
+      model_transfer "$source_rank" "$source_path" "$rank" "$(json_fields "$stage" path)" "$MANIFEST_JSON" "$source_stamp" preparation "$(json_fields "$stage" complete_files)" || \
         die "preparation is incomplete; no all-rank readiness was published. Staging on $(human_node_name "$rank"): $(json_fields "$stage" stage). Retry model prepare for this recipe."
       result=$(model_node "$rank" "$(model_node_request publish-view stage "$(json_fields "$stage" stage)" spec_id "$SPEC_ID" node_id "$node" rank: "$slot" topology_id "$CLUSTER_TOPOLOGY_ID" "${flare_stage[@]}")") || die "prepared-copy publication failed"
       row=$(json_fields "$result" view)

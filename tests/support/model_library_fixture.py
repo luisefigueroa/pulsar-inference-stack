@@ -346,6 +346,9 @@ def tool(kind, argv):
             if cfg.get("fail_after_delivering") and relative != cfg["fail_after_delivering"]:
                 return 0
             shutil.copyfile(contained(endpoints[0] / relative), destination)
+            if cfg.get("transfer_corrupt") == relative:
+                # Same size, different bytes: only a full hash notices.
+                destination.write_bytes(bytes(b ^ 0xFF for b in destination.read_bytes()))
             event("delivered", name=relative)
             if cfg.get("fail_after_delivering") == relative: return 23
         return 0
