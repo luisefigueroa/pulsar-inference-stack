@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -292,6 +293,46 @@ class IntegrityTests(unittest.TestCase):
                 self.assertEqual((stage / 'snapshots' / 'payload').read_bytes(), b'candidate')
                 self.assertEqual(sorted(p.name for p in (dest / 'snapshots').iterdir()),
                                  ['keep'] if content else [])
+
+    def test_rename_no_replace_fallback_keeps_a_directory_created_after_the_check(self):
+        from model_library import integrity
+        parent = self.base / 'late-intruder'
+        parent.mkdir()
+        stage = parent / '.pending-stage'
+        dest = parent / 'published'
+        (stage / 'snapshots').mkdir(parents=True)
+        (stage / 'snapshots' / 'payload').write_bytes(b'candidate')
+        os.chmod(stage, 0o755)
+        real_rename = os.rename
+        modes = []
+
+        def late_rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+            # Another writer fills the name after the absence check.
+            modes.append(stat.S_IMODE(os.stat(dest).st_mode))
+            (dest / 'snapshots').mkdir()
+            (dest / 'snapshots' / 'keep').write_bytes(b'intruder')
+            return real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+        with patch.object(integrity, '_renameat2_no_replace', return_value=False), \
+                patch.object(integrity.os, 'rename', side_effect=late_rename):
+            with self.assertRaisesRegex(StorageError, 'without replacement'):
+                integrity.rename_no_replace(stage, dest)
+        self.assertEqual(modes, [0o700])
+        self.assertEqual((dest / 'snapshots' / 'keep').read_bytes(), b'intruder')
+        self.assertEqual((stage / 'snapshots' / 'payload').read_bytes(), b'candidate')
+
+    def test_rename_no_replace_fallback_restores_the_staged_mode(self):
+        from model_library import integrity
+        parent = self.base / 'mode'
+        parent.mkdir()
+        stage = parent / '.pending-stage'
+        dest = parent / 'published'
+        (stage / 'snapshots').mkdir(parents=True)
+        os.chmod(stage, 0o775)
+        with patch.object(integrity, '_renameat2_no_replace', return_value=False):
+            integrity.rename_no_replace(stage, dest)
+        self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o775)
+        self.assertTrue((dest / 'snapshots').is_dir())
 
     def test_rename_no_replace_fallback_refuses_concurrent_destination(self):
         from unittest.mock import patch

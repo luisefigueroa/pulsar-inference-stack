@@ -243,9 +243,15 @@ def _move_tree_without_replacement(source_fd: int, destination_fd: int) -> None:
 
     Directories move by rename, so each one and everything below it keep their
     inodes and change times: a verification stamp of the staged tree still
-    matches after publication. The destination was just created exclusively,
-    each name is checked absent first, and a rename onto a non-empty directory
-    fails, so no existing content is replaced. Files move by exclusive link.
+    matches after publication. Files move by exclusive link.
+
+    No content is replaced: the destination was just created exclusively and
+    owner-only, each name is checked absent first, and a rename onto a
+    non-empty directory fails. Without RENAME_NOREPLACE no rename is atomic
+    against replacement, so one limit remains: a process running as the same
+    user that creates an empty directory of the same name inside the
+    reservation, between the check and the rename, has that empty directory
+    replaced.
     """
     names = sorted(os.listdir(source_fd), key=lambda name: (name == 'manifest.json', name))
     for name in names:
@@ -284,7 +290,9 @@ def _publish_reserved_destination(src_fd: int, src_name: str, dest_fd: int, dest
     try:
         mode = stat.S_IMODE(os.fstat(source).st_mode)
         try:
-            os.mkdir(dest_name, mode, dir_fd=dest_fd)
+            # Owner-only until every entry has moved: other users cannot
+            # create names inside the reservation while it is filled.
+            os.mkdir(dest_name, 0o700, dir_fd=dest_fd)
         except FileExistsError as exc:
             raise StorageError(
                 "cannot publish snapshot without replacement: File exists"
@@ -295,6 +303,8 @@ def _publish_reserved_destination(src_fd: int, src_name: str, dest_fd: int, dest
         )
         try:
             _move_tree_without_replacement(source, destination)
+            os.fchmod(destination, mode)
+            os.fsync(destination)
         finally:
             os.close(destination)
         os.rmdir(src_name, dir_fd=src_fd)
