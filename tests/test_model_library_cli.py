@@ -1137,10 +1137,10 @@ class ModelLibraryCLI(unittest.TestCase):
             return [event['operation'] for event in f.events('node-operation')[since:]]
 
         # Same size, different bytes: the inspection passes, then the local copy
-        # or the transfer's source check refuses, and no home is published.
+        # or the new home's pre-publication hash refuses; no home is published.
         damaged.chmod(0o644)
         damaged.write_bytes(bytes(b ^ 0xFF for b in original))
-        for node, failure in (('node-0', 'restore copy failed'), ('node-1', 'restore transfer failed')):
+        for node, failure in (('node-0', 'restore copy failed'), ('node-1', 'restore publication failed')):
             with self.subTest(node=node):
                 since = len(f.events('node-operation'))
                 result = f.run('restore', '--node', node, '--yes', spec=True)
@@ -1168,6 +1168,58 @@ class ModelLibraryCLI(unittest.TestCase):
         self.assertIn('archive-inspect', operations(since))
         self.assertNotIn('archive-verify', operations(since))
         verify_tree(Store(f.state).home(manifest['manifest_id'])['path'], manifest)
+
+    def test_copies_to_another_node_leave_full_hashing_to_publication(self):
+        from model_library.local import location
+        f = self.fixture(nodes=2)
+        acquired = self.acquire_candidate(f, nodes=2, home=1)
+        manifest = f.spec['recipe']['model']['snapshot_manifest']
+        name = max(manifest['files'], key=lambda item: item['size'])['path']
+
+        def copy_operations(since, begin, publish):
+            ops = [event['operation'] for event in f.events('node-operation')[since:]]
+            return ops[ops.index(begin):ops.index(publish)]
+
+        def damaged_copy(args, refusal):
+            f.cfg['transfer_corrupt'] = name; f.save()
+            result = f.run(*args, spec=True)
+            del f.cfg['transfer_corrupt']; f.save()
+            self.failure(result, refusal)
+            self.assertIn('SHA-256', result.stderr)
+
+        # Archive of a home on node-1: the transfer checks the file list and
+        # sizes; publish-archive alone hashes the received bytes.
+        archive = location(f.archive, manifest, archive=True)
+        damaged_copy(('archive', 'create', '--yes'), 'archive was not published')
+        self.assertFalse(archive.exists())
+        since = len(f.events('node-operation'))
+        self.success(f.run('archive', 'create', '--yes', spec=True))
+        between = copy_operations(since, 'begin-archive', 'publish-archive')
+        self.assertIn('inspect', between)
+        self.assertNotIn('verify', between)
+        verify_tree(payload(archive, manifest), manifest)
+
+        # Move from node-1 to node-0: the same, and the original home stays.
+        damaged_copy(('move', '--node', 'node-0', '--yes'), 'new home was not published')
+        self.assertEqual(Store(f.state).home(manifest['manifest_id'])['node_id'], 'node-1')
+        self.assertTrue(Path(acquired['home']['path']).is_dir())
+        since = len(f.events('node-operation'))
+        moved = self.success(f.run('move', '--node', 'node-0', '--yes', spec=True))
+        between = copy_operations(since, 'begin-home', 'publish-home')
+        self.assertIn('inspect', between)
+        self.assertNotIn('verify', between)
+        self.assertEqual(moved['home']['node_id'], 'node-0')
+
+        # Restore to node-1 from the archive after losing the home.
+        shutil.rmtree(moved['home']['hub_path'])  # Synthetic loss, entirely inside the fixture.
+        damaged_copy(('restore', '--node', 'node-1', '--yes'), 'restore publication failed')
+        since = len(f.events('node-operation'))
+        restored = self.success(f.run('restore', '--node', 'node-1', '--yes', spec=True))
+        between = copy_operations(since, 'begin-home', 'publish-home')
+        self.assertIn('inspect', between)
+        self.assertNotIn('verify', between)
+        verify_tree(Store(f.state).home(manifest['manifest_id'])['path'], manifest)
+        self.assertEqual(restored['home']['node_id'], 'node-1')
 
     def test_restore_without_an_archive_says_it_is_missing_not_mismatched(self):
         f = self.fixture(nodes=2)

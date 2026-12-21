@@ -49,7 +49,8 @@ archive_create() {
     phase 2 3 "copying the home from $(human_node_name "$rank") into the archive"
     . "$REPO_DIR/scripts/model-transfer.sh"
     stage=$(local_node "$(model_node_request begin-archive archive_root "$PULSAR_COLD_ROOT")") || die "archive staging failed"
-    model_transfer "$rank" "$(json_fields "$HOME_JSON" path)" 0 "$(json_fields "$stage" path)" "$MANIFEST_JSON" || die "archive transfer incomplete"
+    # publish-archive hashes the received archive in full before accepting it.
+    model_transfer "$rank" "$(json_fields "$HOME_JSON" path)" 0 "$(json_fields "$stage" path)" "$MANIFEST_JSON" inventory publication || die "archive transfer incomplete"
     result=$(local_node "$(model_node_request publish-archive archive_root "$PULSAR_COLD_ROOT" stage "$(json_fields "$stage" stage)")") || die "archive was not published"
   fi
   phase 3 3 "recording the verified archive"
@@ -121,7 +122,8 @@ restore_model() {
     python3 -c 'from model_library.local import copy_files; from pathlib import Path; import json,sys; copy_files(Path(sys.argv[1]),Path(sys.argv[2]),json.loads(sys.argv[3]))' "$archive_path" "$(json_fields "$stage" path)" "$MANIFEST_JSON" || die "restore copy failed; nothing was restored; $damaged"
   else
     . "$REPO_DIR/scripts/model-transfer.sh"
-    model_transfer 0 "$archive_path" "$rank" "$(json_fields "$stage" path)" "$MANIFEST_JSON" || die "restore transfer failed; nothing was restored; $damaged"
+    # publish-home hashes the received home in full before accepting it.
+    model_transfer 0 "$archive_path" "$rank" "$(json_fields "$stage" path)" "$MANIFEST_JSON" inventory publication || die "restore transfer failed; nothing was restored; $damaged"
   fi
   existing=$(find_source_homes) || die "cannot recheck all-node home absence"
   [ "$(printf '%s' "$existing" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" -eq 0 ] || die "another home appeared; restore remains staged"

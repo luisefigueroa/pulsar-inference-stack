@@ -390,6 +390,10 @@ def run_node(request: dict, node_store: Store, home_root: Path, view_root: Path)
         if read_json(hub/'manifest.json')!=manifest: raise StorageError('existing home manifest differs')
         return {'exists': True, 'hub_path': str(hub),
                 'verification': verify_tree(payload(hub,manifest), manifest, full=True)}
+    if op == 'inspect':
+        # File set and sizes only; the caller's publication hashes the copy.
+        from .integrity import inspect_tree
+        return {'inspection': inspect_tree(request['path'], manifest)}
     if op == 'verify':
         if request.get('for_runtime') is True: require_serving_filesystem(request['path'])
         stamp = verify_tree(request['path'], manifest,

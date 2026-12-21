@@ -125,22 +125,47 @@ model_transfer_check_stage() {
   else ssh_node "$rank" "$(shell_join_q python3 -c "$code" "${args[@]}")"; fi
 }
 
+# Refuse a source checked only by inventory unless publication owns the
+# destination hash: something must still hash every byte before acceptance.
+model_transfer_check_owners() {
+  case "$2" in transfer|publication|preparation) ;; *) die "invalid destination verification owner" ;; esac
+  if [ "$1" = inventory ] && [ "$2" = transfer ]; then
+    die "a source checked by inventory requires publication to hash the destination"
+  fi
+}
+
+# Check the source through the existing node service, no parallel schema: a full
+# or stamped verification, or the file inventory when publication hashes the copy.
+model_transfer_check_source() {
+  local rank="$1" path="$2" manifest="$3" stamp="$4"
+  if [ "$stamp" = inventory ]; then
+    model_node "$rank" "$(model_json operation inspect manifest: "$manifest" path "$path")" >/dev/null
+  else
+    model_node "$rank" "$(model_json operation verify manifest: "$manifest" path "$path" stamp: "$stamp" full: false)" >/dev/null
+  fi
+}
+
 model_transfer() (
   set -euo pipefail
   set +m  # each setsid child keeps the PID tracked below
   local source_rank="${1:?source physical rank}" source_path="${2:?source snapshot}"
   local destination_rank="${3:?destination physical rank}" destination_path="${4:?destination staging snapshot}"
   local manifest="${5:?canonical manifest JSON}" transfer_map remote_rank alias expected_alias
-  # Preparation supplies a stamp from this invocation and immediately publishes
-  # the stage; publication owns its destination hash. Other callers stay full.
+  # Source check (argument 6): null hashes the source in full; a stamp from this
+  # invocation is reused; "inventory" checks the file set and sizes only.
+  # Destination hash owner (argument 7): "transfer" hashes the received copy in
+  # full; "publication" leaves it to finish_staging, which hashes every byte
+  # before acceptance; "preparation" is publication plus preparation's private
+  # re-entry staging. Restore, move and archive staging are published through
+  # finish_staging, so they pass inventory and publication.
   local source_stamp="${6:-null}" destination_verification="${7:-transfer}" complete="${8:-}"
-  case "$destination_verification" in transfer|publication) ;; *) die "invalid destination verification owner" ;; esac
+  model_transfer_check_owners "$source_stamp" "$destination_verification"
   local local_ip local_dev remote_ip remote_dev route shell command revision temp effective pid rc=0 hops
   local -a children=() ssh_argv=() fields=()
   [[ "$source_rank" =~ ^[0-9]+$ ]] && [[ "$destination_rank" =~ ^[0-9]+$ ]] || die "physical ranks must be nonnegative integers"
   [ "$source_rank" != "$destination_rank" ] || die "same-node copies use the local storage copy operation"
   if [ "$source_rank" != 0 ] && [ "$destination_rank" != 0 ]; then
-    if [ "$destination_verification" = publication ] && [ "${SERVING_ENGINE:-}" = flare ]; then
+    if [ "$destination_verification" = preparation ] && [ "${SERVING_ENGINE:-}" = flare ]; then
       die "Flare preparation requires a private transfer to or from rank 0."
     fi
     model_transfer_relay "$source_rank" "$source_path" "$destination_rank" "$destination_path" "$manifest" "$source_stamp" "$destination_verification" "$complete"
@@ -184,8 +209,7 @@ model_transfer() (
   route=$(ssh_node "$remote_rank" "$command") || die "remote RoCE route is unavailable"
   printf '%s' "$route" | python3 -m model_library.transfer route --remote-ip "$local_ip" --netdev "$remote_dev" --source-ip "$remote_ip" || die "remote route differs from confirmed rail"
   fi
-  # Verify source bytes through the existing node service; no parallel schema.
-  model_node "$source_rank" "$(model_json operation verify manifest: "$manifest" path "$source_path" stamp: "$source_stamp" full: false)" >/dev/null || die "transfer source does not match manifest"
+  model_transfer_check_source "$source_rank" "$source_path" "$manifest" "$source_stamp" || die "transfer source does not match manifest"
   model_transfer_check_stage "$destination_rank" "$destination_path" "$revision" "$manifest" "$complete" || die "destination staging is unsafe"
   if [ "$hops" -gt 0 ]; then
     # Each hop is one SSH connection on its own cable; the proofs run the
@@ -206,7 +230,7 @@ model_transfer() (
   # leaves a named partial for the retry to verify. Never overwrite an entry
   # that appeared after the check; publication must still hash the whole tree.
   local -a prepare_options=()
-  if [ "$destination_verification" = publication ]; then
+  if [ "$destination_verification" = preparation ]; then
     prepare_options=(--inplace --ignore-existing)
     # The group bits of an existing Flare grant represent an ACL mask.
     # Without a private receive mode they become real group permissions.
@@ -243,7 +267,7 @@ model_transfer_relay() (
   set +m
   local source_rank="${1:?}" source_path="${2:?}" destination_rank="${3:?}" destination_path="${4:?}" manifest="${5:?}"
   local source_stamp="${6:-null}" destination_verification="${7:-transfer}" complete="${8:-}"
-  case "$destination_verification" in transfer|publication) ;; *) die "invalid destination verification owner" ;; esac
+  model_transfer_check_owners "$source_stamp" "$destination_verification"
   local temp effective revision role rank mapped route command local_ip local_dev remote_ip remote_dev alias rshell stream send receive pipeline pid rc=0
   local -a children=() fields=()
   local -A shells=() aliases=() through=()
@@ -288,7 +312,7 @@ model_transfer_relay() (
   log "Move transfer route: $(human_node_name "$source_rank") → controller pipe → $(human_node_name "$destination_rank"); verified RoCE rail on each leg, no controller model copy." >&2
   [ -z "${through[source]:-}" ] || log "Copies from $(human_node_name "$source_rank") pass through ${through[source]}." >&2
   [ -z "${through[destination]:-}" ] || log "Copies to $(human_node_name "$destination_rank") pass through ${through[destination]}." >&2
-  model_node "$source_rank" "$(model_json operation verify manifest: "$manifest" path "$source_path" stamp: "$source_stamp" full: false)" >/dev/null || die "relay source does not match manifest"
+  model_transfer_check_source "$source_rank" "$source_path" "$manifest" "$source_stamp" || die "relay source does not match manifest"
   model_transfer_check_stage "$destination_rank" "$destination_path" "$revision" "$manifest" "$complete" || die "relay destination staging is unsafe"
   for ((stream=0; stream<effective; stream++)); do
     send=$(printf '%s' "$manifest" | python3 -m model_library.transfer stream-command --mode send --path "$source_path" --stream "$stream" --complete "${complete:-[]}") || die "cannot build source stream"

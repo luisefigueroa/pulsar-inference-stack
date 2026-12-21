@@ -1601,6 +1601,10 @@ for each required snapshot using its declared name.
 
 Recipes using identical model bytes share one snapshot archive. Movement
 verifies existing bytes or a transfer before changing the home record.
+A move, restore or archive copy to another node checks the source's file
+list and sizes before sending, without reading the files. The received copy
+is hashed in full before it is published as a home or archive; if its bytes
+differ, nothing is published and the original home remains.
 Archives and restoration run in the foreground; failures remain explicit.
 No background archive-job or receipt-recovery service is required.
 
@@ -1647,10 +1651,12 @@ archive location and confirmed topology, select the catalog spec and restore.
 The restored bytes must match the spec manifest before local records are
 rebuilt. Restoration first checks the archive's manifest, file list and file
 sizes, without reading the files. It does not hash the archive separately:
-the copy compares every byte with the manifest, and the new home is hashed in
-full before it is published, so a damaged archive never becomes a home. Use
-`./pulsar model archive verify` to audit the archive itself. Prepare and start are subsequent explicit operations. Restoration
-requires neither the private workbench nor access to Hugging Face.
+a copy on the controller's node compares every byte with the manifest, and
+the new home is hashed in full before it is published on any node, so a
+damaged archive never becomes a home. Use `./pulsar model archive verify` to
+audit the archive itself. Prepare and start are subsequent explicit
+operations. Restoration requires neither the private workbench nor access to
+Hugging Face.
 
 ```sh
 ./pulsar model restore <spec-id> --snapshot target --node <node> --plan
