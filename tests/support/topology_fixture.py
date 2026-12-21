@@ -354,6 +354,10 @@ def double_main():
         if alias in os.environ.get('TOPOLOGY_SSH_DENIED', '').split(','):
             print(f'{alias}: Permission denied (publickey).', file=sys.stderr)
             return 255
+        # A failure on this machine before anything answers there.
+        if alias in os.environ.get('TOPOLOGY_SSH_LOCAL_DENIED', '').split(','):
+            print(f'connect to host {alias} port 22: Permission denied', file=sys.stderr)
+            return 255
         if alias not in mapping:
             return 255
         rank = mapping[alias]

@@ -1708,6 +1708,15 @@ exec "$TEST_SSH" "$@"
                           if tool == 'ssh' and args[-1].startswith('docker ps ')]
                 self.assertNotIn('alias-1', docker)
 
+    def test_remove_missing_leaves_out_a_machine_ssh_could_not_reach_from_here(self):
+        # "Permission denied" from this machine's own connect is no answer from fixture-rank-1.
+        f = self.three_nodes()
+        f.env['TOPOLOGY_SSH_LOCAL_DENIED'] = 'alias-1'
+        result = f.run('topology', 'configure', '--yes', '--remove-missing')
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.saved_nodes(), [(0, 'fixture-node-0'), (1, 'fixture-node-2')])
+        self.assertIn('Left out fixture-rank-1, which did not answer.', ' '.join(result.stdout.split()))
+
     def test_remove_missing_keeps_the_running_service_guard_on_nodes_that_answer(self):
         f = self.three_nodes()
         before = f.path.read_bytes()
