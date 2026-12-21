@@ -352,7 +352,8 @@ def double_main():
             return 255
         # An address that answers but refuses this machine's key.
         if alias in os.environ.get('TOPOLOGY_SSH_DENIED', '').split(','):
-            print(f'{alias}: Permission denied (publickey).', file=sys.stderr)
+            methods = os.environ.get('TOPOLOGY_SSH_DENIED_METHODS', 'publickey')
+            print(f'{alias}: Permission denied ({methods}).', file=sys.stderr)
             return 255
         # A failure on this machine before anything answers there.
         if alias in os.environ.get('TOPOLOGY_SSH_LOCAL_DENIED', '').split(','):

@@ -1690,6 +1690,8 @@ exec "$TEST_SSH" "$@"
         # leave it out: it names the machine and saves nothing.
         cases = (({'TOPOLOGY_UNTRUSTED': 'alias-1'}, 'SSH on this machine does not trust its host key'),
                  ({'TOPOLOGY_SSH_DENIED': 'alias-1'}, 'it refused SSH access from this machine'),
+                 ({'TOPOLOGY_SSH_DENIED': 'alias-1', 'TOPOLOGY_SSH_DENIED_METHODS': ''},
+                  'it refused SSH access from this machine'),
                  ({'TOPOLOGY_PROBE_UNREACHABLE': '1', 'TOPOLOGY_IDENTITY_FAIL': '1'},
                   'its identity check failed'))
         for env, reason in cases:

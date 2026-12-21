@@ -2052,7 +2052,7 @@ require_topology_rewrite_idle() {
           reason="its identity check failed there (exit $identity_rc)"
         elif ssh_refused_host_key "$identity_error"; then
           reason="SSH on this machine does not trust its host key"
-        elif grep -qE 'Permission denied \([a-z0-9,@.-]+\)' "$identity_error" 2>/dev/null; then
+        elif grep -qE 'Permission denied \([^)]*\)' "$identity_error" 2>/dev/null; then
           # The server's refusal names the methods it accepts; a local failure
           # (an unreadable key, a blocked socket) prints the words without them.
           reason="it refused SSH access from this machine"
