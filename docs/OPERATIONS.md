@@ -1612,6 +1612,13 @@ is hashed in full before it is published as a home or archive; if its bytes
 differ, nothing is published and the original home remains.
 Archives and restoration run in the foreground; failures remain explicit.
 No background archive-job or receipt-recovery service is required.
+If saving the controller's archive record cannot be confirmed after the archive
+files pass verification, `model archive create` exits 1, keeps the verified
+archive, and prints the read-only `model archive verify` command for that file
+set. Under `--json`, it reports `archive_record_failed` (exit 1) with the
+manifest ID, `record_state: "unconfirmed"`, and the verification command.
+Correct the recording error and rerun archive creation to verify and record the
+existing copy without replacing it.
 
 Choose **Storage… → Archives… → Back up a model…**. The plan skips sets
 with a verified backup on record at the active location. Each remaining
@@ -2508,14 +2515,16 @@ An audit hashes every required file and can take many minutes. Backup
 verification covers all declared archives.
 
 After an interrupted restore, choose **Verify files… → Check model files**
-before retrying. If **Create backup…** cannot save its record, the backup
-may already exist. Even an exit status of 2 can follow a completed copy.
+before retrying. If **Create backup…** fails (exit 1), including when Pulsar
+cannot confirm that it saved the backup record, the backup may already exist.
+Keep the current archive location while verifying it:
 
 - To check every backup, use **Verify files… → Verify backup (all declared archives)**.
   In the standalone catalog, use **Storage and archive… → Verify archive**.
 - To check one named file set, run `./pulsar model archive verify SPEC --snapshot NAME`.
-  The outcome shows this command under **Verify this file set** after a failed or
-  interrupted backup of a named set, below the command that ran.
+  The command output and menu outcome show this read-only command under
+  **Verify this file set** after a failed or interrupted backup of a named set,
+  below the command that ran.
   The full check stops at the first failure.
   For example, a missing target can prevent the check of the draft.
 
@@ -3059,14 +3068,14 @@ before the menu redraws. A preview that fails waits the same way; a blocked
 plan waits at its own choices, and a declined confirmation returns at once.
 `✓` is success. A "no"
 (exit 1) reads by action: after **Live status**, `▲ … is not running` means no
-node runs it, so starting it won't conflict; a refused Start, a failed check or
-a blocked launch check is marked `✗` and its reasons are in the output above.
+node runs it, so starting it won't conflict; after **Create backup**, the backup
+may already exist on disk (for example, if recording could not be confirmed), so
+verify the copy before retrying; a refused Start, a failed check or a blocked
+launch check is marked `✗` and its reasons are in the output above.
 `?` marks an outcome Stack could not establish (exit 3). After Live status it
 means a node could not be observed, so do not start the model yet; after an
 action it names the inspection to run before retrying. A request rejected
-before it ran changed nothing. Backup creation can also return exit 2 after
-copying the files if Pulsar cannot record the backup. Verify the copy before
-retrying. A refused `--plan` preview changes nothing. In the catalog menu, a command ended by a signal
+before it ran (exit 2) changed nothing. A refused `--plan` preview changes nothing. In the catalog menu, a command ended by a signal
 (128+signal) is reported as an interruption, as described next.
 
 Each outcome shows the command that ran, such as `Same as:

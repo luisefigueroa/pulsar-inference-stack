@@ -87,7 +87,11 @@ class OutcomeWording(unittest.TestCase):
             with self.subTest(browse=browse):
                 preview, _ = outcome("archive", 2, browse=browse, preview=True)
                 self.assertIn("nothing changed", preview)
-                failed, detail = outcome("archive", 2, browse=browse)
+                rejected, rejected_detail = outcome("archive", 2, browse=browse)
+                self.assertIn("rejected before it ran", rejected)
+                self.assertIn("nothing changed", rejected)
+                self.assertNotIn("The backup may already exist", rejected_detail)
+                failed, detail = outcome("archive", 1, browse=browse)
                 self.assertNotIn("nothing changed", failed)
                 self.assertIn("The backup may already exist", detail)
                 expected = "Verify files → Verify backup" if browse else "Storage and archive → Verify archive"
@@ -214,7 +218,7 @@ class SameAs(unittest.TestCase):
     def test_failed_named_backup_shows_a_separate_read_only_check_for_that_set(self):
         import shlex
 
-        for status, options, name in (("2", ["--browse"], "draft"), ("1", [], "target"),
+        for status, options, name in (("1", ["--browse"], "draft"), ("1", [], "target"), ("3", ["--browse"], "draft"),
                                       ("130", ["--interrupted"], "draft"), ("0", ["--browse", "--interrupted"], "draft")):
             with self.subTest(status=status, options=options, name=name):
                 output = io.StringIO()
@@ -236,7 +240,8 @@ class SameAs(unittest.TestCase):
     def test_named_backup_check_is_only_for_an_unsuccessful_copy_attempt(self):
         for options, selection in ((["--status", "0"], ["--snapshot", "draft", "--yes"]),
                                    (["--status", "2", "--preview"], ["--snapshot", "draft", "--plan"]),
-                                   (["--status", "2"], ["--yes"])):
+                                   (["--status", "2"], ["--snapshot", "draft", "--yes"]),
+                                   (["--status", "1"], ["--yes"])):
             with self.subTest(options=options, selection=selection):
                 output = io.StringIO()
                 with redirect_stdout(output):

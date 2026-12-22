@@ -1,11 +1,90 @@
 #!/usr/bin/env bash
 # Internal operation helpers; sourced by model-library.sh only.
 
+archive_record_failure() {
+  local verified="$1"
+  printf '%s' "$verified" | python3 -c '
+import json, os, shlex, sys, tempfile
+from pathlib import Path
+from scripts.spec_selector import catalog_ids, displayed_command
+from scripts.terminal_format import TerminalWriter, error_line
+
+repo, manifest_id, spec_id, spec_file, manifest_file, snapshot, error_file = sys.argv[1:8]
+try:
+    verified = json.load(sys.stdin)
+except ValueError:
+    verified = None
+if not isinstance(verified, dict) or verified.get("verified") is not True or verified.get("snapshot_manifest_id") != manifest_id:
+    error_line("archive verification did not prove expected identity", tag="model-library")
+    raise SystemExit(1)
+
+argv = ["./pulsar", "model", "archive", "verify"]
+if spec_id:
+    argv.append(spec_id)
+    if spec_file:
+        argv += ["--spec-file", spec_file]
+    if snapshot:
+        argv += ["--snapshot", snapshot]
+elif manifest_file:
+    argv += ["--manifest", manifest_file]
+else:
+    argv.append(manifest_id)
+
+verify_json = shlex.join(argv)
+verify_plain = shlex.join(displayed_command(argv, catalog_ids(Path(repo))))
+subject = f"snapshot {snapshot}" if snapshot else "the model files"
+headline = (
+    f"Archive verified for {subject} ({manifest_id[:12]}), "
+    "but Pulsar could not confirm that it saved the archive record."
+)
+error_line(headline, tag="model-library")
+writer = TerminalWriter(stream=sys.stderr)
+writer.emit("Verify this file set (read-only)", initial_indent="  ", subsequent_indent="  ")
+writer.emit_command(verify_plain, "    ", "      ")
+writer.emit(
+    "Keep the current archive location while checking it. Correct the recording error, "
+    "then review archive creation again to save the record. An existing archive is verified and never replaced.",
+    initial_indent="  ", subsequent_indent="  ",
+)
+
+if error_file:
+    payload = {
+        "code": "archive_record_failed",
+        "message": headline,
+        "details": [
+            {
+                "field": "archive_record",
+                "snapshot_manifest_id": manifest_id,
+                "snapshot": snapshot or None,
+                "archive_verified": True,
+                "record_state": "unconfirmed",
+                "verify_command": verify_json,
+                "message": "Archive verified, but Pulsar could not confirm that it saved the archive record.",
+            }
+        ],
+    }
+    target = Path(error_file)
+    temp_path = None
+    try:
+        fd, temp_name = tempfile.mkstemp(prefix=".error.", dir=target.parent)
+        temp_path = Path(temp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, sort_keys=True)
+        os.replace(temp_path, target)
+    except OSError:
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+' "$REPO_DIR" "$MANIFEST_ID" "${SPEC_ID:-}" "${SPEC_FILE:-}" "${MANIFEST_FILE:-}" "${SNAPSHOT:-}" "${PULSAR_MODEL_ERROR_FILE:-}"
+}
+
 archive_create() {
   require_cluster_nodes 1 >/dev/null || die "archive creation requires confirmed topology"
   require_archive_root
   require_home
-  local rank result stage exists
+  local rank result verified recorded rc=0 stage exists
   ROUTE_PASSES='[]' ROUTE_REFUSAL=""
   # An existing archive is never replaced: the run verifies it and copies nothing.
   exists=$(python3 -c 'from pathlib import Path; import sys; from model_library.local import location; import json; p=location(sys.argv[1],json.loads(sys.argv[2]),archive=True); print(int(p.exists() or p.is_symlink()))' "$PULSAR_COLD_ROOT" "$MANIFEST_JSON")
@@ -53,9 +132,16 @@ archive_create() {
     model_transfer "$rank" "$(json_fields "$HOME_JSON" path)" 0 "$(json_fields "$stage" path)" "$MANIFEST_JSON" inventory publication || die "archive transfer incomplete"
     result=$(local_node "$(model_node_request publish-archive archive_root "$PULSAR_COLD_ROOT" stage "$(json_fields "$stage" stage)")") || die "archive was not published"
   fi
+  verified="$result"
   phase 3 3 "recording the verified archive"
-  result=$(model_ctl "$(model_json operation archive-record snapshot_manifest_id "$MANIFEST_ID" root "$PULSAR_COLD_ROOT" result: "$result")") || return 2
-  emit_result "$result"
+  recorded=$(model_ctl "$(model_json operation archive-record snapshot_manifest_id "$MANIFEST_ID" root "$PULSAR_COLD_ROOT" result: "$verified")") || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    # Preserve interruption status instead of masking signals as a recording failure.
+    if [ "$rc" -gt 128 ] && [ "$rc" -le 160 ]; then return "$rc"; fi
+    archive_record_failure "$verified" || true
+    return 1
+  fi
+  emit_result "$recorded"
 }
 
 restore_model() {

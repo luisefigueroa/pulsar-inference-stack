@@ -196,9 +196,29 @@ def tool(kind, argv):
             request = json.load(sys.stdin)
             check_data(request)
             event("controller-operation", operation=request["operation"])
-            if cfg.get("controller_fault") == request["operation"]:
+            fault = cfg.get("controller_fault")
+            if fault == request["operation"]:
                 print("fixture interrupted controller publication", file=sys.stderr)
                 return 2
+            if isinstance(fault, dict) and fault.get("operation") == request["operation"]:
+                if fault.get("fail_dir_fsync"):
+                    code = (
+                        "import errno, os, stat, sys\n"
+                        "from model_library import controller, integrity\n"
+                        "_fsync = os.fsync\n"
+                        "def _fail_dir(fd):\n"
+                        "    if stat.S_ISDIR(os.fstat(fd).st_mode):\n"
+                        "        raise OSError(errno.EIO, 'simulated parent directory fsync failure')\n"
+                        "    return _fsync(fd)\n"
+                        "integrity.os.fsync = _fail_dir\n"
+                        "sys.argv = ['model_library.controller', *sys.argv[1:]]\n"
+                        "raise SystemExit(controller.main())\n"
+                    )
+                    return subprocess.run([sys.executable, "-c", code, *argv[2:]],
+                                          input=json.dumps(request).encode()).returncode
+                if "returncode" in fault:
+                    print("fixture controller fault", file=sys.stderr)
+                    return int(fault["returncode"])
             return subprocess.run([sys.executable, *argv], input=json.dumps(request).encode()).returncode
         os.execv(sys.executable, [sys.executable, *argv])
     if kind == "node-python":

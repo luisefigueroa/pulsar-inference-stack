@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """One outcome per menu operation, worded by what its exit status means.
 
-Exit statuses follow the CLI contract (docs/CONTRACT.md): 1 is a known "no",
-2 normally means rejection before action, and 3 is an unconfirmed outcome.
-An archive can return 2 while saving a record after copying the files.
+Exit statuses follow the CLI contract (docs/CONTRACT.md): 1 is a known "no"
+(including an archive whose copy may exist without a confirmed record),
+2 is a request rejected before any action, and 3 is an unconfirmed outcome.
 "No" and "couldn't tell" must not read alike: Live status exit
 1 means starting is safe, while exit 3 means it is not. The command's own
 output, printed above this outcome, holds the reasons. An interruption has
@@ -81,13 +81,14 @@ def outcome(action: str, label: str, subject: str, status: int, elapsed: str,
                  else "missing or changed files are above")
         return (f"▲ {label} saved an observation with findings for {subject} in {elapsed}.",
                 f"exit {status} · {found}")
-    if status == 1:
-        glyph, headline, detail = NO.get(action, NO_DEFAULT)
-    elif status == 2 and action == "archive":
-        # The controller can fail to save the record after the copy was verified.
+    if status == 1 and action == "archive":
+        # An archive failure (such as a lost reply or unconfirmed record) can
+        # leave a verified backup on disk.
         glyph, headline, detail = (
             "✗", "{label} did not finish for {subject}.",
             f"The backup may already exist. Use {_recheck(action, browse)} before retrying.")
+    elif status == 1:
+        glyph, headline, detail = NO.get(action, NO_DEFAULT)
     elif status == 2:
         glyph, headline, detail = (
             "✗", "{label} was rejected before it ran for {subject}; nothing changed.",
@@ -229,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
                     tail = " \\" if number < len(lines) - 1 else ""
                     body = line[len(indent):len(line) - len(tail)]
                     print(indent + writer.paint(body, ["literal"] * len(body)) + tail, file=writer.stream)
-    if args.action == "archive" and not args.preview and (args.status or args.interrupted):
+    if args.action == "archive" and not args.preview and ((args.status and args.status != 2) or args.interrupted):
         check = _backup_check(args.command, args.repo_root)
         if check:
             writer.blank()

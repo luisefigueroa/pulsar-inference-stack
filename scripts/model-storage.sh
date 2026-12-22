@@ -236,9 +236,9 @@ run_operation() {
         status|verify|check|readiness|image-check|image-stage) ;;
         *) LAST_RESULT[$spec]="$action" LAST_AT[$spec]=$(date +%s) ;;
       esac
-    elif [[ $rc != 2 || $action = archive ]]; then
-      # A failed storage change invalidates the last success. Creating an
-      # archive can return 2 while recording a copy that already exists.
+    elif [ "$rc" -ne 2 ]; then
+      # A failed storage change invalidates the last success; exit 2 was
+      # rejected before any action.
       case "$action" in
         acquire|restore|prepare|move|archive|pin|unpin|purge|remove) LAST_RESULT[$spec]=storage-failed ;;
       esac
