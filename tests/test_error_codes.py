@@ -254,6 +254,30 @@ class ErrorCodes(unittest.TestCase):
         self.assertEqual(response["error"]["code"], "invalid_stack_output")
         self.assertIn("Stack defect", response["error"]["message"])
 
+    def test_malformed_model_error_record_is_reported_as_a_stack_defect(self):
+        def write_bad(command, env, cwd):
+            Path(env["PULSAR_MODEL_ERROR_FILE"]).write_text("{not json")
+            return Completed(returncode=1)
+        with patch.object(public_cli, "run_command", side_effect=write_bad):
+            status, response = self.main("model", "archive", "create", "a" * 64, "--yes")
+        self.assertEqual((status, response["error"]["code"]), (3, "invalid_stack_output"))
+        self.assertIn("Stack defect", response["error"]["message"])
+
+        def write_incomplete(command, env, cwd):
+            Path(env["PULSAR_MODEL_ERROR_FILE"]).write_text(json.dumps({
+                "code": "archive_record_failed", "message": "failed",
+                "details": [{"field": "archive_record", "archive_verified": False}],
+            }))
+            return Completed(returncode=1)
+        with patch.object(public_cli, "run_command", side_effect=write_incomplete):
+            status, response = self.main("model", "archive", "create", "a" * 64, "--yes")
+        self.assertEqual((status, response["error"]["code"]), (3, "invalid_stack_output"))
+
+        # Without a structured error file, a failed model script stays prerequisite_failed.
+        with patch.object(public_cli, "run_command", return_value=Completed(returncode=1)):
+            status, response = self.main("model", "archive", "create", "a" * 64, "--yes")
+        self.assertEqual((status, response["error"]["code"]), (1, "prerequisite_failed"))
+
     def test_stop_reports_whether_a_service_was_stopped(self):
         def stop(command, env, cwd):
             Path(env["PULSAR_STOP_RESULT_FILE"]).write_text(json.dumps({"spec_id": "a" * 64, "stopped": False}))

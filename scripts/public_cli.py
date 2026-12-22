@@ -73,6 +73,14 @@ class StatusFailed(RuntimeError):
         self.envelope_details = details
 
 
+class ModelFailed(RuntimeError):
+    """A model operation recorded a structured error for the --json envelope."""
+    def __init__(self, code, message, details):
+        super().__init__(message)
+        self.code = code
+        self.envelope_details = details
+
+
 class StartBlocked(RuntimeError):
     """Start refused; envelope_details holds one record per start blocker, and
     the error's checks what start checked before it stopped."""
@@ -104,6 +112,9 @@ def producer_provenance():
 # Codes status.sh may record in its error file for the --json envelope.
 STATUS_ERROR_CODES = ('service_absent', 'service_state_unknown', 'invalid_stack_output')
 
+# Codes model-library.sh may record in its error file for the --json envelope.
+MODEL_ERROR_CODES = ('archive_record_failed',)
+
 
 def status_error(path):
     """status.sh's recorded error; an unreadable record is a Stack defect."""
@@ -114,6 +125,33 @@ def status_error(path):
             raise ValueError('unsupported status error record')
     except (ValueError, KeyError, TypeError, OSError) as exc:
         raise StackOutputError('status wrote an unreadable error record; this is a Stack defect') from exc
+    return code, message, details
+
+
+def model_error(path):
+    """model-library.sh's recorded error; an unreadable record is a Stack defect."""
+    try:
+        error = serving.load_json(path)
+        code, message, details = error['code'], error['message'], error['details']
+        if (code not in MODEL_ERROR_CODES or not isinstance(message, str) or not message
+                or not isinstance(details, list) or not details
+                or any(not isinstance(item, dict) for item in details)):
+            raise ValueError('unsupported model error record')
+        if code == 'archive_record_failed':
+            item = details[0]
+            manifest_id = item.get('snapshot_manifest_id')
+            snapshot = item.get('snapshot')
+            verify_command = item.get('verify_command')
+            if (item.get('field') != 'archive_record'
+                    or not isinstance(manifest_id, str) or not re.fullmatch(r'[0-9a-f]{64}', manifest_id)
+                    or (snapshot is not None and (not isinstance(snapshot, str) or not snapshot))
+                    or item.get('archive_verified') is not True
+                    or item.get('record_state') != 'unconfirmed'
+                    or not isinstance(verify_command, str) or not verify_command
+                    or not isinstance(item.get('message'), str) or not item['message']):
+                raise ValueError('incomplete archive_record_failed details')
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        raise StackOutputError('model operation wrote an unreadable error record; this is a Stack defect') from exc
     return code, message, details
 
 
@@ -513,7 +551,22 @@ def dispatch(command, args):
                                         'see ./pulsar model --help')
         # model check saves and prints its observation, whatever it found.
         observation = (lambda document: {'spec_id', 'observation'} <= set(document)) if args[0] == 'check' else None
-        result=execute('scripts/model-library.sh', [*args, '--json'], json_result=True, report=observation)
+        with tempfile.TemporaryDirectory(prefix='pulsar-model-result.') as temp:
+            error_file=Path(temp)/'error.json'
+            try:
+                result=execute('scripts/model-library.sh', [*args, '--json'], json_result=True,
+                               env={**os.environ, 'PULSAR_MODEL_ERROR_FILE': str(error_file)},
+                               report=observation)
+            except Cancelled:
+                raise
+            except RuntimeError as exc:
+                if error_file.exists():
+                    code, message, details = model_error(error_file)
+                    message = redact_diagnostic(message)
+                    details = [{key: redact_diagnostic(value) if isinstance(value, str) else value
+                                for key, value in item.items()} for item in details]
+                    raise ModelFailed(code, message, details) from exc
+                raise
         if isinstance(result,dict) and result.get('kind')=='pulsar-archive-verification':
             from datetime import datetime,timezone
             return {'schema_version':2,'kind':'pulsar-archive-observation',
@@ -678,6 +731,7 @@ def main(argv=None):
             os.execvp('bash', ['bash', str(ROOT/'scripts'/script), *argv[2:]])
         if argv[0] in human_scripts and (not json_output or any(a in ('--help','-h') for a in argv[1:])):
             os.environ.pop('_PULSAR_REVIEW_RESULT', None)
+            os.environ.pop('PULSAR_MODEL_ERROR_FILE', None)
             command=['bash',str(ROOT/human_scripts[argv[0]]),*argv[1:]]
             os.chdir(ROOT)
             os.execvp('bash',command)
@@ -707,7 +761,7 @@ def main(argv=None):
     except Cancelled as exc:
         return failure(exc,json_output=json_output,
                        code='cancelled' if exc.confirmed else 'cleanup_incomplete',exit_code=exc.exit_code)
-    except StatusFailed as exc:
+    except (StatusFailed, ModelFailed) as exc:
         return failure(exc,json_output=json_output,code=exc.code)
     except PrivacyCheckFailed as exc:
         return failure(exc,json_output=json_output,code='privacy_check_failed')

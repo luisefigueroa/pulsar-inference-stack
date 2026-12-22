@@ -24,6 +24,8 @@ ERROR_CODES = {
     "invalid_spec": (2, "Spec or document content failed validation."),
     "unsupported_spec_version": (2, "The document's schema version is not supported."),
     "prerequisite_failed": (1, "A Stack action was refused or failed; message and details hold its diagnostics."),
+    "archive_record_failed": (1, "Archive files were verified, but saving the archive record could not be confirmed; "
+                                 "verify the archive before retrying."),
     "service_absent": (1, "Status observed every node and found no service for the spec."),
     "privacy_check_failed": (1, "A publication privacy check ran and found problems; details name the rules."),
     "service_state_unknown": (3, "Status could not observe every node, so whether a service exists is not "

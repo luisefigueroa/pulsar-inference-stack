@@ -3370,15 +3370,13 @@ def outcome(plan: dict, *, done: int, failed: int | None = None, rc: int = 0, ra
             out.emit(f"Step {failed + 1} was interrupted: {what}. Its outcome is not confirmed; this page looks at "
                      "the files again before it offers anything.", "✗ ", "  ", prefix_role="fail")
         elif rc == 2:
-            # Recording a verified backup can fail after its files have been published.
-            out.emit(f"Step {failed + 1} did not finish: {what}.", "✗ ", "  ", prefix_role="fail")
-            if steps[failed]["kind"] == "archive":
-                out.emit("The backup may already exist. Check it before retrying.")
-            else:
-                out.emit("Check the files again before retrying.")
+            out.emit(f"Step {failed + 1} was refused before it changed anything: {what}.", "✗ ", "  ",
+                     prefix_role="fail")
         else:
             out.emit(f"Step {failed + 1} did not finish: {what}. The reason is above.", "✗ ", "  ",
                      prefix_role="fail")
+            if steps[failed]["kind"] == "archive":
+                out.emit("The backup may already exist. Check it before retrying.")
         out.emit(f"Done: {_count(done, 'step')} before it." if done else "No step before it ran.")
     if failed is not None:
         for step in steps[:done]:

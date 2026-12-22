@@ -1070,7 +1070,7 @@ raise SystemExit(rc)
         spec, result, actions, choices, _ = self.browse(
             ["<enter>", "Advanced operations…", "Storage and archive…", "Create backup…",
              "Verify files…", "Back", "Back", "Back"],
-            confirms=["yes"], action_rc=2, plan_rc=0, with_home=True)
+            confirms=["yes"], action_rc=1, plan_rc=0, with_home=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         report = " ".join(result.stdout.split())
         self.assertIn("The backup may already exist. Use Verify files → Verify backup (all declared archives)", report)
@@ -1079,6 +1079,17 @@ raise SystemExit(rc)
         self.assertIn("Verify backup (all declared archives)", choices)
         create = ["model-library.sh", "archive", "create", spec]
         self.assertEqual(actions, [create + ["--plan", "--json"], create + ["--yes"]])
+
+    def test_browse_rejected_backup_before_action_reports_nothing_changed(self):
+        _, rejected, _, _, _ = self.browse(
+            ["<enter>", "Advanced operations…", "Storage and archive…", "Create backup…",
+             "Back", "Back", "Back"],
+            confirms=["yes"], action_rc=2, plan_rc=0, with_home=True)
+        self.assertEqual(rejected.returncode, 0, rejected.stderr)
+        rejected_report = " ".join(rejected.stdout.split())
+        self.assertIn("rejected before it ran", rejected_report)
+        self.assertIn("nothing changed", rejected_report)
+        self.assertNotIn("The backup may already exist", rejected_report)
 
     def test_browse_interrupted_restore_directs_the_operator_to_the_available_check(self):
         spec, result, actions, choices, _ = self.browse(
