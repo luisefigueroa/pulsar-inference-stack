@@ -19,7 +19,7 @@ from tests.support.topology_fixture import Fixture, ring_probes, shuffled
 from model_library import catalog, catalog_menu
 from model_library.node_names import NodeNames
 from model_library.state import Store
-from release_spec import flare, serving
+from release_spec import catalog_policy, flare, serving
 from release_spec.serving_requirements import serving_requirements
 from scripts import integration_contract, models_page, release_consumer, services_page, serve_plan as serve
 
@@ -51,7 +51,7 @@ class Requirements(unittest.TestCase):
         path.write_text(raw)
         contract = integration_contract.contract()
         self.assertEqual(contract["catalog"]["serving_requirements_schema_version"], self.req["schema_version"])
-        self.assertFalse(contract["serving_engines"]["flare"]["catalog_supported"])
+        self.assertIs(contract["serving_engines"]["flare"]["catalog_supported"], catalog_policy.CATALOG_SUPPORTED["flare"])
         self.assertEqual(self.req["snapshot_access"], contract["serving_engines"]["flare"]["snapshot_access"])
         for command in (["list"], ["show", self.spec["spec_id"]]):
             args = ["models", *command, "--repo-root", str(self.root), "--state-root", str(self.store.root)]

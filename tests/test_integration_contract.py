@@ -5,10 +5,12 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT),str(ROOT/'scripts')]
 import integration_contract
+from release_spec import catalog_policy
 
 # The operations advertised before 2026-11-17, in their order. A caller may
 # rely on each one, so none leaves the list and none moves.
@@ -38,6 +40,13 @@ class IntegrationContract(unittest.TestCase):
             "record_only_plan_kind": "pulsar-acquisition-record-cleanup-plan",
             "plan_kind": "pulsar-acquisition-recovery-plan",
             "result_kinds": ["pulsar-acquisition-result", "pulsar-acquisition-discarded"]})
+
+    def test_flare_admission_follows_policy_without_changing_vllm(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), patch.dict(catalog_policy.CATALOG_SUPPORTED, flare=enabled):
+                engines = integration_contract.contract()['serving_engines']
+                self.assertIs(engines['flare']['catalog_supported'], enabled)
+                self.assertIs(engines['vllm']['catalog_supported'], True)
 
     def test_flare_prerequisite_discovery_and_snapshot_access(self):
         from release_spec import flare_requirements as fixed
@@ -73,7 +82,7 @@ class IntegrationContract(unittest.TestCase):
             'preparation_preview': 'model.prepare', 'launch_preflight': 'start'})
         for key in ('offline', 'host_inspection', 'preparation_preview', 'launch_preflight'):
             self.assertIn(requirements[key], contract['operations'])
-        self.assertFalse(engine['catalog_supported'])
+        self.assertIs(engine['catalog_supported'], catalog_policy.CATALOG_SUPPORTED['flare'])
 
     def test_contract_names_catalog_checks_and_public_commands(self):
         document=integration_contract.contract()
