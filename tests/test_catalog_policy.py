@@ -119,11 +119,15 @@ class CatalogPolicy(unittest.TestCase):
             with self.subTest(version=version):
                 spec = flare.freeze(*inputs(sharded=True, version=version))
                 self.assertNotIn('engine_args', spec['recipe'])
-                self.check_paths(spec, 'Flare catalog publication is unavailable')
                 image = (version, spec['source']['image_repository'], spec['recipe']['image_digest'])
-                with patch.object(catalog_policy, 'FLARE_CATALOG_IMAGES', frozenset({image})):
-                    self.check_paths(spec, 'Flare catalog publication is unavailable')
-                    with patch.dict(catalog_policy.CATALOG_SUPPORTED, flare=True):
+                with patch.dict(catalog_policy.CATALOG_SUPPORTED, flare=False):
+                    for images in (frozenset(), frozenset({image})):
+                        with patch.object(catalog_policy, 'FLARE_CATALOG_IMAGES', images):
+                            self.check_paths(spec, 'Flare catalog publication is unavailable')
+                with patch.dict(catalog_policy.CATALOG_SUPPORTED, flare=True):
+                    with patch.object(catalog_policy, 'FLARE_CATALOG_IMAGES', frozenset()):
+                        self.check_paths(spec, 'unreviewed Flare')
+                    with patch.object(catalog_policy, 'FLARE_CATALOG_IMAGES', frozenset({image})):
                         self.check_paths(spec)
 
     def test_flare_review_binds_the_whole_image_in_every_admission_path(self):

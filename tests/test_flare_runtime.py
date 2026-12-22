@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-from release_spec import ReleaseSpecError, flare, serving
+from release_spec import ReleaseSpecError, catalog_policy, flare, serving
 from release_spec.normalize import canonical_json_digest
 from scripts import connect_card, container_runtime as runtime, flare_admission, flare_api
 from scripts import flare_node, flare_plan, flare_preview, flare_runtime, release_consumer
@@ -95,7 +95,7 @@ class FlareRuntime(unittest.TestCase):
             "files": "r--", "directories": "r-x",
         })
         self.assertTrue({"model.prepare", "model.info", "model.check"} <= set(adapter["operations"]))
-        self.assertFalse(adapter["catalog_supported"])
+        self.assertIs(adapter["catalog_supported"], catalog_policy.CATALOG_SUPPORTED["flare"])
 
     def test_static_compatibility_checks_the_typed_recipe_without_claiming_availability(self):
         check = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/check-launch-compatibility.py"))
