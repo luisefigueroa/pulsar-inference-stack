@@ -278,6 +278,14 @@ class ErrorCodes(unittest.TestCase):
             status, response = self.main("model", "archive", "create", "a" * 64, "--yes")
         self.assertEqual((status, response["error"]["code"]), (1, "prerequisite_failed"))
 
+    def test_preserved_signal_exit_stays_cancelled_under_json(self):
+        for returncode, expected in ((130, 130), (143, 143), (-2, 130)):
+            with self.subTest(returncode=returncode):
+                with patch.object(public_cli, "run_command", return_value=Completed(returncode=returncode)):
+                    status, response = self.main("model", "archive", "create", "a" * 64, "--yes")
+                self.assertEqual((status, response["error"]["code"]), (expected, "cancelled"))
+                self.assertIn(f"signal {expected - 128}", response["error"]["message"])
+
     def test_stop_reports_whether_a_service_was_stopped(self):
         def stop(command, env, cwd):
             Path(env["PULSAR_STOP_RESULT_FILE"]).write_text(json.dumps({"spec_id": "a" * 64, "stopped": False}))

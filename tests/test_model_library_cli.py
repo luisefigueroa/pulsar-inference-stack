@@ -2352,15 +2352,20 @@ class ModelLibraryCLI(unittest.TestCase):
             self.assertEqual(self.public_pulsar(f, "model", "archive", "verify", f.spec["spec_id"],
                                                 "--spec-file", str(f.spec_path)).returncode, 0)
 
-        # 6. Signal exit during recording is preserved rather than masked as exit 1 or archive_record_failed.
+        # 6. Signal exit during recording is preserved in both plain and --json modes.
         with tempfile.TemporaryDirectory() as isolated:
             f = Fixture(Path(isolated), nodes=1)
             self.acquire_candidate(f)
             f.cfg["controller_fault"] = {"operation": "archive-record", "returncode": 130}; f.save()
-            res = self.public_pulsar(f, "model", "archive", "create", f.spec["spec_id"],
-                                     "--spec-file", str(f.spec_path), "--yes")
-            self.assertEqual(res.returncode, 130, res.stderr)
-            self.assertNotIn("could not confirm", res.stderr)
+            for extra in ([], ["--json"]):
+                res = self.public_pulsar(f, "model", "archive", "create", f.spec["spec_id"],
+                                         "--spec-file", str(f.spec_path), "--yes", *extra)
+                self.assertEqual(res.returncode, 130, res.stderr)
+                self.assertNotIn("could not confirm", res.stderr)
+                if extra:
+                    body = json.loads(res.stdout)
+                    self.assertEqual(body["error"]["code"], "cancelled")
+                    self.assertIn("signal 2", body["error"]["message"])
 
 
 if __name__ == "__main__": unittest.main()

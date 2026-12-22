@@ -186,6 +186,14 @@ def execute(script, args, *, json_result=False, env=None, report=None):
         # Worker reporting can drop the final newline; the next shell prompt needs it.
         print(diagnostic, file=sys.stderr, end='' if diagnostic.endswith('\n') else '\n')
     if result.returncode:
+        if result.returncode < 0 or 128 < result.returncode <= 160:
+            if result.stdout:
+                print(redact_diagnostic(result.stdout), file=sys.stderr, end='')
+            signum = -result.returncode if result.returncode < 0 else result.returncode - 128
+            summary = f'Stack command interrupted by signal {signum}'
+            detail = (diagnostic.strip() or redact_diagnostic(result.stdout).strip())[-4000:]
+            raise Cancelled(f'{detail}\n{summary}' if detail else summary,
+                            signum=signum, confirmed=True)
         found = check_report(result.stdout, report) if report and result.returncode != USAGE_EXIT else None
         if found is not None:
             return found
