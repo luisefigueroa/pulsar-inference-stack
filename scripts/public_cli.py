@@ -160,6 +160,17 @@ def model_error(path):
 USAGE_EXIT = 64
 
 
+def _signal_number(returncode):
+    """Signal number carried by a negative or 128+signal exit status, or None."""
+    if returncode is None:
+        return None
+    if returncode < 0:
+        return -returncode
+    if 128 < returncode <= 160:
+        return returncode - 128
+    return None
+
+
 def check_report(stdout, is_report):
     """The report a check printed before exiting with its failed-condition status, or None."""
     try:
@@ -186,7 +197,8 @@ def execute(script, args, *, json_result=False, env=None, report=None):
         # Worker reporting can drop the final newline; the next shell prompt needs it.
         print(diagnostic, file=sys.stderr, end='' if diagnostic.endswith('\n') else '\n')
     if result.returncode:
-        found = check_report(result.stdout, report) if report and result.returncode != USAGE_EXIT else None
+        found = (check_report(result.stdout, report)
+                 if report and result.returncode != USAGE_EXIT and _signal_number(result.returncode) is None else None)
         if found is not None:
             return found
         if report and result.returncode == ERROR_CODES['check_incomplete'][0]:
@@ -560,9 +572,8 @@ def dispatch(command, args):
             except Cancelled:
                 raise
             except RuntimeError as exc:
-                if isinstance(exc, ActionFailed) and exc.returncode is not None and (
-                        exc.returncode < 0 or 128 < exc.returncode <= 160):
-                    signum = -exc.returncode if exc.returncode < 0 else exc.returncode - 128
+                signum = _signal_number(exc.returncode) if isinstance(exc, ActionFailed) else None
+                if signum is not None:
                     summary = f'Stack command interrupted by signal {signum}'
                     detail = str(exc).strip()
                     raise Cancelled(f'{detail}\n{summary}' if detail and detail != 'Stack action failed' else summary,

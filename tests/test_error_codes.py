@@ -285,6 +285,17 @@ class ErrorCodes(unittest.TestCase):
                     status, response = self.main("model", "archive", "create", "a" * 64, "--yes")
                 self.assertEqual((status, response["error"]["code"]), (expected, "cancelled"))
                 self.assertIn(f"signal {expected - 128}", response["error"]["message"])
+        # A check that printed a report before a signal exit must never succeed.
+        model_report = json.dumps({"spec_id": "a" * 64, "observation": {"state": "ok"}})
+        with patch.object(public_cli, "run_command", return_value=Completed(model_report, returncode=130)):
+            status, response = self.main("model", "check", "a" * 64)
+        self.assertFalse(response["ok"])
+        self.assertEqual((status, response["error"]["code"]), (130, "cancelled"))
+        image_report = json.dumps({"kind": "pulsar-image-check", "state": "ok"})
+        with patch.object(public_cli, "run_command", return_value=Completed(image_report, returncode=130)):
+            status, response = self.main("image", "check", "a" * 64)
+        self.assertFalse(response["ok"])
+        self.assertNotEqual(status, 0)
 
     def test_stop_reports_whether_a_service_was_stopped(self):
         def stop(command, env, cwd):
