@@ -180,7 +180,7 @@ def check_report(stdout, is_report):
     return document if isinstance(document, dict) and is_report(document) else None
 
 
-def execute(script, args, *, json_result=False, env=None, report=None):
+def execute(script, args, *, json_result=False, env=None, report=None, preserve_signals=False):
     """Run a Stack script. report, for a check command, recognizes the report the
     check printed when its condition failed: under --json that report is the
     result, not an error, so callers read what it found."""
@@ -197,8 +197,15 @@ def execute(script, args, *, json_result=False, env=None, report=None):
         # Worker reporting can drop the final newline; the next shell prompt needs it.
         print(diagnostic, file=sys.stderr, end='' if diagnostic.endswith('\n') else '\n')
     if result.returncode:
-        found = (check_report(result.stdout, report)
-                 if report and result.returncode != USAGE_EXIT and _signal_number(result.returncode) is None else None)
+        signum = _signal_number(result.returncode) if preserve_signals else None
+        if signum is not None:
+            if result.stdout:
+                print(redact_diagnostic(result.stdout), file=sys.stderr, end='')
+            summary = f'Stack command interrupted by signal {signum}'
+            detail = (diagnostic.strip() or redact_diagnostic(result.stdout).strip())[-4000:]
+            raise Cancelled(f'{detail}\n{summary}' if detail else summary,
+                            signum=signum, confirmed=True)
+        found = check_report(result.stdout, report) if report and result.returncode != USAGE_EXIT else None
         if found is not None:
             return found
         if report and result.returncode == ERROR_CODES['check_incomplete'][0]:
@@ -568,16 +575,10 @@ def dispatch(command, args):
             try:
                 result=execute('scripts/model-library.sh', [*args, '--json'], json_result=True,
                                env={**os.environ, 'PULSAR_MODEL_ERROR_FILE': str(error_file)},
-                               report=observation)
+                               report=observation, preserve_signals=True)
             except Cancelled:
                 raise
             except RuntimeError as exc:
-                signum = _signal_number(exc.returncode) if isinstance(exc, ActionFailed) else None
-                if signum is not None:
-                    summary = f'Stack command interrupted by signal {signum}'
-                    detail = str(exc).strip()
-                    raise Cancelled(f'{detail}\n{summary}' if detail and detail != 'Stack action failed' else summary,
-                                    signum=signum, confirmed=True) from exc
                 if error_file.exists():
                     code, message, details = model_error(error_file)
                     message = redact_diagnostic(message)
