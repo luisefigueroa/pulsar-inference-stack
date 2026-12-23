@@ -32,6 +32,8 @@ export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
 # shellcheck source=ui.sh
 . "$REPO_DIR/scripts/ui.sh"
+# shellcheck source=interrupt.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
 # The locations its Python helpers read, as ./pulsar commands read them (.env included).
 # shellcheck source=menu-settings.sh
 . "$REPO_DIR/scripts/menu-settings.sh"
@@ -70,7 +72,7 @@ resolve() {
 }
 
 CATALOG=$("$REPO_DIR/pulsar" models list --json) || {
-  [ "$?" != 130 ] || exit 130
+  keep_interrupt || exit 130
   printf '\n✗ The catalog could not be read, so services cannot be named; the reason is above.\n'
   wait_continue "Catalog error" || exit $?
   exit 0
@@ -102,13 +104,13 @@ capture_inventory() {
   if [ -s "$INVENTORY" ] && [ "$INVENTORY_AT" -gt 0 ] && [ $((now - INVENTORY_AT)) -lt 60 ]; then return 0; fi
   spin "Checking running services on every node…" bash -c '"$@" 2>"$0"' "$WORK/inventory.err" \
     "$REPO_DIR/pulsar" inventory --json >"$INVENTORY.next" || rc=$?
-  [ "$rc" -ne 130 ] || return 130
+  keep_interrupt "$rc" || return 130
   # A node that did not answer still gives a document; the page names that node.
   if [[ -z $SERVICES_PATH || $rc = 0 ]] && page services --inventory "$INVENTORY.next" <<<"$CATALOG" >/dev/null 2>"$WORK/inventory-read.err"; then
     mv -f -- "$INVENTORY.next" "$INVENTORY"
     INVENTORY_AT=$now INVENTORY_ERROR=""
   else
-    [ "$?" != 130 ] || return 130
+    keep_interrupt || return 130
     rm -f -- "$INVENTORY.next" "$INVENTORY"
     INVENTORY_AT=0 INVENTORY_ERROR="the service inventory exited $rc without a readable result"
     if [[ -n $SERVICES_PATH && $rc != 0 ]]; then INVENTORY_ERROR="the service inventory exited $rc"; fi
@@ -131,7 +133,7 @@ check_now() {
   service_command "$conf" check || return $?
   rm -f -- "$STATUS_FILE"
   page_output "Checking the service now…" env PULSAR_SERVICE_RESULT_FILE="$STATUS_FILE" "${COMMAND[@]}" || rc=$?
-  [ "$rc" -ne 130 ] || return 130
+  keep_interrupt "$rc" || return 130
   STATUS_KEY=$2 STATUS_RC=$rc STATUS_AT=$(date +%s)
   same_as "$COMMAND_SHOWN"
 }
@@ -142,7 +144,7 @@ connect() {
   if [ "$STATUS_KEY" != "$2" ] || [ "$STATUS_RC" != 0 ]; then check_now "$conf" "$2" || return $?; fi
   if [ "$STATUS_RC" = 0 ]; then
     card=$(python3 "$REPO_DIR/scripts/connect_card.py" --result "$STATUS_FILE" 2>/dev/null) || {
-      [ "$?" != 130 ] || return 130
+      keep_interrupt || return 130
       card=""
     }
   fi
@@ -173,7 +175,7 @@ service_access() {
     PAGE_OUTPUT_IN_PLACE=1
     spin "Checking the running service…" "${command[@]}" || rc=$?
   fi
-  [ "$rc" != 130 ] || return 130
+  keep_interrupt "$rc" || return 130
   [ "$rc" = 0 ] || forget
   if [ "${PAGE_OUTPUT_IN_PLACE:-1}" = 1 ]; then wait_continue "$title" || return $?; fi
   return 0
@@ -188,7 +190,7 @@ logs() {
     service_command "$conf" logs || return $?
     page_output "Reading its logs…" "${COMMAND[@]}" || rc=$?
   fi
-  [ "$rc" -ne 130 ] || return 130
+  keep_interrupt "$rc" || return 130
   # The public command can also read a replacement under the same spec.
   if [ -z "$SERVICES_PATH" ]; then
     same_as "$COMMAND_SHOWN" || return $?
@@ -205,7 +207,7 @@ plan_from_here() {
   local -a arguments=()
   if [ -n "$action" ]; then
     rows=$(view command --conf "$conf" --action "$action") || rc=$?
-    [ "$rc" != 130 ] || return 130
+    keep_interrupt "$rc" || return 130
     if [[ $rc != 0 || -z $rows ]]; then
       printf 'The service plan could not be read. Nothing changed.\n' >&2
       return 0
@@ -266,16 +268,16 @@ stop_one() {
   fi
   capture_inventory || return $?
   question=$(view question --conf "$conf" 2>/dev/null) || {
-    [ "$?" != 130 ] || return 130
+    keep_interrupt || return 130
     printf '\nStop is not offered for it now; the card says why.\n' | text
     return 0
   }
-  confirm "$question" no || { rc=$?; echo 'Nothing was stopped.'; [ "$rc" -ne 130 ] || return 130; return 0; }
+  confirm "$question" no || { rc=$?; echo 'Nothing was stopped.'; keep_interrupt "$rc" || return 130; return 0; }
   service_command "$conf" stop || return $?
   name=$(view command --conf "$conf" --action model) || return $?
   "${COMMAND[@]}" || rc=$?
   forget
-  [ "$rc" -ne 130 ] || { page outcome --action stop --rc 130 --name "$name" --shown "$COMMAND_SHOWN"; return 130; }
+  keep_interrupt "$rc" || { page outcome --action stop --rc 130 --name "$name" --shown "$COMMAND_SHOWN"; return 130; }
   echo
   page outcome --action stop --rc "$rc" --name "$name" --shown "$COMMAND_SHOWN" || return $?
   wait_continue "Stop" || return $?
@@ -288,14 +290,14 @@ stop_every() {
   if [ -n "$SERVICES_PATH" ]; then stop_from_home stop-all; return $?; fi
   capture_inventory || return $?
   question=$(view question --all 2>/dev/null) || {
-    [ "$?" != 130 ] || return 130
+    keep_interrupt || return 130
     printf '\nStop every service is unavailable. Nothing was stopped. Check the service inventory.\n' | text
     return 0
   }
-  confirm "$question" no || { rc=$?; echo 'Nothing was stopped.'; [ "$rc" -ne 130 ] || return 130; return 0; }
+  confirm "$question" no || { rc=$?; echo 'Nothing was stopped.'; keep_interrupt "$rc" || return 130; return 0; }
   "$REPO_DIR/pulsar" stop --all --yes || rc=$?
   forget
-  [ "$rc" -ne 130 ] || return 130
+  keep_interrupt "$rc" || return 130
   echo
   page outcome --action stop-all --rc "$rc" --shown "./pulsar stop --all --yes" || return $?
   wait_continue "Stop every service" || return $?
@@ -371,7 +373,7 @@ service_page() {
       verify)
         page_output "Verifying the recorded launch on every serving machine…" \
           "$REPO_DIR/scripts/service-check.sh" verify "$conf" "$INVENTORY" || rc=$?
-        [ "$rc" != 130 ] || return 130
+        keep_interrupt "$rc" || return 130
         [ "$rc" = 0 ] || forget
         if [ "${PAGE_OUTPUT_IN_PLACE:-1}" = 1 ]; then wait_continue "Verify running service" || rc=$?; fi ;;
       catalog)
@@ -482,7 +484,7 @@ check_started_launch() {
       --input "$INVENTORY" "${STARTED_LAUNCH[@]}" || rc=$?
   fi
   if [ "$rc" -ne 0 ]; then
-    [ "$rc" -ne 130 ] || return 130
+    keep_interrupt "$rc" || return 130
     wait_continue "Service unavailable" || return $?
     return "$CHANGED"
   fi
@@ -506,7 +508,7 @@ fi
 while true; do
   rc=0
   capture_inventory || rc=$?
-  [ "$rc" -ne 130 ] || exit 130
+  keep_interrupt "$rc" || exit 130
   if [ -n "$INVENTORY_ERROR" ]; then
     printf '\n✗ Running services could not be checked: %s. What runs is unknown, not absent.\n' \
       "$INVENTORY_ERROR" | text

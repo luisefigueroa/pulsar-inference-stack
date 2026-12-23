@@ -42,6 +42,8 @@ fi
 
 # shellcheck disable=SC1091
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+# shellcheck source=interrupt.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
 
 if [ "$PLAN" = 0 ] && [ "$YES" = 0 ]; then
   # The question draws with Gum; check before asking any node.
@@ -61,7 +63,7 @@ services="$tmpdir/services"
 : >"$services"
 python3 "$TOOL" plan --repo-root "$REPO_DIR" --topology "$CLUSTER_TOPOLOGY_FILE" \
   --ssh-config "$CLUSTER_SSH_CONFIG_FILE" --overlay "${PULSAR_OVERLAY_PATH:-$REPO_DIR/.pulsar-overlay.json}" \
-  >"$plan" || { [[ $? != 130 || $menu = 0 ]] || exit 130; exit 1; }
+  >"$plan" || { keep_interrupt || [ "$menu" = 0 ] || exit 130; exit 1; }
 
 # ask_node_services HOSTNAME [SSH_HOST CONTROL_IP]: one row, hostname<TAB>
 # running, none or not-observed. A node that cannot be asked does not block.
@@ -107,7 +109,7 @@ ask_services() {
       fi
     done
   else
-    [[ $? != 130 || $menu = 0 ]] || exit 130
+    keep_interrupt || [ "$menu" = 0 ] || exit 130
     # Invalid membership, or an SSH configuration that cannot be used: never
     # fall back to other SSH trust; only this machine can be asked.
     ask_node_services "$this_machine"
@@ -145,7 +147,7 @@ if [ "$menu" = 1 ]; then
     [[ $review =~ [^[:space:]] ]] || exit 1
     printf "%s\n" "$review"
   ' _ python3 "$TOOL" "${render_args[@]}" --menu || {
-    [ "$?" != 130 ] || exit 130
+    keep_interrupt || exit 130
     die "the review is unavailable. No files changed." 1
   }
   if [ "$refused" = 1 ]; then
@@ -169,7 +171,7 @@ if [ "$YES" != 1 ]; then
   else
     confirmation_rc=$?
     log "not forgotten — no files changed"
-    [ "$confirmation_rc" -ne 130 ] || exit 130
+    keep_interrupt "$confirmation_rc" || exit 130
     exit 0
   fi
   # Ask again after the question, as configure does: a service started while
@@ -190,7 +192,7 @@ fi
 
 unknown_result() {
   local rc=1
-  [ "$1" != 130 ] || rc=130
+  keep_interrupt "$1" || rc=130
   die "Forget could not be verified. Check the saved membership and private backup before trying again." "$rc"
 }
 

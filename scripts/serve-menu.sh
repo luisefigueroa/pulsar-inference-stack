@@ -47,6 +47,8 @@ export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
 # shellcheck source=ui.sh
 . "$REPO_DIR/scripts/ui.sh"
+# shellcheck source=interrupt.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
 # The locations its Python helpers read, as ./pulsar commands read them (.env included).
 # shellcheck source=menu-settings.sh
 . "$REPO_DIR/scripts/menu-settings.sh"
@@ -125,7 +127,7 @@ capture_inventory() {
   if [ -s "$INVENTORY" ] && [ "$INVENTORY_AT" -gt 0 ] && [ $((now - INVENTORY_AT)) -lt 60 ]; then return 0; fi
   spin "Checking running services on every machine…" bash -c '"$@" 2>"$0"' "$WORK/inventory.err" \
     "$REPO_DIR/pulsar" inventory --json >"$INVENTORY.next" || rc=$?
-  [ "$rc" -ne 130 ] || return 130
+  keep_interrupt "$rc" || return 130
   # A successful partial inventory still names each unobserved machine.
   # A failed collector cannot make a Home plan runnable, even with valid JSON.
   if [[ -z $SERVE_PATH || $rc = 0 ]] && python3 -c \
@@ -152,12 +154,12 @@ inventory_args() {
 # entry_check: 0 to go on to the list, 1 to go back, 90 for Home, 130 on Ctrl-C.
 entry_check() {
   local state rc=0 choice
-  state=$(serve_plan entry) || { [ "$?" != 130 ] || return 130; state=not-checked; }
+  state=$(serve_plan entry) || { keep_interrupt || return 130; state=not-checked; }
   if [ "$state" = discover ]; then
     spin "Checking the cluster for changes…" bash -c '"$@" >/dev/null 2>"$0"' "$WORK/detect.err" \
       "$REPO_DIR/pulsar" topology detect --json || rc=$?
-    [ "$rc" -ne 130 ] || return 130
-    state=$(serve_plan entry --discovered) || { [ "$?" != 130 ] || return 130; state=not-checked; }
+    keep_interrupt "$rc" || return 130
+    state=$(serve_plan entry --discovered) || { keep_interrupt || return 130; state=not-checked; }
   fi
   capture_inventory || return $?
   while true; do
@@ -165,9 +167,9 @@ entry_check() {
       unchanged|kept) return 0 ;;
       not-checked)
         echo
-        serve_plan entry --explain || { [ "$?" != 130 ] || return 130; }
+        serve_plan entry --explain || { keep_interrupt || return 130; }
         choice=$(PULSAR_CHOOSE_DEFAULT=1 choose_index "$TITLE" "$AS_SAVED" "Back") \
-          || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 1; }
+          || { rc=$?; keep_interrupt "$rc" || return 130; return 1; }
         [ "$choice" = 0 ] || return 1
         return 0 ;;
       *)
@@ -182,7 +184,7 @@ entry_check() {
           21) [ "$MODE" != ready ] || return 1; stop_save_continue; return $? ;;
           0)
             # A save or a kept answer leaves nothing to review; Back leaves the change.
-            state=$(serve_plan entry --discovered) || { [ "$?" != 130 ] || return 130; state=not-checked; }
+            state=$(serve_plan entry --discovered) || { keep_interrupt || return 130; state=not-checked; }
             case "$state" in unchanged|kept) forget_inventory; capture_inventory || return $?; return 0 ;; esac
             return 1 ;;
           *) return 1 ;;
@@ -201,7 +203,7 @@ stop_save_continue() {
   rows=$("$REPO_DIR/pulsar" models list --json 2>/dev/null | serve_plan running --inventory "$INVENTORY") || rc=$?
   discovery=$(<"$WORK/discovery") || return 1
   if [ "$rc" = 0 ]; then options=$(serve_plan entry --save-flags --reviewed "$discovery") || rc=$?; fi
-  [ "$rc" != 130 ] || return 130
+  keep_interrupt "$rc" || return 130
   if [[ $rc != 0 || ( $options != save && $options != --remove-missing ) ]]; then
     printf '\nThe membership plan could not be read. Nothing was stopped or saved.\n' | text
     wait_continue "Not saved" || return $?
@@ -226,12 +228,12 @@ stop_save_continue() {
   [ -z "$SERVE_PATH" ] || action="Stop services and save membership"
   review_plan "Stop, save, then continue" 2 "Cancel" "$action" \
     python3 -m scripts.serve_plan save-plan --repo-root "$REPO_DIR" "${services[@]}" "${flags[@]}" \
-    || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 1; }
+    || { rc=$?; keep_interrupt "$rc" || return 130; return 1; }
   [ "$PLAN_CHOICE" = 1 ] || return 1
   if [ -n "$SERVE_PATH" ]; then
     reviewed_stop --reference "$INVENTORY" --discovery "$discovery" membership "${confs[@]}" || rc=$?
     forget_inventory
-    [ "$rc" -ne 130 ] || return 130
+    keep_interrupt "$rc" || return 130
     if [ "$rc" -ne 0 ]; then
       printf '\nThe cluster was not saved. Check the services and review the change again.\n' | text
       wait_continue "Not saved" || return $?
@@ -242,7 +244,7 @@ stop_save_continue() {
       rc=0
       "$REPO_DIR/pulsar" stop "${confs[$index]}" || rc=$?
       forget_inventory
-      [ "$rc" -ne 130 ] || return 130
+      keep_interrupt "$rc" || return 130
       if [ "$rc" -ne 0 ]; then
         printf '\n✗ %s was not stopped; the reason is above. The cluster was not saved.\n' "${names[$index]}" | text
         wait_continue "Not saved" || return $?
@@ -261,7 +263,7 @@ stop_save_continue() {
   fi
   if [ "$rc" = 0 ]; then state=$(serve_plan entry --discovered) || rc=$?; fi
   if [ "$rc" = 0 ]; then nodes=$(python3 -m scripts.cluster_status node-count --repo-root "$REPO_DIR") || rc=$?; fi
-  [ "$rc" != 130 ] || return 130
+  keep_interrupt "$rc" || return 130
   if [[ $rc != 0 || ! $state =~ ^(unchanged|kept|not-checked)$ || ! $nodes =~ ^[1-9][0-9]*$ ]]; then
     printf '\nPulsar stopped %s but could not confirm the saved membership. Review the cluster before serving again.\n' \
       "${names[*]}" | text
@@ -271,7 +273,7 @@ stop_save_continue() {
   if [ "$nodes" -gt 1 ]; then
     rc=0
     "$REPO_DIR/pulsar" ssh-trust enroll || rc=$?
-    [ "$rc" -ne 130 ] || return 130
+    keep_interrupt "$rc" || return 130
     [ "$rc" -eq 0 ] || printf '\n✗ The SSH identities were not recorded; the reason is above.\n' | text
   fi
   printf '\nThe cluster is saved. Choose the model to serve.\n' | text
@@ -292,7 +294,7 @@ read_cards() {
   CARD_IDS=() CARD_OPTIONS=() CARD_QUERY="" CARD_COUNTS=()
   rows=$(printf '%s' "$CATALOG" | serve_plan list "$@") || {
     rc=$?
-    [ "$rc" != 130 ] || return 130
+    keep_interrupt "$rc" || return 130
     printf 'The recipe list could not be read. Nothing changed.\n' >&2
     return 1
   }
@@ -337,7 +339,7 @@ choose_node() {
     rc=0
     spin "Checking cold-start memory on $node…" timeout -k 1 15 "$REPO_DIR/scripts/check-memory.sh" \
       "$spec" --node "$node" --cold-start --json </dev/null >"$file" || rc=$?
-    [ "$rc" != 130 ] || return 130
+    keep_interrupt "$rc" || return 130
     eligibility+=(--memory-check "$node" "$rc" "$file")
   done <<<"$probes"
   rows=$(printf '%s' "$CATALOG" | serve_plan nodes --spec-id "$spec" --pairs "${eligibility[@]}" "${inventory[@]}") || return $?
@@ -419,7 +421,7 @@ build_plan() {
     # not take the previews still to run. Gum's spinner keeps the terminal.
     printf '%s' "$CATALOG" | serve_plan previews "${args[@]}" "${settings[@]}" >"$WORK/preview-commands" || {
       rc=$?
-      [ "$rc" = 130 ] || printf 'Preview commands unavailable. Nothing changed.\n' >&2
+      ! keep_interrupt "$rc" || printf 'Preview commands unavailable. Nothing changed.\n' >&2
       return "$rc"
     }
     while IFS= read -r -u 3 line; do
@@ -432,7 +434,7 @@ build_plan() {
           resolve "${command[@]}"
           spin "$(preview_title files)" bash -c '"$@" 2>"$0" </dev/null' "$WORK/files.err" "${COMMAND[@]}" \
             >"$WORK/files.json" || rc=$?
-          [ "$rc" -ne 130 ] || return 130
+          keep_interrupt "$rc" || return 130
           # Never reuse a partial scan, including after a later Change plan.
           if [[ -n $SERVE_PATH && $rc != 0 ]]; then rm -f -- "$WORK/files.json"; fi
           args+=(--files "$WORK/files.json")
@@ -441,7 +443,7 @@ build_plan() {
         hf)
           spin "$(preview_title hf)" bash -c '"$@" 2>"$0" </dev/null' "$WORK/hf.err" \
             "$REPO_DIR/scripts/node-prerequisites.sh" "${command[0]}" >"$WORK/hf.json" || rc=$?
-          [ "$rc" -ne 130 ] || return 130
+          keep_interrupt "$rc" || return 130
           hf=()
           if [[ -z $SERVE_PATH || $rc = 0 ]]; then hf=(--hf "$WORK/hf.json"); fi ;;
         *)
@@ -452,7 +454,7 @@ build_plan() {
           fi
           spin "$(preview_title "$name")" bash -c '"$@" 2>"$0" </dev/null' "$WORK/preview.err" "${COMMAND[@]}" \
             >"$file" || rc=$?
-          [ "$rc" -ne 130 ] || return 130
+          keep_interrupt "$rc" || return 130
           if [ "$name" = start ]; then PLAN_START=$file PLAN_START_RC=$rc; fi
           previews+=(--preview "$name=$file")
           if [[ -n $SERVE_PATH && $rc != 0 ]]; then previews+=(--failed-preview "$name"); fi ;;
@@ -503,7 +505,7 @@ edit_launch_settings() {
       open:*) page=${action#open:} ;;
       review)
         result=$(settings_menu "$draft" --review) || {
-          [ "$?" != 130 ] || return 130
+          keep_interrupt || return 130
           continue
         }
         launch_edits=$draft settings_file=$result rebuild=1
@@ -512,12 +514,12 @@ edit_launch_settings() {
         value=""
         if [ -n "${headers[$choice]}" ]; then
           value=$(prompt_input "${headers[$choice]}" "" "${values[$choice]}") || {
-            [ "$?" != 130 ] || return 130
+            keep_interrupt || return 130
             continue
           }
         fi
         result=$(settings_menu "$draft" --edit "$action" --text="$value") || {
-          [ "$?" != 130 ] || return 130
+          keep_interrupt || return 130
           continue
         }
         draft=$result
@@ -532,7 +534,7 @@ change_menu() {
   local -a labels=() actions=() destinations=() names=()
   local nodes=0 files=0 archive=0 launch=0 source=- image=- copy=0 rows
   rows=$(serve_plan facts --plan "$PLAN") || {
-    [ "$?" != 130 ] || return 130
+    keep_interrupt || return 130
     printf 'Plan details unavailable. Nothing changed.\n' >&2
     rebuild=0
     return 0
@@ -613,7 +615,7 @@ change_menu() {
 # comparison of the two specs in the pager, as the catalog menu's Compare.
 compare_menu() {
   local index rc
-  read_cards --leave-out "$SPEC" || { [ "$?" != 130 ] || return 130; return 0; }
+  read_cards --leave-out "$SPEC" || { keep_interrupt || return 130; return 0; }
   if [ "${#CARD_IDS[@]}" -eq 0 ]; then
     printf '\nNo other recipe in the catalog can be compared with this one.\n' | text
     return 0
@@ -624,7 +626,7 @@ compare_menu() {
   [ "$index" -lt "${#CARD_IDS[@]}" ] || return 0
   page_output "" bash -c 'printf "Selected spec: %s\nCompared with: %s\n\n" "$1" "$2"; shift 2; exec "$@"' _ \
     "$SPEC" "${CARD_IDS[$index]}" "$REPO_DIR/pulsar" spec compare --before "$REPO_DIR/releases/$SPEC.json" \
-    --after "$REPO_DIR/releases/${CARD_IDS[$index]}.json" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
+    --after "$REPO_DIR/releases/${CARD_IDS[$index]}.json" || { rc=$?; keep_interrupt "$rc" || return 130; }
 }
 
 details_menu() {
@@ -664,10 +666,10 @@ RAN=4 RESELECT=6
 reload_catalog() {
   local fresh rc=0
   fresh=$("$REPO_DIR/pulsar" models list --json) || {
-    [ "$?" != 130 ] || return 130
+    keep_interrupt || return 130
     printf '\n✗ The catalog could not be read; the reason is above.\n'
     wait_continue "Catalog error" || rc=$?
-    [ "$rc" -ne 130 ] || return 130
+    keep_interrupt "$rc" || return 130
     return 1
   }
   CATALOG=$fresh
@@ -712,12 +714,12 @@ serve_recipe() {
     # Details changes nothing, so the plan already made shows again without
     # its previews. A material change or a run needs a new review.
     if [ "$rebuild" = 1 ]; then
-      build_plan "$SPEC" || { rc=$?; [ "$rc" -ne 130 ] || return 130; wait_continue "Plan not made" || return $?; return 0; }
+      build_plan "$SPEC" || { rc=$?; keep_interrupt "$rc" || return 130; wait_continue "Plan not made" || return $?; return 0; }
     fi
     rebuild=1
     actions=() labels=() browse=()
     rows=$(serve_plan choices --plan "$PLAN") || {
-      [ "$?" != 130 ] || return 130
+      keep_interrupt || return 130
       rows=""
     }
     while IFS=$'\t' read -r action label; do
@@ -732,11 +734,11 @@ serve_recipe() {
     fi
     _UI_MENU_PATH="$SERVE_PATH" review_plan "$TITLE" "${#labels[@]}" "${labels[@]}" "${browse[@]}" \
       python3 -m scripts.serve_plan render --plan "$PLAN" --repo-root "$REPO_DIR" \
-      || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+      || { rc=$?; keep_interrupt "$rc" || return 130; return 0; }
     rc=0
     case "${actions[$PLAN_CHOICE]}" in
       go) run_plan || rc=$?; [ "$rc" -eq 5 ] || return "$rc"
-        reload_catalog || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }; continue ;;
+        reload_catalog || { rc=$?; keep_interrupt "$rc" || return 130; return 0; }; continue ;;
       ready)
         if [ -n "$SERVE_PATH" ]; then
           # Use exactly the reviewed preparation steps, without planning a stop or Start again.
@@ -744,14 +746,14 @@ serve_recipe() {
         else
           printf '%s' "$CATALOG" | serve_plan compose "${COMPOSE_ARGS[@]}" --ready-only --out "$WORK/ready.json" || rc=$?
         fi
-        [ "$rc" != 130 ] || return 130
+        keep_interrupt "$rc" || return 130
         if [ "$rc" != 0 ]; then
           printf 'The preparation plan could not be read. Nothing changed.\n' >&2
           return 0
         fi
         PLAN="$WORK/ready.json" run_plan || rc=$?
         [ "$rc" -eq 5 ] || return "$rc"
-        reload_catalog || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }; continue ;;
+        reload_catalog || { rc=$?; keep_interrupt "$rc" || return 130; return 0; }; continue ;;
       diagnose)
         diagnose_plan --from-plan || rc=$?
         case "$rc" in
@@ -813,12 +815,12 @@ with open(sys.argv[1]) as saved:
     plan = json.load(saved)
 if plan["selected_spec_id"] == sys.argv[2]:
     print(plan["plan_id"])' "$STARTED_PLAN" "$STARTED_SPEC" 2>/dev/null) || {
-    [ "$?" != 130 ] || return 130
+    keep_interrupt || return 130
     plan=""
   }
   if [ -s "$STARTED_IDS" ]; then
     launch_ids=$(paste -sd, -- "$STARTED_IDS") || {
-      [ "$?" != 130 ] || return 130
+      keep_interrupt || return 130
       launch_ids=""
     }
   fi
@@ -880,7 +882,7 @@ recovery_inspection() {
     "$REPO_DIR/pulsar" models list --json </dev/null >"$WORK/recovery-catalog.json" 2>/dev/null || rc=$?
     if [ "$rc" = 0 ]; then inputs+=(--catalog "$WORK/recovery-catalog.json"); fi
   fi
-  [ "$rc" != 130 ] || return 130
+  keep_interrupt "$rc" || return 130
   [ -z "$STARTED_IDS" ] || inputs+=(--started-ids "$STARTED_IDS")
   serve_plan recovery --plan "$PLAN" "${inputs[@]}" "$@"
 }
@@ -889,7 +891,7 @@ recovery_command() {
   local rc=0
   read_plan_command "$@" || rc=$?
   if [ "$rc" != 0 ]; then
-    [ "$rc" != 130 ] || return 130
+    keep_interrupt "$rc" || return 130
     printf '\nThe recovery command could not be read. No further action ran.\n' | text
     wait_continue "$TITLE" || return $?
     return "$RAN"
@@ -911,7 +913,7 @@ run_plan() {
   rc=0
   steps=$(serve_plan steps --plan "$PLAN") || rc=$?
   if [[ $rc != 0 || -z $steps ]]; then
-    [ "$rc" != 130 ] || return 130
+    keep_interrupt "$rc" || return 130
     printf '\nThe plan could not be read. No step ran.\n' | text
     wait_continue "$TITLE" || return $?
     return "$RAN"
@@ -1003,7 +1005,7 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
       fi
       spin "Checking step $((index + 1)) of $total before it runs…" bash -c '"$@" 2>"$0"' "$WORK/step.err" \
         "${COMMAND[@]}" >"$WORK/step.json" || rc=$?
-      [ "$rc" -ne 130 ] || { failed=$index; rc=130; break; }
+      keep_interrupt "$rc" || { failed=$index; rc=130; break; }
       checked=$(serve_plan check-step --plan "$PLAN" --step "$index" \
         --preview-file "$WORK/step.json" --preview-rc "$rc") || {
         rc=$? failed=$index halted="the plan check did not finish"
@@ -1105,12 +1107,12 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
       result+=(--recovery "$WORK/recovery.json")
     else
       printf '\nCurrent service state unknown. Check Running services before retrying.\n' | text
-      [ "$verify_rc" -ne 130 ] || return 130
+      keep_interrupt "$verify_rc" || return 130
     fi
   fi
   echo
   serve_plan outcome "${result[@]}" || {
-    [ "$?" != 130 ] || return 130
+    keep_interrupt || return 130
     printf '\nThe outcome could not be displayed. Check services and model files before retrying.\n' | text
     wait_continue "$TITLE" || return $?
     return "$RAN"
@@ -1119,12 +1121,12 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
     started_page
     return $?
   fi
-  if [ "$rc" = 130 ] && { [ -n "$stop_result" ] || [ -n "$halted" ]; }; then return 130; fi
+  if ! keep_interrupt "$rc" && { [ -n "$stop_result" ] || [ -n "$halted" ]; }; then return 130; fi
   # Return to the caller on Enter, even when a refusal offers a memory
   # override or a restart of a service the plan stopped.
   local recovery
   recovery=$(serve_plan outcome "${result[@]}" --choices) || {
-    [ "$?" != 130 ] || return 130
+    keep_interrupt || return 130
     recovery=""
   }
   while IFS=$'\t' read -r action label; do
@@ -1153,7 +1155,7 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
   if [[ -n $SERVE_PATH && ( $action = memory || $action = restart:* ) ]]; then
     recovery_inspection "Rechecking the machines and service state…" --require "$action" || rc=$?
     if [ "$rc" -ne 0 ]; then
-      [ "$rc" -ne 130 ] || return 130
+      keep_interrupt "$rc" || return 130
       wait_continue "Review the service again" || return $?
       return "$RAN"
     fi
@@ -1169,7 +1171,7 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
     serve|files)
       reviewed_membership >/dev/null || rc=$?
       if [ "$rc" != 0 ]; then
-        [ "$rc" != 130 ] || return 130
+        keep_interrupt "$rc" || return 130
         wait_continue "Cluster changed" || return $?
         return "$RAN"
       fi
@@ -1181,11 +1183,11 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
         [[ $rc != 90 && $rc != 130 ]] || return "$rc"
       else
         spin "Checking prepared files…" "$REPO_DIR/pulsar" model files --json >"$WORK/prepared.json" || rc=$?
-        [ "$rc" != 130 ] || return 130
+        keep_interrupt "$rc" || return 130
         if [ "$rc" = 0 ]; then
           page_output "" python3 -m scripts.serve_plan prepared-files --repo-root "$REPO_DIR" \
             --plan "$PLAN" --files "$WORK/prepared.json" || rc=$?
-          [ "$rc" != 130 ] || return 130
+          keep_interrupt "$rc" || return 130
         else
           printf '\nThe prepared files could not be checked. Check the file inventory.\n' | text
         fi
@@ -1197,7 +1199,7 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
       printf '\n→ Starting %s.\n' "$name" | text
       run_recovery_start || rc=$?
       forget_inventory
-      [ "$rc" -ne 130 ] || return 130
+      keep_interrupt "$rc" || return 130
       echo
       same_as "$(serve_plan command --plan "$PLAN" --restart "${actions[$choice]#restart:}" --shown)"
       if [[ -n $SERVE_PATH && $rc = 0 ]]; then started_page; return $?; fi
@@ -1209,7 +1211,7 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
       printf '\n→ %s.\n' "${labels[$choice]}" | text
       run_recovery_start || rc=$?
       forget_inventory
-      [ "$rc" -ne 130 ] || return 130
+      keep_interrupt "$rc" || return 130
       echo
       same_as "$(serve_plan command --plan "$PLAN" --accept-memory-warning --shown)"
       if [[ -n $SERVE_PATH && $rc = 0 ]]; then started_page; return $?; fi
@@ -1219,7 +1221,7 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
       local inspection shown
       inspection=$(serve_plan command --plan "$PLAN" --inspect "${action#inspect-}") || rc=$?
       if [ "$rc" != 0 ]; then
-        [ "$rc" != 130 ] || return 130
+        keep_interrupt "$rc" || return 130
         wait_continue "Cluster changed" || return $?
         return "$RAN"
       fi
@@ -1227,12 +1229,12 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
       shown="${COMMAND[*]}"
       resolve "${COMMAND[@]}"
       page_output "Checking the selected machines…" env "_PULSAR_SERVE_TOPOLOGY=$membership" "${COMMAND[@]}" || rc=$?
-      [ "$rc" -ne 130 ] || return 130
+      keep_interrupt "$rc" || return 130
       same_as "$shown"
       wait_continue "${labels[$choice]}" || return $? ;;
     inspect)
       "$REPO_DIR/pulsar" models check "$SPEC" || rc=$?
-      [ "$rc" -ne 130 ] || return 130
+      keep_interrupt "$rc" || return 130
       echo
       same_as "./pulsar models check $SPEC"
       wait_continue "Files checked" || return $? ;;
@@ -1241,14 +1243,14 @@ raise SystemExit(not any(n.get("node_id")==sys.argv[2] and n.get("probe_status")
       if [ -n "$SERVE_PATH" ]; then
         membership=$(reviewed_membership) || {
           rc=$?
-          [ "$rc" != 130 ] || return 130
+          keep_interrupt "$rc" || return 130
           wait_continue "Cluster changed" || return $?
           return "$RAN"
         }
         checked_cluster=(env "_PULSAR_SERVE_TOPOLOGY=$membership")
       fi
       page_output "Checking the service…" "${checked_cluster[@]}" "$REPO_DIR/pulsar" status "$SPEC" || rc=$?
-      [ "$rc" -ne 130 ] || return 130 ;;
+      keep_interrupt "$rc" || return 130 ;;
   esac
   return "$leave"
 }
@@ -1260,7 +1262,7 @@ SPEC=""
 if [[ -n $SERVE_PATH && $MODE = serve ]]; then SPEC=${PULSAR_MENU_FOCUS_SPEC:-}; fi
 rc=0
 if [ "$MODE" = restart ]; then
-  reload_catalog || { [ "$?" != 130 ] || exit 130; exit 0; }
+  reload_catalog || { keep_interrupt || exit 130; exit 0; }
   serve_recipe "$RESTART_SPEC" || rc=$?
   [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
   exit 0
@@ -1276,7 +1278,7 @@ selected_recipe() {
   fi
   reload_catalog || return $?
   printf '%s' "$CATALOG" | serve_plan selected --spec-id "$SELECTED_SPEC" "${check[@]}" || {
-    [ "$?" != 130 ] || return 130
+    keep_interrupt || return 130
     wait_continue "$title" || return $?
     return 1
   }
@@ -1294,7 +1296,7 @@ fi
 [ "$rc" -eq 0 ] || exit 0
 FILTER_MODEL="" FILTER_MACHINES=0 resume=""
 while true; do
-  reload_catalog || { [ "$?" != 130 ] || exit 130; exit 0; }
+  reload_catalog || { keep_interrupt || exit 130; exit 0; }
   capture_inventory || exit $?
   inventory=()
   [ -n "$INVENTORY_ERROR" ] || inventory=(--inventory "$INVENTORY")
@@ -1303,7 +1305,7 @@ while true; do
   while true; do
     filters=()
     [ -z "$SERVE_PATH" ] || filters=("--search=$FILTER_MODEL" --machines "$FILTER_MACHINES")
-    read_cards "${inventory[@]}" "${filters[@]}" || { [ "$?" != 130 ] || exit 130; exit 0; }
+    read_cards "${inventory[@]}" "${filters[@]}" || { keep_interrupt || exit 130; exit 0; }
     if [[ ${#CARD_IDS[@]} = 0 && -z $FILTER_MODEL && $FILTER_MACHINES = 0 ]]; then
       printf '\nThe catalog has no recipe this menu can serve.\n'
       wait_continue "Serve a model" || exit $?
@@ -1311,7 +1313,7 @@ while true; do
     fi
     if [ -z "$SERVE_PATH" ]; then
       index=$(choose_index "$TITLE" "${CARD_OPTIONS[@]}" "Back") \
-        || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
+        || { rc=$?; keep_interrupt "$rc" || exit 130; exit 0; }
     else
       start=$(menu_position "$SPEC" "${CARD_IDS[@]}")
       if [[ -n $resume && ${CARD_IDS[$start]:-} = "$SPEC" ]]; then index=$start; break; fi
@@ -1335,7 +1337,7 @@ while true; do
     rm -f -- "$WORK/files.json"
     forget_inventory
     reviewed_membership >/dev/null || {
-      [ "$?" != 130 ] || exit 130
+      keep_interrupt || exit 130
       wait_continue "Cluster changed" || exit $?
       exit 0
     }

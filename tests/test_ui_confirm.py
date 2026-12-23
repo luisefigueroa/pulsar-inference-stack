@@ -1412,7 +1412,7 @@ exec bash scripts/model-storage.sh menu
         import shutil
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (root / "scripts").mkdir()
-        for name in ("ui.sh", "cluster-menu.sh", "menu-settings.sh"):
+        for name in ("ui.sh", "cluster-menu.sh", "menu-settings.sh", "interrupt.sh"):
             shutil.copy2(ROOT / "scripts" / name, root / "scripts" / name)
         script = (self.fixture() + f'export PYTHONPATH={shlex.quote(str(ROOT))} PULSAR_MENU_PARENT=Home '
                   f'VLLM_API_KEY=fixture-redacted REPO_DIR={root}\nexec "$REPO_DIR/scripts/cluster-menu.sh"\n')
@@ -1433,7 +1433,7 @@ exec bash scripts/model-storage.sh menu
         import shutil
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (root / "scripts").mkdir()
-        for name in ("ui.sh", "cluster-menu.sh", "menu-settings.sh", "configure-archive.sh"):
+        for name in ("ui.sh", "cluster-menu.sh", "menu-settings.sh", "configure-archive.sh", "interrupt.sh"):
             shutil.copy2(ROOT / "scripts" / name, root / "scripts" / name)
         pulsar = root / "pulsar"
         pulsar.write_text('#!/usr/bin/env bash\necho "$*" >> "$REPO_DIR/log"\n'

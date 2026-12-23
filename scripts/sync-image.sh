@@ -22,6 +22,8 @@ fi
 SCRIPT_NAME=sync-image
 PLACEMENT_NODES=""
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+# shellcheck source=interrupt.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
 case "${1:-}" in ""|-*) usage_die "image stage requires a spec ID; see ./pulsar image --help" ;; esac
 NAME="$1"; shift
 PULL=0 YES=0 PLAN=0 JSON=0 NODE_SELECTOR="" PULL_FALLBACK=0 EXPORT_TAG=""
@@ -238,7 +240,7 @@ inspect_staged_image() {
   local status=0
   report=$("$REPO_DIR/scripts/check-image.sh" "$NAME" "${placement[@]}" --json) || status=$?
   if [ -n "${_PULSAR_IMAGE_REVIEW:-}" ]; then
-    [ "$status" != 130 ] || exit 130
+    keep_interrupt "$status" || exit 130
     if [ "$status" = 0 ]; then
       printf '%s' "$report" | python3 "$REPO_DIR/scripts/image_review.py" "${reviewed[@]}" --complete >/dev/null \
         || die "the image transfer ran but the reviewed image or machines could not be verified"

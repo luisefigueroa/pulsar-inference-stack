@@ -5,6 +5,8 @@ set -euo pipefail
 SCRIPT_NAME=topology-ssh-trust
 # shellcheck disable=SC1091
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+# shellcheck source=interrupt.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
 
 MANIFEST_TOOL="$REPO_DIR/scripts/topology_manifest.py"
 TRUST_TOOL="$REPO_DIR/scripts/topology_ssh_trust.py"
@@ -228,7 +230,7 @@ cmd_enroll() {
     else
       local confirmation_rc=$?
       log "not enrolled"
-      [ "$confirmation_rc" -ne 130 ] || return 130
+      keep_interrupt "$confirmation_rc" || return 130
       return 0
     fi
   fi

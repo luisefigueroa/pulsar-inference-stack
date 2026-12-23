@@ -4,6 +4,8 @@
 set -euo pipefail
 # shellcheck source=lib.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+# shellcheck source=interrupt.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
 
 # This process owns the lock. Never trust a caller's descriptor number or
 # try to reacquire a lock a parent menu claims it holds.
@@ -46,11 +48,11 @@ for node in "${members[@]}"; do args+=(--node "$node"); done
 # still prevent any use of that output.
 rc=0 result=""
 inventory=$("$REPO_DIR/pulsar" inventory --json) || {
-  [ "$?" != 130 ] || exit 130
+  keep_interrupt || exit 130
   die "Nothing was stopped. Check cluster health and refresh the service list." 3
 }
 result=$(python3 -m scripts.stop_review "${args[@]}" "${approved[@]}" -- "$@" <<<"$inventory") || rc=$?
-[ "$rc" -ne 130 ] || exit 130
+keep_interrupt "$rc" || exit 130
 if [[ $rc != 0 || -z $result ]]; then
   # The review already identified the reason and any specific recovery.
   die "Nothing was stopped." 3
@@ -69,7 +71,7 @@ while IFS=$'\t' read -r step index id spec; do
     && meta=$(container_ownership_inspect_on_node "$index" "$id" </dev/null) \
     && container_all_candidate_is_safe "$meta" "$node_role" \
     && fields=$(container_ownership_fields "$meta") || {
-      [ "$?" != 130 ] || exit 130
+      keep_interrupt || exit 130
       die "Ownership changed for service [${spec:0:12}]. Nothing was stopped. Review again." 3
     }
   IFS=$'\t' read -r actual _ _ selected _ <<<"$fields"
@@ -95,14 +97,14 @@ while IFS=$'\t' read -r step index id spec reviewed_ids; do
       fi
       if [ "$rc" != 0 ]; then
         error_line "Removed $removed container(s). The result for [${spec:0:12}] on $(human_node_name "$index") is uncertain. Inspect the services before retrying."
-        [ "$rc" -ne 130 ] || exit 130
+        keep_interrupt "$rc" || exit 130
         exit 1
       fi
       removed=$((removed + 1))
       log "Removed container ${id:0:12} of service [${spec:0:12}] on $(human_node_name "$index")." ;;
     retire)
       retired=$(retire_recorded_plan "$id") && [ "$retired" != other ] || {
-        [ "$?" != 130 ] || exit 130
+        keep_interrupt || exit 130
         die "Removed $removed container(s). Check the launch record of service [${spec:0:12}] before retrying."
       } ;;
     *) die "Unexpected stop step. Inspect the services before retrying." ;;

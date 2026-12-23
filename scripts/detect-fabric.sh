@@ -6,6 +6,8 @@ set -euo pipefail
 SCRIPT_NAME=detect-fabric
 # shellcheck disable=SC1091
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+# shellcheck source=interrupt.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
 
 JSON=0
 WRITE=0
@@ -462,7 +464,7 @@ if [ "$YES" != 1 ]; then
   else
     confirmation_rc=$?
     log "aborted — topology not modified"
-    [ "$confirmation_rc" -ne 130 ] || exit 130
+    keep_interrupt "$confirmation_rc" || exit 130
     # Private guided-setup result; ordinary configure cancellation stays exit 0.
     [ "${_PULSAR_SETUP_CONFIGURE:-0}" != 1 ] || exit 125
     exit 0
