@@ -809,7 +809,6 @@ raise SystemExit(rc)
             (self.repo / "releases" / f"{extra['spec_id']}.json").write_bytes(pretty_json_bytes(extra))
         shell_root = self.root / "shell"; scripts = shell_root / "scripts"; scripts.mkdir(parents=True)
         shutil.copyfile(ROOT / "scripts/model-storage.sh", scripts / "model-storage.sh")
-        shutil.copyfile(ROOT / "scripts/interrupt.sh", scripts / "interrupt.sh")
         for name in ("with-connect-card.sh", "connect_card.py", "service-check.sh"):
             shutil.copy(ROOT / "scripts" / name, scripts / name)
         nodes = nodes or {"fixture-node": "fixture-host"}
@@ -1894,7 +1893,7 @@ emit_frame() {
         def storage(spec):
             shell = self.root / "shell"
             self.reviews = stop_runner(shell)
-            for name in ("models-menu.sh", "menu-settings.sh", "interrupt.sh"):
+            for name in ("models-menu.sh", "menu-settings.sh"):
                 shutil.copy(ROOT / "scripts" / name, shell / "scripts" / name)
             # Only the initial Storage selection is scripted. The file menu and review are real.
             (shell / "scripts/storage_overview.py").write_text(

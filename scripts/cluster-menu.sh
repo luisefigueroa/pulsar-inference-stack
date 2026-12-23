@@ -18,8 +18,6 @@ REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
 # shellcheck source=ui.sh
 . "$REPO_DIR/scripts/ui.sh"
-# shellcheck source=interrupt.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
 # The locations its Python helpers read, as ./pulsar commands read them (.env included).
 # shellcheck source=menu-settings.sh
 . "$REPO_DIR/scripts/menu-settings.sh"
@@ -80,7 +78,7 @@ settings_menu() {
 shown="" focus="" start=0
 while true; do
   # Membership forgotten or no longer readable: home offers setup instead.
-  output=$(FRAME_MARGIN=4 status frame 2>/dev/null) || { keep_interrupt || exit 130; exit 0; }
+  output=$(FRAME_MARGIN=4 status frame 2>/dev/null) || { [ "$?" != 130 ] || exit 130; exit 0; }
   header=${output%%$'\n'*}
   key=${header#key$'\t'}; review=${key#*$'\t'}; key=${key%%$'\t'*}
   if [ "$key" != "$shown" ]; then

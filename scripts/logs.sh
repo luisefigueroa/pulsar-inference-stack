@@ -44,8 +44,6 @@ done
 [ -z "$NODE" ] || [ -z "$RANK" ] || usage_error "use --node or --rank, not both"
 
 export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
-# shellcheck source=interrupt.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
 # shellcheck source=lib.sh
 . "$ROOT/scripts/lib.sh"
 load_cluster_topology || die "the saved cluster membership could not be read; run ./pulsar topology show"
@@ -211,7 +209,7 @@ for entry in "${found[@]}"; do
     reason=$(head -n 1 "$work/ssh.err" 2>/dev/null || true)
     error_line "$where could not be observed${reason:+ ($reason)}; its logs are unknown. Next: ./pulsar topology check"
     status=3
-  elif ! keep_interrupt "$rc" || [ "$rc" = 143 ]; then
+  elif [ "$rc" = 130 ] || [ "$rc" = 143 ]; then
     exit "$rc"
   elif [ "$rc" != 0 ]; then
     error_line "the logs of $where could not be read (docker exited $rc)"

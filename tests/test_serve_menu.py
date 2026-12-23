@@ -250,7 +250,6 @@ def build_root(root: Path, menus=("serve-menu.sh", "cluster-review.sh"), *, gum:
         (scripts / name).chmod(0o755)
     # The menus load it; with no lib.sh here it keeps root_environment's locations.
     shutil.copyfile(ROOT / "scripts" / "menu-settings.sh", scripts / "menu-settings.sh")
-    shutil.copyfile(ROOT / "scripts" / "interrupt.sh", scripts / "interrupt.sh")
     shutil.copy(ROOT / "scripts" / "service-check.sh", scripts / "service-check.sh")
     fixtures = root / "fixtures"
     fixtures.mkdir()
