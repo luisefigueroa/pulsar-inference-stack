@@ -8,6 +8,8 @@ Review [installation requirements](OPERATIONS.md#review-a-flare-installation) be
 
 ## Image identity
 
+[Public GHCR package](https://github.com/users/luisefigueroa/packages/container/package/pulsar-flare)
+
 | Object | Identifier |
 | --- | --- |
 | Image repository | `ghcr.io/luisefigueroa/pulsar-flare` |
