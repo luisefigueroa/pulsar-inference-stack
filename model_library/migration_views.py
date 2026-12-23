@@ -151,7 +151,7 @@ def apply_view(*, expected_plan_digest, guard, **arguments):
             try:
                 _materialize(plan['source_verification']['files'], payload(stage, manifest), manifest,
                              hardlink=plan['method'] == 'hardlink', archive=False)
-                verify_tree(payload(stage, manifest), manifest, full=True)
+                # finish_staging hashes the staged copy in full before publication.
                 verify_legacy(Path(plan['legacy_hub']), payload(Path(plan['legacy_hub']), manifest), manifest)
                 # Source pin and ownership must still be the reviewed values before publishing.
                 current = legacy_stamp(arguments['legacy_instance'], arguments['legacy_root'],

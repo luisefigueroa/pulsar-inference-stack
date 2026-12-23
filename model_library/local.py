@@ -94,8 +94,8 @@ def finish_staging(stage: Path, destination: Path, manifest: dict, *, archive: b
         atomic_json(stage / 'manifest.json', manifest, replace=False, private=not archive)
         rename_no_replace(stage, destination)
         final_path = payload(destination, manifest)
-        # The no-renameat2 fallback changes directory identities and therefore
-        # automatically performs a full scan, as does any other metadata drift.
+        # A changed directory identity or other metadata drift forces a full
+        # scan. The no-renameat2 fallback keeps identity, so reuse still applies.
         return verify_tree(final_path, manifest,
                            stamp={**checked, 'path': str(final_path)},
                            full=not reuse_verification)

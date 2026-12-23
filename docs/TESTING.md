@@ -117,7 +117,8 @@ ratios matter for the split.
 ## Existing regression coverage
 
 `scripts/selftest.sh` runs canonical-spec tests, standalone Stack subsystem
-tests, Python/Bash syntax checks, catalog checks, and publication privacy.
+tests, Python/Bash syntax checks, catalog checks, hash-ownership checks, and
+publication privacy.
 Use `shellcheck --severity=error` for affected shell scripts as well. Fixtures
 are synthetic and do not authorize real downloads or service mutations.
 

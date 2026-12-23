@@ -52,4 +52,5 @@ for base, dirs, files in os.walk(root):
 print('Python and shell syntax checks passed')
 PY
 python3 scripts/check-catalog.py --repo-root "$ROOT"
+python3 scripts/check_hash_ownership.py --repo-root "$ROOT"
 python3 scripts/check_publishable_privacy.py --repo-root "$ROOT"

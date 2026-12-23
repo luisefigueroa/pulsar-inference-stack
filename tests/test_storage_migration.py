@@ -277,6 +277,19 @@ class ViewMigrationTests(unittest.TestCase):
         plan = self.views_module.preview_view(**self.view_args)
         return self.views_module.apply_view(**self.view_args, expected_plan_digest=plan['plan_digest'], guard=guard or Mock())
 
+    def counted_view(self):
+        from tests.test_storage_integrity import record_hashes
+        methods, patches = record_hashes('model_library.local', 'model_library.migration_views')
+        with contextlib.ExitStack() as stack:
+            for active in patches:
+                stack.enter_context(active)
+            self.migrate_view()
+        return methods
+
+    def test_view_migration_hashes_the_staged_copy_once_before_publication(self):
+        # finish_staging hashes the staged copy in full before and after the rename.
+        self.assertEqual(self.counted_view(), ['sha256', 'sha256'])
+
     def test_pinned_view_retains_pin_and_new_purge_refuses_it(self):
         from model_library.planning import purge_plan
         original = self.stamp_file.read_bytes()
