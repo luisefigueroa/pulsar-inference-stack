@@ -5,8 +5,6 @@ REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
 # lib.sh supplies process/.env configuration; loading it performs no live checks.
-# shellcheck source=interrupt.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
 # shellcheck source=lib.sh
 . "$REPO_DIR/scripts/lib.sh"
 export PULSAR_MODEL_LIBRARY_DIR
@@ -46,7 +44,7 @@ select_node() {
   shift 2
   local -a names=() args=() ids=() labels=()
   local rows
-  require_cluster_nodes 1 >/dev/null || { keep_interrupt || return 130; return 2; }
+  require_cluster_nodes 1 >/dev/null || { [ "$?" != 130 ] || return 130; return 2; }
   for index in "${!CLUSTER_NODE_IDS[@]}"; do
     names+=("$(human_node_name "$index")")
     args+=(--node-name "${CLUSTER_NODE_IDS[$index]}=${names[$index]}")
@@ -150,7 +148,7 @@ check_running_services() {
   catalog_work || return 0
   captured="$CATALOG_WORK/inventory.next.json"
   spin "Checking running services on every machine…" "$REPO_DIR/pulsar" inventory --json >"$captured" || rc=$?
-  keep_interrupt "$rc" || { rm -f -- "$captured"; return 130; }
+  [ "$rc" -ne 130 ] || { rm -f -- "$captured"; return 130; }
   if [ "$rc" -eq 0 ] && printf '%s' "$catalog_json" | catalog_menu cards --live "$captured" >/dev/null; then
     mv -f -- "$captured" "$CATALOG_WORK/inventory.json"
     LIVE_FILE="$CATALOG_WORK/inventory.json" LIVE_REFRESHED=1
@@ -337,7 +335,7 @@ start_catalog_spec() {
     case "$rc" in
       0) allow=1 ;;
       1) ;;
-      *) rm -f "$blockers"; keep_interrupt "$rc" || return 130; return 0 ;;
+      *) rm -f "$blockers"; [ "$rc" != 130 ] || return 130; return 0 ;;
     esac
   fi
   if [ "$allow" = 0 ] && [ "$OPERATION_RC" -ne 0 ] && [ "$OPERATION_INTERRUPTED" -eq 0 ]; then
@@ -353,7 +351,7 @@ start_catalog_spec() {
   confirm_catalog_start start-memory "$spec" || {
     rc=$?
     echo 'Start was not retried.'
-    keep_interrupt "$rc" || return 130
+    [ "$rc" -ne 130 ] || return 130
     return 0
   }
   # The retry's own checks replace the refused attempt's.
@@ -376,7 +374,7 @@ ask_start() {
   shift 2
   confirm_catalog_start start "$spec" || {
     rc=$?
-    keep_interrupt "$rc" || return 130
+    [ "$rc" != 130 ] || return 130
     echo 'Nothing changed.'
     return 1
   }
@@ -477,7 +475,7 @@ start_choices() {
     title=""; kinds=(); labels=(); confs=(); names=(); notes=()
     rows=$(printf '%s' "$ROW_JSON" | catalog_menu start-choices --spec-id "$spec" \
       --archive-location "$(archive_location)" --blockers-file "$blockers" ${dry_run:+--dry-run} \
-      "${live[@]}" "${again[@]}" "${browse[@]}") || { keep_interrupt || return 130; return 0; }
+      "${live[@]}" "${again[@]}" "${browse[@]}") || { [ "$?" != 130 ] || return 130; return 0; }
     # Each line is KIND, a tab and a nonempty label; a stop-other line puts
     # the spec ID and the model, each followed by a tab, before its label.
     while IFS= read -r line; do
@@ -569,8 +567,7 @@ stop_from_catalog() {
   fi
   reviewed_stop "${source[@]}" "$action" "$spec" || rc=$?
   if [[ $rc != 1 || ${STOP_REVIEW_CHANGED:-0} = 1 ]]; then CATALOG_RAN=1; fi
-  keep_interrupt "$rc" || return 130
-  [ "$rc" != 1 ] || return 1
+  [[ $rc != 130 && $rc != 1 ]] || return "$rc"
   # reviewed_stop uses 2 for a possibly partial stop. Service outcomes
   # use the CLI codes, where 2 means rejection before any changes.
   [ "$rc" -ne 2 ] || rc=1
@@ -605,7 +602,7 @@ stop_other_service() {
     [ "$LIVE_REFRESHED" = 0 ] || scope=(--live "$LIVE_FILE")
     question=$(catalog_menu other-stop-question --conf "$conf" --served-name "$name" "${scope[@]}") || return 1
   fi
-  confirm "$question" no || { rc=$?; echo 'Nothing changed.'; keep_interrupt "$rc" || return 130; return 1; }
+  confirm "$question" no || { rc=$?; echo 'Nothing changed.'; [ "$rc" -ne 130 ] || return 130; return 1; }
   # run_operation stamps MENU_NODE on the stopped spec's outcome, which would
   # read as a one-node Stop of that spec; this Stop has no node.
   MENU_NODE=""
@@ -647,7 +644,7 @@ stage_catalog_image() {
   else
     rc=$?
     rm -f "$plan"
-    if ! keep_interrupt "$rc"; then
+    if [ "$rc" -eq 130 ]; then
       printf 'Image preview interrupted; staging was not requested. Review command output for cleanup status.\n'
     else
       report_outcome image-stage "$label" "$RECIPE_MODEL" "$rc" "" --preview \
@@ -660,7 +657,7 @@ stage_catalog_image() {
       --mode "$mode_name" "${names[@]}" || {
     rc=$?
     rm -f "$plan"
-    keep_interrupt "$rc" || return 130
+    [ "$rc" -ne 130 ] || return 130
     HOLD_SCREEN=1
     return 0
   }
@@ -678,7 +675,7 @@ stage_catalog_image() {
     approval=$(python3 -m scripts.image_review "${review[@]}" <"$plan") || {
       rc=$?
       rm -f "$plan"
-      keep_interrupt "$rc" || return 130
+      [ "$rc" -ne 130 ] || return 130
       HOLD_SCREEN=1
       return 0
     }
@@ -713,7 +710,7 @@ blocked_plan() {
   fi
   local rows
   rows=$(catalog list --json | catalog_menu blocked-choices --plan-file "$plan" "${browse[@]}") || {
-    keep_interrupt || return 130
+    [ "$?" != 130 ] || return 130
     rows=""
     printf '\nThe recovery choices could not be read. Review the plan again.\n' | python3 -m scripts.terminal_format --text
   }
@@ -737,7 +734,7 @@ blocked_plan() {
       PULSAR_CHOOSE_DEFAULT=$((${#labels[@]} + 1)) choose_index "Blocked plan" "$full" "${labels[@]}" "Back") \
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 1; }
     if [ "$choice" -eq 0 ]; then
-      page_output "" "${FULL_PREVIEW[@]}" "$plan" "$@" || { rc=$?; keep_interrupt "$rc" || return 130; }
+      page_output "" "${FULL_PREVIEW[@]}" "$plan" "$@" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
       continue
     fi
     choice=$((choice - 1))
@@ -747,7 +744,7 @@ blocked_plan() {
         if [ -n "${PULSAR_MENU_PARENT:-}" ]; then
           rc=0
           stop_from_catalog blocker "${specs[$choice]}" "$plan" || rc=$?
-          keep_interrupt "$rc" || return 130
+          [ "$rc" -ne 130 ] || return 130
           [ "$rc" -ne 1 ] || continue
           return 1
         fi
@@ -759,7 +756,7 @@ blocked_plan() {
         [ "$LIVE_REFRESHED" = 1 ] || LIVE_ARGS=()
         question=$(printf '%s' "$stop_row" \
           | catalog_menu confirm --spec-id "${specs[$choice]}" --action stop "${LIVE_ARGS[@]}") || continue
-        confirm "$question" no || { rc=$?; echo 'Nothing changed.'; keep_interrupt "$rc" || return 130; continue; }
+        confirm "$question" no || { rc=$?; echo 'Nothing changed.'; [ "$rc" -ne 130 ] || return 130; continue; }
         run_operation stop Stop "${specs[$choice]}" "${models[$choice]}" "$REPO_DIR/scripts/down.sh" "${specs[$choice]}"
         return 1 ;;
       inventory)
@@ -785,7 +782,7 @@ plan_and_confirm() {
   else
     rc=$?
     rm -f "$plan"
-    if ! keep_interrupt "$rc"; then
+    if [ "$rc" -eq 130 ]; then
       printf 'Preview interrupted; %s was not requested. Review command output for cleanup status.\n' "${label,,}"
       return 130
     else
@@ -801,7 +798,7 @@ plan_and_confirm() {
         ${MENU_SNAPSHOT:+--snapshot "$MENU_SNAPSHOT"}) || {
       rc=$?
       rm -f "$plan"
-      keep_interrupt "$rc" || return 130
+      [ "$rc" != 130 ] || return 130
       HOLD_SCREEN=1
       return 1
     }
@@ -819,12 +816,12 @@ plan_and_confirm() {
   summary=$(printf '%s' "$ROW_JSON" | catalog_menu preview "${plan_args[@]}") || rc=$?
   if [[ ( $rc != 0 && $rc != 3 ) || ! $summary =~ [^[:space:]] ]]; then
     # A failed summary can still be inspected. It cannot open a confirmation.
-    if keep_interrupt "$rc"; then
+    if [ "$rc" != 130 ]; then
       printf 'The summary is unavailable. Review the full plan below. Nothing changed.\n' >&2
       python3 -m model_library.render "${render_args[@]}" <"$plan" || rc=$?
     fi
     rm -f "$plan"
-    keep_interrupt "$rc" || return 130
+    [ "$rc" != 130 ] || return 130
     HOLD_SCREEN=1
     return 1
   fi
@@ -835,7 +832,7 @@ plan_and_confirm() {
     ${MENU_SNAPSHOT:+--snapshot "$MENU_SNAPSHOT"} ${MENU_NODE:+--node "$MENU_NODE"}) || rc=$?
   if [[ $rc != "$summary_rc" || ( $rc = 0 && ! $question =~ [^[:space:]] ) ]]; then
     rm -f "$plan"
-    keep_interrupt "$rc" || return 130
+    [ "$rc" != 130 ] || return 130
     printf 'The confirmation is incomplete. Nothing changed.\n' >&2
     HOLD_SCREEN=1
     return 1
@@ -861,7 +858,7 @@ plan_and_confirm() {
   rm -f "$plan"
   [ "$rc" -ne 0 ] || return 0
   echo 'Nothing changed.'
-  keep_interrupt "$rc" || return 130
+  [ "$rc" -ne 130 ] || return 130
   return 1
 }
 
@@ -887,7 +884,7 @@ perform_action() {
     [ "$spec" != "$CATALOG_SERVICE_SPEC" ] || reference="$CATALOG_SERVICE_FILE"
     CATALOG_RAN=1 rc=0
     page_output "Verifying the recorded launch on every serving machine…" \
-      "$REPO_DIR/scripts/service-check.sh" verify "$spec" "$reference" || { rc=$?; keep_interrupt "$rc" || return 130; }
+      "$REPO_DIR/scripts/service-check.sh" verify "$spec" "$reference" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
     HOLD_SCREEN=${PAGE_OUTPUT_IN_PLACE:-1}
     # Verification checks one launch. Suppress its old status without
     # losing other recipes' inventory or their individual Start and Stop results.
@@ -954,15 +951,15 @@ perform_action() {
       else
         page_output "Reading service logs…" "$REPO_DIR/pulsar" logs "$spec" || rc=$?
       fi
-      keep_interrupt "$rc" || return 130
+      [ "$rc" -ne 130 ] || return 130
       [ "$rc" = 0 ] || HOLD_SCREEN=1 ;;
     observe)
       page_output "Verifying the running service on every rank…" "$REPO_DIR/pulsar" observe "$spec" "${args[@]}" \
-        || { rc=$?; keep_interrupt "$rc" || return 130; HOLD_SCREEN=1; } ;;
+        || { rc=$?; [ "$rc" -ne 130 ] || return 130; HOLD_SCREEN=1; } ;;
     audit)
       page_output "Hashing every prepared file; this can take many minutes…" \
         "$REPO_DIR/pulsar" model info "$spec" --full "${args[@]}" \
-        || { rc=$?; keep_interrupt "$rc" || return 130; HOLD_SCREEN=1; } ;;
+        || { rc=$?; [ "$rc" -ne 130 ] || return 130; HOLD_SCREEN=1; } ;;
     start)
       rc=0
       ask_start "$label" "$spec" "${args[@]}" || rc=$?
@@ -1029,8 +1026,8 @@ compare_catalog_spec() {
   if [ "$BROWSE_PAGE" = 1 ]; then caption="Compare recipes"; details="View recipe"; fi
   local -a ids=() labels=() options=()
   [ "$BROWSE_PAGE" = 0 ] || options+=(--browse)
-  result=$(catalog list --json) || { keep_interrupt || return 130; return 0; }
-  rows=$(printf '%s' "$result" | catalog_menu cards --compare-with "$spec" "${options[@]}") || { keep_interrupt || return 130; return 0; }
+  result=$(catalog list --json) || { [ "$?" != 130 ] || return 130; return 0; }
+  rows=$(printf '%s' "$result" | catalog_menu cards --compare-with "$spec" "${options[@]}") || { [ "$?" != 130 ] || return 130; return 0; }
   read_cards <<<"$rows"
   ids=("${CARD_IDS[@]}") labels=("${CARD_OPTIONS[@]}")
   if [ "${#ids[@]}" -eq 0 ]; then
@@ -1043,7 +1040,7 @@ compare_catalog_spec() {
   [ "$index" -lt "${#ids[@]}" ] || return 0
   recipe_report bash -c 'printf "Selected spec: %s\nCompared with: %s\n\n" "$1" "$2"; shift 2; exec "$@"' _ \
     "$spec" "${ids[$index]}" "$REPO_DIR/pulsar" spec compare --before "$REPO_DIR/releases/$spec.json" \
-    --after "$REPO_DIR/releases/${ids[$index]}.json" || { rc=$?; keep_interrupt "$rc" || return 130; }
+    --after "$REPO_DIR/releases/${ids[$index]}.json" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
 }
 
 # operation_label CHOICE — the operation's name in a recipe choice, without
@@ -1106,7 +1103,7 @@ load_recipe_view() {
       --repo-root "$REPO_DIR" --archive-location "$(archive_location)" "$@" "${LIVE_ARGS[@]}" \
       ${LAST_RESULT[$spec]:+--after "${LAST_RESULT[$spec]}"} ${LAST_AT[$spec]:+--after-at "${LAST_AT[$spec]}"}) || rc=$?
   fi
-  keep_interrupt "$rc" || return 130
+  [ "$rc" != 130 ] || return 130
   if [[ $rc = 0 && $VIEW = recipe$'\t'*$'\nheader\t'*$'\ncomplete\t'"$spec" ]]; then return 0; fi
   printf 'Pulsar could not read the selected recipe.\n' >&2
   if [ "$BROWSE_PAGE" = 1 ]; then wait_continue "Recipe unavailable" || return $?; fi
@@ -1244,15 +1241,15 @@ recipe_menu() {
         [[ $rc != 90 && $rc != 130 ]] || return "$rc"
         [ "$rc" = 1 ] || focus="" ;;
       details)
-        recipe_report python3 -m model_library.catalog show "$spec" || { rc=$?; keep_interrupt "$rc" || return 130; } ;;
+        recipe_report python3 -m model_library.catalog show "$spec" || { rc=$?; [ "$rc" -ne 130 ] || return 130; } ;;
       results)
         if [ "$reference" = 1 ]; then
           recipe_report bash -c '
             printf "Modified recipe. Published results are for the selected catalog spec only.\n\n" \
               | python3 -m scripts.terminal_format --text || exit $?
-            exec python3 -m model_library.catalog results "$1"' _ "$spec" || { rc=$?; keep_interrupt "$rc" || return 130; }
+            exec python3 -m model_library.catalog results "$1"' _ "$spec" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
         else
-          recipe_report python3 -m model_library.catalog results "$spec" || { rc=$?; keep_interrupt "$rc" || return 130; }
+          recipe_report python3 -m model_library.catalog results "$spec" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
         fi ;;
       compare) compare_catalog_spec "$spec" "$path" || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; } ;;
       *) return 0 ;;
@@ -1349,7 +1346,7 @@ browse() {
       files)
         PULSAR_MENU_PARENT="$path" free_disk_space || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; } ;;
       legend)
-        page_output "" "$REPO_DIR/pulsar" help labels || { rc=$?; keep_interrupt "$rc" || return 130; } ;;
+        page_output "" "$REPO_DIR/pulsar" help labels || { rc=$?; [ "$rc" -ne 130 ] || return 130; } ;;
       *) return 0 ;;
     esac
   done
@@ -1413,7 +1410,7 @@ files_snapshot_menu() {
   local snapshot="$1" index rc spec label prefix path="$2" start="" records
   local -a specs=() labels=() prefixes=()
   page_output "" python3 -m model_library.file_inventory render "${file_options[@]}" --file "$CATALOG_WORK/files.json" --snapshot "$snapshot" \
-    || { rc=$?; keep_interrupt "$rc" || return 130; return 0; }
+    || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
   records=$(file_inventory recipes "${file_options[@]}" --file "$CATALOG_WORK/files.json" --snapshot "$snapshot") || return $?
   while IFS=$'\t' read -r spec label prefix; do
     [ -n "$spec" ] || continue
@@ -1456,7 +1453,7 @@ free_disk_space() {
     rc=0
     spin "Checking model files on every machine…" "$REPO_DIR/pulsar" model files --json \
       >"$CATALOG_WORK/files.json" || rc=$?
-    keep_interrupt "$rc" || return 130
+    [ "$rc" -ne 130 ] || return 130
     if [ "$rc" -ne 0 ]; then
       file_inventory render --file "$CATALOG_WORK/files.json" || :
       python3 -m scripts.terminal_format --status fail "Not observed" \
@@ -1470,11 +1467,11 @@ free_disk_space() {
     rc=0
     spin "Reading storage budgets…" bash -c '"$@" 2>"$0"' "$CATALOG_WORK/budget.err" \
       "$REPO_DIR/pulsar" model budget --json >"$CATALOG_WORK/budget.json" || rc=$?
-    keep_interrupt "$rc" || return 130
+    [ "$rc" -ne 130 ] || return 130
     while true; do
       page_output "" python3 -m model_library.file_inventory render "${file_options[@]}" --file "$CATALOG_WORK/files.json" --menu \
         --budget "$CATALOG_WORK/budget.json" \
-        || { rc=$?; keep_interrupt "$rc" || return 130; return 0; }
+        || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
       ids=(); labels=(); prefixes=()
       records=$(file_inventory choices "${file_options[@]}" --file "$CATALOG_WORK/files.json") || return $?
       while IFS=$'\t' read -r snapshot label prefix; do

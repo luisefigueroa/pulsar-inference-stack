@@ -471,7 +471,7 @@ class Runner(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         scripts = self.root / "scripts"
         scripts.mkdir()
-        for name in ("cluster-overview.sh", "cluster_overview.py", "interrupt.sh"):
+        for name in ("cluster-overview.sh", "cluster_overview.py"):
             shutil.copyfile(ROOT / "scripts" / name, scripts / name)
         (scripts / "ui.sh").write_text(r'''
 require_gum() { :; }
@@ -700,7 +700,7 @@ class BundledGumCheck(test_ui_confirm.BundledGum):
         # modules come from this checkout through PYTHONPATH.
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (self.root / "scripts").mkdir()
-        for name in ("cluster-overview.sh", "cluster_overview.py", "ui.sh", "interrupt.sh"):
+        for name in ("cluster-overview.sh", "cluster_overview.py", "ui.sh"):
             shutil.copy2(ROOT / "scripts" / name, self.root / "scripts" / name)
         fixtures = self.root / "fixtures"
         fixtures.mkdir()

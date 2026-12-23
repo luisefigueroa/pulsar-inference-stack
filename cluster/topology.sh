@@ -9,8 +9,6 @@ _PULSAR_CLUSTER_TOPOLOGY=1
 
 _topology_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _topology_repo="$(cd "$_topology_dir/.." && pwd)"
-# shellcheck source=../scripts/interrupt.sh
-. "$_topology_dir/../scripts/interrupt.sh"
 
 CLUSTER_TOPOLOGY_FILE="${CLUSTER_TOPOLOGY_FILE:-$_topology_repo/.cluster-topology.json}"
 # Python renderers name nodes from the same saved membership.
@@ -80,7 +78,7 @@ load_cluster_topology() {
 
   local rows
   rows=$(python3 "$_topology_repo/scripts/topology_manifest.py" rows "$CLUSTER_TOPOLOGY_FILE") || {
-    keep_interrupt || return 130
+    [ "$?" != 130 ] || return 130
     echo "topology: invalid manifest $CLUSTER_TOPOLOGY_FILE" >&2
     return 1
   }
@@ -133,7 +131,7 @@ load_cluster_topology() {
     python3 "$_topology_repo/scripts/topology_manifest.py" \
         validate-ssh-config "$CLUSTER_TOPOLOGY_FILE" \
         "$CLUSTER_SSH_CONFIG_FILE" || {
-      keep_interrupt || return 130
+      [ "$?" != 130 ] || return 130
       echo "topology: trusted SSH configuration is unavailable or stale" >&2
       return 1
     }

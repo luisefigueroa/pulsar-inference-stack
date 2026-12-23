@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 # Internal operation helpers; sourced by model-library.sh only.
 
-# shellcheck source=interrupt.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
-
 archive_record_failure() {
   local verified="$1"
   printf '%s' "$verified" | python3 -c '
@@ -171,10 +168,10 @@ restore_model() {
       destination_root=$(json_fields "$roots" home_root)
       if [ -n "$destination_root" ]; then
         space=$(model_node "$rank" "$(model_node_request space path "$destination_root")") \
-          || { rc=$?; keep_interrupt "$rc" || return 130; space=null; }
+          || { rc=$?; [ "$rc" -ne 130 ] || return 130; space=null; }
       fi
     else
-      rc=$?; keep_interrupt "$rc" || return 130
+      rc=$?; [ "$rc" -ne 130 ] || return 130
     fi
     result=$(model_json kind pulsar-restore-plan snapshot_manifest_id "$MANIFEST_ID" \
       total_bytes: "$(json_fields "$MANIFEST_JSON" total_bytes)" file_count: "$(json_fields "$MANIFEST_JSON" file_count)" \

@@ -28,8 +28,6 @@ case "${1:-}" in
 esac
 # shellcheck source=ui.sh
 . "$REPO_DIR/scripts/ui.sh"
-# shellcheck source=interrupt.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
 # The locations its Python helpers read, as ./pulsar commands read them (.env included).
 # shellcheck source=menu-settings.sh
 . "$REPO_DIR/scripts/menu-settings.sh"
@@ -51,7 +49,7 @@ saved_id() {
 }
 
 unconfirmed_save() {
-  keep_interrupt "$1" || return 130
+  [ "$1" != 130 ] || return 130
   printf '\nThe save could not be verified. Check membership before recording SSH identities.\n'
   wait_continue "Check membership" || return $?
   return 1
@@ -61,13 +59,13 @@ unconfirmed_save() {
 save() {
   local before after rc=0 nodes
   before=$(saved_id) || {
-    keep_interrupt || return 130
+    [ "$?" != 130 ] || return 130
     printf '\nSaved membership is unavailable. No change was requested.\n'
     wait_continue "Check membership" || return $?
     return 1
   }
   _PULSAR_SETUP_CONFIGURE=1 "$REPO_DIR/pulsar" topology configure "$@" || rc=$?
-  keep_interrupt "$rc" || return 130
+  [ "$rc" -ne 130 ] || return 130
   if [ "$rc" = 125 ]; then
     # A different writer may have changed the file while the prompt was open.
     printf '\nSave cancelled.\n'
@@ -89,7 +87,7 @@ save() {
     printf '\nThe cluster is saved. Next, Pulsar records each node'"'"'s SSH identity; it shows the fingerprints and asks first.\n'
     rc=0
     "$REPO_DIR/pulsar" ssh-trust enroll || rc=$?
-    keep_interrupt "$rc" || return 130
+    [ "$rc" -ne 130 ] || return 130
     if [ "$rc" -ne 0 ]; then
       printf '\n✗ The SSH identities were not recorded; the reason is above. Choose Check cluster health to see what is left.\n'
     fi
@@ -110,7 +108,7 @@ if [[ -n ${PULSAR_MENU_PARENT:-} && ${#SERVE[@]} = 0 ]]; then
 fi
 
 choices=$(status review --choices --with-key "${SERVE[@]}") || {
-  keep_interrupt || exit 130
+  [ "$?" != 130 ] || exit 130
   printf 'Recovery choices unavailable. No further action taken.\n' >&2
   exit 1
 }
@@ -133,12 +131,12 @@ done <<<"$choices"
 columns=$(_ui_terminal_columns) || columns=""
 rc=0
 screen=$(status review --reviewed "$reviewed" "${SERVE[@]}" ${columns:+--width "$columns"}) || rc=$?
-keep_interrupt "$rc" || exit 130
+[ "$rc" -ne 130 ] || exit 130
 [ "$rc" -eq 0 ] || { printf '✗ The review could not be shown; review the error above.\n'; exit 1; }
 lines=$(printf '%s\n' "$screen" | wc -l)
 if rows=$(_ui_terminal_rows) && [ $((lines + 1 + ${#labels[@]} + home_rows + 5)) -gt "$rows" ]; then
   page_output "" python3 -m scripts.cluster_status review --reviewed "$reviewed" "${SERVE[@]}" --repo-root "$REPO_DIR" || rc=$?
-  keep_interrupt "$rc" || exit 130
+  [ "$rc" -ne 130 ] || exit 130
   [ "$rc" -eq 0 ] || { printf '✗ The review could not be shown; review the error above.\n'; exit 1; }
 else
   printf '\n%s\n' "$screen"
