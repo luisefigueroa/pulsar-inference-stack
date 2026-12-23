@@ -21,9 +21,9 @@ HELP
 fi
 SCRIPT_NAME=sync-image
 PLACEMENT_NODES=""
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 # shellcheck source=interrupt.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 case "${1:-}" in ""|-*) usage_die "image stage requires a spec ID; see ./pulsar image --help" ;; esac
 NAME="$1"; shift
 PULL=0 YES=0 PLAN=0 JSON=0 NODE_SELECTOR="" PULL_FALLBACK=0 EXPORT_TAG=""

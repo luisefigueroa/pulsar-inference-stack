@@ -1287,7 +1287,8 @@ exec bash scripts/model-storage.sh menu
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (root / "scripts").mkdir()
         (root / "releases").mkdir()
-        for name in ("pulsar", "scripts/model-storage.sh", "scripts/ui.sh", "scripts/document_cli.py"):
+        for name in ("pulsar", "scripts/model-storage.sh", "scripts/ui.sh",
+                     "scripts/document_cli.py", "scripts/interrupt.sh"):
             shutil.copy2(ROOT / name, root / name)
         (root / "scripts/lib.sh").write_text(":\n")
         shutil.copytree(ROOT / "model_library", root / "model_library", ignore=shutil.ignore_patterns("__pycache__"))

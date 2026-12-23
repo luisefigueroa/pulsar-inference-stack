@@ -24,9 +24,9 @@ case "${1:-}" in
     echo "error: stop requires a spec ID or --all" >&2
     exit "${PULSAR_USAGE_EXIT:-2}" ;;
 esac
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 # shellcheck source=interrupt.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 YES=0
 case "$1" in --yes|-y) YES=1; shift ;; esac
 [ $# -gt 0 ] || usage_die "stop requires a spec ID or --all"

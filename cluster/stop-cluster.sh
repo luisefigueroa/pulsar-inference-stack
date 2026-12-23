@@ -3,13 +3,14 @@
 #   cluster/stop-cluster.sh SPEC_ID|--all
 set -euo pipefail
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+_stop_cluster_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$_stop_cluster_dir/.." && pwd)"
+# shellcheck source=../scripts/interrupt.sh
+. "$_stop_cluster_dir/../scripts/interrupt.sh"
 cd "$REPO_DIR"
 SCRIPT_NAME=stop
 # shellcheck disable=SC1091
 . "$REPO_DIR/scripts/lib.sh"
-# shellcheck source=../scripts/interrupt.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../scripts/interrupt.sh"
 
 ARG="${1:-}"
 [ -n "$ARG" ] || { echo "usage: $0 SPEC_ID|--all" >&2; exit 2; }

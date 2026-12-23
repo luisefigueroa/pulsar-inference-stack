@@ -10,7 +10,7 @@ _PULSAR_CLUSTER_TOPOLOGY=1
 _topology_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _topology_repo="$(cd "$_topology_dir/.." && pwd)"
 # shellcheck source=../scripts/interrupt.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../scripts/interrupt.sh"
+. "$_topology_dir/../scripts/interrupt.sh"
 
 CLUSTER_TOPOLOGY_FILE="${CLUSTER_TOPOLOGY_FILE:-$_topology_repo/.cluster-topology.json}"
 # Python renderers name nodes from the same saved membership.

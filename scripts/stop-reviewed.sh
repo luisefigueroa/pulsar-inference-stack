@@ -2,10 +2,10 @@
 # Internal TUI stop. Preview has no lock. Apply receives a fingerprint, never
 # a list to sweep. Only a fresh match under the lifecycle lock emits steps.
 set -euo pipefail
-# shellcheck source=lib.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 # shellcheck source=interrupt.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
+# shellcheck source=lib.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
 # This process owns the lock. Never trust a caller's descriptor number or
 # try to reacquire a lock a parent menu claims it holds.

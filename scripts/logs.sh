@@ -44,10 +44,10 @@ done
 [ -z "$NODE" ] || [ -z "$RANK" ] || usage_error "use --node or --rank, not both"
 
 export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
-# shellcheck source=lib.sh
-. "$ROOT/scripts/lib.sh"
 # shellcheck source=interrupt.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
+# shellcheck source=lib.sh
+. "$ROOT/scripts/lib.sh"
 load_cluster_topology || die "the saved cluster membership could not be read; run ./pulsar topology show"
 
 spec_ref="${SPEC:0:12}"

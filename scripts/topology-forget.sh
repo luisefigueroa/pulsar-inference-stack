@@ -40,10 +40,10 @@ if [ "${PULSAR_SELFTEST:-0}" = 1 ]; then
   done
 fi
 
-# shellcheck disable=SC1091
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 # shellcheck source=interrupt.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
+# shellcheck disable=SC1091
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
 if [ "$PLAN" = 0 ] && [ "$YES" = 0 ]; then
   # The question draws with Gum; check before asking any node.

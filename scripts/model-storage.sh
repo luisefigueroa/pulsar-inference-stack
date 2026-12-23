@@ -5,10 +5,10 @@ REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
 # lib.sh supplies process/.env configuration; loading it performs no live checks.
-# shellcheck source=lib.sh
-. "$REPO_DIR/scripts/lib.sh"
 # shellcheck source=interrupt.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
+# shellcheck source=lib.sh
+. "$REPO_DIR/scripts/lib.sh"
 export PULSAR_MODEL_LIBRARY_DIR
 BROWSE_PAGE=0
 if [[ -n ${PULSAR_MENU_PARENT:-} && ${PULSAR_CATALOG_BROWSE:-0} = 1 ]]; then BROWSE_PAGE=1; fi

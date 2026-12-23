@@ -4,10 +4,10 @@
 set -euo pipefail
 # shellcheck disable=SC2034  # read by lib.sh log/warn/die
 SCRIPT_NAME=detect-fabric
-# shellcheck disable=SC1091
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 # shellcheck source=interrupt.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
+# shellcheck disable=SC1091
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
 JSON=0
 WRITE=0

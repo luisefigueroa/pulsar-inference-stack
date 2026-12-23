@@ -3,10 +3,10 @@
 set -euo pipefail
 # shellcheck disable=SC2034 # consumed by lib.sh diagnostics
 SCRIPT_NAME=topology-ssh-trust
-# shellcheck disable=SC1091
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 # shellcheck source=interrupt.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
+# shellcheck disable=SC1091
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
 MANIFEST_TOOL="$REPO_DIR/scripts/topology_manifest.py"
 TRUST_TOOL="$REPO_DIR/scripts/topology_ssh_trust.py"

@@ -55,7 +55,7 @@ fi
 # shellcheck disable=SC1091
 . "$REPO_DIR/cluster/cluster-env.sh"
 # shellcheck source=interrupt.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
+. "$_scripts_dir/interrupt.sh"
 
 VLLM_IMAGE_MAINLINE="${VLLM_IMAGE_MAINLINE:-vllm/vllm-openai:v0.26.0}"
 HF_CACHE="${HF_CACHE:-$HOME/.cache/huggingface}"

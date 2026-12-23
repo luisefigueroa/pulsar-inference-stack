@@ -25,6 +25,10 @@ PROCESS_MENU_READ = re.compile(
 KEEP_INTERRUPT_DEF = re.compile(r'^keep_interrupt\(\)', re.M)
 KEEP_INTERRUPT_CALL = re.compile(r'\bkeep_interrupt\b')
 SOURCE_INTERRUPT = re.compile(r'(?:^|\s)(?:source|\.)\s+.*interrupt\.sh')
+SOURCE_LIB = re.compile(r'(?:^|\s)(?:source|\.)\s+.*(?:^|/)lib\.sh(?:["\s]|$)')
+SCRIPT_CD = re.compile(r'^cd\s')
+BASH_SOURCE_INTERRUPT = re.compile(
+    r'(?:^|\s)(?:source|\.)\s+.*BASH_SOURCE.*interrupt\.sh')
 REPO_INTERRUPT = re.compile(
     r'(?:^|\s)(?:source|\.)\s+"\$(?:REPO_DIR|STACK_ROOT|ROOT)/scripts/interrupt\.sh"'
 )
@@ -43,6 +47,7 @@ def shell_files(root: Path) -> list[Path]:
 
 def check_file(path: Path, relative: str) -> None:
     text = path.read_text()
+    directory_changed = False
     for number, line in enumerate(text.splitlines(), 1):
         stripped = line.lstrip()
         if stripped.startswith('#'):
@@ -53,6 +58,11 @@ def check_file(path: Path, relative: str) -> None:
             raise MenuInterruptError(
                 f'{relative}:{number}: source interrupt.sh from this script\'s '
                 f'directory; tests run checkout scripts with a fixture REPO_DIR')
+        if BASH_SOURCE_INTERRUPT.search(line) and directory_changed:
+            raise MenuInterruptError(
+                f'{relative}:{number}: resolve interrupt.sh before changing '
+                f'directory or sourcing lib.sh; a later relative BASH_SOURCE '
+                f'path can miss the helper')
         if PROCESS_MENU_READ.search(line):
             raise MenuInterruptError(
                 f'{relative}:{number}: read menu command output into a variable '
@@ -65,6 +75,8 @@ def check_file(path: Path, relative: str) -> None:
                 f'{relative}:{number}: use keep_interrupt instead of testing '
                 f'exit status against 130; keep_interrupt preserves Ctrl-C '
                 f'without a copy-pasted status check')
+        if SCRIPT_CD.search(stripped) or SOURCE_LIB.search(line):
+            directory_changed = True
     if relative != 'scripts/interrupt.sh' and KEEP_INTERRUPT_CALL.search(text):
         sourced = False
         for line in text.splitlines():

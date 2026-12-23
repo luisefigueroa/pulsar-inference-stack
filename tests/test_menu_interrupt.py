@@ -70,13 +70,45 @@ bash -c 'exit 130' || { keep_interrupt || printf 'from_130\n'; }
         with self.assertRaisesRegex(checker.MenuInterruptError, 'fixture REPO_DIR'):
             checker.check(self.root)
 
+    def test_resolving_interrupt_after_lib_sh_is_refused(self):
+        path = self.root / 'scripts/down.sh'
+        text = path.read_text()
+        source = '. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"\n'
+        lib = '. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"\n'
+        path.write_text(text.replace(source + lib, lib + source, 1))
+        with self.assertRaisesRegex(checker.MenuInterruptError, 'before changing'):
+            checker.check(self.root)
+
+    def test_relative_launch_from_a_parent_directory_finds_the_helper(self):
+        parent = ROOT.parent
+        relative = ROOT.name
+        sourced = subprocess.run(
+            ['bash', '-c',
+             f'set -euo pipefail; . {relative}/scripts/lib.sh; keep_interrupt 0'],
+            cwd=parent, text=True, capture_output=True)
+        self.assertEqual(sourced.returncode, 0, sourced.stderr)
+        stopped = subprocess.run(
+            ['bash', f'{relative}/cluster/stop-cluster.sh'],
+            cwd=parent, text=True, capture_output=True)
+        self.assertEqual(stopped.returncode, 2, stopped.stderr)
+        self.assertNotIn('interrupt.sh', stopped.stderr)
+
     def test_historical_menu_scripts_fail_the_check(self):
-        for relative in ('scripts/services-menu.sh', 'scripts/models-menu.sh',
-                         'scripts/model-storage.sh'):
+        # Past menus from before keep_interrupt: process-substitution reads and
+        # copy-pasted 130 checks. Keep the proof independent of Git history so a
+        # shallow CI checkout still runs it.
+        historical = {
+            'scripts/services-menu.sh':
+                '  mapfile -t COMMAND < <(view command --conf "$conf" --action check)\n'
+                '  [ "$rc" -ne 130 ] || return 130\n',
+            'scripts/models-menu.sh':
+                '    [ "$?" != 130 ] || return 130\n',
+            'scripts/model-storage.sh':
+                '  require_cluster_nodes 1 >/dev/null || { [ "$?" != 130 ] || return 130; return 2; }\n',
+        }
+        for relative, snippet in historical.items():
             with self.subTest(relative=relative):
-                historical = subprocess.check_output(
-                    ['git', '-C', str(ROOT), 'show', f'9d9a1d4^:{relative}'], text=True)
-                (self.root / relative).write_text(historical)
+                (self.root / relative).write_text(snippet)
                 with self.assertRaisesRegex(checker.MenuInterruptError,
                                             'process substitution|keep_interrupt'):
                     checker.check(self.root)
