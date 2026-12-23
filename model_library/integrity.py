@@ -18,6 +18,7 @@ import tempfile
 from typing import Any, Iterator
 
 from release_spec import build_snapshot_manifest, pretty_json_bytes
+from . import node_timing
 
 
 class StorageError(ValueError):
@@ -167,8 +168,9 @@ def verify_tree(path: str | Path, manifest: dict, *, stamp: dict | None = None,
                 with file_at(fd, item['path']) as source:
                     before = metadata(os.fstat(source))
                     digest = hashlib.sha256()
-                    while chunk := os.read(source, 4 * 1024 * 1024):
-                        digest.update(chunk)
+                    with node_timing.hashing(item['size']):
+                        while chunk := os.read(source, 4 * 1024 * 1024):
+                            digest.update(chunk)
                     if before != metadata(os.fstat(source)) or before != fingerprints[item['path']]:
                         raise StorageError(f"snapshot changed during verification: {item['path']}")
                     if digest.hexdigest() != item['sha256']:

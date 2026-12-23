@@ -24,6 +24,7 @@ if options.bootstrap:
     from model_library.verification_process import BOOTSTRAP
     print(BOOTSTRAP)
     raise SystemExit(0)
+from model_library import node_timing
 request=json.load(sys.stdin)
 data=io.BytesIO()
 with zipfile.ZipFile(data,'w',compression=zipfile.ZIP_DEFLATED) as bundle:
@@ -37,11 +38,15 @@ encoded=base64.b64encode(data.getvalue()).decode('ascii')
 argument=base64.b64encode(json.dumps(request,separators=(',',':')).encode()).decode('ascii')
 # No code or shell fragments are taken from request fields. Temporary extraction
 # carries code only; model bytes always use explicitly selected storage roots.
-print('import base64,io,json,pathlib,sys,tempfile\n'
+# A timing trace asks a supervised program for its working and hashing time.
+timed=options.supervised and node_timing.tracing()
+print(('import time\n_pulsar_started=time.monotonic_ns()\n' if timed else '')
+      + 'import base64,io,json,pathlib,sys,tempfile\n'
       'with tempfile.TemporaryDirectory(prefix="pulsar-node-") as work:\n'
       ' p=pathlib.Path(work)/"modules.zip"\n'
       f' p.write_bytes(base64.b64decode({encoded!r}))\n'
       ' sys.path.insert(0,str(p))\n'
+      + (' from model_library import node_timing\n node_timing.begin(_pulsar_started)\n' if timed else '') +
       ' from model_library.node import main\n'
       f' sys.stdin=io.StringIO(base64.b64decode({argument!r}).decode())\n'
       + (' from model_library.verification_process import supervise_node\n'

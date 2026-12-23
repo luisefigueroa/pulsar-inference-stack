@@ -10,8 +10,9 @@ Workbench owns public benchmark harnesses, workload execution, grading,
 benchmark-specific skills and report authoring. Stack retains canonical baseline
 policy/evidence validation and public result views. Do not move benchmark
 orchestration into Stack or make its public operations depend on private tools.
-Preserve published evidence and reports already bound by provenance manifests;
-benchmark reorganization does not relabel their historical results.
+This is about model benchmarks: scripts that time Stack's own commands stay in
+Stack. Preserve published evidence and reports already bound by provenance
+manifests; benchmark reorganization does not relabel their historical results.
 
 ## Implementation boundaries
 

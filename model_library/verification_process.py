@@ -20,6 +20,8 @@ import sys
 import tempfile
 import time
 
+from . import node_timing
+
 HEARTBEAT_SECONDS = 2.0
 LEASE_SECONDS = 30.0
 GRACE_SECONDS = 2.0
@@ -245,6 +247,7 @@ def supervise_node(main, control_fd, token, *, lease=LEASE_SECONDS, grace=GRACE_
                 os.close(control_fd)
                 os.write(ready_write, b'1'); os.close(ready_write)
                 rc = main()
+                node_timing.report(token)
                 sys.stdout.flush(); sys.stderr.flush()
                 os._exit(rc or 0)
             except BaseException:
@@ -357,6 +360,7 @@ def run_transport(command, program, *, owners=(), heartbeat=HEARTBEAT_SECONDS):
         marker = f'pulsar-verifier:{token}:'
         receipts = [line[len(marker):] for line in diagnostic.splitlines() if line.startswith(marker)]
         diagnostic = '\n'.join(line for line in diagnostic.splitlines() if not line.startswith(marker))
+        node_timing.forward(process.pid, receipts)
         confirmed = any(value in ('confirmed','cancelled') for value in receipts)
         interrupted = reason not in (None,'control channel closed') or 'cancelled' in receipts
         state = 'confirmed'
