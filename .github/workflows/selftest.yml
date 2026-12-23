@@ -88,3 +88,28 @@ jobs:
         run: |
           echo "checks: $CHECKS, tests: $TESTS"
           [ "$CHECKS" = success ] && [ "$TESTS" = success ]
+  # Four containers that talk over real SSH. Test discovery leaves these tests
+  # out, so no shard runs them.
+  ssh-containers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test power loss, killed SSH sessions and a split network
+        env:
+          # Fail instead of skipping when Docker cannot be used here.
+          PULSAR_REQUIRE_CONTAINER_TESTS: '1'
+        run: python3 -m unittest -v tests.ssh_container_tests
+      - name: Require that the run removed everything it created
+        if: ${{ !cancelled() }}
+        run: |
+          label=io.pulsar.test.ssh-containers.run
+          left=$(docker ps -aq --filter "label=$label"
+                 docker network ls -q --filter "label=$label"
+                 docker image ls -q --filter "label=$label")
+          [ -z "$left" ] || { echo "left behind: $left"; exit 1; }
