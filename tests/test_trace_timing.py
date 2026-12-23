@@ -1,4 +1,5 @@
 """The timing trace changes no output, status or process, and names nothing private."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 
@@ -220,17 +222,96 @@ python3 -c 'import os,signal; os.kill(os.getpid(), signal.SIGTERM)'; echo $?
         self.assert_cleaned()
 
 
+    def test_a_program_that_outlives_the_command_keeps_its_tools(self):
+        late = 'python3 -c pass; sleep 2; python3 -c pass; echo $? >"$DONE"'
+        cases = {"subshell of the command": f"( {late} )",
+                 "subshell of a program": f"bash -c '( {late} ) & sleep .5'",
+                 # This one starts after the trace was written.
+                 "program of a program": """bash -c 'sleep 1.5; bash -c "$LATE" & sleep .5'"""}
+        for name, body in cases.items():
+            with self.subTest(name):
+                done = self.root / "done"
+                done.unlink(missing_ok=True)
+                self.trace.unlink(missing_ok=True)
+                result = self.traced_shell(f"{body} >/dev/null 2>&1 & disown; sleep .2", DONE=str(done), LATE=late)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.wait_for(done)
+                self.assertEqual(done.read_text(), "0\n")
+                self.assertLess(traces(self.trace)[0]["elapsed_ms"], 1500)
+                self.assert_cleaned()
+
+    def wait_for(self, path):
+        limit = time.monotonic() + 30
+        while not (path.exists() and path.read_text()) and time.monotonic() < limit:
+            time.sleep(.05)
+        self.assertTrue(path.exists() and path.read_text(), "the program did not finish")
+
     def test_a_program_that_outlives_the_command_can_start_many_others(self):
         done = self.root / "done"
-        # Each start reports about 900 characters, so 200 of them are more than the pipe holds.
-        result = self.traced_shell(f"""bash -c 'sleep 1.5; for ((i=0; i<200; i++)); do bash /{"x/" * 450}; done
-echo done >{done}' >/dev/null 2>&1 & disown; sleep .2""")
+        # They start before, while and after the collector ends; each reports about 900 characters.
+        result = self.traced_shell(f"""bash -c 'end=$((SECONDS+4)); while [ $SECONDS -lt $end ]; do
+for i in 1 2 3 4; do bash /{"x/" * 450} & done; wait; done; echo done >{done}' >/dev/null 2>&1 & disown; sleep .2""")
         self.assertEqual(result.returncode, 0, result.stderr)
-        limit = time.monotonic() + 30
-        while not done.exists() and time.monotonic() < limit:
-            time.sleep(.05)
-        self.assertTrue(done.exists(), "the program waits for a trace that nobody reads")
+        self.wait_for(done)
+        self.assertEqual(len(traces(self.trace)), 1)
         self.assert_cleaned()
+
+    def test_a_report_that_waits_for_room_ends_when_the_trace_does(self):
+        work = self.root / "pulsar-trace.test"
+        work.mkdir()
+        os.mkfifo(work / "events")
+        events = os.open(work / "events", os.O_RDWR | os.O_NONBLOCK)
+        writer = subprocess.Popen(["sh", "-c", 'printf %0300000d 0 1<>"$1"', "writer", str(work / "events")])
+        self.addCleanup(writer.kill)
+        limit = time.monotonic() + 10
+        ready = bytearray(4)
+        while int.from_bytes(ready, sys.byteorder) < 65536 and time.monotonic() < limit:
+            time.sleep(.02)
+            fcntl.ioctl(events, termios.FIONREAD, ready)
+        self.assertIsNone(writer.poll())
+        trace_timing.close_pipe(str(work), events)
+        self.assertEqual(writer.wait(timeout=10), 0)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def second_checkout(self):
+        other = self.root / "other"
+        (other / "scripts").mkdir(parents=True)
+        for name in ("trace_timing.py", "trace-timing.sh", "trace-shim.sh"):
+            shutil.copy2(ROOT / "scripts" / name, other / "scripts")
+        shutil.copytree(ROOT / "scripts/trace-shims", other / "scripts/trace-shims", symlinks=True)
+        return other
+
+    def test_a_second_checkout_joins_the_open_trace(self):
+        other = self.second_checkout()
+        inner = 'REPO_DIR=$0; . "$0/scripts/trace-timing.sh"; python3 -c "print(1)"'
+        result = self.traced_shell(f"bash -c '{inner}' {other}")
+        self.assertEqual((result.stdout, result.stderr), ("1\n", ""))
+        run, = traces(self.trace)
+        self.assertEqual([call["name"] for call in run["calls"]], ["pulsar", "inline", "inline"])
+        self.assert_cleaned()
+
+    def test_the_shims_of_two_checkouts_do_not_call_each_other(self):
+        # As in a program that outlived one trace and starts a command of another checkout.
+        other, second = self.second_checkout(), self.root / "second.jsonl"
+        inner = 'REPO_DIR=$0; . "$0/scripts/trace-timing.sh"; python3 -c "print(1)"; docker-is-no-program; echo $?'
+        result = self.traced_shell(f"_PULSAR_TRACE_DIR=/nonexistent PULSAR_TRACE_TIMING={second} "
+                                   f"timeout 20 bash -c '{inner}' {other}")
+        self.assertEqual(result.stdout, "1\n127\n", result.stderr)
+        run, = traces(second)
+        self.assertEqual([call["name"] for call in run["calls"]], ["pulsar", "inline"])
+
+    def test_a_checkout_without_its_links_stops_before_the_command(self):
+        other = self.second_checkout()
+        (other / "scripts/trace-shims/python3/python3").unlink()
+        result = subprocess.run(["bash", "-c", 'REPO_DIR=$1; . "$1/scripts/trace-timing.sh"; echo ran', "traced",
+                                 str(other)], env={**os.environ, "PULSAR_TRACE_TIMING": str(self.trace)},
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+        self.assertIn("scripts/trace-shims", result.stderr)
+
+    def test_every_traced_program_has_its_link(self):
+        links = {path.parent.name: os.readlink(path) for path in (ROOT / "scripts/trace-shims").glob("*/*")}
+        self.assertEqual(links, dict.fromkeys(trace_timing.TOOLS, "../../trace-shim.sh"))
 
     def test_a_start_that_is_read_late_still_comes_before_its_end(self):
         # The command and its program ended before the collector looks at either.

@@ -1,13 +1,13 @@
 #!/bin/sh
 # Report one program start to the timing trace, then become that program.
-# scripts/trace_timing.py links this file under each traced program's name in
-# a private directory that is first in PATH while a trace runs.
+# scripts/trace-shims has one directory per traced program with a link to this
+# file under that program's name. They come first in PATH while a trace runs,
+# and stay there for a program that outlives it.
 #
 # exec keeps the process ID, parent, process group, descriptors and exit
 # status that an untraced run has, so signals, locks and the supervisors that
 # check a process ID see no difference. Never replace it with a child process.
 name=${0##*/}
-own=${0%/*}
 detail=
 case "$name" in
   ssh)
@@ -44,14 +44,16 @@ esac
 case "$detail" in *[!A-Za-z0-9_.:/@%+\ -]*) detail='?' ;; esac
 [ "${#detail}" -le 1000 ] || detail='?'
 # Read-write: opening the pipe never waits, even when the collector is gone.
-if [ -p "$own/../events" ]; then
-  { printf 'X %s %s %s %s\n' "$$" "$PPID" "$name" "$detail" 1<>"$own/../events"; } 2>/dev/null || :
+events=${_PULSAR_TRACE_DIR-}/events
+if [ -p "$events" ]; then
+  { printf 'X %s %s %s %s\n' "$$" "$PPID" "$name" "$detail" 1<>"$events"; } 2>/dev/null || :
 fi
 old_ifs=$IFS
 IFS=:
 set -f
 for directory in $PATH; do
-  [ "$directory" != "$own" ] || continue
+  # Also the shims of another checkout: two sets would call each other forever.
+  case "$directory" in */scripts/trace-shims/*) continue ;; esac
   directory=${directory:-.}
   if [ -f "$directory/$name" ] && [ -x "$directory/$name" ]; then
     IFS=$old_ifs

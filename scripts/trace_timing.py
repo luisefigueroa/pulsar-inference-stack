@@ -5,13 +5,15 @@
     python3 scripts/trace_timing.py report /absolute/file.jsonl
 
 The trace is off unless PULSAR_TRACE_TIMING names a file. ./pulsar then starts
-one collector beside the command and puts scripts/trace-shim.sh first in PATH
-under each traced program's name. A shim reports its process ID through a
-private pipe and becomes the program, so each process keeps its ID, parent,
-descriptors, signals and exit status. The collector is not the command's
-parent; it waits on process descriptors and stamps every time with its own
-clock. Nothing is printed: the records go only to the named file, shortly
-after the command ends.
+one collector beside the command and puts the directories below
+scripts/trace-shims first in PATH: each holds scripts/trace-shim.sh under one
+traced program's name. A shim reports its process ID through a private pipe and
+becomes the program, so each process keeps its ID, parent, descriptors, signals
+and exit status. A program that outlives the command keeps these directories in
+PATH; once the pipe is gone, a shim only becomes the program. The collector is
+not the command's parent; it waits on process descriptors and stamps every time
+with its own clock. Nothing is printed: the records go only to the named file,
+shortly after the command ends.
 
 What a record names is limited to words fixed in this file and to the modules
 and scripts of this checkout. A node is a number, in the order of the first
@@ -40,6 +42,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+SHIMS = ROOT / "scripts/trace-shims"
 KIND = "pulsar-timing-trace"
 SCHEMA_VERSION = 1
 # The program each stage is made of.
@@ -323,8 +326,8 @@ def traced_parent(trace: Trace, pid: int) -> int | None:
     return None
 
 
-def follow(trace: Trace, events: int, root: int, root_process: int) -> dict[int, int]:
-    """Collect until the command ends; the process descriptors still open, by PID."""
+def follow(trace: Trace, events: int, root: int, root_process: int) -> None:
+    """Collect until the command ends, and shortly after it for what still runs."""
     followed = {root: root_process}
     by_descriptor = {root_process: root}
     poller = select.poll()
@@ -352,12 +355,10 @@ def follow(trace: Trace, events: int, root: int, root_process: int) -> dict[int,
         if fields[0] == "R" and pid == root:
             trace.begin(pid, now)
         elif fields[0] == "X" and len(fields) == 5 and fields[2].isdigit():
-            if trace.end is not None:  # Started after the command ended: not part of it, but it needs the shims.
-                new = True
-            else:
-                parent = None if trace.running(pid) else traced_parent(trace, int(fields[2]))
-                new = trace.program(pid, parent, fields[3], fields[4], now)
-            if new and pid not in followed:
+            if trace.end is not None:  # Started after the command ended: not part of it.
+                return
+            parent = None if trace.running(pid) else traced_parent(trace, int(fields[2]))
+            if trace.program(pid, parent, fields[3], fields[4], now) and pid not in followed:
                 try:
                     descriptor = os.pidfd_open(pid)
                 except OSError:  # It already ended.
@@ -390,7 +391,31 @@ def follow(trace: Trace, events: int, root: int, root_process: int) -> dict[int,
                 trace.end = now
                 grace = now + 1_000_000_000
         if grace is not None and (not followed or time.monotonic_ns() >= grace):
-            return followed
+            return
+
+
+def shim_directories() -> list[str]:
+    """The directory of each installed program's shim. A missing program must still be reported missing."""
+    found = [SHIMS / tool for tool in TOOLS if shutil.which(tool)]
+    if ":" in str(SHIMS) or "\n" in str(SHIMS):
+        raise TraceError("the timing trace needs a checkout without a colon in its path")
+    if not all(os.access(directory / directory.name, os.X_OK) for directory in found):
+        raise TraceError("the timing trace needs the links in scripts/trace-shims, and this checkout lacks them")
+    return [str(directory) for directory in found]
+
+
+def close_pipe(work: str, events: int) -> None:
+    """Remove the trace's directory; no program that still reports waits or fails."""
+    # Under its new name no shim finds the pipe, or makes a file in its place.
+    ended = f"{work}.ended"
+    os.rename(work, ended)
+    # A shim that opened it before can wait for room: read until the last one closed it.
+    reader = os.open(f"{ended}/events", os.O_RDONLY | os.O_NONBLOCK)
+    os.close(events)
+    os.set_blocking(reader, True)
+    while os.read(reader, 65536):
+        pass
+    shutil.rmtree(ended, ignore_errors=True)
 
 
 def collect(pid: int, argv: list[str]) -> int:
@@ -402,20 +427,16 @@ def collect(pid: int, argv: list[str]) -> int:
         root_process = os.pidfd_open(pid)
     except OSError as exc:
         raise TraceError(f"the timing trace cannot follow the command: {exc.strerror}") from exc
+    shims = shim_directories()
     work = tempfile.mkdtemp(prefix="pulsar-trace.")
     try:
-        if ":" in work or "\n" in work:
-            raise TraceError("the timing trace needs a temporary directory without a colon in its path")
+        if "\n" in work:
+            raise TraceError("the timing trace needs a temporary directory without a line break in its path")
         os.mkfifo(f"{work}/events", 0o600)
-        os.mkdir(f"{work}/bin", 0o700)
-        for tool in TOOLS:
-            # A program that is not installed must still be reported missing.
-            if shutil.which(tool):
-                os.symlink(ROOT / "scripts/trace-shim.sh", f"{work}/bin/{tool}")
         events = os.open(f"{work}/events", os.O_RDWR | os.O_NONBLOCK)
         untraced = untraced_tools(dict(os.environ), ROOT / ".env")
         if os.fork():
-            print(work, flush=True)
+            print(work, ":".join(shims), sep="\n", flush=True)
             os._exit(0)
     except BaseException:
         shutil.rmtree(work, ignore_errors=True)
@@ -440,28 +461,17 @@ def collect(pid: int, argv: list[str]) -> int:
                 pass
     try:
         trace = Trace(command_label(argv))
-        remaining = follow(trace, events, pid, root_process)
+        follow(trace, events, pid, root_process)
         if trace.start is not None:
             payload = "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in trace.records(untraced))
             view = memoryview(payload.encode())
             while view:
                 view = view[os.write(output, view):]
-        os.close(output)
-        # A program that outlives the command still finds its tools until it ends.
-        # What it starts still reports: read that away, or a full pipe stops it.
-        poller = select.poll()
-        for descriptor in (events, *remaining.values()):
-            poller.register(descriptor, select.POLLIN)
-        while remaining:
-            for descriptor, _ in poller.poll():
-                if descriptor == events:
-                    os.read(events, 65536)
-                    continue
-                poller.unregister(descriptor)
-                remaining = {key: value for key, value in remaining.items() if value != descriptor}
     finally:
-        shutil.rmtree(work, ignore_errors=True)
-        os._exit(0)
+        try:
+            close_pipe(work, events)
+        finally:
+            os._exit(0)
 
 
 def read_traces(path: Path) -> list[dict]:
