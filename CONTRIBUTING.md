@@ -61,8 +61,9 @@ any provenance you cannot establish.
 
 Check `result.serving_engines.<name>.catalog_supported` in
 `./pulsar contract --json`. The [catalog admission policy](docs/CONTRIBUTIONS.md#catalog-admission)
-accepts vLLM. Flare is a private serving prototype. A successful freeze or
-launch cannot enable publication. Proposals to integrate
+accepts vLLM and Flare recipes. For Flare, use the exact
+[reviewed 0.7.7 image](docs/IMAGE_PROVENANCE_FLARE_0_7_7.md#image-identity).
+A successful freeze or launch does not grant publication approval. Proposals to integrate
 [SGLang](https://docs.sglang.io/),
 [TensorRT-LLM](https://nvidia.github.io/TensorRT-LLM/), or other established
 inference engines are also welcome.

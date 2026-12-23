@@ -222,7 +222,7 @@ choose **What the labels mean**. JSON output keeps its own values
 | Serve: needs …; the cluster has … | The recipe serves on more nodes than the cluster has, so it cannot be served here. |
 | Serve: needs every machine cabled to every other machine; the cluster is a ring | Each machine in a *ring* connects directly to its two *neighbours*. This recipe requires a direct cable between every pair of serving machines. Start cannot run it here. |
 | Serve: needs … cabled in a closed loop; the ring has … | The recipe passes data around a closed loop of its nodes, each cabled to the next and the last to the first: its spec sets `NCCL_ALGO=Ring`. On a *ring* three or more machines form such a loop only when they are all of its machines, so a recipe on more than two and fewer than all of them does not start here. |
-| Serve: Flare needs the verified four-machine ring in its saved order with two rails per link | This label applies to a Flare catalog entry. Catalog publication for Flare is disabled. Check a frozen spec with `pulsar flare check`. |
+| Serve: Flare needs the verified four-machine ring in its saved order with two rails per link | Confirm four GB10 nodes in saved ring order. Run the [Flare installation checks](#review-a-flare-installation) before serving. |
 | Serve: files ready · Flare access and site checks still required | For a Flare catalog entry, a saved file check cannot establish site readiness. Check access, trust and the private API key separately. |
 | Serve: size unknown | The recipe's spec file could not be read, so how much would be copied or downloaded is not known. |
 | Services: issues, others unknown | A service ran only in part or had a problem. An incomplete inventory leaves other services unknown. Open **Running services…** for details. |
@@ -1165,21 +1165,26 @@ commands take no `--placement-nodes`, and a suggested start keeps it.
 
 ### Review a Flare installation
 
-The Flare prototype starts a [frozen schema-2 spec](CONTRACT.md#freeze-a-candidate-offline)
-from a local file. A draft, inspection or host report cannot start a service.
-Check `result.serving_engines.flare.supported_versions` in `./pulsar contract --json`.
-Use the [version-specific draft settings](CONTRACT.md#offline-flare-preview) for the selected image.
-This Stack reports `catalog_supported: false`. **Browse catalog…** and
-**Serve a model…** cannot select a local file. Use the CLI for this installation.
+Select a Flare entry in **Browse catalog…** or **Serve a model…**.
+For a [private schema-2 spec](CONTRACT.md#freeze-a-candidate-offline), use the CLI.
+A draft, inspection or host report cannot start a service.
+Check `result.serving_engines.flare` in `./pulsar contract --json`.
+The `supported_versions` list includes both 0.7.4 and 0.7.7 for local files.
+[Catalog admission](CONTRIBUTIONS.md#catalog-admission) covers the reviewed 0.7.7 image.
 
 Use the Stack checkout on the controller. [Confirm membership and SSH trust](#confirm-membership-and-ssh-trust)
 for exactly four GB10 nodes in saved ring order. Each cable needs two RoCE links.
 Use IPv4 for control and RoCE on separate networks. Keep rank zero on the controller.
 Each node needs one GPU, local storage and the same absolute path for the site directory.
-Keep the spec, site files, reports and logs private.
+Keep local candidates, site files, reports and logs private.
 
-Set `SPEC` to the complete selected spec ID in `candidate.json`.
-Verify the file before the [live host check](CONTRACT.md#check-a-frozen-flare-spec).
+For a catalog entry, set `SPEC` to its complete ID. Run the [live host check](CONTRACT.md#check-a-frozen-flare-spec).
+
+```sh
+./pulsar flare check --spec "$SPEC" --check-site --json
+```
+
+For a private file, set `SPEC` to the complete ID in `candidate.json` and use these commands instead.
 
 ```sh
 ./pulsar spec verify --file candidate.json --json
@@ -1189,8 +1194,9 @@ Verify the file before the [live host check](CONTRACT.md#check-a-frozen-flare-sp
 Read [the results for every rank](CONTRACT.md#reading-a-live-report), including failures and skipped checks.
 A successful command can report blockers. `--check-site` inspects metadata only.
 Repeat this check after configuring the site.
-Resolve each blocker before the operation it affects. Keep `--spec-file candidate.json`
-on the following image, model and Start commands.
+Resolve each blocker before the operation it affects.
+For a catalog entry, omit `--spec-file candidate.json` from the linked examples.
+For a private file, keep that option on the image, model and Start commands.
 
 1. [Configure each node](CONTRACT.md#prepare-the-site-separately) with its own rank configuration,
    the required system call filter and the publisher trust record.
