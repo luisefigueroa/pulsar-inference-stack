@@ -1541,6 +1541,31 @@ sampling; model services are unaffected. Each node's sampler runs until then:
 if one ends on its own, such as when its SSH session drops, the stream writes
 an error record naming its rank, says which node it was on stderr and exits 1.
 
+### Measure where the time goes
+
+`PULSAR_TRACE_TIMING` records where the time of a command goes. Set it to the
+absolute path of a new file, or of a file that already holds timing traces. The
+command's output and exit status do not change, and the trace is written shortly
+after the command ends. Any other value stops with exit 2 before the command
+runs.
+
+```sh
+PULSAR_TRACE_TIMING="$HOME/pulsar-trace.jsonl" ./pulsar inventory
+python3 scripts/trace_timing.py report "$HOME/pulsar-trace.jsonl"
+```
+
+A trace holds times, counts, script names and node numbers. It holds no host
+name, address, argument or other path. Time in programs that it does not follow,
+such as `hf`, counts for the program that started them.
+
+`scripts/benchmark_read_commands.py` runs the read commands many times and
+reports the median and the spread. It contacts every confirmed node and changes
+no saved record. Do not run it during a download, a preparation or a start.
+
+`scripts/measure-ssh-latency.sh TARGET` runs on the computer that you connect
+from, and needs no other file there. It compares an empty SSH command over a new
+connection with one over a connection that is already open.
+
 ## Use Pulsar from an agent
 
 On Linux, a local agent harness can start `pulsar mcp` as a Model Context
