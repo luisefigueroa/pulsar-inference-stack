@@ -15,25 +15,30 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / 'tests'), str(ROOT / 'scripts')]
-from release_spec import verify_spec
+from release_spec import flare, verify_spec
 from scripts import release_consumer
 from support import ring_recipe
 from support.topology_fixture import Fixture, ring_probes, shuffled
 import topology_manifest as tm
 from tests import test_ring_launch_check as launch, test_start_blockers
 from tests.test_catalog_menu import inventory, row as catalog_row
+from tests.test_flare_plan import inputs as flare_inputs
 from model_library.node_names import NodeNames
 from scripts import serve_plan as serve, start_reasons
 
 def declared_requirement(spec):
     """What the spec itself asks of the cables: one node needs none, a ring
-    declaration needs the loop, and every other multi-node spec needs every pair."""
+    declaration in Flare transport or vLLM NCCL_ALGO needs the loop, and
+    every other multi-node spec needs every pair."""
     recipe = spec["identity"] if spec.get("schema_version") == 1 else spec["recipe"]
     nodes = recipe["geometry"]["nodes"]
-    declared = [item.split("=", 1)[1] for item in recipe.get("container_env") or []
-                if isinstance(item, str) and item.startswith("NCCL_ALGO=")]
     if nodes == 1:
         return ("1", "single", "0")
+    engine = recipe.get("engine") or {}
+    if engine.get("name") == "flare" and engine.get("transport") == "ring":
+        return (str(nodes), "roce-ring", "2")
+    declared = [item.split("=", 1)[1] for item in recipe.get("container_env") or []
+                if isinstance(item, str) and item.startswith("NCCL_ALGO=")]
     if len(declared) == 1 and declared[0].lower() == "ring":
         return (str(nodes), "roce-ring", "2")
     return (str(nodes), "roce-full-mesh", "2")
@@ -99,6 +104,13 @@ class TheDeclaration(unittest.TestCase):
 
 
 class TheRequirement(unittest.TestCase):
+    def test_flare_transport_declares_a_four_node_two_rail_ring(self):
+        for version in flare.SUPPORTED_VERSIONS:
+            with self.subTest(version=version):
+                spec = flare.freeze(*flare_inputs(sharded=True, version=version))
+                self.assertEqual(declared_requirement(spec), ('4', 'roce-ring', '2'))
+                self.assertEqual(requirement(spec), ('4', 'roce-ring', '2'))
+
     def test_a_multi_node_recipe_that_declares_it_needs_the_ring_of_its_nodes(self):
         self.assertEqual(requirement(ring_recipe.recipe(4)), ('4', 'roce-ring', '2'))
         self.assertEqual(requirement(ring_recipe.recipe(2)), ('2', 'roce-ring', '2'))
