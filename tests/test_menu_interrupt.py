@@ -1,5 +1,6 @@
 """Menu interrupt checks catch process-substitution reads and copy-pasted 130 tests."""
 import importlib.util
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -78,6 +79,31 @@ bash -c 'exit 130' || { keep_interrupt || printf 'from_130\n'; }
         path.write_text(text.replace(source + lib, lib + source, 1))
         with self.assertRaisesRegex(checker.MenuInterruptError, 'before changing'):
             checker.check(self.root)
+
+    def test_ui_sh_dirname_is_refused(self):
+        # tests/test_ui_frame.py sources ui.sh with PATH containing only bash
+        # and uname. dirname is then missing, and interrupt.sh is not loaded.
+        path = self.root / 'scripts/ui.sh'
+        path.write_text(path.read_text().replace(
+            '. "$_ui_dir/interrupt.sh"',
+            '. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"'))
+        with self.assertRaisesRegex(checker.MenuInterruptError, 'dirname is unavailable'):
+            checker.check(self.root)
+
+    def test_ui_sh_loads_the_helper_with_a_stripped_path(self):
+        bare = self.root / 'bin'
+        bare.mkdir()
+        for tool in ('bash', 'uname'):
+            (bare / tool).symlink_to(shutil.which(tool))
+        env = {**os.environ, 'PATH': str(bare)}
+        env.pop('REPO_DIR', None)
+        result = subprocess.run(
+            ['bash', '-c',
+             f'. "{ROOT / "scripts/ui.sh"}"; keep_interrupt 0; echo loaded'],
+            env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'loaded\n')
+        self.assertEqual(result.stderr, '')
 
     def test_relative_launch_from_a_parent_directory_finds_the_helper(self):
         parent = ROOT.parent

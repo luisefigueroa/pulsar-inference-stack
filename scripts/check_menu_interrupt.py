@@ -32,6 +32,7 @@ BASH_SOURCE_INTERRUPT = re.compile(
 REPO_INTERRUPT = re.compile(
     r'(?:^|\s)(?:source|\.)\s+"\$(?:REPO_DIR|STACK_ROOT|ROOT)/scripts/interrupt\.sh"'
 )
+UI_DIRNAME = re.compile(r'\bdirname\b')
 
 
 class MenuInterruptError(ValueError):
@@ -54,6 +55,11 @@ def check_file(path: Path, relative: str) -> None:
             continue
         if relative == 'scripts/interrupt.sh':
             continue
+        if relative == 'scripts/ui.sh' and UI_DIRNAME.search(line):
+            raise MenuInterruptError(
+                f'{relative}:{number}: locate interrupt.sh with bash parameter '
+                f'expansion; tests source ui.sh with PATH containing only bash '
+                f'and uname, so dirname is unavailable')
         if REPO_INTERRUPT.search(line):
             raise MenuInterruptError(
                 f'{relative}:{number}: source interrupt.sh from this script\'s '

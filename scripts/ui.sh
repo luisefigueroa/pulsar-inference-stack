@@ -8,13 +8,20 @@ if [ -n "${_PULSAR_SCRIPTS_UI:-}" ]; then
 fi
 _PULSAR_SCRIPTS_UI=1
 
+# Locate this file with bash builtins. Tests source ui.sh with PATH containing
+# only bash and uname, so dirname is unavailable.
+_ui_source="${BASH_SOURCE[0]}"
+_ui_dir="${_ui_source%/*}"
+[ "$_ui_dir" != "$_ui_source" ] || _ui_dir=.
+_ui_dir="$(cd "$_ui_dir" && pwd)"
+unset _ui_source
 # Expect REPO_DIR from caller (lib.sh or home/wizard bootstrap).
 if [ -z "${REPO_DIR:-}" ]; then
-  _ui_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   REPO_DIR="$(cd "$_ui_dir/.." && pwd)"
 fi
 # shellcheck source=interrupt.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
+. "$_ui_dir/interrupt.sh"
+unset _ui_dir
 
 # ---------------------------------------------------------------------------
 # One renderer: Gum. Every menu action is also a command.
