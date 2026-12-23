@@ -122,16 +122,15 @@ tools and request choices at request time. A parser interprets model output.
 
 The [Flare prototype](CONTRACT.md#flare-serving-prototype) keeps its parsers
 in the signed deployment. Its schema-2 recipe uses `engine` and `package`.
-Do not add vLLM arguments. Flare advertises `catalog_supported: false`.
-A private candidate can pass spec verification. Both catalog admission and
-contribution verification still refuse that engine.
+Do not add vLLM arguments. This Stack advertises `catalog_supported: true` for Flare.
+Each Flare contribution requires a publisher namespace other than `local-development`.
+The [engine policy](../release_spec/catalog_policy.py) checks the runtime version,
+image repository and manifest digest together. It admits only the
+[listed Flare 0.7.7 Linux ARM64 image](IMAGE_PROVENANCE_FLARE_0_7_7.md#image-identity).
+A tag cannot replace the digest. A mirror needs separate review even when the spec ID stays the same.
 
-Opening the engine gate alone cannot admit a Flare recipe. Publication also
-requires a non-development publisher and an exact reviewed combination of
-runtime version, image repository and manifest digest in the
-[engine policy](../release_spec/catalog_policy.py). A mirror needs its own
-review even when the spec ID stays the same. The review list starts empty.
-Private serving and draft verification do not use this list.
+Private serving and draft verification do not use the catalog image list.
+A Flare 0.7.4 spec can pass offline verification and still fail admission.
 
 The offline check compares declared identities. It cannot verify registry
 access, attest to the publisher's identity or authenticate package bytes.
