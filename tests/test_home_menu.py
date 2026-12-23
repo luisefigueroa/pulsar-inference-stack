@@ -61,6 +61,7 @@ class MenuHarness(unittest.TestCase):
         (self.root / "releases").mkdir()
         shutil.copyfile(ROOT / "scripts/home.sh", scripts / "home.sh")
         shutil.copyfile(ROOT / "scripts/menu-settings.sh", scripts / "menu-settings.sh")
+        shutil.copyfile(ROOT / "scripts/interrupt.sh", scripts / "interrupt.sh")
         os.chmod(scripts / "home.sh", 0o755)
         self.choose_log = self.root / "choose.log"
         self.answers = self.root / "answers"
@@ -1170,8 +1171,10 @@ class Scripts(unittest.TestCase):
         """The doubles above stand in for these pages, so only this checks the real files can run."""
         import re
         text = (ROOT / "scripts" / "home.sh").read_text()
-        names = sorted(set(re.findall(r'"\$REPO_DIR/scripts/([a-z-]+\.sh)"', text)))
+        sourced = set(re.findall(r'^\s*\.\s+"\$REPO_DIR/scripts/([a-z-]+\.sh)"', text, re.M))
+        names = sorted(set(re.findall(r'"\$REPO_DIR/scripts/([a-z-]+\.sh)"', text)) - sourced)
         self.assertIn("models-menu.sh", names)
+        self.assertNotIn("interrupt.sh", names)
         for name in names:
             with self.subTest(name=name):
                 self.assertTrue(os.access(ROOT / "scripts" / name, os.X_OK), name)

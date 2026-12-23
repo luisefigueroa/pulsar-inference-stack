@@ -24,6 +24,8 @@ case "${1:-}" in
     echo "error: stop requires a spec ID or --all" >&2
     exit "${PULSAR_USAGE_EXIT:-2}" ;;
 esac
+# shellcheck source=interrupt.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 YES=0
 case "$1" in --yes|-y) YES=1; shift ;; esac
@@ -91,7 +93,7 @@ no_node_selection() {
 # This first read answers what must be refused before waiting on the lock;
 # the services stop drives come from a second read once the lock is held.
 recorded_trials=$(recorded_rows) || {
-  [ "$?" != 130 ] || exit 130
+  keep_interrupt || exit 130
   die "the saved service records cannot be read; nothing was stopped"
 }
 if [ -n "$recorded_trials" ]; then
@@ -142,7 +144,7 @@ load_cluster_topology || die "confirmed topology is required for safe stop"
 # on its recorded nodes too, never left to the label sweep.
 recorded_plans=""
 recorded_trials=$(recorded_rows) || {
-  [ "$?" != 130 ] || exit 130
+  keep_interrupt || exit 130
   die "the saved service records cannot be read; nothing was stopped"
 }
 while IFS=$'\t' read -r trial_plan trial_run trial_spec trial_hosts trial_placement trial_cluster; do
@@ -159,7 +161,7 @@ done <<<"$recorded_trials"
 if [ -n "$recorded_plans" ]; then
   for ((index = 0; index < CLUSTER_TOPOLOGY_COUNT; index++)); do
     list_managed_container_ids_on_node "$index" >/dev/null || {
-      [ "$?" != 130 ] || exit 130
+      keep_interrupt || exit 130
       stop_unobservable_error "$index" "$TARGET"
       exit 1
     }
@@ -178,7 +180,7 @@ while IFS= read -r trial_plan; do
   fi
   # Without --node, a container left there ends the stop (status 1), as any
   # other refusal of a recorded service does.
-  stop_recorded_service "$TARGET" "$trial_plan" || { [ "$?" != 130 ] || exit 130; exit 1; }
+  stop_recorded_service "$TARGET" "$trial_plan" || { keep_interrupt || exit 130; exit 1; }
 done <<<"$recorded_plans"
 # Any other container of the spec, judged by its labels.
 stop_named_service_by_labels "$TARGET" "$NODE_SELECTOR"
