@@ -297,7 +297,7 @@ def build_cases(args, values: dict, env: dict[str, str], work: Path, skipped: di
                 continue
             words = ["status", args.status_spec, "--json"]
         elif not values["nodes"] and name not in ("models-list", "doctor"):
-            skipped[name] = "this checkout has no confirmed cluster"
+            skipped[name] = "this checkout has no saved cluster that it can use; see ./pulsar topology show"
             continue
         cases.append(Case(name, TITLES.get(name, " ".join(words)), [pulsar, *words], accepted=accepted,
                           document=True))
