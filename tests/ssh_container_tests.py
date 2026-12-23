@@ -42,7 +42,6 @@ class Scenario(unittest.TestCase):
     def setUp(self):
         # Every test starts from four nodes that all answer each other.
         nodes.restore()
-        self.addCleanup(nodes.restore)
         self.cluster = nodes.cluster(Path(self.enterContext(tempfile.TemporaryDirectory())))
 
     def service(self, positions, variant=0):
@@ -217,8 +216,8 @@ class ControlsCheckThemselves(Scenario):
     def setUp(self):
         super().setUp()
         nodes.load(self.cluster)
-        # Nothing is applied here, so waiting longer cannot change the answer.
-        self.enterContext(mock.patch.object(nodes, 'settle_seconds', 0))
+        # A control whose action is missing never takes effect, so it need not wait long.
+        self.enterContext(mock.patch.object(nodes, 'settle_seconds', 2))
 
     def without(self, action):
         return mock.patch.object(nodes, action, lambda *_: None)
@@ -226,19 +225,17 @@ class ControlsCheckThemselves(Scenario):
     def test_power_off_that_did_not_happen(self):
         with self.without('_cut_power'), self.assertRaisesRegex(NodeStateError, 'node-3 still runs'):
             nodes.power_off(3)
-        nodes.off.clear()
 
     def test_power_on_that_did_not_happen(self):
         nodes.power_off(3)
         with self.without('_restore_power'), self.assertRaisesRegex(NodeStateError, 'node-3 did not start'):
             nodes.power_on(3)
-        nodes.off.add(3)
 
     def test_split_that_did_not_happen_or_missed_one_node(self):
         with self.without('_lose_traffic'), \
                 self.assertRaisesRegex(NodeStateError, 'not split.*node-1 to node-3: answers'):
             nodes.split()
-        nodes.sides = None
+        nodes.restore()
         lose = nodes._neighbours
         # Both nodes of one pair forget each other: the other pairs must not hide it.
         def all_but_one(number, commands):
@@ -248,26 +245,18 @@ class ControlsCheckThemselves(Scenario):
             nodes.split()
         self.assertEqual(str(raised.exception), 'the network is not split: node-1 to node-4: answers, expected timed '
                                                 'out; node-4 to node-1: answers, expected timed out')
-        with mock.patch.object(nodes, 'settle_seconds', 60):
-            nodes.heal_split()
 
     def test_a_node_cut_off_from_its_own_side_is_not_a_split(self):
         with mock.patch.object(nodes, '_across', lambda number: [
                 nodes.addresses[other] for other in NODES if other != number]), \
                 self.assertRaisesRegex(NodeStateError, 'node-1 to node-2: timed out, expected answers'):
             nodes.split()
-        for number in NODES:
-            nodes._neighbours(number, [f'ip neigh del {nodes.addresses[other]} dev eth0'
-                                       for other in NODES if other != number])
-        nodes.sides = None
 
     def test_heal_that_did_not_happen(self):
         with mock.patch.object(nodes, 'settle_seconds', 60):
             nodes.split()
-        sides = nodes.sides
         with self.without('_restore_traffic'), self.assertRaisesRegex(NodeStateError, 'still split'):
             nodes.heal_split()
-        nodes.sides = sides
         with mock.patch.object(nodes, 'settle_seconds', 60):
             nodes.heal_split()
 
@@ -284,3 +273,19 @@ class ControlsCheckThemselves(Scenario):
         with self.without('_end_processes'), self.assertRaisesRegex(NodeStateError, 'still runs on node-2'):
             nodes.reconnect(session)
         nodes.reconnect(session)
+
+    def test_restore_does_not_rely_on_what_was_recorded(self):
+        nodes.sides = (frozenset((1, 2)), frozenset((3, 4)))
+        for number in NODES:
+            nodes._lose_traffic(number)
+        nodes.sides = None
+        nodes._cut_power(4)
+        nodes.hold(3, 'info')
+        held = nodes.start(3, 'docker', 'info')
+        self.addCleanup(held.communicate)
+        with mock.patch.object(nodes, 'settle_seconds', 60):
+            nodes.wait_held(3, held)
+        nodes.restore()
+        self.assertEqual(set(nodes.observe_all().values()), {ANSWERS})
+        self.assertNotEqual(held.wait(timeout=30), 0)
+        self.assertEqual(nodes.on(3, 'pgrep', '-u', 'pulsar', '-f', 'docker info', check=False).stdout, '')

@@ -468,9 +468,9 @@ class SSHContainers:
             return (TIMED_OUT,) if apart else (NO_ROUTE, TIMED_OUT)
         return (TIMED_OUT,) if apart else (ANSWERS,)
 
-    def _settle(self, problem):
+    def _settle(self, problem, seconds=None):
         """Wait until every pair of nodes answers as the applied failures say."""
-        deadline = time.monotonic() + self.settle_seconds
+        deadline = time.monotonic() + (self.settle_seconds if seconds is None else seconds)
         while True:
             seen = self.observe_all()
             wrong = {pair: answer for pair, answer in seen.items() if answer not in self._expected(*pair)}
@@ -491,9 +491,9 @@ class SSHContainers:
     def power_off(self, number):
         """Cut the power of a node: every process on it ends at once, its disk stays."""
         self._cut_power(number)
-        self.off.add(number)
         if self._running(number)[0]:
             raise NodeStateError(f'node-{number} still runs after its power was cut')
+        self.off.add(number)
         return self._settle(f'node-{number} is not off')
 
     def _cut_power(self, number):
@@ -503,12 +503,13 @@ class SSHContainers:
         """Start a node again with the disk it had. A network split stays applied."""
         before = self._running(number)[1]
         self._restore_power(number)
-        if self.sides:
-            self._lose_traffic(number)
-        self.off.discard(number)
         running, started = self._running(number)
         if not running or started == before:
             raise NodeStateError(f'node-{number} did not start again')
+        self.off.discard(number)
+        if self.sides:
+            # Until this is done, the other side already drops what it would answer.
+            self._lose_traffic(number)
         return self._settle(f'node-{number} is not back')
 
     def _restore_power(self, number):
@@ -535,8 +536,12 @@ class SSHContainers:
         for number in NODES:
             if number not in self.off:
                 self._restore_traffic(number)
-        self.sides = None
-        return self._settle('the network is still split')
+        sides, self.sides = self.sides, None
+        try:
+            return self._settle('the network is still split')
+        except NodeStateError:
+            self.sides = sides
+            raise
 
     def _across(self, number):
         here = self.sides[0] if number in self.sides[0] else self.sides[1]
@@ -618,11 +623,17 @@ class SSHContainers:
             time.sleep(0.1)
 
     def restore(self):
-        """End every failure still applied, for example by a test that failed."""
-        for number in sorted(self.off):
-            self.power_on(number)
-        if self.sides:
-            self.heal_split()
+        """Bring back four nodes that all answer, whatever a failed test left.
+        This looks at the nodes, not at which failures were recorded as applied."""
+        for number in NODES:
+            if not self._running(number)[0]:
+                self._restore_power(number)
+            self._neighbours(number, [f'ip neigh del {self.addresses[other]} dev eth0 2>/dev/null || :'
+                                      for other in NODES if other != number])
+            # Everything the tests run there, such as a held command, runs as USER.
+            self.on(number, 'sh', '-c', f'kill -KILL -1; rm -f {STATE}/hold {STATE}/held')
+        self.off, self.sides = set(), None
+        self._settle('the four nodes could not be restored', seconds=60)
 
     # -- cleanup ----------------------------------------------------------------
 
