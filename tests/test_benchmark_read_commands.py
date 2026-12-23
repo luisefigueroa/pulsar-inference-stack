@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -156,6 +157,42 @@ class Measuring(unittest.TestCase):
             while Path(f"/proc/{pid}").exists() and time.monotonic() < limit:
                 time.sleep(.05)
             self.assertFalse(Path(f"/proc/{pid}").exists())
+
+    def test_an_interrupted_benchmark_ends_the_command_it_measures(self):
+        for run in ("run_command", "run_menu"):
+            with self.subTest(run), tempfile.TemporaryDirectory() as directory:
+                script, child = Path(directory) / "command", Path(directory) / "child"
+                script.write_text(f"#!/bin/sh\nsleep 60 & echo $! >{child}.new; mv {child}.new {child}; wait\n")
+                script.chmod(0o755)
+                process = subprocess.Popen([sys.executable, "-c", "import os,sys; sys.path.insert(0, sys.argv[1])\n"
+                                            "from scripts import benchmark_read_commands as b\n"
+                                            f"b.{run}([sys.argv[2]], dict(os.environ))", str(ROOT), str(script)],
+                                           stderr=subprocess.DEVNULL)
+                limit = time.monotonic() + 20
+                while not child.exists() and time.monotonic() < limit:
+                    time.sleep(.02)
+                process.send_signal(signal.SIGINT)
+                self.assertNotEqual(process.wait(timeout=20), 0)
+                pid = child.read_text().strip()
+                while Path(f"/proc/{pid}").exists() and time.monotonic() < limit:
+                    time.sleep(.05)
+                self.assertFalse(Path(f"/proc/{pid}").exists())
+
+    def test_every_traced_run_has_a_trace_file_of_its_own(self):
+        # A failed run's trace can arrive late; in a shared file the next run would take it.
+        files = []
+
+        def measure(case, env, trace=None):
+            files.extend([] if trace is None else [trace])
+            return 1.0
+        values = {"settings": {}, "nodes": 0, "ssh": []}
+        with tempfile.TemporaryDirectory() as work, mock.patch.object(benchmark, "measure", side_effect=measure), \
+                mock.patch.object(benchmark, "lib_values", side_effect=lambda env: {
+                    **values, "settings": {name: env[name] for name in benchmark.REDIRECTED}}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            benchmark.benchmark(benchmark.parse(["--only", "models-list", "--only", "doctor", "--runs", "1"]),
+                                Path(work))
+        self.assertEqual((len(files), len(set(files))), (6, 6))
 
     def test_nodes_that_do_not_answer_are_counted(self):
         output = json.dumps({"nodes": {"head": {"probe_status": "ok"}, "worker": {"probe_status": "unreachable"}}})

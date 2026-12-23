@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -219,7 +220,43 @@ python3 -c 'import os,signal; os.kill(os.getpid(), signal.SIGTERM)'; echo $?
         self.assert_cleaned()
 
 
+    def test_a_start_that_is_read_late_still_comes_before_its_end(self):
+        # The command and its program ended before the collector looks at either.
+        process = subprocess.Popen(["true"])
+        events = self.root / "events"
+        os.mkfifo(events)
+        pipe = os.open(events, os.O_RDWR | os.O_NONBLOCK)
+        self.addCleanup(os.close, pipe)
+        ended = os.pidfd_open(process.pid)
+        select.select([ended], [], [], 10)
+        os.write(pipe, f"R {process.pid}\nX {process.pid} 1 python3 -c\n".encode())
+        trace = trace_timing.Trace("other")
+        trace_timing.follow(trace, pipe, process.pid, ended)
+        process.wait()
+        rows = trace.records([])
+        self.assertGreaterEqual(rows[0]["elapsed_ms"], 0)
+        self.assertEqual(len(rows), 3)
+        for row in rows[1:]:
+            self.assertGreaterEqual(row["duration_ms"], 0)
+
+    def test_a_program_that_starts_after_the_command_is_not_part_of_it(self):
+        result = self.traced_shell("(sleep .8; python3 -c 'import time; time.sleep(.2)') >/dev/null 2>&1 & disown\n"
+                                   "python3 -c 'import time; time.sleep(2)' >/dev/null 2>&1 & disown\nsleep .3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run, = traces(self.trace)
+        self.assertEqual(run["programs_traced"], 1)
+        self.assertGreaterEqual(min(call["duration_ms"] for call in run["calls"]), 0)
+        self.assert_cleaned()
+
+
 class Reading(unittest.TestCase):
+    def test_a_node_that_the_shim_cannot_pass_on_has_no_number(self):
+        trace = trace_timing.Trace("inventory")
+        trace.begin(10, 0)
+        for pid, destination in ((11, "a"), (12, "?"), (13, "b"), (14, "?"), (15, "a")):
+            trace.program(pid, 10, "ssh", destination, pid)
+        self.assertEqual([call.target for call in trace.calls[1:]], [1, None, 2, None, 1])
+
     def test_each_moment_counts_once_for_the_program_that_works(self):
         # Shell 0 waits for Python 1, which waits for two node calls beside each other.
         calls = [("shell", 0, None, 0, 100), ("python", 1, 0, 10, 80), ("node_call", 2, 1, 20, 50),

@@ -197,8 +197,8 @@ class Trace:
         target = None
         if tool == "ssh":
             name = "ssh"
-            # An unreadable destination is a node of its own, never merged with another.
-            target = self.targets.setdefault(detail, len(self.targets) + 1)
+            # The shim writes `?` for a destination it cannot pass on: which node that is stays unknown.
+            target = self.targets.setdefault(detail, len(self.targets) + 1) if detail not in ("", "?") else None
         elif tool == "docker":
             name = docker_label(detail)
         elif tool in ("python3", "bash"):
@@ -349,8 +349,12 @@ def follow(trace: Trace, events: int, root: int, root_process: int) -> dict[int,
         if fields[0] == "R" and pid == root:
             trace.begin(pid, now)
         elif fields[0] == "X" and len(fields) == 5 and fields[2].isdigit():
-            parent = None if trace.running(pid) else traced_parent(trace, int(fields[2]))
-            if trace.program(pid, parent, fields[3], fields[4], now) and pid not in followed:
+            if trace.end is not None:  # Started after the command ended: not part of it, but it needs the shims.
+                new = True
+            else:
+                parent = None if trace.running(pid) else traced_parent(trace, int(fields[2]))
+                new = trace.program(pid, parent, fields[3], fields[4], now)
+            if new and pid not in followed:
                 try:
                     descriptor = os.pidfd_open(pid)
                 except OSError:  # It already ended.
@@ -367,9 +371,10 @@ def follow(trace: Trace, events: int, root: int, root_process: int) -> dict[int,
     grace = None
     while True:
         ready = poller.poll(None if grace is None else max(0, (grace - time.monotonic_ns()) / 1e6))
-        now = time.monotonic_ns()
         # Reports first: a program that just ended has already written its line.
+        # Its end is stamped after that, so no program ends before it starts.
         read_events()
+        now = time.monotonic_ns()
         for descriptor, _ in ready:
             pid = by_descriptor.get(descriptor)
             if pid is None:

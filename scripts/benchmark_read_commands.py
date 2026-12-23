@@ -118,16 +118,19 @@ def run_command(argv: list[str], env: dict[str, str]) -> tuple[float, int | None
                                    stderr=subprocess.DEVNULL, start_new_session=True)
         # Popen.wait(timeout=...) looks again only every few milliseconds, up to
         # 50, and would round every time up to one of those moments.
+        code = None
         ended = os.pidfd_open(process.pid)
         try:
-            code = 0 if select.select([ended], [], [], RUN_LIMIT)[0] else None
+            finished = select.select([ended], [], [], RUN_LIMIT)[0]
             elapsed = (time.perf_counter_ns() - start) / 1e6
+            if finished:
+                code = process.wait()
         finally:
             os.close(ended)
-        if code is None:
-            stop(process.pid, lambda: process.poll() is not None)
-        else:
-            code = process.wait()
+            # Over the time limit, or this script is interrupted: the command has
+            # its own session, so the terminal's Ctrl-C does not reach it.
+            if code is None:
+                stop(process.pid, lambda: process.poll() is not None)
         output.seek(0)
         return elapsed, code, output.read()
 
@@ -176,9 +179,9 @@ def run_menu(argv: list[str], env: dict[str, str]) -> tuple[float, int | None, b
             done, status_word = os.waitpid(pid, os.WNOHANG)
             if done:
                 status = os.waitstatus_to_exitcode(status_word)
+    finally:
         if status is None:
             stop(pid, lambda: os.waitpid(pid, os.WNOHANG)[0] != 0)
-    finally:
         os.close(master)
     if drawn is None:
         return (time.perf_counter_ns() - start) / 1e6, None if status is None else status or 1, b""
@@ -321,14 +324,13 @@ def unanswered_nodes(output: bytes) -> int:
 
 
 def measure(case: Case, env: dict[str, str], trace: Path | None = None) -> float:
-    """One run; its time is kept only when the command did all its work."""
+    """One run; its time is kept only when the command did all its work. TRACE is a new file for this run."""
     if case.menu:
         # Home reads the saved records, and writes none: it needs the real ones.
         env = {name: value for name, value in env.items() if name not in REDIRECTED}
         env.update({name: os.environ[name] for name in REDIRECTED if name in os.environ})
     if trace is not None:
         env = {**env, "PULSAR_TRACE_TIMING": str(trace)}
-        before = len(finished_traces(trace))
     elapsed, code, output = (run_menu if case.menu else run_command)(case.argv, env)
     outcome = "time limit" if code is None else f"exit {code}"
     case.exits[outcome] = case.exits.get(outcome, 0) + 1
@@ -348,9 +350,9 @@ def measure(case: Case, env: dict[str, str], trace: Path | None = None) -> float
     else:
         # The trace is written shortly after the command ends.
         limit = time.monotonic() + 5
-        while len(runs := finished_traces(trace)) == before and time.monotonic() < limit:
+        while not (runs := finished_traces(trace)) and time.monotonic() < limit:
             time.sleep(.02)
-        if len(runs) > before:
+        if runs:
             case.traced.append(elapsed)
             case.traces.append(runs[-1])
     return elapsed
@@ -520,16 +522,21 @@ def benchmark(args: argparse.Namespace, work: Path) -> dict:
         for case in cases:
             measure(case, env)
         say(f"round {number + 1} of {args.runs} done")
-    trace = work / "trace.jsonl"
     for number in range(args.traced_runs):
         for case in traced:
-            measure(case, env, trace)
+            measure(case, env, work / f"trace-{number}-{case.name}.jsonl")
         say(f"traced round {number + 1} of {args.traced_runs} done")
     return document(cases, skipped, values, args, started, before)
 
 
+def interrupted(*_) -> None:
+    raise KeyboardInterrupt
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse(argv)
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, interrupted)
     saved = None
     try:
         if args.save:
