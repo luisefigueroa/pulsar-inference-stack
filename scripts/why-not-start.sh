@@ -12,6 +12,8 @@ export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
 # shellcheck source=ui.sh
 . "$REPO_DIR/scripts/ui.sh"
+# shellcheck source=interrupt.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
 # The locations its Python helpers read, as ./pulsar commands read them (.env included).
 # shellcheck source=menu-settings.sh
 . "$REPO_DIR/scripts/menu-settings.sh"
@@ -50,7 +52,7 @@ fi
 WHY_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › $TITLE}"
 
 CATALOG=$("$REPO_DIR/pulsar" models list --json) || {
-  [ "$?" != 130 ] || exit 130
+  keep_interrupt || exit 130
   printf '\n✗ The catalog could not be read; the reason is above.\n'
   wait_continue "Catalog error" || exit $?
   exit 0
@@ -137,7 +139,7 @@ check() {
         if [ "$rc" = 0 ]; then
           current=$(printf '%s' "$fresh" | serve_plan selected --diagnosis --spec-id "$spec" "${requested[@]}") || rc=$?
         fi
-        [ "$rc" != 130 ] || return 130
+        keep_interrupt "$rc" || return 130
         if [[ $rc != 0 || ( -n $target && $target != "$current" ) ]] || ! read_target "$current"; then
           printf '\nThe recipe or machines could not be confirmed. Select the recipe again.\n' | text
           DISCARD_CAPTURE=1
@@ -154,7 +156,7 @@ check() {
         rc=0
         _UI_PAGER_LINES=0 page_output "Checking startup with full diagnostics…" \
           "${command[@]}" "$REPO_DIR/pulsar" start "$spec" "${placement[@]}" --dry-run --verbose || rc=$?
-        [ "$rc" -ne 130 ] || return 130
+        keep_interrupt "$rc" || return 130
         verbose=0 DISCARD_CAPTURE=1
         previous=(--previous)
         continue
@@ -162,13 +164,13 @@ check() {
       check_rc=0
       spin "Running Start's checks without starting…" bash -c '"$@" 2>"$0"' "$WORK/start.err" \
         "${command[@]}" "$REPO_DIR/pulsar" start "$spec" "${placement[@]}" --dry-run --json >"$WORK/start.json" || check_rc=$?
-      [ "$check_rc" -ne 130 ] || return 130
+      keep_interrupt "$check_rc" || return 130
       if [ -n "$CAPTURE" ]; then
         if [[ $check_rc != "$CAPTURE_RC" ]]; then
           DISCARD_CAPTURE=1
         else
           reasons same --document "$WORK/start.json" --rc "$check_rc" --capture "$CAPTURE" || {
-            [ "$?" != 130 ] || return 130
+            keep_interrupt || return 130
             DISCARD_CAPTURE=1
           }
         fi
@@ -199,7 +201,7 @@ check() {
     fi
     # Above its choices when both fit the terminal's rows, as a plan is; else in the pager.
     if rows=$(_ui_terminal_rows) && [ $(($(printf '%s\n' "$screen" | wc -l) + 1 + ${#labels[@]} + home_rows + 5)) -gt "$rows" ]; then
-      _UI_PAGER_LINES=0 page_output "" bash -c 'printf "%s\n" "$1"' _ "$screen" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
+      _UI_PAGER_LINES=0 page_output "" bash -c 'printf "%s\n" "$1"' _ "$screen" || { rc=$?; keep_interrupt "$rc" || return 130; }
     else
       printf '\n%s\n' "$screen"
     fi
@@ -257,7 +259,7 @@ check() {
 # catalog entry, including when the selected one was removed or restricted.
 if [ -n "$SELECTED_SPEC" ]; then
   plan_target=$(printf '%s' "$CATALOG" | serve_plan selected --spec-id "$SELECTED_SPEC" "${PLAN_CHECK[@]}") || {
-    [ "$?" != 130 ] || exit 130
+    keep_interrupt || exit 130
     reason="Recipe unavailable"
     [ "${#PLAN_CHECK[@]}" = 0 ] || reason="Review recipe and machines"
     wait_continue "$reason" || exit $?
@@ -293,7 +295,7 @@ while true; do
     index=$RECIPE_INDEX
   else
     index=$(choose_index "$TITLE" "${CARD_OPTIONS[@]}" "Back") \
-      || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
+      || { rc=$?; keep_interrupt "$rc" || exit 130; exit 0; }
   fi
   [ "$index" -lt "${#CARD_IDS[@]}" ] || exit 0
   [ -z "$WHY_PATH" ] || focus=${CARD_IDS[$index]}
@@ -306,7 +308,7 @@ while true; do
   [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
   if [ "$DISCARD_CAPTURE" = 1 ]; then
     CATALOG=$("$REPO_DIR/pulsar" models list --json) || {
-      [ "$?" != 130 ] || exit 130
+      keep_interrupt || exit 130
       wait_continue "Catalog unavailable" || exit $?
       exit 1
     }

@@ -8,11 +8,20 @@ if [ -n "${_PULSAR_SCRIPTS_UI:-}" ]; then
 fi
 _PULSAR_SCRIPTS_UI=1
 
+# Locate this file with bash builtins. Tests source ui.sh with PATH containing
+# only bash and uname, so dirname is unavailable.
+_ui_source="${BASH_SOURCE[0]}"
+_ui_dir="${_ui_source%/*}"
+[ "$_ui_dir" != "$_ui_source" ] || _ui_dir=.
+_ui_dir="$(cd "$_ui_dir" && pwd)"
+unset _ui_source
 # Expect REPO_DIR from caller (lib.sh or home/wizard bootstrap).
 if [ -z "${REPO_DIR:-}" ]; then
-  _ui_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   REPO_DIR="$(cd "$_ui_dir/.." && pwd)"
 fi
+# shellcheck source=interrupt.sh
+. "$_ui_dir/interrupt.sh"
+unset _ui_dir
 
 # ---------------------------------------------------------------------------
 # One renderer: Gum. Every menu action is also a command.
@@ -318,7 +327,7 @@ prompt_input() {
     --placeholder "$placeholder")
   rc=$?
   set -e
-  if [ "$rc" -eq 130 ]; then
+  if ! keep_interrupt "$rc"; then
     return 130
   fi
   # Esc: Gum's "not submitted" line goes, so the screen keeps what was there.
@@ -479,7 +488,7 @@ choose_recipe_index() {
   case "$choice" in
     0)
       answer=$(prompt_input "Search by model name" "org/model") \
-        || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
+        || { rc=$?; keep_interrupt "$rc" || return 130; return 0; }
       FILTER_MODEL=$answer ;;
     1)
       for count in "${CARD_COUNTS[@]}"; do
@@ -670,7 +679,7 @@ choose_index() {
     --label-delimiter=$'\t' --height="$height" --no-show-help --header "$title$hint")
   rc=$?
   set -e
-  if [ "$rc" -eq 130 ]; then
+  if ! keep_interrupt "$rc"; then
     return 130
   fi
   if [ "$rc" = 75 ] && [ -n "${_UI_DECISION_SIZE:-}" ]; then return 75; fi
@@ -712,10 +721,10 @@ _ui_gum_at_size() (
     if kill -TERM "$pid" 2>/dev/null; then
       wait "$pid" || rc=$?
     fi
-    [ "$rc" -ne 130 ] || return 130
+    keep_interrupt "$rc" || return 130
     return 75
   fi
-  [ "$rc" -ne 130 ] || return 130
+  keep_interrupt "$rc" || return 130
   [ "$size" = "$(stty size <&2)" ] || return 75
   # Only this helper may request a redraw.
   [ "$rc" -ne 75 ] || return 1
@@ -812,7 +821,7 @@ check_start_before_stop() {
   preview=$(spin "Rechecking the serving requirements before Stop…" \
     bash -c 'unset PULSAR_LAUNCH_PLAN_OUT; exec "$@" </dev/null 2>/dev/null' _ \
     env _PULSAR_CHECK_BLOCKED_PORTS=1 "$REPO_DIR/pulsar" start "${request[@]}" --dry-run --json) || rc=$?
-  [ "$rc" != 130 ] || return 130
+  keep_interrupt "$rc" || return 130
   verdict=$("${check[@]}" --preview-rc "$rc" <<<"$preview") || return $?
   case "$verdict" in
     ready) return 0 ;;
@@ -828,7 +837,7 @@ check_start_before_stop() {
     weights)
       spin "Checking the prepared files before Stop…" bash -c 'exec "$@" </dev/null >/dev/null 2>&1' _ \
         "$REPO_DIR/scripts/check-weights.sh" "${request[@]:0:base}" || {
-          [ "$?" != 130 ] || return 130
+          keep_interrupt || return 130
           python3 -m scripts.terminal_format --status fail "✗" \
             "The prepared files could not be verified. Review the plan again." >&2
           return 1
@@ -856,7 +865,7 @@ choose_stop_machine() {
   # Split a long spec ID so Gum cannot clip the digits that distinguish it.
   if columns=$(_ui_terminal_columns); then title=$(_ui_wrap "$columns" "$title" choice); fi
   choice=$(PULSAR_CHOOSE_DEFAULT="${#hosts[@]}" choose_index "$title" "${hosts[@]}" "Back") \
-    || { rc=$?; [ "$rc" != 130 ] || return 130; return 1; }
+    || { rc=$?; keep_interrupt "$rc" || return 130; return 1; }
   [[ $choice =~ ^[0-9]+$ ]] && [ "$choice" -lt "${#hosts[@]}" ] || return 1
   printf '%s\n%s\n%s\n' "${nodes[$choice]}" "${approvals[$choice]}" "${questions[$choice]}"
 }
@@ -884,17 +893,17 @@ reviewed_stop() {
       selected_node=${preview%%$'\n'*}
       preview=${preview#*$'\n'}
     fi
-    [ "$rc" -ne 130 ] || return 130
+    keep_interrupt "$rc" || return 130
     approval=${preview%%$'\n'*}
     question=${preview#*$'\n'}
     if [[ $rc != 0 || ! $approval =~ ^[a-f0-9]{64}$ || -z $question || $question = "$preview" ]]; then
       printf '\nThe stop could not be reviewed. Nothing was stopped.\n'
       return 3
     fi
-    confirm "$question" no || { rc=$?; echo 'Nothing was stopped.'; [ "$rc" -ne 130 ] || return 130; return 1; }
+    confirm "$question" no || { rc=$?; echo 'Nothing was stopped.'; keep_interrupt "$rc" || return 130; return 1; }
     if [ -n "$before" ]; then
       check_start_before_stop "$before" || rc=$?
-      [ "$rc" != 130 ] || return 130
+      keep_interrupt "$rc" || return 130
       [ "$rc" = 0 ] || return 3
     fi
     STOP_APPLY_STARTED=1
@@ -990,7 +999,7 @@ page_output() {
   else
     "${command[@]}" >"$out" 2>&1 || rc=$?
   fi
-  if [ "$rc" -eq 130 ]; then
+  if ! keep_interrupt "$rc"; then
     rm -f -- "$out"
     return 130
   fi
@@ -1005,13 +1014,13 @@ page_output() {
     ) || pager_rc=$?
     PAGE_OUTPUT_IN_PLACE=0
     # A pager that could not open must not hide the output.
-    if [ "$pager_rc" -ne 0 ] && [ "$pager_rc" -ne 130 ]; then
+    if [ "$pager_rc" -ne 0 ] && keep_interrupt "$pager_rc"; then
       cat -- "$out"
       PAGE_OUTPUT_IN_PLACE=1
     fi
   fi
   rm -f -- "$out"
-  [ "$pager_rc" -ne 130 ] || return 130
+  keep_interrupt "$pager_rc" || return 130
   return "$rc"
 }
 
@@ -1033,7 +1042,7 @@ selected_service_logs() {
 wait_continue() {
   local rc=0
   choose_index "${1:-Review the output above}" "Continue" >/dev/null || rc=$?
-  [ "$rc" -ne 130 ] || return 130
+  keep_interrupt "$rc" || return 130
   return 0
 }
 
@@ -1122,7 +1131,7 @@ confirm_or_review() {
     [ "$rc" -eq 0 ] || return "$rc"
     case "$choice" in
       0) return 0 ;;
-      1) page_output "" "$@" || { rc=$?; [ "$rc" -ne 130 ] || return 130; } ;;
+      1) page_output "" "$@" || { rc=$?; keep_interrupt "$rc" || return 130; } ;;
       *) return 1 ;;
     esac
   done

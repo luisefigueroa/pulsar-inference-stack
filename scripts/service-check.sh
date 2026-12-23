@@ -3,6 +3,8 @@
 # documents private and never accept output from a failed command.
 set -euo pipefail
 REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=interrupt.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
 export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
 case "$1" in
@@ -17,7 +19,7 @@ capture() {
   local file=$1 rc=0 reason
   shift
   "$REPO_DIR/pulsar" "$@" --json </dev/null >"$file" 2>/dev/null || rc=$?
-  [ "$rc" != 130 ] || exit 130
+  keep_interrupt "$rc" || exit 130
   [ "$rc" != 0 ] || return 0
   if [ "$1" = observe ]; then
     reason="Pulsar could not verify the launch. Check the service logs and model files."
