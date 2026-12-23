@@ -16,6 +16,7 @@ from typing import Any
 
 from release_spec import build_snapshot_manifest
 from release_spec.schema import require_commit, require_model_id, require_relative_posix_ascii_path
+from . import node_timing
 from .integrity import StorageError, directory, file_at, file_names, metadata, verify_manifest
 from .state import ensure_directory
 
@@ -128,9 +129,10 @@ def file_digests(fd: int, size: int) -> tuple[str, str]:
     """Read one file once for both the snapshot manifest and the Hub inventory."""
     sha256 = hashlib.sha256()
     git = hashlib.sha1(f"blob {size}\0".encode("ascii"))
-    while chunk := os.read(fd, 4 * 1024 * 1024):
-        sha256.update(chunk)
-        git.update(chunk)
+    with node_timing.hashing(size):
+        while chunk := os.read(fd, 4 * 1024 * 1024):
+            sha256.update(chunk)
+            git.update(chunk)
     return sha256.hexdigest(), git.hexdigest()
 
 

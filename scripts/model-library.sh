@@ -166,7 +166,7 @@ fi
 case "$OP" in archive|restore|check)
   if [ "${PULSAR_ARCHIVE_CONFIG_LOCKED:-0}" != 1 ]; then
     archive_lock_options=()
-    case "$OP" in check) archive_lock_options+=(--allow-unconfigured) ;; esac
+    case "$OP" in check) archive_lock_options+=(--allow-unconfigured --error-exit 3) ;; esac
     if [ "$_MODEL_ARCHIVE_PROCESS_DEFINED" = 1 ]; then
       exec env PULSAR_COLD_ROOT="$_MODEL_ARCHIVE_PROCESS_VALUE" python3 -m model_library.configuration --repo-root "$REPO_DIR" run "${archive_lock_options[@]}" -- "$REPO_DIR/scripts/model-library.sh" "${ORIGINAL_ARGS[@]}"
     else
