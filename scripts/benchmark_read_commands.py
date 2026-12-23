@@ -96,12 +96,21 @@ class Case:
         self.unanswered = 0
 
 
+def group_exists(pid: int) -> bool:
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def stop(pid: int, ended) -> None:
-    """End the group of a command that this script started; ENDED says when it is gone."""
+    """End a command that this script started and its whole group; ENDED says when the command itself is gone."""
     # A second Ctrl-C must not leave the command behind: this takes at most twice STOP_LIMIT.
     asked: list[int] = []
     kept = {number: signal.signal(number, lambda received, _: asked.append(received))
             for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    gone = False
     try:
         for number in (signal.SIGTERM, signal.SIGKILL):
             try:
@@ -110,7 +119,8 @@ def stop(pid: int, ended) -> None:
                 pass
             limit = time.monotonic() + STOP_LIMIT
             while time.monotonic() < limit:
-                if ended():
+                gone = gone or ended()
+                if gone and not group_exists(pid):  # A child can ignore SIGTERM and outlive the command.
                     return
                 time.sleep(.05)
     finally:
@@ -351,7 +361,10 @@ def measure(case: Case, env: dict[str, str], trace: Path | None = None) -> float
                 raise ValueError
             if case.name == "inventory":
                 case.unanswered = max(case.unanswered, unanswered_nodes(output))
-        except ValueError:
+            # status exits 0 too when it could not observe the service and showed the inventory instead.
+            if case.name == "status" and json.loads(output)["result"]["verified"] is not True:
+                problem = "service not verified"
+        except (ValueError, KeyError, TypeError):
             problem = "incomplete JSON"
     if problem:
         case.failures[problem] = case.failures.get(problem, 0) + 1

@@ -145,6 +145,26 @@ class Measuring(unittest.TestCase):
                 self.assertEqual((case.failures, len(case.samples)),
                                  ({}, 1) if failure is None else ({failure: 1}, 0))
 
+    def test_a_status_that_fell_back_to_the_inventory_is_no_status_time(self):
+        for result, failures in (('{"verified": true}', {}), ('{"verified": false}', {"service not verified": 1}),
+                                 ("{}", {"incomplete JSON": 1})):
+            with self.subTest(result):
+                case = benchmark.Case("status", "status", ["echo", f'{{"ok": true, "result": {result}}}'],
+                                      document=True)
+                benchmark.measure(case, dict(os.environ))
+                self.assertEqual((case.failures, len(case.samples)), (failures, 0 if failures else 1))
+
+    def test_a_child_that_ignores_the_stop_signal_is_ended_too(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(benchmark, "RUN_LIMIT", 1), \
+                mock.patch.object(benchmark, "STOP_LIMIT", 1):
+            child = Path(directory) / "child"
+            body = f"(trap '' TERM; echo $BASHPID >{child}; while :; do sleep .1; done) & wait"
+            for run in (benchmark.run_command, benchmark.run_menu):
+                with self.subTest(run.__name__):
+                    child.unlink(missing_ok=True)
+                    self.assertIsNone(run(["/bin/bash", "-c", body], dict(os.environ))[1])
+                    self.assertFalse(Path(f"/proc/{child.read_text().strip()}").exists())
+
     def test_a_command_over_the_time_limit_is_ended_with_its_children(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(benchmark, "RUN_LIMIT", .5):
             child = Path(directory) / "child"
