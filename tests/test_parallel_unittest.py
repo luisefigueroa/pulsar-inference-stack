@@ -224,7 +224,8 @@ class ParallelRunner(unittest.TestCase):
         scripts = repo / "scripts"
         scripts.mkdir(parents=True)
         (scripts / "selftest.sh").write_text((ROOT / "scripts" / "selftest.sh").read_text())
-        for stub in ("check-catalog.py", "check_publishable_privacy.py"):
+        for stub in ("check-catalog.py", "check_hash_ownership.py",
+                     "check_publishable_privacy.py"):
             (scripts / stub).write_text("import sys\nsys.exit(0)\n")
         return repo
 
