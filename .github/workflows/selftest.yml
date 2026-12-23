@@ -75,19 +75,6 @@ jobs:
         with:
           path: ~/.cache/pulsar/selftest-durations.json
           key: selftest-durations-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
-  # The check the main ruleset requires: it passes only when every job above did.
-  selftest:
-    needs: [checks, tests]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - name: Require the checks and every test shard to pass
-        env:
-          CHECKS: ${{ needs.checks.result }}
-          TESTS: ${{ needs.tests.result }}
-        run: |
-          echo "checks: $CHECKS, tests: $TESTS"
-          [ "$CHECKS" = success ] && [ "$TESTS" = success ]
   # Four containers that talk over real SSH. Test discovery leaves these tests
   # out, so no shard runs them.
   ssh-containers:
@@ -113,3 +100,17 @@ jobs:
                  docker network ls -q --filter "label=$label"
                  docker image ls -q --filter "label=$label")
           [ -z "$left" ] || { echo "left behind: $left"; exit 1; }
+  # The check the main ruleset requires: it passes only when every job above did.
+  selftest:
+    needs: [checks, tests, ssh-containers]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the checks and every test shard to pass
+        env:
+          CHECKS: ${{ needs.checks.result }}
+          TESTS: ${{ needs.tests.result }}
+          SSH_CONTAINERS: ${{ needs.ssh-containers.result }}
+        run: |
+          echo "checks: $CHECKS, tests: $TESTS, ssh-containers: $SSH_CONTAINERS"
+          [ "$CHECKS" = success ] && [ "$TESTS" = success ] && [ "$SSH_CONTAINERS" = success ]
