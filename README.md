@@ -220,10 +220,10 @@ Changing an execution setting, such as vLLM context length, gives the effective
 recipe its own ID. It inherits no measurements. Changing only the API port
 or a supported served name changes the deployment and preserves recipe identity.
 
-[Catalog admission](docs/CONTRIBUTIONS.md#catalog-admission) currently supports
-vLLM. The [Flare prototype](docs/CONTRACT.md#flare-serving-prototype) accepts
-private spec files only. See [its installation review](docs/OPERATIONS.md#review-a-flare-installation)
-for the four-node ring, image, file access and authentication requirements.
+[Catalog admission](docs/CONTRIBUTIONS.md#catalog-admission) supports vLLM and
+the [reviewed Flare 0.7.7 image](docs/IMAGE_PROVENANCE_FLARE_0_7_7.md#image-identity).
+vLLM remains the default. Before serving a Flare recipe, [check the installation](docs/OPERATIONS.md#review-a-flare-installation).
+Flare requires a four-node GB10 ring, publisher trust, file access and a private API key.
 
 New operations support spec schemas 2 and 3. Historical specs remain readable;
 code updates do not automatically restart existing services. Integrators can
