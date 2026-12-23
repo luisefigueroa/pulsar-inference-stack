@@ -108,7 +108,7 @@ COVERED_BY = {"model_files_not_ready": ("register", "restore", "download", "prep
               "image_missing": ("image",),
               "port_in_use": ("stop",), "memory_insufficient": ("stop",), "memory_warning": ("stop",),
               "service_exists": ("stop",)}
-MEMORY_BLOCKERS = ("memory_insufficient", "memory_warning")
+SERVING_STOP_BLOCKERS = ("port_in_use", "memory_insufficient", "memory_warning")
 ACTIVE = ("running", "partial", "degraded")
 FILE_STEPS = ("register", "restore", "download")
 PLAN_KIND = "pulsar-serve-plan"
@@ -1340,8 +1340,9 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
                 "changes": f"starts the service on {_list(hosts)}",
                 "command": ["./pulsar", "start", ref, *placement], "preview": None}
         kinds = {item["kind"] for item in steps}
-        # Memory is freed only by stopping a service that runs on a serving machine.
-        # Switch stops the service it leaves wherever it runs, which frees nothing here.
+        # A port or memory refusal is answered only by stopping a service that
+        # runs on a serving machine. Switch stops the service it leaves wherever
+        # it runs, which frees neither the port nor the memory here.
         freeing = any(item["kind"] == "stop" and runs_on(inventory, item["facts"]["conf"], serving)
                       for item in steps)
         checks = (start_result or start_error or {}).get("checks") or []
@@ -1355,7 +1356,7 @@ def compose(row: dict, entries: list[dict], *, names: NodeNames, node: str | Non
             for record in records:
                 code = record.get("blocker")
                 covered = any(kind in kinds for kind in COVERED_BY.get(code, ()))
-                if covered and (code not in MEMORY_BLOCKERS or freeing):
+                if covered and (code not in SERVING_STOP_BLOCKERS or freeing):
                     continue
                 message = clean(record.get("message") or code)
                 fix = clean(record.get("fix") or "")
