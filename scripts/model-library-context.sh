@@ -23,13 +23,25 @@ resolve_selected() {
 }
 
 load_home() {
-  local result
-  result=$(model_ctl "$(model_json operation home snapshot_manifest_id "$MANIFEST_ID")") || return 2
-  HOME_JSON=$(json_fields "$result" home)
+  local result rc=0
+  result=$(model_ctl "$(model_json operation home snapshot_manifest_id "$MANIFEST_ID")") || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -gt 128 ] && [ "$rc" -le 160 ]; then return "$rc"; fi
+    return 1
+  fi
+  HOME_JSON=$(json_fields "$result" home) || return 1
   [ -n "$HOME_JSON" ] || HOME_JSON=null
 }
 
-require_home() { load_home || return 2; [ "$HOME_JSON" != null ] || die "no home is registered; acquire or restore the exact snapshot"; }
+require_home() {
+  local rc=0
+  load_home || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -gt 128 ] && [ "$rc" -le 160 ]; then return "$rc"; fi
+    die "existing home registration cannot be inspected"
+  fi
+  [ "$HOME_JSON" != null ] || die "no home is registered; acquire or restore the exact snapshot"
+}
 
 # Acquire, restore and move place a home on NODE: the operator's --node or, for
 # a one-node spec without it, the deployment overlay's placement. Resolve it

@@ -2367,5 +2367,98 @@ class ModelLibraryCLI(unittest.TestCase):
                     self.assertEqual(body["error"]["code"], "cancelled")
                     self.assertIn("signal 2", body["error"]["message"])
 
+    def test_pre_action_exit_statuses_align_for_archive_config_and_unreadable_home(self):
+        from model_library.local import location
+
+        with tempfile.TemporaryDirectory() as isolated:
+            f = Fixture(Path(isolated), nodes=2)
+            self.acquire_candidate(f, nodes=1, home=0)
+            manifest = f.spec["recipe"]["model"]["snapshot_manifest"]
+            manifest_id = manifest["manifest_id"]
+            spec_args = [f.spec["spec_id"], "--spec-file", str(f.spec_path)]
+            node1 = f.cfg["nodes"][1]["node_id"]
+            base_env = dict(f.env)
+
+            def run_with_env(args, env_updates):
+                f.env = dict(base_env)
+                for key, value in env_updates.items():
+                    if value is None:
+                        f.env.pop(key, None)
+                    else:
+                        f.env[key] = value
+                try:
+                    return self.public_pulsar(f, *args)
+                finally:
+                    f.env = dict(base_env)
+
+            # 1. Unconfigured, disabled, and missing archive locations exit 1 in both modes.
+            missing_dir = str(Path(isolated) / "missing-archive")
+            for label, updates in (
+                ("unset", {"PULSAR_COLD_ROOT": None}),
+                ("disabled", {"PULSAR_COLD_ROOT": ""}),
+                ("missing", {"PULSAR_COLD_ROOT": missing_dir}),
+            ):
+                for cmd in (
+                    ["model", "archive", "create", *spec_args, "--yes"],
+                    ["model", "archive", "verify", *spec_args],
+                    ["model", "restore", *spec_args, "--yes"],
+                ):
+                    with self.subTest(case=label, cmd=cmd[:3]):
+                        plain = run_with_env(cmd, updates)
+                        wrapped = run_with_env([*cmd, "--json"], updates)
+                        self.assertEqual(plain.returncode, 1, plain.stderr)
+                        self.assertEqual(plain.stdout, "")
+                        self.assertEqual(wrapped.returncode, 1, wrapped.stderr)
+                        body = json.loads(wrapped.stdout)
+                        self.assertFalse(body["ok"])
+                        self.assertEqual(body["error"]["code"], "prerequisite_failed")
+
+            # Usage rejections still exit 2 in both modes even when the archive root is disabled.
+            for extra in ([], ["--json"]):
+                rejected = run_with_env(["model", "archive", "create", *spec_args, "--bogus", *extra],
+                                        {"PULSAR_COLD_ROOT": ""})
+                self.assertEqual(rejected.returncode, 2, rejected.stderr)
+                if extra:
+                    self.assertEqual(json.loads(rejected.stdout)["error"]["code"], "usage_error")
+
+            # Invalid archive configuration on model check exits 3 (check_incomplete) in both modes.
+            plain_check = run_with_env(["model", "check", *spec_args], {"PULSAR_COLD_ROOT": "relative/path"})
+            json_check = run_with_env(["model", "check", *spec_args, "--json"], {"PULSAR_COLD_ROOT": "relative/path"})
+            self.assertEqual(plain_check.returncode, 3, plain_check.stderr)
+            self.assertEqual(json_check.returncode, 3, json_check.stderr)
+            self.assertEqual(json.loads(json_check.stdout)["error"]["code"], "check_incomplete")
+
+            # 2. Signal exit while reading the home record is preserved in both modes.
+            f.cfg["controller_fault"] = {"operation": "home", "returncode": 130}; f.save()
+            for extra in ([], ["--json"]):
+                interrupted = self.public_pulsar(f, "model", "archive", "create", *spec_args, "--yes", *extra)
+                self.assertEqual(interrupted.returncode, 130, interrupted.stderr)
+                if extra:
+                    self.assertEqual(json.loads(interrupted.stdout)["error"]["code"], "cancelled")
+            f.cfg.pop("controller_fault"); f.save()
+
+            # 3. Unreadable / corrupt home record exits 1 (prerequisite_failed) in both modes,
+            # before any copy, move, preparation, or removal action runs.
+            home_file = f.state / "homes" / f"{manifest_id}.json"
+            home_file.write_text("{corrupt")
+            for cmd in (
+                ["model", "archive", "create", *spec_args, "--yes"],
+                ["model", "restore", *spec_args, "--yes"],
+                ["model", "move", *spec_args, "--node", node1, "--yes"],
+                ["model", "remove", *spec_args, "--yes"],
+                ["model", "prepare", *spec_args, "--yes"],
+            ):
+                with self.subTest(case="corrupt-home", cmd=cmd[:3]):
+                    plain = self.public_pulsar(f, *cmd)
+                    wrapped = self.public_pulsar(f, *cmd, "--json")
+                    self.assertEqual(plain.returncode, 1, plain.stderr)
+                    self.assertEqual(plain.stdout, "")
+                    self.assertIn("existing home registration cannot be inspected", plain.stderr)
+                    self.assertEqual(wrapped.returncode, 1, wrapped.stderr)
+                    body = json.loads(wrapped.stdout)
+                    self.assertFalse(body["ok"])
+                    self.assertEqual(body["error"]["code"], "prerequisite_failed")
+            self.assertFalse(location(f.archive, manifest, archive=True).exists())
+
 
 if __name__ == "__main__": unittest.main()
