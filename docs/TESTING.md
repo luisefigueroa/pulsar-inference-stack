@@ -84,7 +84,7 @@ checks without unittest discovery. The command without that flag retains the
 complete regression suite. Staged privacy, commit-metadata and contribution
 checks remain separate publication requirements.
 
-CI runs two kinds of job on every pull request and on `workflow_dispatch`: the
+CI runs three kinds of job on every pull request and on `workflow_dispatch`: the
 checks job (checks-only mode, then the diff, changed-catalog and branch-history privacy
 checks of a pull request) and the unit tests, split into shards that each run
 `scripts/parallel_unittest.py --shard INDEX/COUNT` with one process per runner
@@ -95,10 +95,13 @@ shard restores the durations it saved last time, from the pull request's own
 earlier run or else from a run on `main`, and saves what it measured at the end;
 those only set the start order, so the slowest tests start first. Run the
 workflow on `main` by hand once to seed the durations that new pull requests
-start from. The `selftest` job passes only when the checks and every shard
-passed; it is the check the `main` ruleset requires, so keep its name. The separate Branch privacy workflow runs on branch pushes. A new push to a pull request cancels the run
+start from. The `selftest` job passes only when the checks, every
+shard and `ssh-containers` passed; it is the check the `main` ruleset requires, so keep its name. The separate Branch privacy workflow runs on branch pushes. A new push to a pull request cancels the run
 for its previous commit. Workflow enablement is an operator setting, separate
 from these event rules.
+
+The third kind, `ssh-containers`, runs the
+[tests over real SSH](#test-failures-between-nodes-over-real-ssh).
 
 `tests/shard-durations.json` lists the tests that take a second or more; any
 other test counts as 0.2 seconds. A file that is out of date still runs every
@@ -113,6 +116,32 @@ python3 scripts/parallel_unittest.py --write-shard-durations
 
 The written durations come from the machine that ran the suite; only their
 ratios matter for the split.
+
+## Test failures between nodes over real SSH
+
+`tests/ssh_container_tests.py` starts four containers that reach each other over
+real SSH. Each has its own `sshd`, its own files and the Docker double. Use them
+for behavior that the SSH double cannot show: a node without power, an SSH
+session killed during a command, or a network split two against two.
+
+```sh
+python3 -m unittest -v tests.ssh_container_tests
+```
+
+The full suite leaves this module out, because it starts containers and installs
+packages. Without a usable Docker it is skipped with the reason. The
+`ssh-containers` CI job sets `PULSAR_REQUIRE_CONTAINER_TESTS=1`, which turns that
+skip into a failure.
+
+A run creates one image, one internal network and its containers, each limited to
+256 MB of memory and one CPU. It removes them by its own label, also after a
+failure or Ctrl-C. If the test process was killed outright, list what is left with
+`docker ps -a --filter label=io.pulsar.test.ssh-containers.run`, and use the same
+filter with `docker network ls` and `docker image ls`.
+
+In a new test, use the controls of `tests/support/ssh_containers.py`: `power_off`
+and `power_on`, `split` and `heal_split`, `kill_session` and `reconnect`. Each one
+raises an error when its effect did not appear.
 
 ## Existing regression coverage
 
