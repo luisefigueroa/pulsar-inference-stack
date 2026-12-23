@@ -1025,12 +1025,20 @@ class FreeUpSpace(Menu):
         self.assertNotIn("Completed backup step", text)
 
     def test_a_backup_record_failure_can_leave_a_copy_but_cannot_start_removal(self):
-        # Archive creation can exit 2 after publishing the files, when recording them fails.
-        self.fixture("archive", rc=2)
+        # Archive creation exits 1 when saving the record fails after publishing the files.
+        self.fixture("archive", rc=1)
         text = self.backup_before_removal()
         self.assertIn("No removal ran", text)
         self.assertIn("The backup may already exist", text)
         self.assertNotIn("before it changed anything", text)
+        self.assertNotIn("Completed backup step", text)
+
+    def test_a_rejected_backup_before_action_still_cannot_start_removal(self):
+        self.fixture("archive", rc=2)
+        text = self.backup_before_removal()
+        self.assertIn("No removal ran", text)
+        self.assertIn("refused before it changed anything", text)
+        self.assertNotIn("The backup may already exist", text)
         self.assertNotIn("Completed backup step", text)
 
     def test_interrupting_the_purge_preview_after_backup_reports_that_no_removal_ran(self):

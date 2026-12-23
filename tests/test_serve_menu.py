@@ -1161,6 +1161,16 @@ else:"""))
         self.assertEqual(json.loads(log.read_text())[0], "preview")
         self.assertEqual(self.ran(), [])
 
+    def test_interrupted_post_stop_port_check_never_issues_start(self):
+        log = self.reviewed_stops()
+        self.fixture("start-plan", start_blocked("service_exists"), rc=1)
+        result = self.run_menu(["Restart service", "yes"], "--restart", OTHER, PULSAR_MENU_PARENT="Home",
+                               FAIL_READ="restart-ports", FAIL_READ_RC="130", **self.fail_plan_read())
+        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+        self.assertEqual([json.loads(line)[0] for line in log.read_text().splitlines()], ["preview", "apply"])
+        self.assertEqual((self.fixtures / "failed-read").read_text().splitlines(), ["scripts.serve_plan restart-ports"])
+        self.assertEqual(self.ran(), [])
+
     def test_restart_checks_the_files_even_when_the_running_service_blocks_the_dry_run(self):
         log = self.reviewed_stops()
         self.fixture("start-plan", start_blocked("service_exists"), rc=1)
@@ -1374,6 +1384,22 @@ else:"""))
             self.assertIn("spark-1 · 100 GiB available · Docker OK · occupied", menu)
             self.assertIn("spark-2 · 100 GiB available", menu)
             self.assertNotIn("spark-3", menu)
+        self.assertEqual(self.ran(), [])
+
+    def test_switch_does_not_waive_a_memory_refusal_with_a_stop_on_another_machine(self):
+        # org/other runs on spark-3 only. Stopping it frees nothing on spark-1, so Start's
+        # memory refusal there must stay in the plan.
+        self.entries(checked(geometry={"nodes": 1, "tp": 1, "pp": 1}, home={**HOME, "node_id": "n0"},
+                             local_state="ready"),
+                     checked(spec_id=OTHER, model_id="org/other", home=HOME, local_state="ready"))
+        self.inventory(inventory((OTHER, "running", ["w2"])))
+        self.fixture("prepare-plan", envelope(prepare_plan(("n0", "reuse"))))
+        self.fixture("image-plan", envelope(image_plan((0, "ok"))))
+        self.fixture("start-plan", start_blocked("memory_insufficient"), rc=1)
+        result = self.run_menu(["0", "0", "Cancel", "Back"], "--switch-from", OTHER)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("memory_insufficient found", " ".join(result.stdout.split()))
+        self.assertNotIn("Go ahead", sum(self.menus(), []))
         self.assertEqual(self.ran(), [])
 
     def test_switch_replaces_the_service_in_place_while_another_machine_passes(self):

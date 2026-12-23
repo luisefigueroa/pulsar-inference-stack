@@ -253,8 +253,7 @@ for position in "${!probe_pids[@]}"; do
     skipped_probe_count=$((skipped_probe_count + 1))
     # OpenSSH refused the host key: the machine answered, but SSH on this
     # machine does not trust it yet. Anything else is not told apart.
-    if grep -qE 'Host key verification failed|host key is known|REMOTE HOST IDENTIFICATION HAS CHANGED' \
-        "${probe_errors[$position]}" 2>/dev/null; then
+    if ssh_refused_host_key "${probe_errors[$position]}"; then
       printf '%s\n' "${probe_hosts[$position]}" >>"$untrusted_file"
     fi
   fi

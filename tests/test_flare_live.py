@@ -757,6 +757,31 @@ class HostProbe(unittest.TestCase):
             with self.assertRaises(ValueError):
                 flare_node.rail(dict(endpoint, hca=".."), root, root)
 
+    def test_passive_ports_distinguish_only_complete_time_wait_evidence(self):
+        header = "sl local_address rem_address st"
+        closing = "\n0: 00000000:1F40 00000000:0000 06"
+        listener = closing[:-2] + "0A"
+        other = listener.replace("1F40", "1F41")
+        cases = [
+            (header, header, "free"),
+            (header + other, header, "free"),
+            (header + closing * 3, header, "closing"),
+            (header, header + closing, "closing"),
+            (header + closing + listener, header, "busy"),
+            (header + closing, header + listener, "busy"),
+            (header, header + closing[:-2] + "01", "busy"),
+            (header + closing, None, "busy"),
+            (header, "invalid", "unknown"),
+            (header + closing + "\nbad", header, "busy"),
+            (header + closing[:-2] + "XX", header, "busy"),
+        ]
+        for ipv4, ipv6, expected in cases:
+            with self.subTest(expected=expected, tables=(ipv4, ipv6)), patch.object(
+                    flare_node, "read", side_effect=[ipv4, ipv6] * 2), patch("socket.socket") as sock:
+                self.assertEqual(flare_node.tcp_port_state(8000), expected)
+                self.assertIs(flare_node.tcp_in_use(8000), None if expected == "unknown" else expected != "free")
+                sock.assert_not_called()
+
     def test_tcp_observations_require_both_families_and_never_bind(self):
         header = "sl local_address rem_address st"
         listener = header + "\n0: 00000000:1F40 00000000:0000 0A"

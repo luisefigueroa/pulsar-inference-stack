@@ -1,11 +1,13 @@
 """Exercise both Flare plan formats through the menu and synthetic four-node launcher."""
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
+from io import StringIO
 import json
 import os
 from pathlib import Path
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from model_library import catalog
 from model_library.node_names import NodeNames
@@ -119,6 +121,43 @@ class FlareRestart(unittest.TestCase):
         self.assertFalse(self.cluster.remaining())
         self.assertFalse(self.cluster.store.records("services"))
 
+    def check_restart_ports(self):
+        # Run the menu's post-Stop check against the recorded plan. Only
+        # socket state and the clock are simulated. It must not start anything.
+        def check(states, expected, *, clock=(0,), interrupt=False):
+            args = ["restart-ports", "--plan", str(self.plan_file), "--repo-root", str(self.stack), "--width", "44"]
+            output = StringIO()
+            with (patch("scripts.flare_node.tcp_port_state", side_effect=states) as probe,
+                  patch("scripts.serve_recovery.time") as clock_mock,
+                  redirect_stderr(output), redirect_stdout(output)):
+                clock_mock.monotonic.side_effect = clock
+                if interrupt:
+                    clock_mock.sleep.side_effect = KeyboardInterrupt
+                self.assertEqual(serve_plan.main(args), expected, output.getvalue())
+            self.assertEqual(probe.call_args_list, [call(p) for p in [8123, 29800] * 3][:len(states)])
+            self.assertFalse(self.cluster.remaining())
+            return clock_mock.sleep, output.getvalue()
+
+        sleep, _ = check(["free", "free"], 0)
+        sleep.assert_not_called()
+        sleep, message = check(["free", "closing", "free", "closing", "free", "free"], 0, clock=(0, 0, 1))
+        self.assertEqual(sleep.call_args_list, [call(1), call(1)])
+        self.assertEqual(message.count("29800"), 1)
+        _, message = check(["closing", "closing", "free", "free"], 0, clock=(0, 0))
+        self.assertIn("ports 8123 and 29800", " ".join(message.split()))
+        self.assertTrue(all(len(line) <= 44 for line in message.splitlines()))
+        for state, reason in (("busy", "Port 29800 is in use"), ("unknown", "Cannot check port 29800")):
+            sleep, message = check(["free", state], 2)
+            sleep.assert_not_called()
+            self.assertIn(reason, message)
+            check(["free", "closing", state], 2, clock=(0, 0))
+        sleep, message = check(["free", "closing"] * 2, 2, clock=(0, 74.5, 75))
+        sleep.assert_called_once_with(0.5)
+        self.assertIn("Timed out", message)
+        check(["free", "closing"], 130, clock=(0, 0), interrupt=True)
+        with patch.dict(os.environ, PULSAR_FLARE_DIR=str(self.f.root / "changed")):
+            check([], 2)
+
     def test_modified_restart_failure_and_confirmed_retry_preserve_effective_settings(self):
         c = self.cluster
         plan = self.review(True)
@@ -126,6 +165,7 @@ class FlareRestart(unittest.TestCase):
         self.check_occupied("8123:local")
         self.assertEqual(c.remaining(), before)
         self.stop()
+        self.check_restart_ports()
         request = serve_recovery.reviewed_start(plan, [], root=self.stack)
         failed = c.start(*request, "--json", SERVICE_API_FAILS="completion")
         self.f.refused(failed)

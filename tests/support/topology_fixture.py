@@ -350,6 +350,15 @@ def double_main():
             print(f'No ED25519 host key is known for {alias} and you have requested strict checking.\n'
                   'Host key verification failed.', file=sys.stderr)
             return 255
+        # An address that answers but refuses this machine's key.
+        if alias in os.environ.get('TOPOLOGY_SSH_DENIED', '').split(','):
+            methods = os.environ.get('TOPOLOGY_SSH_DENIED_METHODS', 'publickey')
+            print(f'{alias}: Permission denied ({methods}).', file=sys.stderr)
+            return 255
+        # A failure on this machine before anything answers there.
+        if alias in os.environ.get('TOPOLOGY_SSH_LOCAL_DENIED', '').split(','):
+            print(f'connect to host {alias} port 22: Permission denied', file=sys.stderr)
+            return 255
         if alias not in mapping:
             return 255
         rank = mapping[alias]
@@ -371,6 +380,12 @@ def double_main():
             body = (root/f'flare-{rank}.json').read_text()
             print(body)
             return 1 if str(rank) == os.environ.get('TOPOLOGY_HOST_ERROR') else 0
+        # A machine that answers SSH, but whose identity probe fails there.
+        if (tool == 'ssh' and '--identity-only' in args[-1]
+                and str(rank) in os.environ.get('TOPOLOGY_IDENTITY_FAIL', '').split(',')):
+            sys.stdin.read()
+            print('Traceback (most recent call last):\nOSError: probe failed', file=sys.stderr)
+            return 1
         # A node that did not answer discovery but answers later queries.
         if (tool == 'ssh' and str(rank) in os.environ.get('TOPOLOGY_PROBE_UNREACHABLE', '').split(',')
                 and '--identity-only' not in args[-1]):

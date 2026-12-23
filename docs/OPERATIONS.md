@@ -222,7 +222,7 @@ choose **What the labels mean**. JSON output keeps its own values
 | Serve: needs …; the cluster has … | The recipe serves on more nodes than the cluster has, so it cannot be served here. |
 | Serve: needs every machine cabled to every other machine; the cluster is a ring | Each machine in a *ring* connects directly to its two *neighbours*. This recipe requires a direct cable between every pair of serving machines. Start cannot run it here. |
 | Serve: needs … cabled in a closed loop; the ring has … | The recipe passes data around a closed loop of its nodes, each cabled to the next and the last to the first: its spec sets `NCCL_ALGO=Ring`. On a *ring* three or more machines form such a loop only when they are all of its machines, so a recipe on more than two and fewer than all of them does not start here. |
-| Serve: Flare needs the verified four-machine ring in its saved order with two rails per link | This label applies to a Flare catalog entry. Catalog publication for Flare is disabled. Check a frozen spec with `pulsar flare check`. |
+| Serve: Flare needs the verified four-machine ring in its saved order with two rails per link | Confirm four GB10 nodes in saved ring order. Run `./pulsar flare check --spec ID --check-site` with the full catalog spec ID before serving. |
 | Serve: files ready · Flare access and site checks still required | For a Flare catalog entry, a saved file check cannot establish site readiness. Check access, trust and the private API key separately. |
 | Serve: size unknown | The recipe's spec file could not be read, so how much would be copied or downloaded is not known. |
 | Services: issues, others unknown | A service ran only in part or had a problem. An incomplete inventory leaves other services unknown. Open **Running services…** for details. |
@@ -550,7 +550,12 @@ that answered but no longer qualifies still blocks the save. Each node left out
 is asked once more who it is, at its saved address: if it answers with its own
 machine ID, the save is refused (run discovery again); if another machine
 answers there, as after a reinstall, that machine is checked for running
-services like any node, and joins as a new node after the saved ones.
+services like any node, and joins as a new node after the saved ones. If
+something answers there but cannot be identified, because SSH on this machine
+does not trust its host key, it refuses SSH access, or its identity check fails,
+the save is refused too, naming the node: Pulsar cannot ask it whether a service
+runs there. Fix SSH access to it, or run discovery again. Only a node that SSH
+cannot reach at all is left out.
 Nodes that answer are checked for running Pulsar services as before, and a
 running one still blocks. The output names each node left out and says that it
 could not be asked whether a Pulsar service runs there. The storage impact
@@ -1160,21 +1165,26 @@ commands take no `--placement-nodes`, and a suggested start keeps it.
 
 ### Review a Flare installation
 
-The Flare prototype starts a [frozen schema-2 spec](CONTRACT.md#freeze-a-candidate-offline)
-from a local file. A draft, inspection or host report cannot start a service.
-Check `result.serving_engines.flare.supported_versions` in `./pulsar contract --json`.
-Use the [version-specific draft settings](CONTRACT.md#offline-flare-preview) for the selected image.
-This Stack reports `catalog_supported: false`. **Browse catalog…** and
-**Serve a model…** cannot select a local file. Use the CLI for this installation.
+Select a Flare entry in **Browse catalog…** or **Serve a model…**.
+For a [private schema-2 spec](CONTRACT.md#freeze-a-candidate-offline), use the CLI.
+A draft, inspection or host report cannot start a service.
+Check `result.serving_engines.flare` in `./pulsar contract --json`.
+The `supported_versions` list includes both 0.7.4 and 0.7.7 for local files.
+[Catalog admission](CONTRIBUTIONS.md#catalog-admission) covers the reviewed 0.7.7 image.
 
 Use the Stack checkout on the controller. [Confirm membership and SSH trust](#confirm-membership-and-ssh-trust)
 for exactly four GB10 nodes in saved ring order. Each cable needs two RoCE links.
 Use IPv4 for control and RoCE on separate networks. Keep rank zero on the controller.
 Each node needs one GPU, local storage and the same absolute path for the site directory.
-Keep the spec, site files, reports and logs private.
+Keep local candidates, site files, reports and logs private.
 
-Set `SPEC` to the complete selected spec ID in `candidate.json`.
-Verify the file before the [live host check](CONTRACT.md#check-a-frozen-flare-spec).
+For a catalog entry, set `SPEC` to its complete ID. Run the [live host check](CONTRACT.md#check-a-frozen-flare-spec).
+
+```sh
+./pulsar flare check --spec "$SPEC" --check-site --json
+```
+
+For a private file, set `SPEC` to the complete ID in `candidate.json` and use these commands instead.
 
 ```sh
 ./pulsar spec verify --file candidate.json --json
@@ -1184,8 +1194,9 @@ Verify the file before the [live host check](CONTRACT.md#check-a-frozen-flare-sp
 Read [the results for every rank](CONTRACT.md#reading-a-live-report), including failures and skipped checks.
 A successful command can report blockers. `--check-site` inspects metadata only.
 Repeat this check after configuring the site.
-Resolve each blocker before the operation it affects. Keep `--spec-file candidate.json`
-on the following image, model and Start commands.
+Resolve each blocker before the operation it affects.
+For a catalog entry, omit `--spec-file candidate.json` from the linked examples.
+For a private file, keep that option on the image, model and Start commands.
 
 1. [Configure each node](CONTRACT.md#prepare-the-site-separately) with its own rank configuration,
    the required system call filter and the publisher trust record.
@@ -1607,6 +1618,13 @@ is hashed in full before it is published as a home or archive; if its bytes
 differ, nothing is published and the original home remains.
 Archives and restoration run in the foreground; failures remain explicit.
 No background archive-job or receipt-recovery service is required.
+If saving the controller's archive record cannot be confirmed after the archive
+files pass verification, `model archive create` exits 1, keeps the verified
+archive, and prints the read-only `model archive verify` command for that file
+set. Under `--json`, it reports `archive_record_failed` (exit 1) with the
+manifest ID, `record_state: "unconfirmed"`, and the verification command.
+Correct the recording error and rerun archive creation to verify and record the
+existing copy without replacing it.
 
 Choose **Storage… → Archives… → Back up a model…**. The plan skips sets
 with a verified backup on record at the active location. Each remaining
@@ -2311,8 +2329,11 @@ needs, which the operator approves once.
    the plan while any of its containers runs or the inventory could not say.
    Containers Pulsar did not start that have all exited hold no port and no
    GPU memory, so the plan names them in a note, leaves them alone and stays
-   runnable. Start checks the port and memory itself. Pulsar also reports
-   other GPU processes. **Prepare without starting** does not start or stop
+   runnable. Start checks the port and memory itself. A planned Stop answers
+   Start's memory refusal or warning only when the stopped service runs on a
+   serving node: the service **Switch to another model…** leaves, when it runs
+   elsewhere, frees no memory there, so the plan stays blocked. Pulsar also
+   reports other GPU processes. **Prepare without starting** does not start or stop
    services. It can prepare files while another service uses the API port.
    Steps whose preview cannot run yet (Prepare before a home exists, Start
    after a blocking check) are named as estimates. A memory warning that
@@ -2500,14 +2521,16 @@ An audit hashes every required file and can take many minutes. Backup
 verification covers all declared archives.
 
 After an interrupted restore, choose **Verify files… → Check model files**
-before retrying. If **Create backup…** cannot save its record, the backup
-may already exist. Even an exit status of 2 can follow a completed copy.
+before retrying. If **Create backup…** fails (exit 1), including when Pulsar
+cannot confirm that it saved the backup record, the backup may already exist.
+Keep the current archive location while verifying it:
 
 - To check every backup, use **Verify files… → Verify backup (all declared archives)**.
   In the standalone catalog, use **Storage and archive… → Verify archive**.
 - To check one named file set, run `./pulsar model archive verify SPEC --snapshot NAME`.
-  The outcome shows this command under **Verify this file set** after a failed or
-  interrupted backup of a named set, below the command that ran.
+  The command output and menu outcome show this read-only command under
+  **Verify this file set** after a failed or interrupted backup of a named set,
+  below the command that ran.
   The full check stops at the first failure.
   For example, a missing target can prevent the check of the draft.
 
@@ -3051,14 +3074,14 @@ before the menu redraws. A preview that fails waits the same way; a blocked
 plan waits at its own choices, and a declined confirmation returns at once.
 `✓` is success. A "no"
 (exit 1) reads by action: after **Live status**, `▲ … is not running` means no
-node runs it, so starting it won't conflict; a refused Start, a failed check or
-a blocked launch check is marked `✗` and its reasons are in the output above.
+node runs it, so starting it won't conflict; after **Create backup**, the backup
+may already exist on disk (for example, if recording could not be confirmed), so
+verify the copy before retrying; a refused Start, a failed check or a blocked
+launch check is marked `✗` and its reasons are in the output above.
 `?` marks an outcome Stack could not establish (exit 3). After Live status it
 means a node could not be observed, so do not start the model yet; after an
 action it names the inspection to run before retrying. A request rejected
-before it ran changed nothing. Backup creation can also return exit 2 after
-copying the files if Pulsar cannot record the backup. Verify the copy before
-retrying. A refused `--plan` preview changes nothing. In the catalog menu, a command ended by a signal
+before it ran (exit 2) changed nothing. A refused `--plan` preview changes nothing. In the catalog menu, a command ended by a signal
 (128+signal) is reported as an interruption, as described next.
 
 Each outcome shows the command that ran, such as `Same as:

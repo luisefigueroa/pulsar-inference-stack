@@ -119,12 +119,26 @@ class CatalogPolicy(unittest.TestCase):
             with self.subTest(version=version):
                 spec = flare.freeze(*inputs(sharded=True, version=version))
                 self.assertNotIn('engine_args', spec['recipe'])
-                self.check_paths(spec, 'Flare catalog publication is unavailable')
                 image = (version, spec['source']['image_repository'], spec['recipe']['image_digest'])
-                with patch.object(catalog_policy, 'FLARE_CATALOG_IMAGES', frozenset({image})):
-                    self.check_paths(spec, 'Flare catalog publication is unavailable')
-                    with patch.dict(catalog_policy.CATALOG_SUPPORTED, flare=True):
+                with patch.dict(catalog_policy.CATALOG_SUPPORTED, flare=False):
+                    for images in (frozenset(), frozenset({image})):
+                        with patch.object(catalog_policy, 'FLARE_CATALOG_IMAGES', images):
+                            self.check_paths(spec, 'Flare catalog publication is unavailable')
+                with patch.dict(catalog_policy.CATALOG_SUPPORTED, flare=True):
+                    with patch.object(catalog_policy, 'FLARE_CATALOG_IMAGES', frozenset()):
+                        self.check_paths(spec, 'unreviewed Flare')
+                    with patch.object(catalog_policy, 'FLARE_CATALOG_IMAGES', frozenset({image})):
                         self.check_paths(spec)
+
+    def test_published_flare_runtime_passes_all_four_paths_without_policy_overrides(self):
+        draft, manifest, publisher, inspection = inputs(sharded=True, version='0.7.7')
+        draft['source']['image_repository'] = 'ghcr.io/luisefigueroa/pulsar-flare'
+        draft['recipe']['image_digest'] = (
+            'sha256:fce380424023efcd302023fef581f6528be429ccde767609f6ac9cea06d97b6c')
+        self.check_paths(flare.freeze(draft, manifest, publisher, inspection))
+
+        draft['source']['image_repository'] = 'example/mirror'
+        self.check_paths(flare.freeze(draft, manifest, publisher, inspection), 'unreviewed Flare')
 
     def test_flare_review_binds_the_whole_image_in_every_admission_path(self):
         spec = flare.freeze(*inputs(sharded=True, version='0.7.7'))

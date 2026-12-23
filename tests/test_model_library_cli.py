@@ -2139,5 +2139,233 @@ class ModelLibraryCLI(unittest.TestCase):
         self.assertEqual(len(Store(f.state).views(spec_id=f.spec["spec_id"])), 2)
         self.assertEqual(self.model_files(f), files)
 
+    def public_pulsar(self, f, *args):
+        launcher = f.repo / "pulsar"
+        if not launcher.exists():
+            shutil.copy2(ROOT / "pulsar", launcher)
+            launcher.chmod(0o755)
+        return subprocess.run([str(launcher), *map(str, args)], cwd=f.repo, env=f.env,
+                              text=True, capture_output=True, timeout=120)
+
+    def archive_fingerprint(self, root):
+        return {str(path.relative_to(root)): (path.stat().st_ino, path.stat().st_mtime_ns, path.read_bytes())
+                for path in sorted(root.rglob("*")) if path.is_file()}
+
+    def test_archive_create_exit_codes_distinguish_rejection_from_unconfirmed_record(self):
+        import shlex
+        from model_library.local import location
+
+        for mode in ("plain", "json"):
+            with self.subTest(mode=mode):
+                with tempfile.TemporaryDirectory() as isolated:
+                    f = Fixture(Path(isolated), nodes=1)
+                    self.acquire_candidate(f)
+                    manifest = f.spec["recipe"]["model"]["snapshot_manifest"]
+                    manifest_id = manifest["manifest_id"]
+                    unrelated = f.archive / "keep-unrelated.txt"
+                    unrelated.write_text("preserve me\n")
+                    extra = ["--json"] if mode == "json" else []
+                    spec_args = [f.spec["spec_id"], "--spec-file", str(f.spec_path)]
+
+                    # Usage mistakes are rejected before any action with exit 2 in both modes.
+                    for bad_flags in (["--bogus"], ["--plan", "--yes"]):
+                        rejected = self.public_pulsar(f, "model", "archive", "create", *spec_args, *bad_flags, *extra)
+                        self.assertEqual(rejected.returncode, 2, rejected.stderr)
+                        if mode == "json":
+                            self.assertEqual(json.loads(rejected.stdout)["error"]["code"], "usage_error")
+                    self.assertFalse(location(f.archive, manifest, archive=True).exists())
+
+                    # Missing confirmation is a pre-copy refusal (exit 1, prerequisite_failed, no record details).
+                    no_yes = self.public_pulsar(f, "model", "archive", "create", *spec_args, *extra)
+                    self.assertEqual(no_yes.returncode, 1, no_yes.stderr)
+                    if mode == "json":
+                        body = json.loads(no_yes.stdout)
+                        self.assertEqual(body["error"]["code"], "prerequisite_failed")
+                        self.assertNotEqual(body["error"]["details"][0].get("field"), "archive_record")
+                    self.assertFalse(location(f.archive, manifest, archive=True).exists())
+
+                    # Block controller archive record storage with a regular file after a fresh copy.
+                    archives_dir = f.state / "archives"
+                    archives_dir.write_text("blocked\n")
+                    failed = self.public_pulsar(f, "model", "archive", "create", *spec_args, "--yes", *extra)
+                    self.assertEqual(failed.returncode, 1, failed.stderr)
+                    self.assertIn("Verify this file set (read-only)", failed.stderr)
+                    self.assertIn("archive verify", failed.stderr)
+                    self.assertIn(manifest_id[:12], failed.stderr)
+                    if mode == "json":
+                        body = json.loads(failed.stdout)
+                        self.assertFalse(body["ok"])
+                        self.assertEqual(body["error"]["code"], "archive_record_failed")
+                        detail = body["error"]["details"][0]
+                        self.assertEqual(detail["field"], "archive_record")
+                        self.assertEqual(detail["snapshot_manifest_id"], manifest_id)
+                        self.assertIsNone(detail["snapshot"])
+                        self.assertTrue(detail["archive_verified"])
+                        self.assertEqual(detail["record_state"], "unconfirmed")
+                        verify_tokens = shlex.split(detail["verify_command"])
+                        self.assertEqual(verify_tokens[:4], ["./pulsar", "model", "archive", "verify"])
+                        self.assertNotIn("--yes", verify_tokens)
+                        self.assertIn(f.spec["spec_id"], verify_tokens)
+                        self.assertIn("--spec-file", verify_tokens)
+                    else:
+                        self.assertEqual(failed.stdout, "")
+
+                    # Archive exists on disk, verifies independently, and unrelated files stay intact.
+                    copied_state = self.archive_fingerprint(f.archive)
+                    self.assertEqual(unrelated.read_text(), "preserve me\n")
+                    verified = self.public_pulsar(f, "model", "archive", "verify", *spec_args, *extra)
+                    self.assertEqual(verified.returncode, 0, verified.stderr)
+
+                    # Existing verified archive with recording still blocked keeps exit 1 and bytes unchanged.
+                    existing_failed = self.public_pulsar(f, "model", "archive", "create", *spec_args, "--yes", *extra)
+                    self.assertEqual(existing_failed.returncode, 1, existing_failed.stderr)
+                    if mode == "json":
+                        self.assertEqual(json.loads(existing_failed.stdout)["error"]["code"], "archive_record_failed")
+                    self.assertEqual(self.archive_fingerprint(f.archive), copied_state)
+
+                    # Repair recording storage and retry: reuses existing archive without replacement.
+                    archives_dir.unlink()
+                    before_ops = len(f.events("node-operation"))
+                    retried = self.public_pulsar(f, "model", "archive", "create", *spec_args, "--yes", *extra)
+                    self.assertEqual(retried.returncode, 0, retried.stderr)
+                    retry_ops = [e["operation"] for e in f.events("node-operation")[before_ops:]]
+                    self.assertEqual(retry_ops, ["verify", "archive-verify"])
+                    self.assertEqual(self.archive_fingerprint(f.archive), copied_state)
+                    saved = Store(f.state).get("archives", manifest_id)
+                    self.assertIsNotNone(saved)
+                    self.assertTrue(saved["verified"])
+
+                # Normal creation from an empty archive succeeds in both modes.
+                with tempfile.TemporaryDirectory() as clean:
+                    f = Fixture(Path(clean), nodes=1)
+                    self.acquire_candidate(f)
+                    manifest_id = f.spec["recipe"]["model"]["snapshot_manifest"]["manifest_id"]
+                    ok = self.public_pulsar(f, "model", "archive", "create", f.spec["spec_id"],
+                                            "--spec-file", str(f.spec_path), "--yes", *extra)
+                    self.assertEqual(ok.returncode, 0, ok.stderr)
+                    if mode == "json":
+                        body = json.loads(ok.stdout)
+                        self.assertTrue(body["ok"])
+                        self.assertTrue(body["result"]["verification"]["verified"])
+                    self.assertIsNotNone(Store(f.state).get("archives", manifest_id))
+
+    def test_archive_create_recording_failure_covers_fsync_named_sets_manifest_and_errors(self):
+        import shlex
+        from model_library.local import location
+
+        # 1. Simulated parent-directory fsync failure after os.replace: record is readable,
+        # yet both modes exit 1 and JSON reports archive_record_failed with record_state=unconfirmed.
+        for mode in ("plain", "json"):
+            with self.subTest(case="fsync", mode=mode):
+                with tempfile.TemporaryDirectory() as isolated:
+                    f = Fixture(Path(isolated), nodes=1)
+                    self.acquire_candidate(f)
+                    manifest_id = f.spec["recipe"]["model"]["snapshot_manifest"]["manifest_id"]
+                    f.cfg["controller_fault"] = {"operation": "archive-record", "fail_dir_fsync": True}; f.save()
+                    extra = ["--json"] if mode == "json" else []
+                    res = self.public_pulsar(f, "model", "archive", "create", f.spec["spec_id"],
+                                             "--spec-file", str(f.spec_path), "--yes", *extra)
+                    self.assertEqual(res.returncode, 1, res.stderr)
+                    self.assertIn("could not confirm", res.stderr)
+                    self.assertIsNotNone(Store(f.state).get("archives", manifest_id))
+                    if mode == "json":
+                        body = json.loads(res.stdout)
+                        self.assertEqual(body["error"]["code"], "archive_record_failed")
+                        self.assertEqual(body["error"]["details"][0]["record_state"], "unconfirmed")
+
+        # 2. Schema-3 named draft set (with 2-machine transfer): recording failure names --snapshot draft;
+        # full verification fails without target, while the suggested named command succeeds.
+        f = self.speculative_fixture(nodes=2, draft_home=1)
+        draft_manifest = f.spec["recipe"]["required_snapshots"]["draft"]["snapshot_manifest"]
+        (f.state / "archives").write_text("blocked\n")
+        res = self.public_pulsar(f, "model", "archive", "create", f.spec["spec_id"],
+                                 "--spec-file", str(f.spec_path), "--snapshot", "draft", "--yes", "--json")
+        self.assertEqual(res.returncode, 1, res.stderr)
+        body = json.loads(res.stdout)
+        self.assertEqual(body["error"]["code"], "archive_record_failed")
+        detail = body["error"]["details"][0]
+        self.assertEqual(detail["snapshot"], "draft")
+        self.assertEqual(detail["snapshot_manifest_id"], draft_manifest["manifest_id"])
+        verify_tokens = shlex.split(detail["verify_command"])
+        self.assertEqual(verify_tokens[-2:], ["--snapshot", "draft"])
+        self.assertNotIn("--yes", verify_tokens)
+        # Full archive verify fails because target has no archive yet.
+        full_verify = self.public_pulsar(f, "model", "archive", "verify", f.spec["spec_id"],
+                                         "--spec-file", str(f.spec_path), "--json")
+        self.assertEqual(full_verify.returncode, 1)
+        # The suggested read-only command verifies draft independently.
+        draft_verify = self.public_pulsar(f, *verify_tokens[1:], "--json")
+        self.assertEqual(draft_verify.returncode, 0, draft_verify.stderr)
+
+        # 3. Manifest-only selection preserves --manifest in verify_command and sets snapshot to null.
+        with tempfile.TemporaryDirectory() as isolated:
+            f = Fixture(Path(isolated), nodes=1)
+            acquired = self.success(f.acquire(0))
+            (f.state / "archives").write_text("blocked\n")
+            res = self.public_pulsar(f, "model", "archive", "create", "--manifest", str(f.manifest_path), "--yes", "--json")
+            self.assertEqual(res.returncode, 1, res.stderr)
+            body = json.loads(res.stdout)
+            self.assertEqual(body["error"]["code"], "archive_record_failed")
+            detail = body["error"]["details"][0]
+            self.assertIsNone(detail["snapshot"])
+            self.assertEqual(detail["snapshot_manifest_id"], acquired["manifest"]["manifest_id"])
+            verify_tokens = shlex.split(detail["verify_command"])
+            self.assertEqual(verify_tokens, ["./pulsar", "model", "archive", "verify", "--manifest", str(f.manifest_path)])
+            self.assertEqual(self.public_pulsar(f, *verify_tokens[1:]).returncode, 0)
+
+        # 4. Existing corrupt archive and copy/publication failures never emit archive_record_failed.
+        with tempfile.TemporaryDirectory() as isolated:
+            f = Fixture(Path(isolated), nodes=1)
+            self.acquire_candidate(f)
+            manifest = f.spec["recipe"]["model"]["snapshot_manifest"]
+            self.assertEqual(self.public_pulsar(f, "model", "archive", "create", f.spec["spec_id"],
+                                                "--spec-file", str(f.spec_path), "--yes").returncode, 0)
+            weights = payload(location(f.archive, manifest, archive=True), manifest) / "weights.bin"
+            weights.write_bytes(b"corrupt")
+            damaged_state = self.archive_fingerprint(f.archive)
+            for extra in ([], ["--json"]):
+                res = self.public_pulsar(f, "model", "archive", "create", f.spec["spec_id"],
+                                         "--spec-file", str(f.spec_path), "--yes", *extra)
+                self.assertEqual(res.returncode, 1)
+                if extra:
+                    self.assertEqual(json.loads(res.stdout)["error"]["code"], "prerequisite_failed")
+            self.assertEqual(self.archive_fingerprint(f.archive), damaged_state)
+
+        # 5. Copy failure before publication and lost reply after publication stay prerequisite_failed.
+        with tempfile.TemporaryDirectory() as isolated:
+            f = Fixture(Path(isolated), nodes=1)
+            self.acquire_candidate(f)
+            (f.archive / "pulsar-snapshots").write_text("not a directory\n")
+            res = self.public_pulsar(f, "model", "archive", "create", f.spec["spec_id"],
+                                     "--spec-file", str(f.spec_path), "--yes", "--json")
+            self.assertEqual(res.returncode, 1, res.stderr)
+            self.assertEqual(json.loads(res.stdout)["error"]["code"], "prerequisite_failed")
+
+        with tempfile.TemporaryDirectory() as isolated:
+            f = Fixture(Path(isolated), nodes=1)
+            self.acquire_candidate(f)
+            f.cfg["node_fault"] = {"operation": "archive", "rank": 0, "after": True}; f.save()
+            res = self.public_pulsar(f, "model", "archive", "create", f.spec["spec_id"],
+                                     "--spec-file", str(f.spec_path), "--yes", "--json")
+            self.assertEqual(res.returncode, 1, res.stderr)
+            self.assertEqual(json.loads(res.stdout)["error"]["code"], "prerequisite_failed")
+            self.assertEqual(self.public_pulsar(f, "model", "archive", "verify", f.spec["spec_id"],
+                                                "--spec-file", str(f.spec_path)).returncode, 0)
+
+        # 6. Signal exit during recording is preserved in both plain and --json modes.
+        with tempfile.TemporaryDirectory() as isolated:
+            f = Fixture(Path(isolated), nodes=1)
+            self.acquire_candidate(f)
+            f.cfg["controller_fault"] = {"operation": "archive-record", "returncode": 130}; f.save()
+            for extra in ([], ["--json"]):
+                res = self.public_pulsar(f, "model", "archive", "create", f.spec["spec_id"],
+                                         "--spec-file", str(f.spec_path), "--yes", *extra)
+                self.assertEqual(res.returncode, 130, res.stderr)
+                self.assertNotIn("could not confirm", res.stderr)
+                if extra:
+                    body = json.loads(res.stdout)
+                    self.assertEqual(body["error"]["code"], "cancelled")
+                    self.assertIn("signal 2", body["error"]["message"])
+
 
 if __name__ == "__main__": unittest.main()

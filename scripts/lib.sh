@@ -1460,6 +1460,13 @@ pulsar_rsync_remote_shell() {
 
 # Probe a known control address with its saved alias for identity and host keys.
 # Command-line options take precedence over aliases that may resolve elsewhere.
+# ssh_refused_host_key FILE: whether OpenSSH's messages in FILE say the machine
+# answered with a host key that SSH on this machine does not trust.
+ssh_refused_host_key() {
+  grep -qE 'Host key verification failed|host key is known|REMOTE HOST IDENTIFICATION HAS CHANGED' \
+    "$1" 2>/dev/null
+}
+
 ssh_control_endpoint() {
   local host="$1" control="$2"; shift 2
   "$PULSAR_SSH" -o "HostName=$control" -o "HostKeyAlias=$host" \
@@ -1993,6 +2000,7 @@ require_topology_rewrite_idle() {
   local -a unanswered=("$@")
   local rows kind rank node_id hostname ssh_host control_ip control_if hcas rdma_ifs
   local running remote_query skip item identity answered_id count=0 expected=""
+  local identity_error identity_rc reason
 
   rows=$(python3 "$REPO_DIR/scripts/topology_manifest.py" rows "$manifest") || {
     [ "$?" != 130 ] || return 130
@@ -2021,9 +2029,13 @@ require_topology_rewrite_idle() {
       # The same machine ID: it answers now, so it is not left out. Another
       # machine (a reinstall, which Pulsar sees as a new node): that machine
       # is checked for running services like any node.
+      # A machine that answers but cannot be identified is not left out: Pulsar
+      # could not ask it whether a service runs there.
+      identity_error=$(mktemp) || return 1
       if identity=$(ssh_control_endpoint "$ssh_host" "$control_ip" \
           "python3 - --ssh-host $(printf '%q' "$ssh_host") --identity-only" \
-          <"$REPO_DIR/scripts/probe-node.py" 2>/dev/null); then
+          <"$REPO_DIR/scripts/probe-node.py" 2>"$identity_error"); then
+        rm -f -- "$identity_error"
         answered_id=$(printf '%s' "$identity" \
           | python3 -c 'import json,sys; print(json.load(sys.stdin)["node_id"])' 2>/dev/null) || answered_id=""
         if [ -z "$answered_id" ] || [ "$answered_id" = "$node_id" ]; then
@@ -2031,7 +2043,25 @@ require_topology_rewrite_idle() {
           return 1
         fi
       else
-        [ "$?" != 130 ] || return 130
+        identity_rc=$?
+        reason=""
+        if [ "$identity_rc" = 130 ]; then
+          rm -f -- "$identity_error"
+          return 130
+        elif [ "$identity_rc" != 255 ]; then
+          reason="its identity check failed there (exit $identity_rc)"
+        elif ssh_refused_host_key "$identity_error"; then
+          reason="SSH on this machine does not trust its host key"
+        elif grep -qE 'Permission denied \([^)]*\)' "$identity_error" 2>/dev/null; then
+          # The server's refusal names the methods it accepts; a local failure
+          # (an unreadable key, a blocked socket) prints the words without them.
+          reason="it refused SSH access from this machine"
+        fi
+        rm -f -- "$identity_error"
+        if [ -n "$reason" ]; then
+          warn "$hostname answers, but $reason, so Pulsar cannot check it for running services; fix SSH access to it or run discovery again before leaving it out of membership"
+          return 1
+        fi
         continue
       fi
     fi
