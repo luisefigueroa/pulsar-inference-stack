@@ -3,10 +3,7 @@
 #   cluster/stop-cluster.sh SPEC_ID|--all
 set -euo pipefail
 
-_stop_cluster_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_DIR="$(cd "$_stop_cluster_dir/.." && pwd)"
-# shellcheck source=../scripts/interrupt.sh
-. "$_stop_cluster_dir/../scripts/interrupt.sh"
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_DIR"
 SCRIPT_NAME=stop
 # shellcheck disable=SC1091
@@ -28,7 +25,7 @@ if [ "$ARG" = --all ]; then
 
   # Prove every Docker endpoint before the first mutation.
   list_managed_container_ids_local >/dev/null || {
-    keep_interrupt || exit 130
+    [ "$?" != 130 ] || exit 130
     echo "error: stop --all did not run: Docker is unavailable on $(human_node_name 0) (rank 0), so no container was removed. Next: ./pulsar doctor, then rerun ./pulsar stop --all --yes" >&2
     exit 1
   }
@@ -36,7 +33,7 @@ if [ "$ARG" = --all ]; then
   for ((rank = 1; rank < CLUSTER_TOPOLOGY_COUNT; rank++)); do
     host="${CLUSTER_NODE_SSH_HOSTS[$rank]}"
     list_managed_container_ids_remote "$host" >/dev/null || {
-      keep_interrupt || exit 130
+      [ "$?" != 130 ] || exit 130
       echo "error: stop --all did not run: $(human_node_name "$rank") (rank $rank) is unreachable or its Docker failed, so no container was removed. Next: ./pulsar topology check, then rerun ./pulsar stop --all --yes" >&2
       exit 1
     }
@@ -61,7 +58,7 @@ for item in recorded_bindings(Store(sys.argv[1])):
         print(item['selected_spec_id'], item['plan_id'], 'earlier' if earlier else 'current', sep='\t')
 PY_RECORDED
   ) || {
-    keep_interrupt || exit 130
+    [ "$?" != 130 ] || exit 130
     echo "error: stop --all did not run: the saved service records cannot be read, so no container was removed. Next: ./pulsar inventory" >&2
     exit 1
   }
@@ -72,7 +69,7 @@ PY_RECORDED
     # Its probes run SSH, which reads standard input: keep the rows of this loop from them.
     stop_recorded_service "$recorded_spec" "$recorded_plan" "./pulsar stop --all --yes" </dev/null || step=$?
     [ "$step" != 0 ] || continue
-    keep_interrupt "$step" || exit 130
+    [ "$step" != 130 ] || exit 130
     if [ "$recorded_cluster" = earlier ] && [ "$step" = 3 ]; then
       earlier_left=1
       continue
@@ -86,12 +83,12 @@ PY_RECORDED
     host="${CLUSTER_NODE_SSH_HOSTS[$rank]}"
     step=0
     remove_all_stack_managed_remote "$host" "$rank" || step=$?
-    keep_interrupt "$step" || exit 130
+    [ "$step" != 130 ] || exit 130
     rc=$(lifecycle_merge_rc "$rc" "$step")
   done
   step=0
   remove_all_stack_managed_local || step=$?
-  keep_interrupt "$step" || exit 130
+  [ "$step" != 130 ] || exit 130
   rc=$(lifecycle_merge_rc "$rc" "$step")
 
   case "$rc" in

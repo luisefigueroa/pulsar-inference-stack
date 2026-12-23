@@ -25,8 +25,6 @@ REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
 # shellcheck source=ui.sh
 . "$REPO_DIR/scripts/ui.sh"
-# shellcheck source=interrupt.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
 require_gum "the cluster check" \
   "./pulsar topology detect" "discover the machines and save the changes noticed" \
   "./pulsar topology check" "check saved nodes and fabric" \
@@ -47,7 +45,7 @@ source_json() {
   # Gum draws the spinner on stderr, so only the command's own stderr is kept.
   spin "$title ($step/$STEPS)…" bash -c 'err="$1"; shift; "$@" 2>"$err"' _ "$WORK/$name.err" \
     "$REPO_DIR/pulsar" "$@" --json >"$WORK/$name.json" || rc=$?
-  keep_interrupt "$rc" || return 130
+  [ "$rc" -ne 130 ] || return 130
   printf '%s\n' "$rc" >"$WORK/$name.rc"
 }
 
@@ -59,12 +57,12 @@ save_check() {
   # Do not replace a saved observation with output from a failed reader.
   local record="$WORK/check.json"
   python3 "$REPO_DIR/scripts/cluster_overview.py" "$WORK" --check-record >"$record" 2>/dev/null || {
-    keep_interrupt || return 130
+    [ "$?" != 130 ] || return 130
     printf 'The cluster check was not saved. The previous record is unchanged.\n' >&2
     return 0
   }
   python3 -m scripts.saved_observations save-cluster-check --repo-root "$REPO_DIR" <"$record" || {
-    keep_interrupt || return 130
+    [ "$?" != 130 ] || return 130
     printf 'Could not confirm that the cluster check was saved.\n' >&2
   }
 }
@@ -95,7 +93,7 @@ summary() {
   [ "${PAGE_OUTPUT_IN_PLACE:-}" != 1 ] || return 0
   echo
   python3 "$REPO_DIR/scripts/cluster_overview.py" "$WORK" --started "$STARTED" --summary || {
-    keep_interrupt || return 130
+    [ "$?" != 130 ] || return 130
     return 0
   }
 }
@@ -106,7 +104,7 @@ show() {
   local rc=0
   page_output "" python3 "$REPO_DIR/scripts/cluster_overview.py" "$WORK" --started "$STARTED" \
     --finished "$FINISHED" || rc=$?
-  keep_interrupt "$rc" || return 130
+  [ "$rc" -ne 130 ] || return 130
   if [ "$rc" -ne 0 ]; then
     printf '\n✗ The cluster check could not be displayed; review the error above.\n  exit %s\n' "$rc"
     wait_continue "Cluster check error" || return
@@ -123,7 +121,7 @@ raise SystemExit(0 if (d.get("changes_noticed") or {}).get("result") in ("change
     "$WORK/discovery.json"
 }
 
-observe || { rc=$?; keep_interrupt "$rc" || exit 130; exit "$rc"; }
+observe || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit "$rc"; }
 CHECK_PATH="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Check cluster health}"
 focus="" start=0
 while true; do
@@ -131,7 +129,7 @@ while true; do
   if changed; then
     labels+=("Review detected changes…"); actions+=(review)
   else
-    keep_interrupt || exit 130
+    [ "$?" != 130 ] || exit 130
   fi
   labels+=("Show report again" "Check again" "Back"); actions+=(show check back)
   [ -z "$focus" ] || start=$(menu_position "$focus" "${actions[@]}")
@@ -147,9 +145,9 @@ while true; do
       [[ $rc != 90 && $rc != 130 ]] || exit "$rc"
       [ "$rc" -ne 11 ] || continue
       [ "$rc" -eq 10 ] || exit 0
-      observe || { rc=$?; keep_interrupt "$rc" || exit 130; exit "$rc"; } ;;
-    show) show || { rc=$?; keep_interrupt "$rc" || exit 130; exit "$rc"; } ;;
-    check) observe || { rc=$?; keep_interrupt "$rc" || exit 130; exit "$rc"; } ;;
+      observe || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit "$rc"; } ;;
+    show) show || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit "$rc"; } ;;
+    check) observe || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit "$rc"; } ;;
     *) exit 0 ;;
   esac
 done

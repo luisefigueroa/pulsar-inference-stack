@@ -18,8 +18,6 @@ export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
 # shellcheck source=ui.sh
 . "$REPO_DIR/scripts/ui.sh"
-# shellcheck source=interrupt.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
 # The locations its Python helpers read, as ./pulsar commands read them (.env included).
 # shellcheck source=menu-settings.sh
 . "$REPO_DIR/scripts/menu-settings.sh"
@@ -198,13 +196,13 @@ if ((summary_lines < 3)); then summary_lines=3; fi
 # leaves services by their served names. Serve a model… reports the error.
 if [ "$complete" = 1 ]; then
   catalog_json=$("$REPO_DIR/pulsar" models list --json 2>/dev/null) || {
-    keep_interrupt || exit 130
+    [ "$?" -ne 130 ] || exit 130
     catalog_json='{"entries": []}'
   }
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   status_text=$(printf '%s' "$catalog_json" | with_width python3 -m scripts.cluster_status home \
     --now "$now" --repo-root "$REPO_DIR" --max-lines "$summary_lines") || {
-    keep_interrupt || exit 130
+    [ "$?" -ne 130 ] || exit 130
     status_text="Saved summary unavailable"
   }
 else
@@ -232,7 +230,7 @@ if ((${#breaks} + 1 + ${#home_groups[@]} <= available)); then
 fi
 choice=$(_UI_CHOOSE_ABOVE=$((${#breaks} + 1)) PULSAR_CHOOSE_ESC="exit" PULSAR_CHOOSE_DEFAULT="$home_default" \
   choose_index "Pulsar Inference Stack" "${home_labels[@]}") \
-  || { rc=$?; keep_interrupt "$rc" || exit 130; exit 0; }
+  || { rc=$?; [ "$rc" -ne 130 ] || exit 130; exit 0; }
 action=${home_actions[$choice]}
 rc=0
 case "$action" in
@@ -250,7 +248,7 @@ case "$action" in
   help) help_menu || rc=$? ;;
   exit) exit 0 ;;
 esac
-keep_interrupt "$rc" || exit 130
+[ "$rc" -ne 130 ] || exit 130
 if [[ $rc -ne 0 && $rc -ne 90 && ( $action = setup || $action = forget ) ]]; then
   export PULSAR_HOME_SETUP_FAILED=1
 fi

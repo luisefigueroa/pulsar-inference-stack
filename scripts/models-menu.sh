@@ -71,8 +71,6 @@ export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
 # shellcheck source=ui.sh
 . "$REPO_DIR/scripts/ui.sh"
-# shellcheck source=interrupt.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
 # The locations its Python helpers read, as ./pulsar commands read them (.env included).
 # shellcheck source=menu-settings.sh
 . "$REPO_DIR/scripts/menu-settings.sh"
@@ -127,7 +125,7 @@ READ=(--files "$FILES" --budget "$BUDGET" --catalog "$CATALOG")
 read_local_catalog() {
   FILES_ERROR=""
   "$REPO_DIR/pulsar" models list --json >"$CATALOG" || {
-    keep_interrupt || return 130
+    [ "$?" != 130 ] || return 130
     FILES_ERROR="the catalog could not be read; the reason is above"
     return 0
   }
@@ -155,7 +153,7 @@ capture() {
   [ -z "$FILES_ERROR" ] || return 0
   spin "Checking model files on every node…" bash -c '"$@" 2>"$0"' "$WORK/files.err" \
     "$REPO_DIR/pulsar" model files --json >"$FILES" || rc=$?
-  keep_interrupt "$rc" || return 130
+  [ "$rc" -ne 130 ] || return 130
   FILES_RC=$rc
   if [[ $after = 1 && $rc != 0 ]]; then
     FILES_ERROR="the file scan after ${1#after-} exited $rc"
@@ -172,7 +170,7 @@ capture() {
   rc=0
   spin "Reading storage budgets…" bash -c '"$@" 2>"$0"' "$WORK/budget.err" \
     "$REPO_DIR/pulsar" model budget --json >"$BUDGET" || rc=$?
-  keep_interrupt "$rc" || return 130
+  [ "$rc" -ne 130 ] || return 130
   FILES_AT=$(date +%s) FILES_ERROR=""
 }
 # A plan that ran, or Look again, makes the scan stale.
@@ -230,7 +228,7 @@ build_plan() {
   # not take the previews still to run. Gum's spinner keeps the terminal.
   view previews --target "$target" "${extra[@]}" >"$WORK/preview-commands" || {
     rc=$?
-    ! keep_interrupt "$rc" || printf 'Preview commands unavailable. No further steps ran.\n' >&2
+    [ "$rc" = 130 ] || printf 'Preview commands unavailable. No further steps ran.\n' >&2
     return "$rc"
   }
   while IFS= read -r -u 3 line; do
@@ -240,7 +238,7 @@ build_plan() {
     rc=0
     spin "Checking what step $((index + 1)) would do…" bash -c '"$@" 2>"$0" </dev/null' "$WORK/preview.err" \
       "${COMMAND[@]}" >"$WORK/preview-$index.json" || rc=$?
-    keep_interrupt "$rc" || return 130
+    [ "$rc" -ne 130 ] || return 130
     previews+=(--preview "$index=$WORK/preview-$index.json" --preview-rc "$index=$rc")
   done 3<"$WORK/preview-commands"
   view compose --target "$target" "${extra[@]}" "${previews[@]}" --out "$PLAN"
@@ -266,7 +264,7 @@ run_plan() {
   rc=0
   steps=$(models steps --plan "$PLAN") || rc=$?
   if [[ $rc != 0 || -z $steps ]]; then
-    keep_interrupt "$rc" || return 130
+    [ "$rc" != 130 ] || return 130
     printf '\nThe plan could not be read. No step ran.\n' | text
     wait_continue "$title" || return $?
     return "$CHANGED"
@@ -305,7 +303,7 @@ run_plan() {
       resolve_preview "${kinds[$index]}" "${COMMAND[@]}"
       spin "Checking step $((index + 1)) of $total before it runs…" bash -c '"$@" 2>"$0"' "$WORK/step.err" \
         "${COMMAND[@]}" >"$WORK/step.json" || rc=$?
-      keep_interrupt "$rc" || { failed=$index halted="the preview was interrupted"; break; }
+      [ "$rc" -ne 130 ] || { failed=$index halted="the preview was interrupted"; break; }
       checked=$(models check-step --plan "$PLAN" --step "$index" \
         --preview-file "$WORK/step.json" --preview-rc "$rc") || {
         rc=$? failed=$index halted="the plan check did not finish"
@@ -357,7 +355,7 @@ run_plan() {
   forget
   echo
   models outcome "${result[@]}" || {
-    keep_interrupt || return 130
+    [ "$?" != 130 ] || return 130
     printf '\nThe outcome could not be displayed. Check model files before retrying.\n' | text
     wait_continue "$title" || return $?
     return "$CHANGED"
@@ -394,7 +392,7 @@ inspect_restore() {
   fi
   page_output "" python3 -m scripts.models_page completed --inspect-restore --plan "$PLAN" \
     "${READ[@]}" --repo-root "$REPO_DIR" || rc=$?
-  keep_interrupt "$rc" || return 130
+  [ "$rc" -ne 130 ] || return 130
   if [[ $rc != 0 || ${PAGE_OUTPUT_IN_PLACE:-1} = 1 ]]; then wait_continue "Inspect files" || return $?; fi
 }
 
@@ -405,7 +403,7 @@ completed_storage() {
   local MODELS_PATH="$MODELS_PATH › $title"
   capture "after-$2" || return $?
   if [ -z "$FILES_ERROR" ]; then
-    menu=$(view completed --plan "$PLAN") || { keep_interrupt || return 130; menu=""; }
+    menu=$(view completed --plan "$PLAN") || { [ "$?" != 130 ] || return 130; menu=""; }
     while IFS=$'\t' read -r action key label; do
       [ -n "$action" ] || continue
       actions+=("$action"); keys+=("$key"); labels+=("$label")
@@ -441,10 +439,10 @@ plan_page() {
   [[ $MODELS_PATH != "Home › "* ]] || origin=(--from-home)
   while true; do
     build_plan "$target" "${extra[@]}" \
-      || { rc=$?; keep_interrupt "$rc" || return 130; wait_continue "Plan not made" || return $?; return "$cancelled"; }
+      || { rc=$?; [ "$rc" -ne 130 ] || return 130; wait_continue "Plan not made" || return $?; return "$cancelled"; }
     actions=() labels=()
     rows=$(models choices-of --plan "$PLAN" "${origin[@]}") || {
-      keep_interrupt || return 130
+      [ "$?" != 130 ] || return 130
       rows=""
     }
     while IFS=$'\t' read -r action label; do actions+=("$action"); labels+=("$label"); done <<<"$rows"
@@ -454,7 +452,7 @@ plan_page() {
     fi
     review_plan "$title" "${#labels[@]}" "${labels[@]}" \
       python3 -m scripts.models_page render --plan "$PLAN" --repo-root "$REPO_DIR" \
-      || { rc=$?; keep_interrupt "$rc" || return 130; return "$cancelled"; }
+      || { rc=$?; [ "$rc" -ne 130 ] || return 130; return "$cancelled"; }
     case "${actions[$PLAN_CHOICE]}" in
       go)
         rc=0
@@ -552,7 +550,7 @@ intent_page() {
       targets+=("$target"); labels+=("${label//$'\x1f'/$'\n'}")
     done <<<"$rows"
     (( ${#targets[@]} )) || return 1
-    show "$(choice_rows "${labels[@]}")" screen "$intent" "${READ[@]}" || { rc=$?; keep_interrupt "$rc" || return 130; }
+    show "$(choice_rows "${labels[@]}")" screen "$intent" "${READ[@]}" || { rc=$?; [ "$rc" -ne 130 ] || return 130; }
     [ -z "$focus" ] || start=$(menu_position "$focus" "${targets[@]}")
     choice=$(_UI_MENU_PATH="$path" PULSAR_CHOOSE_DEFAULT="$start" choose_index "$title" "${labels[@]}") \
       || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"; return 0; }
@@ -600,13 +598,13 @@ download_destinations() {
 download_page() {
   local title="Download a model" model ref host choice rc=0
   local -a hosts=() destination_ids=() selectors=()
-  model=$(prompt_input "Which model on Hugging Face?" "ORG/NAME") || { rc=$?; keep_interrupt "$rc" || return 130; return 0; }
+  model=$(prompt_input "Which model on Hugging Face?" "ORG/NAME") || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
   if ! [[ "$model" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
     printf '\n✗ That is not a model name. Write it as on Hugging Face: the organization, a slash, the model.\n' | text
     wait_continue "$title" || return $?
     return 0
   fi
-  ref=$(prompt_input "Which commit, branch or tag of $model?" "main") || { rc=$?; keep_interrupt "$rc" || return 130; return 0; }
+  ref=$(prompt_input "Which commit, branch or tag of $model?" "main") || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
   if ! [[ "$ref" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
     printf '\n✗ That is not a commit, a branch or a tag.\n' | text
     wait_continue "$title" || return $?
@@ -643,7 +641,7 @@ download_form() {
     case "$step" in
       1)
         value=$(prompt_input "Step 1 of 4 · Model identifier on Hugging Face" "organization/model" "$model_text") \
-          || { rc=$?; keep_interrupt "$rc" || return 130; return 0; }
+          || { rc=$?; [ "$rc" != 130 ] || return 130; return 0; }
         model_text=$value
         if ! [[ $model_text =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
           printf '\nEnter the organization and model name, separated by a slash.\n' | text
@@ -653,7 +651,7 @@ download_form() {
         model=$model_text step=2 ;;
       2)
         value=$(PULSAR_INPUT_ESC=back prompt_input "Step 2 of 4 · Revision of $model (commit, branch or tag)" "main" "$ref_text") \
-          || { rc=$?; keep_interrupt "$rc" || return 130; step=1; continue; }
+          || { rc=$?; [ "$rc" != 130 ] || return 130; step=1; continue; }
         ref_text=$value
         if ! [[ $ref_text =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
           printf '\nEnter a commit, branch or tag. Start with a letter or number.\n' | text
@@ -693,7 +691,7 @@ review_download() {
   rc=0
   spin "Checking what the download would do…" bash -c '"$@" 2>"$0" </dev/null' "$WORK/download.err" \
     "$REPO_DIR/pulsar" "${selector[@]}" --plan --json >"$WORK/download-preview.json" || rc=$?
-  keep_interrupt "$rc" || return 130
+  [ "$rc" -ne 130 ] || return 130
   plan_args=(--model "$model" --ref "$ref" --host "$host" --node-id "$selected" --files "$FILES"
              --preview "$WORK/download-preview.json" --preview-rc "$rc")
   if [ "$mode" = form ]; then
@@ -702,7 +700,7 @@ review_download() {
     back=$BACK_TO_DESTINATION
   fi
   screen=$(download plan "${plan_args[@]}" --out "$WORK/download.facts") \
-    || { rc=$?; keep_interrupt "$rc" || return 130; wait_continue "$title" || return $?; return "$back"; }
+    || { rc=$?; [ "$rc" -ne 130 ] || return 130; wait_continue "$title" || return $?; return "$back"; }
   IFS=$'\x1f' read -r action commit manifest save label review _ node expected <"$WORK/download.facts"
   if [ "$action" = blocked ]; then
     printf '\n%s\n' "$screen"
@@ -716,7 +714,7 @@ review_download() {
   fi
   review_plan "$title" "${choices[@]}" python3 -m scripts.download_page plan --repo-root "$REPO_DIR" \
     "${plan_args[@]}" --review "$WORK/download.facts" \
-    || { rc=$?; keep_interrupt "$rc" || return 130; return "$back"; }
+    || { rc=$?; [ "$rc" -ne 130 ] || return 130; return "$back"; }
   [ "$PLAN_CHOICE" != 0 ] || return 0
   if [ "$mode" = form ] && [ "$PLAN_CHOICE" = 1 ]; then return "$back"; fi
   (( PLAN_CHOICE == choices[0] - 1 )) || return 0
@@ -727,13 +725,13 @@ review_download() {
   spin "Checking that the plan still holds…" bash -c '"$@" 2>"$0" </dev/null' "$WORK/download.err" \
     "$REPO_DIR/pulsar" model acquire --model-id "$model" --model-commit "$commit" --node "$destination" --plan --json \
     >"$WORK/download-check.json" || rc=$?
-  keep_interrupt "$rc" || return 130
+  [ "$rc" -ne 130 ] || return 130
   if download plan --model "$model" --ref "$commit" --host "$host" --node-id "$selected" --files "$FILES" \
       --preview "$WORK/download-check.json" --preview-rc "$rc" --review "$WORK/download.facts" >/dev/null; then
     rc=0
   else
     rc=$?
-    keep_interrupt "$rc" || return 130
+    [ "$rc" -ne 130 ] || return 130
     printf '\n✗ Nothing ran: what the command would do changed after the plan was shown. Choose this again to see the plan as it is now.\n' | text
     # Something changed on the nodes, so the page looks again.
     forget
@@ -795,7 +793,7 @@ download_recovery() {
     selected=$(download locate --recover --files "$FILES" --model "$model" \
       --commit "$commit" --host "$host" --manifest "$manifest" --node-id "$node" \
       --expected-manifest "$expected") || rc=$?
-    keep_interrupt "$rc" || return 130
+    [ "$rc" -ne 130 ] || return 130
   fi
   if [[ -n $FILES_ERROR || $rc != 0 || -z $selected ]]; then
     printf '\nThe file check could not confirm the destination or file state. Refresh model information.\n' | text
@@ -851,13 +849,13 @@ unfinished_download() {
   fi
   spin "Checking the unfinished download…" bash -c '"$@" 2>"$0" </dev/null' "$WORK/recovery.err" \
     "$REPO_DIR/pulsar" "${command[@]}" --plan --json >"$WORK/recovery.json" || rc=$?
-  keep_interrupt "$rc" || return 130
+  [ "$rc" -ne 130 ] || return 130
   check=(--files "$FILES" --selected "$key" --action "$action" --preview "$WORK/recovery.json" --preview-rc "$rc")
   if screen=$(download recovery "${check[@]}" --out "$WORK/recovery.facts"); then
     rc=0
   else
     rc=$?
-    keep_interrupt "$rc" || return 130
+    [ "$rc" -ne 130 ] || return 130
     printf '\n%s\n' "${screen:-The download plan could not be read. Refresh model information.}" | text
     forget
     wait_continue "$title"
@@ -865,12 +863,12 @@ unfinished_download() {
   fi
   check+=(--review "$WORK/recovery.facts")
   review_plan "$title" 2 "Cancel" "$label" python3 -m scripts.download_page recovery --repo-root "$REPO_DIR" \
-    "${check[@]}" || { rc=$?; keep_interrupt "$rc" || return 130; return 0; }
+    "${check[@]}" || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
   [ "$PLAN_CHOICE" = 1 ] || return 0
   # Recheck the local manifest and selection. The command rechecks the files
   # and the reviewed action on the selected machine under its own lock.
   download recovery "${check[@]}" >/dev/null || rc=$?
-  keep_interrupt "$rc" || return 130
+  [ "$rc" -ne 130 ] || return 130
   if [[ $rc != 0 ]] || ! IFS=$'\x1f' read -r token manifest expected host <"$WORK/recovery.facts" \
       || ! [[ $token =~ ^[0-9a-f]{64}$ ]]; then
     printf '\nThe review changed. Nothing ran. Refresh model information.\n' | text
@@ -926,7 +924,7 @@ show_model_files() {
   local rc=0
   page_output "" python3 -m scripts.models_page local --selected "$1" --info \
     "${READ[@]}" --repo-root "$REPO_DIR" || rc=$?
-  keep_interrupt "$rc" || return 130
+  [ "$rc" -ne 130 ] || return 130
   if [[ $rc != 0 || -n ${PAGE_OUTPUT_IN_PLACE:-} ]]; then wait_continue "$2" || return $?; fi
 }
 
@@ -996,7 +994,7 @@ model_operation() {
         done <<<"$menu"
         printf '\nThe model or backup choices changed. Refresh model information before continuing.\n' | text
       else
-        keep_interrupt || return 130
+        [ "$?" != 130 ] || return 130
         printf '\nCould not recheck the model or backup choices.\n' | text
         printf 'Refresh model information before continuing. No backup or verification ran.\n' | text
       fi
@@ -1013,7 +1011,7 @@ selected_model() {
   while true; do
     capture || return $?
     [ -z "$FILES_ERROR" ] || return 0
-    menu=$(view local --selected "$selected") || { keep_interrupt || return 130; return 0; }
+    menu=$(view local --selected "$selected") || { [ "$?" != 130 ] || return 130; return 0; }
     labels=() actions=()
     while IFS=$'\t' read -r kind key label; do
       case "$kind" in
@@ -1044,7 +1042,7 @@ local_models() {
     if [ -n "$FILES_ERROR" ]; then
       printf '\nModel files are unknown. %s\n' "$FILES_ERROR" | text
     else
-      menu=$(view local) || { keep_interrupt || return 130; menu=""; }
+      menu=$(view local) || { [ "$?" != 130 ] || return 130; menu=""; }
       while IFS=$'\t' read -r kind key label; do
         case "$kind" in
           note) printf '%s\n' "$key" | text ;;
@@ -1102,7 +1100,7 @@ review_registered() {
   [ "$choice" = 0 ] || return 0
   capture after-registration || return $?
   if [ -z "$FILES_ERROR" ]; then
-    menu=$(view registration --plan "$PLAN") || { keep_interrupt || return 130; menu=""; }
+    menu=$(view registration --plan "$PLAN") || { [ "$?" != 130 ] || return 130; menu=""; }
     while IFS=$'\t' read -r key label; do
       [ -n "$key" ] || continue
       keys+=("$key"); labels+=("${label//$'\x1f'/$'\n'}")
@@ -1161,7 +1159,7 @@ archive_ready() {
   while true; do
     rc=0
     setting=$(models archive-status) || rc=$?
-    keep_interrupt "$rc" || return 130
+    [ "$rc" != 130 ] || return 130
     if [ "$rc" = 0 ]; then
       printf '\n%s\n' "$setting"
       return 0
@@ -1195,7 +1193,7 @@ restore_page() {
     esac
     menu=$(view restore-options "${selectors[@]}") || {
       rc=$?
-      keep_interrupt "$rc" || return 130
+      [ "$rc" != 130 ] || return 130
       # A failed read can leave partial output. Keep only Back on this step.
       menu=""
       printf '\nCould not load the restore choices. Go back to choose again or refresh storage information.\n' | text
@@ -1273,7 +1271,7 @@ storage_page() {
       printf '\n✗ Model files are unknown. %s\n' "$FILES_ERROR" | text
       choice=$(_UI_MENU_PATH="$MODELS_PATH" PULSAR_CHOOSE_DEFAULT=1 \
         choose_index "Storage" "Refresh storage information" "Back") \
-        || { rc=$?; keep_interrupt "$rc" || return 130; return 0; }
+        || { rc=$?; [ "$rc" -ne 130 ] || return 130; return 0; }
       [ "$choice" = 0 ] || return 0
       FILES_ERROR=""
       forget
@@ -1321,7 +1319,7 @@ focus="" start=0
 while true; do
   rc=0
   capture || rc=$?
-  keep_interrupt "$rc" || exit 130
+  [ "$rc" -ne 130 ] || exit 130
   if [ -n "$FILES_ERROR" ]; then
     printf '\n✗ Models and disk space could not be checked: %s. What is on the nodes is unknown, not absent.\n' \
       "$FILES_ERROR" | text
@@ -1341,7 +1339,7 @@ while true; do
   while IFS=$'\t' read -r action label card; do
     actions+=("$action"); labels+=("$label"); cards+=("${card//$'\x1f'/$'\n'}")
   done <<<"$menu_rows"
-  screen=$(view page) || { keep_interrupt || exit 130; screen=""; }
+  screen=$(view page) || { [ "$?" != 130 ] || exit 130; screen=""; }
   lines=$(printf '%s\n' "$screen" | wc -l)
   card_rows=$(choice_rows "${cards[@]}")
   if ! rows=$(_ui_terminal_rows) || [ $((lines + 1 + card_rows + 5)) -le "$rows" ] \
@@ -1350,7 +1348,7 @@ while true; do
   fi
   [ -z "$screen" ] || PAGE_OUTPUT_HINT='↑/↓ scroll · q storage actions' \
     show_screen "$(choice_rows "${labels[@]}")" "$screen" page "${READ[@]}" \
-    || { rc=$?; keep_interrupt "$rc" || exit 130; }
+    || { rc=$?; [ "$rc" -ne 130 ] || exit 130; }
   [ -z "$focus" ] || start=$(menu_position "$focus" "${actions[@]}")
   choice=$(_UI_MENU_PATH="$MODELS_PATH" PULSAR_CHOOSE_DEFAULT="$start" \
     choose_index "Models and disk space" "${labels[@]}") \

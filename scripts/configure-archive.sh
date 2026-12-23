@@ -34,8 +34,6 @@ if [ "$#" -gt 1 ]; then
   echo "error: the archive storage menu is interactive; use ./pulsar configure archive-root show --json" >&2
   exit 2
 fi
-# shellcheck source=interrupt.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
 # shellcheck source=ui.sh
 . "${PULSAR_HOME_UI:-$STACK_ROOT/scripts/ui.sh}"
 require_gum "the archive storage menu" \
@@ -64,7 +62,7 @@ set_archive_location() {
     else
       rc=$?
       printf '%s\n' "$output" | emit_error
-      keep_interrupt "$rc" || return 130
+      [ "$rc" -ne 130 ] || return 130
       confirm "Try another path?" no || return $?
     fi
   done
@@ -76,13 +74,13 @@ archive_path="${PULSAR_MENU_PARENT:+$PULSAR_MENU_PARENT › Archive storage}" se
 # leaves it normally; Ctrl-C keeps its interrupt status all the way home.
 while true; do
   # An unreadable setting prints why and the menu stays open.
-  archive_cli show || { rc=$?; keep_interrupt "$rc" || exit 130; }
+  archive_cli show || { rc=$?; [ "$rc" -ne 130 ] || exit 130; }
   choice=$(_UI_MENU_PATH="$archive_path" PULSAR_CHOOSE_DEFAULT="$selected" \
     choose_index "Archive storage" "Set archive location" "Disable archives" "Back") \
     || { rc=$?; [[ $rc != 90 && $rc != 130 ]] || exit "$rc"; exit 0; }
   [ -z "$archive_path" ] || selected=$choice
   case "$choice" in
-    0) set_archive_location || { rc=$?; keep_interrupt "$rc" || exit 130; } ;;
+    0) set_archive_location || { rc=$?; [ "$rc" -ne 130 ] || exit 130; } ;;
     1)
       # A process value, including empty, takes precedence over the saved one,
       # so disabling then changes only .env.
@@ -95,9 +93,9 @@ while true; do
       fi
       printf '%s\n' "$explanation" | python3 "$STACK_ROOT/scripts/terminal_format.py" --text
       if confirm "$question" no; then
-        archive_cli disable --yes || { rc=$?; keep_interrupt "$rc" || exit 130; }
+        archive_cli disable --yes || { rc=$?; [ "$rc" -ne 130 ] || exit 130; }
       else
-        rc=$?; keep_interrupt "$rc" || exit 130
+        rc=$?; [ "$rc" -ne 130 ] || exit 130
       fi
       ;;
     *) exit 0 ;;

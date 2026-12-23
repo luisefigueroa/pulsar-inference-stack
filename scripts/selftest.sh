@@ -52,5 +52,4 @@ for base, dirs, files in os.walk(root):
 print('Python and shell syntax checks passed')
 PY
 python3 scripts/check-catalog.py --repo-root "$ROOT"
-python3 scripts/check_menu_interrupt.py --repo-root "$ROOT"
 python3 scripts/check_publishable_privacy.py --repo-root "$ROOT"

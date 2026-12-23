@@ -6,8 +6,6 @@ export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
 [ $# -eq 0 ] || { echo 'error: the inventory menu is interactive; use ./pulsar inventory --json' >&2; exit 2; }
 . "$REPO_DIR/scripts/ui.sh"
-# shellcheck source=interrupt.sh
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
 require_gum "the inventory menu" "./pulsar inventory" "see what runs on each node" \
   "./pulsar status SPEC" "check one service now" "./pulsar logs SPEC" "read its containers' output" \
   "./pulsar stop SPEC" "stop it; files are kept" "./pulsar stop --all --yes" "stop every Pulsar service; files are kept"
@@ -23,7 +21,7 @@ refresh_inventory() {
   else
     rc=$?
   fi
-  keep_interrupt "$rc" || exit 130
+  [ "$rc" -ne 130 ] || exit 130
   printf 'Inventory could not be refreshed; no service actions are available.\n' >&2
   return 1
 }
@@ -95,7 +93,7 @@ service_actions() {
       status)
         rc=0 started=$SECONDS
         page_output "Checking service status…" "$REPO_DIR/scripts/with-connect-card.sh" "$REPO_DIR/pulsar" status "${STATUS_ARGS[@]}" || rc=$?
-        keep_interrupt "$rc" || return 130
+        [ "$rc" -ne 130 ] || return 130
         # Not running (1) and not observable (3) need different next steps.
         [ "$rc" -eq 0 ] || report_outcome status "Detailed status" "$subject" "$rc" \
           "$(elapsed_text $((SECONDS - started)))" --command "$REPO_DIR/pulsar" status "${STATUS_ARGS[@]}"
@@ -108,14 +106,14 @@ service_actions() {
         else
           page_output "Reading service logs…" "$REPO_DIR/pulsar" logs "${LOGS_ARGS[@]}" || rc=$?
         fi
-        keep_interrupt "$rc" || return 130
+        [ "$rc" -ne 130 ] || return 130
         [ "$rc" -eq 0 ] || wait_continue || return $?
         ;;
       stop)
         if [ -n "$INVENTORY_PATH" ]; then
           rc=0
           reviewed_stop --reference "$work/inventory.json" stop "$spec" || rc=$?
-          keep_interrupt "$rc" || return 130
+          [ "$rc" -ne 130 ] || return 130
           [ "$rc" -ne 1 ] || continue
           wait_continue || return $?
           refresh_inventory || return 0
@@ -126,10 +124,10 @@ service_actions() {
         load_service "$spec" || return 0
         [ "${#STOP_ARGS[@]}" -gt 0 ] || continue
         confirm "$STOP_QUESTION" no \
-          || { rc=$?; echo 'Nothing was stopped.'; keep_interrupt "$rc" || return 130; continue; }
+          || { rc=$?; echo 'Nothing was stopped.'; [ "$rc" -ne 130 ] || return 130; continue; }
         rc=0 started=$SECONDS
         "$REPO_DIR/pulsar" stop "${STOP_ARGS[@]}" || rc=$?
-        keep_interrupt "$rc" || return 130
+        [ "$rc" -ne 130 ] || return 130
         # The same outcome line as the catalog menu's operations, held on
         # screen until Continue.
         report_outcome stop Stop "$subject" "$rc" "$(elapsed_text $((SECONDS - started)))" \
@@ -170,10 +168,10 @@ stop_every_service() {
     printf 'No Pulsar service was observed just now; nothing was stopped.\n'
     return 0
   fi
-  confirm "$question" no || { rc=$?; echo 'Nothing was stopped.'; keep_interrupt "$rc" || return 130; return 0; }
+  confirm "$question" no || { rc=$?; echo 'Nothing was stopped.'; [ "$rc" -ne 130 ] || return 130; return 0; }
   rc=0 started=$SECONDS
   "$REPO_DIR/pulsar" stop --all --yes || rc=$?
-  keep_interrupt "$rc" || return 130
+  [ "$rc" -ne 130 ] || return 130
   report_outcome stop Stop "every Pulsar service" "$rc" \
     "$(elapsed_text $((SECONDS - started)))" --command "$REPO_DIR/pulsar" stop --all --yes
   wait_continue
@@ -215,12 +213,12 @@ while true; do
     full)
       rc=0
       page_output "Checking service inventory…" "$REPO_DIR/pulsar" inventory || rc=$?
-      keep_interrupt "$rc" || exit 130
+      [ "$rc" -ne 130 ] || exit 130
       ;;
     stop_all)
       rc=0
       stop_every_service || rc=$?
-      keep_interrupt "$rc" || exit 130
+      [ "$rc" -ne 130 ] || exit 130
       ;;
     *) exit 0 ;;
   esac
