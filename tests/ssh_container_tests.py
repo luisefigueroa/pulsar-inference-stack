@@ -50,6 +50,12 @@ class Scenario(unittest.TestCase):
         self.cluster.run(plan)
         return plan
 
+    def background(self, process):
+        """PROCESS, which is killed when the test ends, so a failed test never waits for it."""
+        self.addCleanup(process.communicate)
+        self.addCleanup(process.kill)
+        return process
+
     def wait_for_session(self, source, target, running):
         deadline = time.monotonic() + 30
         while not nodes.sessions(source, target, running):
@@ -131,12 +137,11 @@ class Failures(Scenario):
         self.service([3], variant=1)
         nodes.load(self.cluster)
         nodes.on(4, 'touch', f'{STATE}/written-before')
-        process = nodes.start(4, 'sleep', '600')
+        process = self.background(nodes.start(4, 'sleep', '600'))
         seen = nodes.power_off(4)
         self.assertEqual({pair for pair, answer in seen.items() if answer == ANSWERS},
                          {(a, b) for a in (1, 2, 3) for b in (1, 2, 3) if a != b})
         self.assertNotEqual(process.wait(timeout=30), 0)
-        process.communicate()
         inventory = self.assert_reads_as_doubles('inventory', '--json', SERVICE_UNREACHABLE=self.cluster.node_id(3))
         self.assertEqual({name: node['probe_status'] for name, node in json.loads(inventory.stdout)['nodes'].items()},
                          {'head': 'ok', 'worker': 'ok', 'rank-2': 'ok', 'rank-3': 'unreachable'})
@@ -148,9 +153,9 @@ class Failures(Scenario):
     def test_a_split_leaves_two_sides_that_each_still_work(self):
         plan = self.service([0, 1, 2, 3])
         nodes.load(self.cluster)
-        across = nodes.start(1, 'ssh', '-o', 'ServerAliveInterval=1', '-o', 'ServerAliveCountMax=3', 'node-3',
-                             'sleep 600')
-        beside = nodes.start(1, 'ssh', 'node-2', 'sleep 600')
+        across = self.background(nodes.start(1, 'ssh', '-o', 'ServerAliveInterval=1', '-o', 'ServerAliveCountMax=3',
+                                             'node-3', 'sleep 600'))
+        beside = self.background(nodes.start(1, 'ssh', 'node-2', 'sleep 600'))
         for number in (2, 3):
             self.wait_for_session(1, number, 'sleep 600')
         seen = nodes.split((1, 2), (3, 4))
@@ -159,7 +164,7 @@ class Failures(Scenario):
                                 for a in NODES for b in NODES if a != b})
         # A connection that was open across the split is lost too; one beside it is not.
         self.assertEqual(across.wait(timeout=30), 255)
-        self.assertIn('not responding', across.communicate()[1])
+        self.assertIn('not responding', across.stderr.read())
         self.assertIsNone(beside.poll())
         far = ','.join(self.cluster.node_id(position) for position in (2, 3))
         inventory = self.assert_reads_as_doubles('inventory', '--json', SERVICE_UNREACHABLE=far)
@@ -171,7 +176,7 @@ class Failures(Scenario):
         self.assertEqual(set(nodes.heal_split().values()), {ANSWERS})
         self.assert_reads_as_doubles('inventory', '--json')
         nodes.reconnect(nodes.kill_session(1, 2, 'sleep 600'))
-        beside.communicate(timeout=30)
+        self.assertEqual(beside.wait(timeout=30), 255)
 
     def test_a_node_that_starts_during_a_split_stays_on_its_side(self):
         nodes.load(self.cluster)
@@ -185,8 +190,7 @@ class Failures(Scenario):
         plan = self.service([0, 1, 2, 3])
         nodes.load(self.cluster)
         nodes.hold(3, 'rm')
-        stop = nodes.start_pulsar('stop', plan['selected_spec_id'])
-        self.addCleanup(stop.kill)
+        stop = self.background(nodes.start_pulsar('stop', plan['selected_spec_id']))
         nodes.wait_held(3, stop)
         session = nodes.kill_session(1, 3, 'docker rm')
         output, errors = stop.communicate(timeout=60)
@@ -263,9 +267,7 @@ class ControlsCheckThemselves(Scenario):
     def test_session_that_was_not_killed_or_never_existed(self):
         with self.assertRaisesRegex(NodeStateError, '0 SSH sessions from node-1'):
             nodes.kill_session(1, 2, 'sleep 601')
-        client = nodes.start(1, 'ssh', 'node-2', 'sleep 601')
-        self.addCleanup(client.communicate)
-        self.addCleanup(client.kill)
+        self.background(nodes.start(1, 'ssh', 'node-2', 'sleep 601'))
         self.wait_for_session(1, 2, 'sleep 601')
         with self.without('_end_processes'), self.assertRaisesRegex(NodeStateError, 'still open'):
             nodes.kill_session(1, 2, 'sleep 601')
@@ -281,8 +283,7 @@ class ControlsCheckThemselves(Scenario):
         nodes.sides = None
         nodes._cut_power(4)
         nodes.hold(3, 'info')
-        held = nodes.start(3, 'docker', 'info')
-        self.addCleanup(held.communicate)
+        held = self.background(nodes.start(3, 'docker', 'info'))
         with mock.patch.object(nodes, 'settle_seconds', 60):
             nodes.wait_held(3, held)
         nodes.restore()
