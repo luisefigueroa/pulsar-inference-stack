@@ -79,10 +79,10 @@ python3 -m unittest tests.test_storage_integrity tests.test_verification_process
 scripts/selftest.sh --checks-only
 ```
 
-`--checks-only` runs the existing Python/Bash syntax, catalog and source privacy
-checks without unittest discovery. The command without that flag retains the
-complete regression suite. Staged privacy, commit-metadata and contribution
-checks remain separate publication requirements.
+`--checks-only` runs the existing Python/Bash syntax, catalog, menu-interrupt
+and source privacy checks without unittest discovery. The command without that
+flag retains the complete regression suite. Staged privacy, commit-metadata and
+contribution checks remain separate publication requirements.
 
 CI runs three kinds of job on every pull request and on `workflow_dispatch`: the
 checks job (checks-only mode, then the diff, changed-catalog and branch-history privacy
@@ -146,7 +146,8 @@ raises an error when its effect did not appear.
 ## Existing regression coverage
 
 `scripts/selftest.sh` runs canonical-spec tests, standalone Stack subsystem
-tests, Python/Bash syntax checks, catalog checks, and publication privacy.
+tests, Python/Bash syntax checks, catalog checks, menu-interrupt checks, and
+publication privacy.
 Use `shellcheck --severity=error` for affected shell scripts as well. Fixtures
 are synthetic and do not authorize real downloads or service mutations.
 

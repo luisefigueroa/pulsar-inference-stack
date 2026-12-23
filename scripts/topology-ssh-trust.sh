@@ -3,6 +3,8 @@
 set -euo pipefail
 # shellcheck disable=SC2034 # consumed by lib.sh diagnostics
 SCRIPT_NAME=topology-ssh-trust
+# shellcheck source=interrupt.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
 # shellcheck disable=SC1091
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
@@ -228,7 +230,7 @@ cmd_enroll() {
     else
       local confirmation_rc=$?
       log "not enrolled"
-      [ "$confirmation_rc" -ne 130 ] || return 130
+      keep_interrupt "$confirmation_rc" || return 130
       return 0
     fi
   fi

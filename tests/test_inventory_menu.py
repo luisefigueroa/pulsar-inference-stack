@@ -377,7 +377,8 @@ class Navigation(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         scripts = self.root / "scripts"; scripts.mkdir()
-        for name in ("inventory-menu.sh", "inventory_menu.py", "with-connect-card.sh", "connect_card.py"):
+        for name in ("inventory-menu.sh", "inventory_menu.py", "with-connect-card.sh", "connect_card.py",
+                     "interrupt.sh"):
             shutil.copy(ROOT / "scripts" / name, scripts / name)
         (scripts / "ui.sh").write_text(catalog_tests.Catalog.UI)
         (self.root / "releases").mkdir()

@@ -2,6 +2,8 @@
 # Operator topology boundary; discovery is never a serving action.
 set -euo pipefail
 REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=interrupt.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/interrupt.sh"
 
 usage() {
   PYTHONPATH="$REPO_DIR/scripts${PYTHONPATH:+:$PYTHONPATH}" python3 - <<'PYHELP'
@@ -56,7 +58,7 @@ review_candidates() {
     if _PULSAR_SETUP_REVIEW=1 _PULSAR_SETUP_DISCOVERY="${SETUP_DISCOVERY:-}" "$0" detect "${REVIEW_CANDIDATES[@]}"; then
       detected=1
     else
-      rc=$?; [ "$rc" -ne 130 ] || return 130
+      rc=$?; keep_interrupt "$rc" || return 130
       detected=0
     fi
     while true; do
@@ -101,7 +103,7 @@ review_candidates() {
             REVIEW_CANDIDATES+=(--candidate "$candidate")
             break
           else
-            rc=$?; [ "$rc" -ne 130 ] || return 130
+            rc=$?; keep_interrupt "$rc" || return 130
           fi ;;
         remove)
           # Discovery reruns without the chosen address; the others stay.
@@ -190,7 +192,7 @@ manage_machines() {
       2|3)
         candidates=()
         if [ "$choice" = 3 ]; then
-          candidate=$(read_candidate) || { rc=$?; [ "$rc" != 130 ] || return 130; continue; }
+          candidate=$(read_candidate) || { rc=$?; keep_interrupt "$rc" || return 130; continue; }
           candidates=(--candidate "$candidate")
         fi
         # A declined save returns to the same candidate list. Only a
@@ -211,7 +213,7 @@ manage_machines() {
       6) "$REPO_DIR/scripts/topology-ssh-trust.sh" enroll || rc=$? ;;
       7)
         PULSAR_MENU_PARENT="$path › Run guided setup" "$0" setup || rc=$?
-        [ "$rc" -ne 130 ] || return 130
+        keep_interrupt "$rc" || return 130
         return 90 ;;
       *) return 0 ;;
     esac
@@ -292,9 +294,9 @@ case "$action" in
     # prerequisites, each with its fix. A missing prerequisite never blocks.
     this_machine() {
       probe_node_json_for_rank 0 >"$SETUP_WORK/local.json" 2>/dev/null \
-        || { [ "$?" != 130 ] || return 130; rm -f "$SETUP_WORK/local.json"; }
+        || { keep_interrupt || return 130; rm -f "$SETUP_WORK/local.json"; }
       probe_node_json_for_rank 0 --prerequisites-only >"$SETUP_WORK/local-prerequisites.json" 2>/dev/null \
-        || { [ "$?" != 130 ] || return 130; rm -f "$SETUP_WORK/local-prerequisites.json"; }
+        || { keep_interrupt || return 130; rm -f "$SETUP_WORK/local-prerequisites.json"; }
       # The probe names this machine as discovery does; the shell's name is the fallback.
       python3 "$STEPS_TOOL" machine "$(hostname -s 2>/dev/null || hostname)" --this-machine \
         --probe "$SETUP_WORK/local.json" --prerequisites "$SETUP_WORK/local-prerequisites.json" --findings "$FINDINGS"
@@ -314,7 +316,7 @@ case "$action" in
         "$PULSAR_SSH" -o StrictHostKeyChecking=yes -o UpdateHostKeys=no "${PULSAR_SSH_OPTS[@]}" -- "$ssh_host" \
           "$(probe_node_remote_python_command "$ssh_host" --prerequisites-only)" \
           <"$REPO_DIR/scripts/probe-node.py" >"$answer" 2>/dev/null \
-          || { [ "$?" != 130 ] || return 130; rm -f "$answer"; }
+          || { keep_interrupt || return 130; rm -f "$answer"; }
         python3 "$STEPS_TOOL" machine "$name" --discovered --prerequisites "$answer" --findings "$FINDINGS.machines"
       done <<<"$rows"
       [ -s "$FINDINGS.machines" ] || echo '  Every other machine has its prerequisites.'
@@ -375,7 +377,7 @@ INTRO
           break
         else
           rc=$?
-          [ "$rc" -ne 130 ] || exit 130
+          keep_interrupt "$rc" || exit 130
           if [ "$rc" != 125 ]; then
             echo 'Configuration did not complete. Review the error above before retrying.'
           fi
@@ -390,10 +392,10 @@ INTRO
 Steps 2 to 4: membership is already saved, so setup uses it and adds no machine. Check cluster health, under Cluster…, checks every node's prerequisites.
 SAVED
     else
-      rc=$?; [ "$rc" -ne 130 ] || exit 130
-      "$0" show || { rc=$?; [ "$rc" -ne 130 ] || exit 130; }
+      rc=$?; keep_interrupt "$rc" || exit 130
+      "$0" show || { rc=$?; keep_interrupt "$rc" || exit 130; }
       echo 'Saved membership is invalid. Running diagnostic discovery without replacing it.'
-      "$0" detect "${setup_detect_flags[@]}" || { rc=$?; [ "$rc" -ne 130 ] || exit 130; }
+      "$0" detect "${setup_detect_flags[@]}" || { rc=$?; keep_interrupt "$rc" || exit 130; }
       echo 'Saved membership was not changed. To start over, run ./pulsar topology forget; it keeps a private backup copy.'
       exit 1
     fi
@@ -404,7 +406,7 @@ SAVED
     if "$REPO_DIR/scripts/topology-ssh-trust.sh" check; then
       :
     else
-      rc=$?; [ "$rc" -ne 130 ] || exit 130
+      rc=$?; keep_interrupt "$rc" || exit 130
       echo 'SSH enrollment is missing or needs attention. Review the identities before confirming enrollment.'
       "$REPO_DIR/scripts/topology-ssh-trust.sh" enroll || exit $?
       "$REPO_DIR/scripts/topology-ssh-trust.sh" check || exit $?
@@ -412,10 +414,10 @@ SAVED
     if "$0" check; then
       finish 0
     else
-      rc=$?; [ "$rc" -ne 130 ] || exit 130
+      rc=$?; keep_interrupt "$rc" || exit 130
     fi
     echo 'Saved membership is not ready. Running diagnostic discovery without saving.'
-    "$0" detect "${setup_detect_flags[@]}" || { rc=$?; [ "$rc" -ne 130 ] || exit 130; }
+    "$0" detect "${setup_detect_flags[@]}" || { rc=$?; keep_interrupt "$rc" || exit 130; }
     echo 'Saved membership was not changed. Review discovery before explicit topology configure.'
     exit 1 ;;
   menu)
