@@ -178,6 +178,23 @@ class Measuring(unittest.TestCase):
                     time.sleep(.05)
                 self.assertFalse(Path(f"/proc/{pid}").exists())
 
+    def test_a_second_interrupt_does_not_leave_the_command_behind(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ready = Path(directory) / "ready"
+            process = subprocess.Popen([sys.executable, "-c", "import os,sys; sys.path.insert(0, sys.argv[1])\n"
+                                        "from scripts import benchmark_read_commands as b\nb.STOP_LIMIT = 1\n"
+                                        "b.run_command(['bash', '-c', sys.argv[2]], dict(os.environ))", str(ROOT),
+                                        f"trap '' TERM; echo $$ >{ready}.new; mv {ready}.new {ready}; "
+                                        "while :; do sleep .1; done"], stderr=subprocess.DEVNULL)
+            limit = time.monotonic() + 20
+            while not ready.exists() and time.monotonic() < limit:
+                time.sleep(.02)
+            for _ in range(3):
+                process.send_signal(signal.SIGINT)
+                time.sleep(.2)
+            self.assertNotEqual(process.wait(timeout=20), 0)
+            self.assertFalse(Path(f"/proc/{ready.read_text().strip()}").exists())
+
     def test_every_traced_run_has_a_trace_file_of_its_own(self):
         # A failed run's trace can arrive late; in a shared file the next run would take it.
         files = []

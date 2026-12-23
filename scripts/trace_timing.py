@@ -445,11 +445,15 @@ def collect(pid: int, argv: list[str]) -> int:
                 view = view[os.write(output, view):]
         os.close(output)
         # A program that outlives the command still finds its tools until it ends.
+        # What it starts still reports: read that away, or a full pipe stops it.
         poller = select.poll()
-        for descriptor in remaining.values():
+        for descriptor in (events, *remaining.values()):
             poller.register(descriptor, select.POLLIN)
         while remaining:
             for descriptor, _ in poller.poll():
+                if descriptor == events:
+                    os.read(events, 65536)
+                    continue
                 poller.unregister(descriptor)
                 remaining = {key: value for key, value in remaining.items() if value != descriptor}
     finally:

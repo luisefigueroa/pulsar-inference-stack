@@ -220,6 +220,18 @@ python3 -c 'import os,signal; os.kill(os.getpid(), signal.SIGTERM)'; echo $?
         self.assert_cleaned()
 
 
+    def test_a_program_that_outlives_the_command_can_start_many_others(self):
+        done = self.root / "done"
+        # Each start reports about 900 characters, so 200 of them are more than the pipe holds.
+        result = self.traced_shell(f"""bash -c 'sleep 1.5; for ((i=0; i<200; i++)); do bash /{"x/" * 450}; done
+echo done >{done}' >/dev/null 2>&1 & disown; sleep .2""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        limit = time.monotonic() + 30
+        while not done.exists() and time.monotonic() < limit:
+            time.sleep(.05)
+        self.assertTrue(done.exists(), "the program waits for a trace that nobody reads")
+        self.assert_cleaned()
+
     def test_a_start_that_is_read_late_still_comes_before_its_end(self):
         # The command and its program ended before the collector looks at either.
         process = subprocess.Popen(["true"])

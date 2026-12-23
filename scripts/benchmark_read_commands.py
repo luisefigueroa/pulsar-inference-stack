@@ -98,16 +98,23 @@ class Case:
 
 def stop(pid: int, ended) -> None:
     """End the group of a command that this script started; ENDED says when it is gone."""
-    for number in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(pid, number)
-        except ProcessLookupError:
-            pass
-        limit = time.monotonic() + STOP_LIMIT
-        while time.monotonic() < limit:
-            if ended():
-                return
-            time.sleep(.05)
+    # A second Ctrl-C must not leave the command behind: this takes at most twice STOP_LIMIT.
+    kept = {number: signal.signal(number, signal.SIG_IGN)
+            for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    try:
+        for number in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(pid, number)
+            except ProcessLookupError:
+                pass
+            limit = time.monotonic() + STOP_LIMIT
+            while time.monotonic() < limit:
+                if ended():
+                    return
+                time.sleep(.05)
+    finally:
+        for number, handler in kept.items():
+            signal.signal(number, handler)
 
 
 def run_command(argv: list[str], env: dict[str, str]) -> tuple[float, int | None, bytes]:
