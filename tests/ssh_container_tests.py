@@ -1,0 +1,292 @@
+"""Failures between four nodes that talk over real SSH, each in its own container.
+
+Test discovery leaves this module out, because it starts containers and installs
+packages. Run it by name:
+
+    python3 -m unittest -v tests.ssh_container_tests
+
+Without a usable Docker it is skipped with the reason. CI sets
+PULSAR_REQUIRE_CONTAINER_TESTS=1, which turns that skip into a failure.
+tests/support/ssh_containers.py says what a run creates and removes.
+"""
+import json
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from tests.support.ssh_containers import (
+    ANSWERS, NODES, STATE, TIMED_OUT, NodeStateError, SSHContainers, require_containers)
+
+nodes = None
+
+
+def setUpModule():
+    global nodes
+    require_containers()
+    nodes = unittest.enterModuleContext(SSHContainers())
+
+
+def blank_local_memory(value):
+    """Clear the memory readings that a command took on the machine it ran on."""
+    if isinstance(value, dict) and value.get('mem_source') == 'proc_meminfo':
+        value.update({key: None for key in value if key in ('mem_available_gib', 'mem_total_gib')})
+    for child in value.values() if isinstance(value, dict) else value if isinstance(value, list) else ():
+        blank_local_memory(child)
+
+
+class Scenario(unittest.TestCase):
+    maxDiff = None
+
+    def setUp(self):
+        # Every test starts from four nodes that all answer each other.
+        nodes.restore()
+        self.cluster = nodes.cluster(Path(self.enterContext(tempfile.TemporaryDirectory())))
+
+    def service(self, positions, variant=0):
+        """A running service with rank r on saved position POSITIONS[r]."""
+        plan = self.cluster.plan(*self.cluster.spec(len(positions), variant=variant), positions)
+        self.cluster.run(plan)
+        return plan
+
+    def background(self, process):
+        """PROCESS, which is killed when the test ends, so a failed test never waits for it."""
+        self.addCleanup(process.communicate)
+        self.addCleanup(process.kill)
+        return process
+
+    def wait_for_session(self, source, target, running):
+        deadline = time.monotonic() + 30
+        while not nodes.sessions(source, target, running):
+            self.assertLess(time.monotonic(), deadline, f'no session from node-{source} on node-{target}')
+            time.sleep(0.1)
+
+    def shown(self, result):
+        """RESULT with what differs between two correct runs taken out: the time
+        of the reading, and the memory of the machine that runs the doubles."""
+        text = result.stdout.replace(str(self.cluster.root), STATE)
+        try:
+            document = json.loads(text)
+        except ValueError:
+            return result.returncode, text
+        document.pop('generated_at', None)
+        blank_local_memory(document)
+        return result.returncode, document
+
+    def assert_reads_as_doubles(self, *command, **doubles):
+        """COMMAND on the controller node gives what it gives on this machine
+        with the SSH double, whose settings DOUBLES make the same failure."""
+        real = nodes.pulsar(*command)
+        self.assertEqual(self.shown(real), self.shown(self.cluster.pulsar(*command, **doubles)), real.stderr)
+        return real
+
+
+class Nodes(Scenario):
+    def test_each_node_has_its_own_ssh_server_files_and_docker_double(self):
+        pair, single = self.service([0, 1]), self.service([3], variant=1)
+        nodes.load(self.cluster)
+        self.assertEqual([[c['name'] for c in nodes.containers(number)] for number in NODES],
+                         [[pair['container_name']], [pair['container_name']], [], [single['container_name']]])
+        keys = {nodes.on(number, 'cat', '/etc/ssh/ssh_host_ed25519_key.pub').stdout for number in NODES}
+        self.assertEqual(len(keys), 4)
+        nodes.on(2, 'touch', f'{STATE}/only-here')
+        for number in NODES:
+            with self.subTest(node=number):
+                self.assertEqual(nodes.on(number, 'test', '-e', f'{STATE}/only-here', check=False).returncode,
+                                 0 if number == 2 else 1)
+                found = nodes.on(number, 'sh', '-c', 'command -v docker; ls /run/docker.sock /var/run/docker.sock',
+                                 check=False)
+                self.assertEqual(found.stdout, '/usr/local/bin/docker\n')
+
+    def test_a_node_is_limited_and_has_no_way_out(self):
+        for number in NODES:
+            with self.subTest(node=number):
+                container, = json.loads(nodes.docker('inspect', nodes.ids[number]))
+                host = container['HostConfig']
+                self.assertEqual((host['Memory'], host['MemorySwap'], host['NanoCpus']), (2 ** 28, 2 ** 28, 10 ** 9))
+                self.assertFalse(host['Privileged'] or host['PublishAllPorts'] or host['PortBindings'] or host['Binds'])
+                self.assertEqual([(m['Destination'], m['RW']) for m in container['Mounts']], [('/proc/meminfo', False)])
+                self.assertEqual(list(container['NetworkSettings']['Networks']), [f'{nodes.run}-network'])
+                self.assertNotIn('CAP_NET_ADMIN', host['CapAdd'])
+                routes = json.loads(nodes.on(number, 'ip', '-j', 'route').stdout)
+                self.assertEqual([route['dst'] for route in routes], [str(nodes.subnet)])
+
+    def test_a_host_key_that_is_not_the_recorded_one_is_refused(self):
+        script = 'grep "^node-2," ~/.ssh/known_hosts | sed "s/^node-2,[^ ]*/node-3/" >/tmp/wrong; ' \
+                 'ssh -o UserKnownHostsFile=%s node-3 hostname'
+        for name, known in (('another key', '/tmp/wrong'), ('no key', '/dev/null')):
+            with self.subTest(name):
+                result = nodes.on(1, 'sh', '-c', script % known, check=False)
+                self.assertEqual((result.returncode, result.stdout), (255, ''))
+                self.assertIn('Host key verification failed', result.stderr)
+
+    def test_read_commands_give_the_same_documents_as_the_doubles(self):
+        plan = self.service([0, 1])
+        self.service([3], variant=1)
+        nodes.load(self.cluster)
+        for command in (('inventory', '--json'), ('topology', 'show', '--json'), ('models', 'list', '--json'),
+                        ('logs', plan['selected_spec_id'])):
+            with self.subTest(command=command[:2]):
+                self.assertEqual(self.assert_reads_as_doubles(*command).returncode, 0)
+
+
+class Failures(Scenario):
+    def test_a_node_without_power_is_unreachable_and_comes_back_with_its_disk(self):
+        self.service([0, 1])
+        self.service([3], variant=1)
+        nodes.load(self.cluster)
+        nodes.on(4, 'touch', f'{STATE}/written-before')
+        process = self.background(nodes.start(4, 'sleep', '600'))
+        seen = nodes.power_off(4)
+        self.assertEqual({pair for pair, answer in seen.items() if answer == ANSWERS},
+                         {(a, b) for a in (1, 2, 3) for b in (1, 2, 3) if a != b})
+        self.assertNotEqual(process.wait(timeout=30), 0)
+        inventory = self.assert_reads_as_doubles('inventory', '--json', SERVICE_UNREACHABLE=self.cluster.node_id(3))
+        self.assertEqual({name: node['probe_status'] for name, node in json.loads(inventory.stdout)['nodes'].items()},
+                         {'head': 'ok', 'worker': 'ok', 'rank-2': 'ok', 'rank-3': 'unreachable'})
+        self.assertEqual(set(nodes.power_on(4).values()), {ANSWERS})
+        nodes.on(4, 'test', '-e', f'{STATE}/written-before')
+        self.assertEqual(nodes.on(4, 'pgrep', '-x', 'sleep', check=False).stdout, '')
+        self.assert_reads_as_doubles('inventory', '--json')
+
+    def test_a_split_leaves_two_sides_that_each_still_work(self):
+        plan = self.service([0, 1, 2, 3])
+        nodes.load(self.cluster)
+        across = self.background(nodes.start(1, 'ssh', '-o', 'ServerAliveInterval=1', '-o', 'ServerAliveCountMax=3',
+                                             'node-3', 'sleep 600'))
+        beside = self.background(nodes.start(1, 'ssh', 'node-2', 'sleep 600'))
+        for number in (2, 3):
+            self.wait_for_session(1, number, 'sleep 600')
+        seen = nodes.split((1, 2), (3, 4))
+        same = {(1, 2), (2, 1), (3, 4), (4, 3)}
+        self.assertEqual(seen, {(a, b): ANSWERS if (a, b) in same else TIMED_OUT
+                                for a in NODES for b in NODES if a != b})
+        # A connection that was open across the split is lost too; one beside it is not.
+        self.assertEqual(across.wait(timeout=30), 255)
+        self.assertIn('not responding', across.stderr.read())
+        self.assertIsNone(beside.poll())
+        far = ','.join(self.cluster.node_id(position) for position in (2, 3))
+        inventory = self.assert_reads_as_doubles('inventory', '--json', SERVICE_UNREACHABLE=far)
+        self.assertEqual({name: node['probe_status'] for name, node in json.loads(inventory.stdout)['nodes'].items()},
+                         {'head': 'ok', 'worker': 'ok', 'rank-2': 'unreachable', 'rank-3': 'unreachable'})
+        stop = self.assert_reads_as_doubles('stop', plan['selected_spec_id'], SERVICE_UNREACHABLE=far)
+        self.assertEqual(stop.returncode, 1)
+        self.assertEqual([len(nodes.containers(number)) for number in NODES], [1, 1, 1, 1])
+        self.assertEqual(set(nodes.heal_split().values()), {ANSWERS})
+        self.assert_reads_as_doubles('inventory', '--json')
+        nodes.reconnect(nodes.kill_session(1, 2, 'sleep 600'))
+        self.assertEqual(beside.wait(timeout=30), 255)
+
+    def test_a_node_that_starts_during_a_split_stays_on_its_side(self):
+        nodes.load(self.cluster)
+        nodes.split((1, 2), (3, 4))
+        nodes.power_off(2)
+        seen = nodes.power_on(2)
+        self.assertEqual([seen[2, other] for other in (1, 3, 4)], [ANSWERS, TIMED_OUT, TIMED_OUT])
+        nodes.heal_split()
+
+    def test_a_session_killed_during_stop_leaves_the_state_of_an_interrupted_stop(self):
+        plan = self.service([0, 1, 2, 3])
+        nodes.load(self.cluster)
+        nodes.hold(3, 'rm')
+        stop = self.background(nodes.start_pulsar('stop', plan['selected_spec_id']))
+        nodes.wait_held(3, stop)
+        session = nodes.kill_session(1, 3, 'docker rm')
+        output, errors = stop.communicate(timeout=60)
+        # The doubles make the same failure: the third node's `docker rm` ends with SSH's own status.
+        doubles = self.cluster.pulsar('stop', plan['selected_spec_id'], SERVICE_FAIL_NODE=self.cluster.node_id(2),
+                                      SERVICE_FAIL_AT='rm', SERVICE_FAIL_STATUS='255')
+        self.assertEqual((stop.returncode, output), (doubles.returncode, doubles.stdout), errors)
+        self.assertNotEqual(stop.returncode, 0)
+        self.assertIn('closed by remote host', errors)
+        remaining = {(c['node'], c['id']) for c in self.cluster.remaining()}
+        self.assertEqual({(c['node'], c['id']) for number in NODES for c in nodes.containers(number)}, remaining)
+        self.assertIn(self.cluster.node_id(2), {node for node, _ in remaining})
+        self.assertTrue(self.cluster.recorded(plan))
+        # Only separate machines show this: the command outlived its session.
+        self.assertTrue(nodes.left_running(session))
+        nodes.reconnect(session)
+        nodes.release(3)
+        self.assertEqual(nodes.left_running(session), [])
+        retry = nodes.pulsar('stop', plan['selected_spec_id'])
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual([nodes.containers(number) for number in NODES], [[], [], [], []])
+
+
+class ControlsCheckThemselves(Scenario):
+    """Each control with its action taken out: it must say so, not pass."""
+
+    def setUp(self):
+        super().setUp()
+        nodes.load(self.cluster)
+        # A control whose action is missing never takes effect, so it need not wait long.
+        self.enterContext(mock.patch.object(nodes, 'settle_seconds', 2))
+
+    def without(self, action):
+        return mock.patch.object(nodes, action, lambda *_: None)
+
+    def test_power_off_that_did_not_happen(self):
+        with self.without('_cut_power'), self.assertRaisesRegex(NodeStateError, 'node-3 still runs'):
+            nodes.power_off(3)
+
+    def test_power_on_that_did_not_happen(self):
+        nodes.power_off(3)
+        with self.without('_restore_power'), self.assertRaisesRegex(NodeStateError, 'node-3 did not start'):
+            nodes.power_on(3)
+
+    def test_split_that_did_not_happen_or_missed_one_node(self):
+        with self.without('_lose_traffic'), \
+                self.assertRaisesRegex(NodeStateError, 'not split.*node-1 to node-3: answers'):
+            nodes.split()
+        nodes.restore()
+        lose = nodes._neighbours
+        # Both nodes of one pair forget each other: the other pairs must not hide it.
+        def all_but_one(number, commands):
+            other = nodes.addresses[{1: 4, 4: 1}.get(number, number)]
+            lose(number, [command for command in commands if f' {other} ' not in command] or ['true'])
+        with mock.patch.object(nodes, '_neighbours', all_but_one), self.assertRaises(NodeStateError) as raised:
+            nodes.split()
+        self.assertEqual(str(raised.exception), 'the network is not split: node-1 to node-4: answers, expected timed '
+                                                'out; node-4 to node-1: answers, expected timed out')
+
+    def test_a_node_cut_off_from_its_own_side_is_not_a_split(self):
+        with mock.patch.object(nodes, '_across', lambda number: [
+                nodes.addresses[other] for other in NODES if other != number]), \
+                self.assertRaisesRegex(NodeStateError, 'node-1 to node-2: timed out, expected answers'):
+            nodes.split()
+
+    def test_heal_that_did_not_happen(self):
+        with mock.patch.object(nodes, 'settle_seconds', 60):
+            nodes.split()
+        with self.without('_restore_traffic'), self.assertRaisesRegex(NodeStateError, 'still split'):
+            nodes.heal_split()
+        with mock.patch.object(nodes, 'settle_seconds', 60):
+            nodes.heal_split()
+
+    def test_session_that_was_not_killed_or_never_existed(self):
+        with self.assertRaisesRegex(NodeStateError, '0 SSH sessions from node-1'):
+            nodes.kill_session(1, 2, 'sleep 601')
+        self.background(nodes.start(1, 'ssh', 'node-2', 'sleep 601'))
+        self.wait_for_session(1, 2, 'sleep 601')
+        with self.without('_end_processes'), self.assertRaisesRegex(NodeStateError, 'still open'):
+            nodes.kill_session(1, 2, 'sleep 601')
+        session = nodes.kill_session(1, 2, 'sleep 601')
+        with self.without('_end_processes'), self.assertRaisesRegex(NodeStateError, 'still runs on node-2'):
+            nodes.reconnect(session)
+        nodes.reconnect(session)
+
+    def test_restore_does_not_rely_on_what_was_recorded(self):
+        nodes.sides = (frozenset((1, 2)), frozenset((3, 4)))
+        for number in NODES:
+            nodes._lose_traffic(number)
+        nodes.sides = None
+        nodes._cut_power(4)
+        nodes.hold(3, 'info')
+        held = self.background(nodes.start(3, 'docker', 'info'))
+        with mock.patch.object(nodes, 'settle_seconds', 60):
+            nodes.wait_held(3, held)
+        nodes.restore()
+        self.assertEqual(set(nodes.observe_all().values()), {ANSWERS})
+        self.assertNotEqual(held.wait(timeout=30), 0)
+        self.assertEqual(nodes.on(3, 'pgrep', '-u', 'pulsar', '-f', 'docker info', check=False).stdout, '')

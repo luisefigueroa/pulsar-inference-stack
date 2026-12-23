@@ -7,6 +7,7 @@ from contextlib import nullcontext
 import shutil
 import sys
 
+from . import node_timing
 from .integrity import StorageError, atomic_json, read_json, verify_manifest, verify_tree
 from .local import (begin_staging, copy_snapshot, finish_staging, home_record,
                     location, payload, remove_managed_hub, restore, verify_archive)
@@ -148,7 +149,7 @@ def staged_files(previous, view_identity, request, view_root, manifest, *, prepa
                     raise StorageError('pending staging contains a linked file')
                 matches = info.st_size == expected[name]['size']
                 if matches:
-                    with os.fdopen(os.dup(source), 'rb') as handle:
+                    with os.fdopen(os.dup(source), 'rb') as handle, node_timing.hashing(info.st_size):
                         matches = hashlib.file_digest(handle, 'sha256').hexdigest() == expected[name]['sha256']
                 if metadata(os.fstat(source)) != metadata(info):
                     raise StorageError('pending file changed during verification')
