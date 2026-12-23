@@ -1,8 +1,8 @@
 # Pulsar Flare 0.7.7 for Linux ARM64
 
 Pulsar packaged a local build of NVIDIA Flare with additional attribution and source information. The image contains no model weights.
-This record identifies the prepared artifacts. It does not announce publication, catalog admission, service readiness or model qualification.
-Use the download instructions only after publication.
+The [catalog policy](CONTRIBUTIONS.md#catalog-admission) checks the exact published image identity below.
+Review [installation requirements](OPERATIONS.md#review-a-flare-installation) before serving a model.
 
 [Third-party notices](../THIRD_PARTY_NOTICES.md)
 
@@ -10,7 +10,7 @@ Use the download instructions only after publication.
 
 | Object | Identifier |
 | --- | --- |
-| Intended repository | `ghcr.io/luisefigueroa/pulsar-flare` |
+| Image repository | `ghcr.io/luisefigueroa/pulsar-flare` |
 | Edition | `0.7.7-pulsar.1-arm64` |
 | Platform | `linux/arm64` |
 | Image manifest | `sha256:fce380424023efcd302023fef581f6528be429ccde767609f6ac9cea06d97b6c` |
@@ -50,7 +50,7 @@ See `third_party/rust/packages.json` in the documentation directory for dependen
 ## Debian sources on GitHub
 
 The prepared ZIP covers 58 source package versions for all 83 installed Debian packages.
-The planned GitHub release asset has this address.
+Download the ZIP and its checksum from the [source release](https://github.com/luisefigueroa/pulsar-inference-stack/releases/tag/flare-0.7.7-pulsar.1-arm64).
 
 ```text
 https://github.com/luisefigueroa/pulsar-inference-stack/releases/download/flare-0.7.7-pulsar.1-arm64/debian-sources.zip
@@ -63,9 +63,9 @@ Verify the ZIP digest before extraction. Run `sha256sum -c SHA256SUMS` in the ex
 
 ## Debian sources on GHCR
 
-The planned source tag is `ghcr.io/luisefigueroa/pulsar-flare:0.7.7-pulsar.1-arm64-sources`.
+The source tag is `ghcr.io/luisefigueroa/pulsar-flare:0.7.7-pulsar.1-arm64-sources`.
 This separate artifact contains `debian-sources.zip` and its `SHA256SUMS` file. A runtime pull does not fetch these files.
-After publication, use [ORAS](https://oras.land/docs/commands/oras_pull/) in an empty directory to retrieve the exact source manifest.
+Use [ORAS](https://oras.land/docs/commands/oras_pull/) in an empty directory to retrieve the exact source manifest.
 
 ```sh
 oras pull ghcr.io/luisefigueroa/pulsar-flare@sha256:6ebed57d6f8da4a9b219abc10f43e931f2dd70073744d2c3bbecda64ab9ae2bb

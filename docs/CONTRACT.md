@@ -28,7 +28,7 @@ Snapshot manifests retain schema 1
 and their original `snapshot_revision` field and hashing for storage reuse.
 vLLM tool choice and both parsers are optional. Publication checks explicit
 settings against the [catalog admission policy](CONTRIBUTIONS.md#catalog-admission).
-Flare spec verification remains available while catalog publication is disabled.
+Flare spec verification checks the recipe independently of catalog image approval.
 
 Container settings may include the optional [guard policy](SERVING_GUARD_SCHEMA.md).
 `contract` advertises its supported document versions through
@@ -294,9 +294,15 @@ Use [the offline planner](#offline-flare-plan) to work without node access.
 
 ### Check a frozen Flare spec
 
-Set `SPEC` to the complete `spec_id` in [the frozen candidate](#freeze-a-candidate-offline).
-Keep the matching file with each command. The public catalog has no Flare entries.
-Use the second form to add the site metadata check.
+Set `SPEC` to the complete `spec_id` of the selected Flare catalog entry.
+Use this command to include site metadata.
+
+```sh
+./pulsar flare check --spec "$SPEC" --check-site --json
+```
+
+For a [private candidate](#freeze-a-candidate-offline), use its complete ID and supply the matching file.
+The second command adds the site metadata check.
 
 ```sh
 ./pulsar flare check --spec "$SPEC" --spec-file candidate.json --json
@@ -423,7 +429,7 @@ Recheck changing conditions before any later action. A saved report cannot estab
 
 #### From a frozen spec
 
-Use the full selected spec ID and the private file together.
+Use the full selected spec ID. Omit `--spec-file candidate.json` from both preview and transfer commands for a catalog entry.
 Check `result.serving_engines.flare.image_stage` in `./pulsar contract --json`.
 Choose one preview. The default preview checks the local nodes for an exact registry pull.
 The export preview requires an existing rank-zero tag in the pinned repository.
@@ -484,7 +490,8 @@ It cannot establish launch readiness.
 ## Flare serving prototype
 
 Check `result.serving_engines.flare` in `./pulsar contract --json` before use.
-`catalog_supported: false` keeps [catalog admission](CONTRIBUTIONS.md#catalog-admission) closed.
+The adapter retains `stage: prototype`. Its separate `catalog_supported: true` flag enables
+[catalog admission](CONTRIBUTIONS.md#catalog-admission) for the reviewed Flare 0.7.7 image.
 The draft preview and offline plan cannot establish eligibility to serve.
 This adapter targets Flare 0.7.4 and 0.7.7 on exactly four GB10 nodes in saved ring order.
 Check `serving_engines.flare.supported_versions` before freezing a candidate.
@@ -495,10 +502,10 @@ The 0.7.7 template disables persistent scheduler history to keep the home direct
 Both versions use the same [system call filter](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.7/selene-manager/deploy/seccomp-io-uring.json).
 Both require complete per-rank TP4 layer files. Packages with shared TP3 and TP4 shards remain unsupported.
 The adapter uses one GPU per node, TP4, PP1, two rails per link and the CPU proxy relay.
-It supports private candidates only. It provides no qualification, catalog entry or publication approval.
+Catalog membership does not establish qualification or readiness on a particular ring.
 
 Follow the [installation review](OPERATIONS.md#review-a-flare-installation) in order.
-Use the frozen candidate for the [host check](#check-a-frozen-flare-spec).
+Use the catalog ID or frozen candidate for the [host check](#check-a-frozen-flare-spec).
 Configure [site files](#prepare-the-site-separately) independently.
 Review [image staging](#from-a-frozen-spec), [snapshot access](#prepare-flare-snapshot-access)
 and [Start](#check-start-and-recover) separately. Each review covers a different action.
@@ -539,6 +546,8 @@ Use [Flare settings previews](#preview-flare-launch-settings) to check another p
 Read `result.serving_engines.flare.launch_settings` in `./pulsar contract --json`.
 Require `preview_only: false` and `review_option: --settings-id` before starting an edited configuration. Use a frozen spec and its full ID.
 The following checks contact the selected hosts. Keep their results private.
+For a catalog entry, omit `--spec-file candidate.json` from the checks and Start.
+The example settings illustrate an override. They do not set catalog defaults.
 
 ```sh
 printf '{"kind":"pulsar-launch-settings","schema_version":1,"selected_spec_id":"%s","settings":{"api_port":8123,"max_concurrency":4,"kv_cache":{"mode":"shared_tokens","tokens":131072}}}\n' "$SPEC" > settings.json
@@ -586,7 +595,8 @@ Keep a checkout that reads both formats until you stop all schema-8 services.
 
 ### Prepare Flare snapshot access
 
-The container runs as user and group 10001. Review the [model preparation](OPERATIONS.md#obtain-prepare-and-start) plan with the frozen candidate.
+The container runs as user and group 10001. Review the [model preparation](OPERATIONS.md#obtain-prepare-and-start) plan for the selected spec.
+For a catalog entry, omit `--spec-file candidate.json` from every Prepare command.
 Confirm that host user 10001 is the intended identity on all four nodes.
 Anyone who can act as that user can read the granted files through an accessible mount.
 
@@ -667,6 +677,10 @@ The rendezvous uses port 29800. Every rank can also bind an ephemeral TCP port.
 [Health and metrics](https://github.com/NVIDIA/hyperflare-inference/blob/v0.7.4/docs/api.md#health-and-metrics) remain public.
 
 ### Check, start and recover
+
+For a catalog entry, use `./pulsar start "$SPEC" --dry-run --json`.
+After review and approval, omit `--dry-run` to start with the defaults.
+For a local file, use the verification and Start commands below.
 
 The dry run reads live prerequisites, including the four site configurations and rank-zero key format.
 `model info`, `model check` and Start check the exact host ACLs on every prepared snapshot entry, even when content verification uses saved metadata.
@@ -1613,7 +1627,7 @@ before relying on a command or format.
 | `operation_outputs` | How each operation prints its result, keyed by the names in `operations`. `form` is `envelope`, `document`, `text` or `stream`, as [output forms](#output-forms) describes. `kind` is the `kind` of the JSON document that an operation of the form `document` prints, or null when that document carries none; it is null for the other forms. |
 | `baseline_policies`, `baseline_policy_digest` | Supported baseline suites and their fixed policy digests. The legacy field names baseline-v1's digest. |
 | `catalog` | The maintainer decides membership (`authority`). Admission version 1 (`admission_schema_version`) adds `engine-policy` to `required_checks`. State, review, evidence and launch compatibility remain independent. |
-| `serving_engines.<name>.catalog_supported` | Whether the engine supports catalog publication. This is true for vLLM and false for the Flare prototype. |
+| `serving_engines.<name>.catalog_supported` | Whether the engine supports catalog publication. Both vLLM and Flare report true. Each recipe must also pass the engine policy. |
 | `serving_engines.flare.launch_settings` | [Launch controls](#preview-flare-launch-settings), cache units, review option and changed plan schema. |
 | `diagnostics` | Optional assessments; they never change catalog membership. |
 | `error_codes`, `exit_statuses` | The tables above. An `exit_status` is an integer, or the string `128+signal`. |

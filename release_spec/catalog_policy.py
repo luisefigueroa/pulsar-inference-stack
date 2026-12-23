@@ -8,10 +8,12 @@ from __future__ import annotations
 import re
 from typing import Any
 
-CATALOG_SUPPORTED = {'vllm': True, 'flare': False}
+CATALOG_SUPPORTED = {'vllm': True, 'flare': True}
 # Each reviewed entry binds runtime version, public repository and image digest.
 # A serving adapter or a registry tag alone cannot authorize publication.
-FLARE_CATALOG_IMAGES: frozenset[tuple[str, str, str]] = frozenset()
+FLARE_CATALOG_IMAGES: frozenset[tuple[str, str, str]] = frozenset({
+    ('0.7.7', 'ghcr.io/luisefigueroa/pulsar-flare', 'sha256:fce380424023efcd302023fef581f6528be429ccde767609f6ac9cea06d97b6c'),
+})
 PARSERS = {'--tool-call-parser', '--reasoning-parser'}
 AUTO = '--enable-auto-tool-choice'
 AUTO_SWITCHES = {AUTO, '--disable-auto-tool-choice', '--no-enable-auto-tool-choice'}
