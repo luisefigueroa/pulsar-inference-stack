@@ -236,11 +236,18 @@ def main(argv=None):
     disable.add_argument('--json', action='store_true')
     run = sub.add_parser('run')
     run.add_argument('--allow-unconfigured', action='store_true')
+    run.add_argument('--error-exit', type=int, choices=(1, 3), default=1)
     run.add_argument('argv', nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    error_exit = 2
     try:
         if args.command == 'run':
-            return run_locked(args.repo_root, args.argv[1:] if args.argv[:1] == ['--'] else args.argv,allow_unconfigured=args.allow_unconfigured)
+            command = args.argv[1:] if args.argv[:1] == ['--'] else args.argv
+            if not command:
+                raise StorageError('run requires a child command after --')
+            error_exit = args.error_exit
+            rc = run_locked(args.repo_root, command, allow_unconfigured=args.allow_unconfigured)
+            return 128 - rc if rc < 0 else rc
         if args.command in ('set', 'disable'):
             if not args.yes:
                 raise StorageError('changing the saved archive location requires --yes')
@@ -254,7 +261,7 @@ def main(argv=None):
     except (ValueError, OSError) as exc:
         from scripts.terminal_format import error_line
         error_line(exc, tag='archive configuration')
-        return 2
+        return error_exit
     return 0
 
 if __name__ == '__main__':

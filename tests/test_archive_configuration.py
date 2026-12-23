@@ -203,5 +203,43 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), '')
         self.assertIn('error:', errors.getvalue())
 
+    def test_run_subcommand_exits_one_for_archive_prerequisites_and_keeps_configure_exit_two(self):
+        # Missing child command is a usage rejection (exit 2).
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            self.assertEqual(config.main(['--repo-root', str(self.repo), 'run']), 2)
+        self.assertIn('child command', errors.getvalue())
+
+        # Unconfigured, disabled, and missing archive roots exit 1 for run (not 2).
+        missing = self.root / 'missing-archive'
+        for env in ({}, {'PULSAR_COLD_ROOT': ''}, {'PULSAR_COLD_ROOT': str(missing)}):
+            with self.subTest(env=env):
+                errors = io.StringIO()
+                with redirect_stderr(errors), patch.dict(os.environ, env, clear=True):
+                    self.assertEqual(config.main(['--repo-root', str(self.repo), 'run', '--', 'true']), 1)
+                self.assertIn('error:', errors.getvalue())
+
+        # --error-exit 3 lets check callers distinguish a check that could not run.
+        errors = io.StringIO()
+        with redirect_stderr(errors), patch.dict(os.environ, {'PULSAR_COLD_ROOT': 'relative/path'}, clear=True):
+            self.assertEqual(
+                config.main(['--repo-root', str(self.repo), 'run', '--allow-unconfigured', '--error-exit', '3', '--', 'true']),
+                3,
+            )
+        self.assertIn('absolute literal path', errors.getvalue())
+
+        # Signal termination from the locked child maps to 128+signal.
+        with patch.dict(os.environ, {'PULSAR_COLD_ROOT': str(self.archive)}, clear=True), \
+                patch.object(config.subprocess, 'run', return_value=subprocess.CompletedProcess([], -2)):
+            self.assertEqual(config.main(['--repo-root', str(self.repo), 'run', '--', 'true']), 130)
+
+        # configure archive-root set/disable/show errors keep exit 2.
+        for argv in (['set', str(self.archive)], ['disable'], ['set', str(missing), '--yes']):
+            with self.subTest(argv=argv):
+                errors = io.StringIO()
+                with redirect_stderr(errors):
+                    self.assertEqual(config.main(['--repo-root', str(self.repo), *argv]), 2)
+                self.assertIn('error:', errors.getvalue())
+
 if __name__ == '__main__':
     unittest.main()
