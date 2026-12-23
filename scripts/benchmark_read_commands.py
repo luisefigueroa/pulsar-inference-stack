@@ -99,7 +99,8 @@ class Case:
 def stop(pid: int, ended) -> None:
     """End the group of a command that this script started; ENDED says when it is gone."""
     # A second Ctrl-C must not leave the command behind: this takes at most twice STOP_LIMIT.
-    kept = {number: signal.signal(number, signal.SIG_IGN)
+    asked: list[int] = []
+    kept = {number: signal.signal(number, lambda received, _: asked.append(received))
             for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
     try:
         for number in (signal.SIGTERM, signal.SIGKILL):
@@ -115,6 +116,8 @@ def stop(pid: int, ended) -> None:
     finally:
         for number, handler in kept.items():
             signal.signal(number, handler)
+        if asked:
+            raise KeyboardInterrupt
 
 
 def run_command(argv: list[str], env: dict[str, str]) -> tuple[float, int | None, bytes]:

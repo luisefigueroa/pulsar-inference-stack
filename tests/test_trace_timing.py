@@ -279,9 +279,16 @@ class Reading(unittest.TestCase):
         self.assertEqual(own, [30, 20, 30, 40])
 
     def test_a_copy_owns_the_connection_it_opened(self):
-        shares, _ = trace_timing.elapsed_shares([("shell", 0, None, 0, 10), ("copy", 1, 0, 0, 10),
-                                                 ("copy", 2, 0, 0, 10), ("node_call", 3, 1, 0, 10)], 0, 10)
-        self.assertEqual((shares["copy"], shares["node_call"]), (10, 0))
+        trace = trace_timing.Trace("model prepare")
+        trace.begin(10, 0)
+        trace.program(11, 10, "rsync", "", 1_000_000)
+        trace.program(12, 11, "ssh", "a", 2_000_000)
+        trace.program(13, 10, "ssh", "a", 9_000_000)
+        for pid, moment in ((12, 8_000_000), (11, 9_000_000), (13, 10_000_000), (10, 10_000_000)):
+            trace.ended(pid, moment)
+        trace.end = 10_000_000
+        shares = trace.records([])[0]["elapsed_share_ms"]
+        self.assertEqual((shares["copy"], shares["node_call"]), (8.0, 1.0))
 
     def test_labels_hold_only_words_of_this_checkout(self):
         self.assertEqual(trace_timing.program_label(str(ROOT / "scripts/inventory.sh")), "scripts/inventory.sh")

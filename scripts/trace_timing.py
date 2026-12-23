@@ -212,7 +212,10 @@ class Trace:
             process, above = previous.process, previous.parent
         else:
             process, above = len(self.calls), self.latest[parent].process if parent is not None else None
-        call = Call(TOOLS[tool], name, target, now, process, above)
+        stage = TOOLS[tool]
+        if tool == "ssh" and parent is not None and self.latest[parent].stage == "copy":
+            stage = "copy"  # The connection that rsync opened carries the copy.
+        call = Call(stage, name, target, now, process, above)
         self.calls.append(call)
         self.latest[pid] = call
         return not followed

@@ -195,6 +195,17 @@ class Measuring(unittest.TestCase):
             self.assertNotEqual(process.wait(timeout=20), 0)
             self.assertFalse(Path(f"/proc/{ready.read_text().strip()}").exists())
 
+    def test_an_interrupt_during_the_cleanup_still_stops_the_benchmark(self):
+        process = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(process.wait)
+
+        def ended():
+            os.kill(os.getpid(), signal.SIGINT)
+            return process.poll() is not None
+        with self.assertRaises(KeyboardInterrupt):
+            benchmark.stop(process.pid, ended)
+        self.assertIsNotNone(process.poll())
+
     def test_every_traced_run_has_a_trace_file_of_its_own(self):
         # A failed run's trace can arrive late; in a shared file the next run would take it.
         files = []
