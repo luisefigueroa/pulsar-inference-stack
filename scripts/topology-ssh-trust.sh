@@ -36,6 +36,7 @@ safe_alias() {
 
 enrollment_ssh_options() {
   ENROLLMENT_SSH_OPTS=(
+    "${PULSAR_SSH_FRESH[@]}" -o ForwardAgent=no
     -o BatchMode=yes
     -o "ConnectTimeout=${PULSAR_SSH_CONNECT_TIMEOUT}"
     -o ConnectionAttempts=1

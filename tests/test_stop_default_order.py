@@ -219,6 +219,16 @@ def running(ranks, *, probes, reasons=(), complete=True):
 class Inventory(Scenario):
     """`./pulsar inventory --json` through the live collection, on the doubles."""
 
+    def test_controller_selects_cli_on_all_nodes_only_for_explicit_rollback(self):
+        self.service(1, [2])
+        for value, command in (("0", "python3 -"), ("1", "PULSAR_INVENTORY_DOCKER_CLI=1 python3 -")):
+            with self.subTest(value=value):
+                self.cluster.forget_calls()
+                result = self.cluster.pulsar("inventory", "--json", PULSAR_INVENTORY_DOCKER_CLI=value)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([entry[1] for entry in self.cluster.calls()["ssh"]], [command] * 3)
+                self.assertTrue(json.loads(result.stdout)["services"][0]["safe_to_stop"])
+
     def test_incomplete_running_state_cannot_authorize_stop(self):
         self.service(1, [1])
         self.service(1, [3], variant=1)

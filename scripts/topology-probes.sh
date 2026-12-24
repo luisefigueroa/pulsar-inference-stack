@@ -6,6 +6,13 @@ topology_control_ssh() {
   ssh_control_endpoint "$host" "$control" "$@"
 }
 
+confirmed_control_ssh() {
+  local host="$1" control="$2"; shift 2
+  local -a SSH_NODE_COMMAND=()
+  ssh_management_command "$host" "$PULSAR_SSH" "$control" || return $?
+  "${SSH_NODE_COMMAND[@]}" "$@"
+}
+
 # topology_check_fabric DOCUMENT [FAILURES]: ping every saved link in both
 # directions, each bound to the source's own interface on that link, so a
 # ping cannot pass over another path. Each link that does not answer is
@@ -13,7 +20,8 @@ topology_control_ssh() {
 # and interface, tab-separated.
 topology_check_fabric() {
   local document="$1" failures="${2:-}" plan source_rank source_host target_rank target_ip network interface control
-  local failed=0 answered
+  local failed=0 answered transport=topology_control_ssh
+  [ "$document" != "$CLUSTER_TOPOLOGY_FILE" ] || transport=confirmed_control_ssh
   plan=$(python3 "$REPO_DIR/scripts/topology_manifest.py" ping-plan "$document") || return 1
   while IFS=$'\t' read -r source_rank source_host target_rank target_ip network interface; do
     [ -n "$source_rank" ] || continue
@@ -28,7 +36,7 @@ topology=document.get('topology', document)
 print(topology['nodes'][int(sys.argv[2])]['control']['ip'])
 PY
 ) || return 1
-      topology_control_ssh "$source_host" "$control" \
+      "$transport" "$source_host" "$control" \
         "ping -I $(printf '%q' "$interface") -c1 -W2 $(printf '%q' "$target_ip") >/dev/null 2>&1" \
         </dev/null >/dev/null 2>&1 || answered=0
     fi
@@ -79,7 +87,7 @@ topology=document.get('topology', document)
 print(topology['nodes'][int(sys.argv[2])]['control']['ip'])
 PY
 ) || return 1
-      topology_control_ssh "$source_host" "$control" \
+      confirmed_control_ssh "$source_host" "$control" \
         "ping -I $(printf '%q' "$interface") -c1 -W2 $(printf '%q' "$target_ip") >/dev/null 2>&1" \
         </dev/null >/dev/null 2>&1 || answered=0
     fi

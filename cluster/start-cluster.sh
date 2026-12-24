@@ -153,7 +153,7 @@ docker_for_role() {
   if [ -z "$host" ]; then
     "$PULSAR_DOCKER" "$@"
   else
-    "$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host" "$(shell_join_q docker "$@")"
+    ssh_management "$host" "$(shell_join_q docker "$@")"
   fi
 }
 require_profile_topology "$NODES" "$TOPOLOGY_CLASS" "$MIN_RAILS_PER_PAIR" \
@@ -536,7 +536,7 @@ launch_role() {
     raw_id=$("${run[@]}") || raw_id="//failed"
   else
     log "starting rank $role on $host"
-    raw_id=$("$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host" "$(shell_join_q "${run[@]}")") || raw_id="//failed"
+    raw_id=$(ssh_management "$host" "$(shell_join_q "${run[@]}")") || raw_id="//failed"
   fi
   if [ "$raw_id" = //failed ]; then
     cluster_abort "rank $role docker run failed"

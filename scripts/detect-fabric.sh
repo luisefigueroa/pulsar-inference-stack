@@ -216,9 +216,9 @@ declare -a probe_outputs=()
 declare -a probe_errors=()
 declare -a probe_hosts=()
 
-ssh_opts=(-o StrictHostKeyChecking=yes -o UpdateHostKeys=no "${PULSAR_SSH_OPTS[@]}")
+ssh_opts=(-o StrictHostKeyChecking=yes -o UpdateHostKeys=no "${PULSAR_SSH_FRESH_OPTS[@]}")
 if [ "$ACCEPT_NEW" = 1 ]; then
-  ssh_opts=(-o StrictHostKeyChecking=accept-new -o UpdateHostKeys=no "${PULSAR_SSH_OPTS[@]}")
+  ssh_opts=(-o StrictHostKeyChecking=accept-new -o UpdateHostKeys=no "${PULSAR_SSH_FRESH_OPTS[@]}")
 fi
 
 index=0

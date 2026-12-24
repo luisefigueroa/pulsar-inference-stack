@@ -364,6 +364,10 @@ class CopyThroughANeighbour(unittest.TestCase):
         for argv in (first, second):
             self.assertIn('-F', argv)
             self.assertIn('ProxyCommand=none', argv)
+        for argv in (first, second, shlex.split(option(second, 'ProxyCommand'))):
+            self.assertEqual(option(argv, 'ControlMaster'), 'no')
+            self.assertEqual(option(argv, 'ControlPath'), 'none')
+            self.assertEqual(option(argv, 'ControlPersist'), 'no')
         # ssh keeps the first value: the jump's ProxyCommand comes before the cluster's none.
         self.assertLess(second.index(next(a for a in second if a.startswith('ProxyCommand=ssh') or
                                           a.startswith('ProxyCommand=<root>') or
