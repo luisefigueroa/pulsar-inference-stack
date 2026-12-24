@@ -3338,6 +3338,16 @@ reuses that result while the files are unchanged. Metadata reuse
 does not detect silent corruption that leaves metadata unchanged; use
 `./pulsar model info <spec-id> --full` for a full content audit.
 
+Stack hashes up to four files at a time per snapshot. Set `PULSAR_VERIFY_THREADS`
+to `1`, `2`, `3` or `4` on the controller. Use `1` for serial hashing. An invalid
+value selects one thread. The `--verification-jobs` option separately limits the
+number of prepared copies under inspection.
+
+On Linux, hashing threads request idle priority and use slower cores when
+available. After each chunk, Stack asks the kernel to release those pages from
+the file cache. Verification still checks every byte if the system cannot apply
+these settings.
+
 ### Cancellation and worker cleanup
 
 Cancelling a verification command stops its owned workers and waits for cleanup.
