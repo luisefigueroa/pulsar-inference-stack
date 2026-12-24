@@ -20,6 +20,26 @@ def bundled_program(request):
 
 
 class NodeBundleTransport(unittest.TestCase):
+    def test_both_bundles_carry_only_the_normalized_controller_thread_limit(self):
+        for mode in ([], ['--supervised']):
+            for value, expected in ((None, 4), ('1', 1), ('2', 2), ('not-a-thread-count', 1)):
+                with self.subTest(mode=mode, value=value):
+                    controller = dict(os.environ)
+                    controller.pop('PULSAR_VERIFY_THREADS', None)
+                    if value is not None:
+                        controller['PULSAR_VERIFY_THREADS'] = value
+                    program = subprocess.check_output(
+                        [sys.executable, str(ROOT / 'scripts/node-bundle.py'), *mode],
+                        input=b'{"operation":"roots"}', env=controller, cwd=ROOT)
+                    self.assertNotIn(b'not-a-thread-count', program)
+                    # Probe the bundled verifier before the node program starts.
+                    probe = program.replace(b' from model_library.node import main\n',
+                                            b' from model_library.integrity import verification_threads\n'
+                                            b' print(verification_threads())\n raise SystemExit\n')
+                    node = {**os.environ, 'PULSAR_VERIFY_THREADS': '3'}
+                    result = subprocess.check_output([sys.executable, '-'], input=probe, env=node, cwd=ROOT)
+                    self.assertEqual(int(result), expected)
+
     def test_oversize_program_runs_on_stdin_not_argv(self):
         request = {"operation": "roots", "pad": "x" * 20000}
         program = bundled_program(request)

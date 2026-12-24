@@ -115,22 +115,27 @@ def install_node_mutation():
 
 def trace_verification():
     """Count actual bytes read by the real bundled SHA-256 verifier."""
+    import threading
     from model_library import integrity
     original = integrity.os.read
+    marker_lock = threading.Lock()
 
     def tracked_read(fd, size):
         caller = sys._getframe(1)
+        if caller.f_code is not integrity._hash_snapshot_file.__code__:
+            return original(fd, size)
         block=read().get('block_verification')
-        if block and caller.f_code.co_name=='verify_tree' and caller.f_globals.get('__name__')=='model_library.integrity':
+        if block:
             from model_library.verification_process import process_identity
             marker=contained(block['ready']+('-'+str(rank()) if block.get('per_rank') else ''))
-            marker.write_text(json.dumps(process_identity(os.getpid())))
+            with marker_lock:
+                marker.write_text(json.dumps(process_identity(os.getpid())))
             resume=contained(block['resume']+('-'+str(rank()) if block.get('per_rank') else ''))
             while not resume.exists(): time.sleep(.02)
         data = original(fd, size)
-        if (data and caller.f_code.co_name == 'verify_tree'
-                and caller.f_globals.get('__name__') == 'model_library.integrity'):
-            event('verification-read', bytes=len(data), path=str(caller.f_locals['path']))
+        if data:
+            root = os.readlink(f"/proc/self/fd/{caller.f_locals['root_fd']}")
+            event('verification-read', bytes=len(data), path=root)
         return data
 
     integrity.os.read = tracked_read

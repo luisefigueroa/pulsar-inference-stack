@@ -11,8 +11,10 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT)]
@@ -343,6 +345,41 @@ for i in 1 2 3 4; do bash /{"x/" * 450} & done; wait; done; echo done >{done}' >
 
 
 class Reading(unittest.TestCase):
+    def test_hash_time_counts_overlaps_once_and_excludes_idle_gaps(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from model_library import node_timing
+
+        entered = threading.Event()
+        leave = threading.Event()
+
+        def read():
+            with node_timing.hashing(12):
+                entered.set()
+                self.assertTrue(leave.wait(5))
+
+        with patch.object(node_timing, 'time') as clock, patch.object(node_timing, '_started', None), \
+                patch.object(node_timing, '_hashing', [0, 0, 0]), ThreadPoolExecutor(1) as pool:
+            node_timing.begin(0)
+            clock.monotonic_ns.return_value = 10
+            with node_timing.hashing(11):
+                clock.monotonic_ns.return_value = 20
+                other = pool.submit(read)
+                self.assertTrue(entered.wait(5))
+                clock.monotonic_ns.return_value = 30
+            clock.monotonic_ns.return_value = 40
+            leave.set()
+            other.result(timeout=5)
+            clock.monotonic_ns.return_value = 60
+            with self.assertRaises(OSError):
+                with node_timing.hashing(lambda: 4):
+                    clock.monotonic_ns.return_value = 66
+                    raise OSError('partial file')
+            clock.monotonic_ns.return_value = 100
+            with patch('builtins.print') as output:
+                node_timing.report('test')
+            output.assert_called_once_with('pulsar-verifier:test:timing:100:36:27:3',
+                                           file=sys.stderr, flush=True)
+
     def test_a_node_that_the_shim_cannot_pass_on_has_no_number(self):
         trace = trace_timing.Trace("inventory")
         trace.begin(10, 0)
