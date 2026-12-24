@@ -679,6 +679,21 @@ class Compose(unittest.TestCase):
                                                                  stop=OTHER)["notes"]))
         self.assert_no_unapproved_authority(plan)
 
+    def test_switch_does_not_waive_a_port_refusal_with_a_stop_on_another_machine(self):
+        # org/other runs on spark-1 only. Stopping it frees no port on spark-3, so Start's
+        # port refusal there must stay in the plan.
+        state = checked(home={**HOME, "node_id": "n2"}, local_state="ready", geometry={"nodes": 1, "tp": 1, "pp": 1})
+        live = inventory((OTHER, "running", ["head"]))
+        blocked = self.plan(state, node="n2", live=live, stop=OTHER,
+                            previews={"start": start_blocked("port_in_use")})
+        self.assertEqual([step["kind"] for step in blocked["steps"]], ["stop", "start"])
+        self.assertEqual(blocked["blocked"], ["port_in_use found."])
+        # A Stop of a service on the serving machine still answers the busy port.
+        live = inventory((OTHER, "running", ["w2"]))
+        waived = self.plan(state, node="n2", live=live, stop=OTHER,
+                           previews={"start": start_blocked("port_in_use")})
+        self.assertEqual(waived["blocked"], [])
+
     def test_restart_is_stop_then_start_of_the_same_recipe_on_the_same_nodes(self):
         state = checked(home=HOME, local_state="missing")
         live = inventory((SPEC, "running", ["head", "w1", "w2"]), (OTHER, "running", ["w2"]))
