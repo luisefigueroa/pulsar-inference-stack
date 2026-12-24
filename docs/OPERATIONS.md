@@ -13,6 +13,7 @@ from the Stack checkout; replace angle-bracket placeholders before using them.
 - [Configure topology and storage](#configure-topology-and-storage)
 - [Browse and check](#browse-and-check)
 - [Obtain, prepare and start](#obtain-prepare-and-start)
+  - [Controller jobs](#controller-jobs)
   - [Review a Flare installation](#review-a-flare-installation)
   - [Recipe identity and deployment settings](#recipe-identity-and-deployment-settings)
 - [Send your first API request](#send-your-first-api-request)
@@ -806,6 +807,47 @@ recipe, omit it from preparation, image, start, status, and stop commands;
 ordinary serving uses the first required number of confirmed nodes. Acquisition
 and restoration still use `--node` to choose the home, which may be outside the
 serving group. Geometry comes from the spec, not from all discovered machines.
+
+### Controller jobs
+
+Add `--detach` to an approved command to keep it running on the controller
+after SSH disconnects. All normal preview, approval and review steps apply.
+The menu and commands without `--detach` keep their foreground behavior.
+
+Supported operations are `model acquire`, `model prepare`, `model restore`,
+`model archive create`, `model archive verify`, `image stage`, `start` and
+`guarded run`. Full verification also supports `model info --full`,
+`model check --full` and `observe --full`.
+
+Choose a fresh request ID before submission. Keep it with your operation
+records. After reviewing a one-node preparation plan, use these commands.
+
+```sh
+request_id=$(python3 -c 'import secrets,time; print(f"{int(time.time()):08x}" + secrets.token_hex(12))')
+./pulsar model prepare SPEC --node NODE --yes --detach --request-id "$request_id" --json
+./pulsar job list
+./pulsar job show "$request_id" --json
+./pulsar job follow "$request_id" --json
+```
+
+Submission confirms acceptance. Wait for the final result before the next
+step. After a lost reply, inspect the same ID or repeat the identical
+request with that ID within the [retry window](CONTRACT.md#controller-jobs-and-request-ids).
+If the outcome is unknown, inspect the affected files or services before
+considering a new request.
+
+To interrupt the operation, run `./pulsar job cancel ID`. Check the final
+result for `cancelled` or `cleanup_incomplete`. Earlier changes can remain.
+An interrupted Start can leave a running service. Inspect it with `status`.
+Use `stop` separately when removal is authorized.
+
+If the controller cannot reserve a request ID, it refuses the change.
+For an emergency, `stop` and `guarded stop` without `--request-id` can
+still run. Stack warns when it cannot record the request. Inspect the
+service before repeating an unrecorded Stop.
+
+To return to foreground execution, omit `--detach` on subsequent commands.
+Check existing jobs before changing the controller installation.
 
 ### Acquire or restore every required snapshot
 
@@ -1641,8 +1683,8 @@ A move, restore or archive copy to another node checks the source's file
 list and sizes before sending, without reading the files. The received copy
 is hashed in full before it is published as a home or archive; if its bytes
 differ, nothing is published and the original home remains.
-Archives and restoration run in the foreground; failures remain explicit.
-No background archive-job or receipt-recovery service is required.
+Archive and restore commands run in the foreground by default.
+For detached execution, inspect the [job result](#controller-jobs).
 If saving the controller's archive record cannot be confirmed after the archive
 files pass verification, `model archive create` exits 1, keeps the verified
 archive, and prints the read-only `model archive verify` command for that file
@@ -2170,9 +2212,9 @@ through the record save, every rank's start, the health wait and a failed
 launch's clean-up. A second start of the same service at the same time is
 refused before it checks containers or saves anything, with `BLOCKED
 start_in_progress` and `./pulsar status <spec-id>`, and an error line that
-names the start that holds the service. Wait for that start to finish, as it
-reports whether the service is ready, or interrupt it in its terminal if it is
-no longer needed. A start that comes after the service's containers exist is
+names the start that holds the service. Wait for its readiness result.
+To interrupt it, use its terminal or [cancel its controller job](#controller-jobs).
+A start that comes after the service's containers exist is
 refused by its checks as `service_exists`, as before. `--replace` also waits
 for the start that holds the service: while that start still waits for its
 service to become healthy, `--replace` is refused with `start_in_progress` and
@@ -2189,12 +2231,13 @@ memory check before launch is separate and unchanged. The same blockers appear i
 error details; see [the public contract](CONTRACT.md). A spec with a serving
 guard is refused by ordinary start before any check as `guard_unsupported`.
 Use the separately owned [bounded guarded serving](GUARDED_SERVING.md) path
-for an explicitly scoped foreground trial. Read-only `start --dry-run` remains
+for an explicitly scoped trial. Read-only `start --dry-run` remains
 available for its prerequisite planning.
 
 ### Interrupt a start
 
-Ctrl-C (or a stop signal) ends start and removes nothing. Before launch, start
+Ctrl-C interrupts a foreground start. Use `job cancel ID` for a detached start.
+Neither action removes a service. Before launch, start
 says `Interrupted before launch; nothing was started.` After launch, an
 `INTERRUPTED start_interrupted` line names the service's node and what start
 was doing, for example

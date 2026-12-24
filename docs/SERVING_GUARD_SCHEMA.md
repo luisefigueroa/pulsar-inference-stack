@@ -52,8 +52,9 @@ follows from a guard or from passing measurements.
 `pulsar contract` advertises `serving_guard_schema_versions` and the separate
 `guarded.template`, `guarded.validate`, `guarded.run`, `guarded.stop` and
 `guarded.reconcile`
-operations. [Bounded guarded serving](GUARDED_SERVING.md) owns a foreground
-lease, enforces the recorded policy, and verifies owned cleanup. The static
+operations. [Bounded guarded serving](GUARDED_SERVING.md) uses a foreground
+command or a controller job to own the lease. It enforces the recorded policy
+and verifies cleanup of owned containers. The static
 ordinary-launch compatibility check reports guarded recipes unsupported.
 Ordinary launch entrypoints reject
 them, including guards introduced by explicit overrides, before image staging

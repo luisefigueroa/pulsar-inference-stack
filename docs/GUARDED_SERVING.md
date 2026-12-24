@@ -1,6 +1,11 @@
 # Bounded guarded serving
 
-`pulsar guarded` runs a finite serving session with a foreground lease owner.
+`pulsar guarded run` runs a finite serving session. The foreground command
+owns the lease by default. With `--detach`, the controller job owns the
+lease and survives client disconnect. Add `--bind-client` to keep the
+submitting session attached and end the trial when that session is lost.
+Following the job from another session never transfers ownership.
+Loss of the lease owner still stops the trial.
 It is an opt-in path for model trials, separate from ordinary persistent
 `pulsar start`. It uses the normal frozen spec, complete prepared snapshots,
 confirmed placement, image validation, model mounts and serving observation.
@@ -102,7 +107,7 @@ Recorded observation
 and service resource sampling use the saved rank/node bindings rather than a
 future selection or overlay. A remote API head does not write the controller's
 `ready.json`; use public status or observation to inspect readiness.
-The command stays active for the lifetime of the session. Without `--json` it
+The foreground command stays active for the session. Without `--json` it
 ends with a summary: the outcome, each phase, which ranks verified cleanup, the
 `result.json` path and, when cleanup is incomplete, the recovery command. With
 `--json`, a run that ends stopped as requested returns its final result as
@@ -110,11 +115,16 @@ ends with a summary: the outcome, each phase, which ranks verified cleanup, the
 and the complete final result is `result.json` in the output directory. `--yes` acknowledges
 the reviewed start, not acquisition, replacement or publication.
 
+For a detached trial, retain the [job ID](OPERATIONS.md#controller-jobs)
+and the private output directory. The submission receipt establishes
+acceptance. Use `job follow ID` for the final outcome. The guarded run ID
+in `active-plan.json` remains the identity required by `guarded stop`.
+
 ## Enforcement and identity
 
 The normal read-only prerequisites run first through `start --dry-run`.
-Ordinary `start` continues to refuse guarded recipes; it does not acquire
-foreground ownership implicitly. A schema-6 launch plan retains the exact
+Ordinary `start` continues to refuse guarded recipes.
+A schema-6 launch plan retains the exact
 guard program and a unique invocation ID. The program's hash must match the
 recipe. Observation uses these retained bytes rather than the current checkout,
 so a source update does not redefine an already-running service's guard.
@@ -166,8 +176,8 @@ count. Whole-session time continues through smoke and observation.
 ```
 
 Stop verifies the invocation and controller PID/start time, records the request,
-then signals that controller. A successful stop request is not cleanup proof:
-wait for the foreground run's final `result.json`. It records each phase and
+then signals that controller. A successful stop request confirms only receipt.
+Check the run's final `result.json`. It records each phase and
 requires every rank's cleanup. Normal model stop also causes the guard to fail
 closed, but an explicit guarded stop distinguishes the requested end of a trial.
 After verified cleanup on every rank, the controller retires only its exact

@@ -79,6 +79,9 @@ when choosing the source copy's location during acquisition or restoration,
 but omit it from preparation, image, start, status, and stop commands. Those
 commands use the recipe's node count and the confirmed topology.
 
+These examples run in the foreground. To keep a long operation running
+after SSH disconnects, see [Controller jobs](docs/OPERATIONS.md#controller-jobs).
+
 ### 1. Set up the cluster and select a spec
 
 ```sh

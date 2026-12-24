@@ -16,8 +16,10 @@ is a launch and needs the same approval as the first start (see `AGENTS.md`).
 ## 1. Keep the evidence
 
 - Record the command as it ran, its real exit status, and every `BLOCKED`,
-  `FAILED` or `INTERRUPTED` line with its node. A wrapper or background job
-  must exit with the command's status; report from that recorded status.
+  `FAILED` or `INTERRUPTED` line with its node. For a detached Start,
+  retain the request ID. Use `./pulsar job follow ID --json` to obtain
+  the operation's result and exit status. A successful submission confirms
+  only acceptance. Report an uncertain outcome until inspection resolves it.
 - Keep the whole output of the failed start. A multi-node start that never
   became healthy removes its containers, so the log lines it printed for each
   failed rank are then the only copy of the engine's log. Where a container

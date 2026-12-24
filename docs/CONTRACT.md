@@ -36,7 +36,7 @@ Container settings may include the optional [guard policy](SERVING_GUARD_SCHEMA.
 and can be validated for catalog and evidence purposes. The separate
 `guarded.template`, `guarded.validate`, `guarded.run`, `guarded.stop` and
 `guarded.reconcile`
-operations provide [bounded foreground serving](GUARDED_SERVING.md). Ordinary
+operations provide [bounded guarded serving](GUARDED_SERVING.md). Ordinary
 launch still rejects guarded recipes, and static launch compatibility reports
 that limitation separately. `start --dry-run` can plan a guarded recipe without
 launching it; its retained guard program must match the recorded hash.
@@ -1038,6 +1038,9 @@ Execution operations independently check their live prerequisites.
 | `contribution verify --package DIR` | Validate the exact package, identities, hashes, catalog engine policy and publication privacy |
 | `privacy check`, `privacy commits` | Check publication files or commit metadata |
 | `selftest` | Run deterministic repository checks |
+| `job list`, `job show ID` | List controller jobs or inspect one job |
+| `job follow ID` | Wait for the recorded operation result |
+| `job cancel ID` | Request cancellation of the selected job |
 
 For edited prelaunch sampling, check that the engine's
 `launch_settings.operations` includes `resources`. Pass the selected spec,
@@ -1148,6 +1151,33 @@ and at most one per physical node. `1` selects serial execution; `--full`
 independently requests full hashes. Every required snapshot and rank must
 verify before a prepared set is ready. See [inspection behavior](OPERATIONS.md#inspect-a-running-service)
 and [file verification](OPERATIONS.md#verify-model-files).
+
+### Controller jobs and request IDs
+
+Every change accepts `--request-id ID`. Stack generates an ID when omitted.
+Use 32 lowercase hexadecimal characters. The first eight encode the creation
+time in Unix seconds. The remaining 24 are random. The controller rejects
+IDs older than 90 days or more than five minutes ahead of its clock.
+Keep the ID before submission to recover from a lost reply.
+
+Within this window, the same ID and request select the original operation,
+including after completion. Different inputs or permissions with that ID
+cause a `usage_error` before action. An unknown outcome returns
+`check_incomplete` and exit 3. Stack never repeats the change automatically.
+
+`--detach` submits a [supported operation](OPERATIONS.md#controller-jobs).
+Exit 0 confirms acceptance. The receipt identifies the job by request ID.
+Submission preserves all approval flags and review checks.
+
+`job list` and `job show ID` report controller records. `job follow ID --json`
+waits for the operation's final envelope and returns its exit status.
+Interrupting a follower leaves the job running. `job cancel ID` accepts a
+separate request ID. Its receipt confirms the cancellation request.
+Inspect the final result to establish cleanup.
+
+Without `--detach`, the command keeps its foreground output and exit
+behavior. A foreground interruption still cancels the owned command.
+See [guarded serving](GUARDED_SERVING.md) for `--bind-client`.
 
 ### Acquisition recovery
 
@@ -1269,6 +1299,8 @@ public CLI; it does not change CLI output forms or exit statuses. It exposes
 `evidence.measurement` and `evidence.evaluate` (write output files), `selftest`
 (a developer check), `resources` (a stream), `stop`, and `guarded.run`,
 `guarded.stop`, and `guarded.reconcile` (change service or locator state).
+The four `job` operations are CLI-only. MCP command handles remain local
+to their session.
 The server speaks the MCP stdio handshake for protocol revisions 2025-11-25
 and 2025-06-18. It exposes no resources, prompts, or network listener.
 
@@ -1624,6 +1656,7 @@ before relying on a command or format.
 | `serving_engines` | Engine-specific spec versions and [Flare prototype](#flare-serving-prototype) capabilities, placement and limits. `flare.snapshot_access` gives the [preparation option and permissions](#prepare-flare-snapshot-access). vLLM remains the default. |
 | `observation_schema_versions`, `measurement_schema_versions`, `run_record_schema_versions`, `memory_estimate_schema_versions`, `serving_guard_schema_versions` | The document schemas this Stack reads and writes. |
 | `operations` | Public operations callers may use. Only completed, tested operations are listed. |
+| `operation_access` | Maximum authority of each operation, keyed by `operations`. Values are `read` and `change`. Valid `--plan` and `--dry-run` previews use read access. |
 | `operation_outputs` | How each operation prints its result, keyed by the names in `operations`. `form` is `envelope`, `document`, `text` or `stream`, as [output forms](#output-forms) describes. `kind` is the `kind` of the JSON document that an operation of the form `document` prints, or null when that document carries none; it is null for the other forms. |
 | `baseline_policies`, `baseline_policy_digest` | Supported baseline suites and their fixed policy digests. The legacy field names baseline-v1's digest. |
 | `catalog` | The maintainer decides membership (`authority`). Admission version 1 (`admission_schema_version`) adds `engine-policy` to `required_checks`. State, review, evidence and launch compatibility remain independent. |

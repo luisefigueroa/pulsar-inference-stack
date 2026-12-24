@@ -46,6 +46,11 @@ manifests; benchmark reorganization does not relabel their historical results.
   including empty, then the repository `.env`, then not configured. Access is
   observed health, not a rule prescribing mounts, modes, ownership, or storage
   failure domains. Hold the shared configuration lock during archive operations.
+- Use the Python controller job runner to own detached commands, request IDs,
+  job records and the change log. Reuse the existing lifecycle commands,
+  approval checks, locks and node supervision. Never replay an uncertain change.
+  Keep credentials and command lines out of job records and the change log.
+  Only a guarded trial depends on its owner's lease.
 
 ## Evidence and publication
 

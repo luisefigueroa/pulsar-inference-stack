@@ -68,8 +68,23 @@ and parent-death signals also cover a killed caller or supervisor. Completion
 receipts distinguish confirmed cleanup from an unobservable remote outcome;
 they are private control messages, not model records or public result fields.
 The public result wrapper owns and reaps its command group and reports any
-unconfirmed worker cleanup as an error. No persistent verification-job store
-or additional network service is introduced.
+unconfirmed worker cleanup as an error.
+
+A detached [controller job](OPERATIONS.md#controller-jobs) owns its command
+until completion. It survives client disconnect and uses the same node
+supervision as a foreground command. No idle runner or network listener
+remains. Ordinary serving containers run independently of the job.
+
+The controller keeps private job records and reserves each request ID
+before dispatch. Repeated requests use the original record. An uncertain
+outcome requires inspection before another attempt.
+
+The controller appends one JSON line per recorded change. Each line holds
+`time`, `op`, `spec`, `nodes`, `req_id`, `client_host` and `exit_status`.
+Unknown values are null. The log excludes credentials, arguments and command
+output. Rotation retains at most 90 days and 10,000 lines.
+The separate request index keeps each ID through its retry window.
+Active jobs keep their records until completion.
 
 Prepared-set inspection plans all named snapshots and ranks together, deduplicates
 physical copies, and schedules the supplied node commands through this helper.
@@ -123,7 +138,7 @@ owners before adding another binding makes older readers refuse the new
 ownership semantics. This does not change serving-spec identity or the public
 prepared-set envelope.
 
-A foreground archive contains the complete snapshot and its manifest. The
+An archive contains the complete snapshot and its manifest. The
 reviewed spec supplies restoration identity after controller loss. The archive
 shares model bytes across recipes and is independent of controller-local
 placement records. Its configured path follows operator policy.
