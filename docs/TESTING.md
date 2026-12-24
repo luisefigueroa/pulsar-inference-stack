@@ -84,7 +84,9 @@ checks without unittest discovery. The command without that flag retains the
 complete regression suite. Staged privacy, commit-metadata and contribution
 checks remain separate publication requirements.
 
-CI runs three kinds of job on every pull request and on `workflow_dispatch`: the
+CI runs three kinds of job on every pull request and on `workflow_dispatch`
+(through `Public stack checks`), and on pushes to `main` and `integration/**`
+branches (through the separate `Branch selftest` workflow): the
 checks job (checks-only mode, then the diff, changed-catalog and branch-history privacy
 checks of a pull request) and the unit tests, split into shards that each run
 `scripts/parallel_unittest.py --shard INDEX/COUNT` with one process per runner
@@ -93,11 +95,15 @@ tests into shards of about equal time, so every shard of one run computes the
 same partition from the commit whatever durations its runner has saved. Each
 shard restores the durations it saved last time, from the pull request's own
 earlier run or else from a run on `main`, and saves what it measured at the end;
-those only set the start order, so the slowest tests start first. Run the
-workflow on `main` by hand once to seed the durations that new pull requests
-start from. The `selftest` job passes only when the checks, every
-shard and `ssh-containers` passed; it is the check the `main` ruleset requires, so keep its name. The separate Branch privacy workflow runs on branch pushes. A new push to a pull request cancels the run
-for its previous commit. Workflow enablement is an operator setting, separate
+those only set the start order, so the slowest tests start first. `Branch selftest`
+runs on pushes to `main` (keeping saved durations seeded for new pull requests)
+and `integration/**` (catching semantic regressions after concurrent merges)
+under its own `branch-selftest` check so it never overrides the required PR
+`selftest` check. The `selftest` job passes only when the checks, every
+shard and `ssh-containers` passed; it is the check the `main` and integration
+rulesets require, so keep its name. The separate Branch privacy workflow runs on branch pushes. A new push to a pull request cancels the run
+for its previous commit; `Branch selftest` and manual dispatches run
+independently so an older re-run never cancels a newer commit. Workflow enablement is an operator setting, separate
 from these event rules.
 
 The third kind, `ssh-containers`, runs the

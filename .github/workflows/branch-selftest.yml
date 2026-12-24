@@ -1,0 +1,24 @@
+name: Branch selftest
+on:
+  push:
+    branches:
+      - main
+      - 'integration/**'
+permissions:
+  contents: read
+jobs:
+  suite:
+    uses: ./.github/workflows/selftest-suite.yml
+  # Separate from the required PR `selftest` check so a push run never
+  # overrides or masks a pull request's diff, catalog-spec and history checks.
+  branch-selftest:
+    needs: [suite]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the checks, every test shard and ssh-containers to pass
+        env:
+          SUITE: ${{ needs.suite.result }}
+        run: |
+          echo "suite: $SUITE"
+          [ "$SUITE" = success ]

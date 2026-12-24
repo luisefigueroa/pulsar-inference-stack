@@ -139,8 +139,10 @@ runs the existing syntax, catalog and privacy checks without unit tests. See
 
 Public CI runs the checks and the full unit-test suite, in shards, on every pull
 request and on manual dispatch. Its `selftest` job
-passes only when every other job did and is the check the `main` ruleset
-requires, so keep its name. Branch pushes run the separate privacy scan. CI is standalone and must not depend on private
+passes only when every other job did and is the check the `main` and integration
+rulesets require, so keep its name. Pushes to `main` and `integration/**`
+branches run the separate `Branch selftest` workflow, and all branch pushes run
+the separate privacy scan. CI is standalone and must not depend on private
 repository access.
 Tests use synthetic fixtures and parameterized doubles, with no real cluster mutations.
 Keep Bash scenarios thin and data-heavy fixtures in Python.
