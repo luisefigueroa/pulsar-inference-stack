@@ -1,7 +1,7 @@
 """CPU-only guard failure, identity and orchestration acceptance tests."""
 
 import copy
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -650,6 +650,11 @@ def execute(context,root):
  finally:cleanup(plan,rank)
 ''')
         self.spec_id=spec['spec_id'];self.output=self.root/'guard-evidence';self.processes=[]
+        # Drain submitters first. Detached jobs outlive them, so keep their
+        # writer descriptors open until the independent cleanup has finished.
+        self.writer_fds = self.enterContext(ExitStack())
+        self.detached_key = self.detached_writers = None
+        self.addCleanup(self.stop_detached)
         self.addCleanup(self.stop_processes)
 
     def stop_processes(self):
@@ -1080,7 +1085,7 @@ list_managed_container_ids_remote() { :; }
         descriptors = {}
         for name, pid in writers.items():
             fd = os.pidfd_open(pid)
-            self.addCleanup(os.close, fd)
+            self.writer_fds.callback(os.close, fd)
             descriptors[name] = fd
         # Check the recorded identities after pinning the processes. A reused
         # PID must never turn the simulated job loss into an unrelated kill.
@@ -1100,18 +1105,73 @@ list_managed_container_ids_remote() { :; }
         for name, fd in descriptors.items():
             ready, _, _ = select.select([fd], [], [], max(0, deadline - time.monotonic()))
             self.assertEqual(ready, [fd], f'guard evidence writer still running: {name}{diagnostics}')
+        if descriptors is self.detached_writers:
+            self.detached_key = None  # All writers exited. Report any receipt failure only once.
         path = self.output/'execute/batch.json'
         self.assertTrue(path.is_file(), f'Missing {path}{diagnostics}')
         report = json.loads(path.read_text())
         self.assertEqual([row['index'] for row in report['results']], list(range(self.ranks)), diagnostics)
 
+    def detached_run(self, *, bound=False):
+        from scripts import job_store
+
+        # Record the ID before launch, even if the receipt is lost or invalid.
+        self.detached_key = key = job_store.request_id()
+        options = ['--bind-client'] if bound else []
+        process = self.public_run('--detach', *options, '--request-id', key, '--json')
+        self.processes.append(process)
+        if bound:
+            self.wait_started(process)
+        else:
+            out, err = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 0, err)
+            self.assertEqual(json.loads(out)['result']['job_id'], key)
+            self.wait_job(lambda: all((self.root/f'docker-state/guard-{rank}').exists() for rank in range(self.ranks)))
+        self.detached_writers = self.guard_writers(key)
+        return process, key, self.detached_writers
+
+    def stop_detached(self):
+        """Cancel only this fixture's trial, including after a lost receipt."""
+        from scripts import job_store
+
+        key = self.detached_key
+        if key is None:
+            return
+        store = job_store.Store(self.root)
+        job = next((row for row in store.inspect() if row['job_id'] == key), None)
+        if job is None:  # The submitter exited before reserving a request.
+            return
+        self.assertEqual((job['op'], job['spec'], job['detached']), ('guarded.run', self.spec_id, True))
+        if job['state'] in job_store.ACTIVE:
+            store.inspect(key, cancel=True)
+        self.wait_job(lambda: not job_store.alive(job['owner']))
+        if self.detached_writers is not None:
+            # A killed job can leave a still-running batch writing its report.
+            self.wait_guard_writers(self.detached_writers)
+        elif (self.output/'controller.json').is_file():
+            # Submission failed before the test pinned writers. Activation
+            # records the controller before dispatching any rank.
+            from model_library.verification_process import process_identity
+            owner = json.loads((self.output/'controller.json').read_text())['owner']
+            self.wait_job(lambda: process_identity(owner[0]) != owner)
+            if any((self.root/'docker-state').glob('started-*')):
+                self.wait_job(lambda: (self.output/'execute/batch.json').is_file())
+                self.wait_guard_writers({})
+        self.assertFalse(list((self.root/'docker-state').glob('guard-*')))
+
+    def test_cleanup_cancels_an_abandoned_detached_trial(self):
+        from scripts import job_store
+
+        process, key, _ = self.detached_run()
+        self.assertIn(process, self.processes)
+        self.assertEqual(process.returncode, 0)
+        self.stop_processes()
+        self.stop_detached()
+        self.assertEqual(job_store.Store(self.root).inspect(key)['state'], 'cancelled')
+        self.assertFalse(list((self.root/'docker-state').glob('guard-*')))
+
     def test_detached_job_owns_trial_until_exact_stop(self):
-        process = self.public_run('--detach', '--json')
-        out, err = process.communicate(timeout=10)
-        self.assertEqual(process.returncode, 0, err)
-        key = json.loads(out)['result']['job_id']
-        self.wait_job(lambda: all((self.root/f'docker-state/guard-{rank}').exists() for rank in range(self.ranks)))
-        writers = self.guard_writers(key)
+        _, key, writers = self.detached_run()
         plan = json.loads((self.output/'active-plan.json').read_text())
         controller.stop(self.output, plan['guard_run_id'])
         result = subprocess.run(['bash', str(self.root/'pulsar'), 'job', 'follow', key, '--json'],
@@ -1123,13 +1183,8 @@ list_managed_container_ids_remote() { :; }
 
     def test_detached_job_death_stops_the_trial(self):
         from scripts import job_store
-        process = self.public_run('--detach', '--json')
-        out, err = process.communicate(timeout=10)
-        self.assertEqual(process.returncode, 0, err)
-        key = json.loads(out)['result']['job_id']
-        self.wait_job(lambda: all((self.root/f'docker-state/guard-{rank}').exists() for rank in range(self.ranks)))
+        _, key, writers = self.detached_run()
         store = job_store.Store(self.root)
-        writers = self.guard_writers(key)
         signal.pidfd_send_signal(writers['job'], signal.SIGKILL)
         self.wait_job(lambda: not list((self.root/'docker-state').glob('guard-*')))
         self.wait_guard_writers(writers)
@@ -1137,11 +1192,7 @@ list_managed_container_ids_remote() { :; }
 
     def test_bound_guard_stops_after_submitting_process_dies(self):
         from scripts import job_store
-        key = job_store.request_id()
-        process = self.public_run('--detach', '--bind-client', '--request-id', key, '--json')
-        self.processes.append(process)
-        self.wait_started(process)
-        writers = self.guard_writers(key)
+        process, key, writers = self.detached_run(bound=True)
         process.kill()
         process.wait(timeout=5)
         store = job_store.Store(self.root)
