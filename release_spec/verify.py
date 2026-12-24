@@ -359,8 +359,13 @@ def load_spec(path: str | pathlib.Path) -> dict[str, Any]:
         text = spec_path.read_text(encoding="utf-8")
     except OSError as exc:
         fail(f"cannot read {spec_path}: {exc}")
+    return verify_spec(parse_document(text))
+
+
+def parse_document(text: str) -> Any:
+    """Decode a spec with strict JSON rules. The caller must verify it."""
     try:
-        document = json.loads(
+        return json.loads(
             text,
             parse_float=_reject_json_float,
             parse_constant=_reject_json_float,
@@ -370,4 +375,3 @@ def load_spec(path: str | pathlib.Path) -> dict[str, Any]:
         fail(f"invalid JSON: {exc}")
     except TypeError as exc:
         fail(f"invalid JSON: {exc}")
-    return verify_spec(document)

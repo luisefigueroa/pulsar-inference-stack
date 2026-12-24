@@ -19,7 +19,6 @@ from release_spec.serving_requirements import serving_requirements, start_suppor
 from .integrity import StorageError
 from .node_names import NodeNames
 from .state import Store, checked_id
-from scripts.terminal_format import TerminalWriter, emit_help
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -129,7 +128,7 @@ def blocker_text(blocker: object, row: dict, names: NodeNames, now=None) -> obje
 START_UNSUPPORTED_LABELS = {"guard_unsupported": "serving guard", "historical_spec": "historical schema-1 spec"}
 
 
-def project(spec, store, *, now=None, catalog_spec_ids=None):
+def project(spec, store, *, now=None, catalog_spec_ids=None, read_views=None):
     """One catalog row from the spec and saved records.
 
     CATALOG_SPEC_IDS are the spec IDs published under releases/; with them,
@@ -140,7 +139,7 @@ def project(spec, store, *, now=None, catalog_spec_ids=None):
     spec_id = spec["spec_id"]
     manifest_id = identity_fields(spec)["snapshot_manifest"]["manifest_id"]
     home = store.home(manifest_id)
-    records = store.views()
+    records = (read_views or store.views)()
     views = [view for view in records if view["spec_id"] == spec_id]
     archive = store.get("archives", manifest_id)
     snapshots=required_snapshots(spec)
@@ -215,7 +214,7 @@ def project(spec, store, *, now=None, catalog_spec_ids=None):
         "archive": archive, "archive_age_seconds": age_seconds((archive or {}).get("verified_at"), now)}
 
 
-def entries(repo, store, *, spec_id=None, now=None):
+def entries(repo, store, *, spec_id=None, now=None, cache=False):
     repo = Path(repo)
     # Every catalog member, also when one spec is selected: a row names other
     # specs as catalog members or not.
@@ -224,12 +223,21 @@ def entries(repo, store, *, spec_id=None, now=None):
         paths = [repo / "releases" / f"{checked_id(spec_id)}.json"]
     else:
         paths = sorted((repo / "releases").glob("*.json"))
+    read_spec = load_spec
+    read_views = None
+    if cache:
+        # Delay the first scan until after the first spec and home have
+        # passed their checks. Never retain a saved record across commands.
+        from functools import cache as once
+        from .catalog_cache import SpecCache
+        read_spec = SpecCache(repo).load
+        read_views = once(store.views)
     result = []
     for path in paths:
-        spec = load_spec(path)
+        spec = read_spec(path)
         if path.name != f"{spec['spec_id']}.json":
             raise StorageError("catalog contains an incorrectly named spec")
-        result.append(project(spec, store, now=now, catalog_spec_ids=catalog_spec_ids))
+        result.append(project(spec, store, now=now, catalog_spec_ids=catalog_spec_ids, read_views=read_views))
     return sorted(result, key=lambda row: (
         (row.get("review") or {}).get("status") == "withdrawn",
         row["model_id"], row["spec_id"],
@@ -482,6 +490,7 @@ def render(rows, *, details=False, writer=None, names=None, location=None, now=N
     not-configured; default from PULSAR_COLD_ROOT) that decides the suggested
     next step. Details add identity, arguments, homes and prepared copies.
     """
+    from scripts.terminal_format import TerminalWriter
     from .catalog_menu import suggested_command
     out = writer or TerminalWriter()
     names = names or NodeNames()
@@ -588,9 +597,10 @@ Without a command, a terminal opens the menu and other callers get the list. SPE
 """
 
 
-def main(argv=None):
+def main(argv=None, *, cache=False):
     argv = list(sys.argv[1:] if argv is None else argv)
     if "-h" in argv or "--help" in argv:
+        from scripts.terminal_format import emit_help
         emit_help(HELP)
         return 0
     parser = argparse.ArgumentParser(prog="pulsar models", usage="pulsar models list|show SPEC|results SPEC",
@@ -600,7 +610,8 @@ def main(argv=None):
     parser.add_argument("--json", action="store_true")
     # Internal: model-storage.sh and tests select the catalog and state roots.
     parser.add_argument("--repo-root", default=ROOT, help=argparse.SUPPRESS)
-    parser.add_argument("--state-root", default=os.environ.get("PULSAR_MODEL_LIBRARY_DIR", os.environ.get("MODEL_LIBRARY_DIR", str(ROOT / ".model-library"))),
+    parser.add_argument("--state-root", default=os.environ.get("PULSAR_MODEL_LIBRARY_DIR") or
+                        os.environ.get("MODEL_LIBRARY_DIR") or str(ROOT / ".model-library"),
                         help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
@@ -617,12 +628,14 @@ def main(argv=None):
                 raise StorageError("catalog filename and spec identity differ")
             render_results(collect(args.repo_root, args.spec_id), args.spec_id)
             return 0
-        rows = entries(args.repo_root, Store(args.state_root), spec_id=args.spec_id)
+        rows = entries(args.repo_root, Store(args.state_root), spec_id=args.spec_id, cache=cache)
         if args.json:
             print(json.dumps({"schema_version": 1, "kind": "pulsar-model-catalog", "entries": rows}, sort_keys=True))
         else:
-            from .published_results import collect
-            published = {row["spec_id"]: collect(args.repo_root, row["spec_id"]) for row in rows} if args.command == "show" else None
+            published = None
+            if args.command == "show":
+                from .published_results import collect
+                published = {row["spec_id"]: collect(args.repo_root, row["spec_id"]) for row in rows}
             render(rows, details=args.command == "show", names=NodeNames.saved(args.repo_root), published=published)
         return 0
     except (StorageError, ValueError, OSError, KeyError, TypeError) as exc:

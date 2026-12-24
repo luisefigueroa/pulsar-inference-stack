@@ -9,7 +9,7 @@ from __future__ import annotations
 import copy
 import re
 
-from . import flare, serving
+from . import serving
 from .catalog_policy import AUTO, AUTO_SWITCHES, OPTION
 from .schema import FORBIDDEN_ENGINE_FLAGS, ReleaseSpecError, require_public_string
 from .serving import invalid
@@ -108,6 +108,7 @@ def _supported(selected):
 def defaults(selected: dict) -> dict:
     """Return typed recipe settings. Site defaults belong to the deployment."""
     if "engine" in selected.get("recipe", {}):
+        from . import flare
         engine = selected["recipe"]["engine"]
         return {"max_concurrency": engine["max_concurrency"], "kv_cache": flare.cache_setting(engine)}
     if not _supported(selected):
@@ -148,6 +149,7 @@ def _constraints(selected, values):
 def controls(selected: dict, *, edits=None, pairs=None) -> dict:
     """Describe editable fields for a verified selection. Ambiguous recipes stay locked."""
     if "engine" in selected.get("recipe", {}):
+        from . import flare
         core = selected["recipe"]["engine"]["core"]
         return {"api_port": {"type": "integer", "minimum": 1, "maximum": 65535},
                 "max_concurrency": {"type": "integer", "minimum": 1, "maximum": min(MAX_COUNT, core["max_concurrency"])},
@@ -275,6 +277,7 @@ def resolve_review(selected, document):
 
 
 def _resolve_flare(selected, edits):
+    from . import flare
     constraints = controls(selected)
     for key, value in edits.items():
         if key == "context_tokens":

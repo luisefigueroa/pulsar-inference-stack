@@ -131,6 +131,20 @@ def displayed_command(words: list[str], catalog: Iterable[str]) -> list[str]:
     return result
 
 
+def replacement(repo: Path, command: str, args: list[str]) -> tuple[int, str] | None:
+    """Select a human prefix and announce its full ID on stderr."""
+    if not human_mode(args):
+        return None
+    index, required = spec_position(command, args)
+    if index is None:
+        return None
+    resolved = resolve(repo, args[index], require_full=required)
+    if resolved == args[index]:
+        return None
+    TerminalWriter(stream=sys.stderr).emit(f"Using spec {resolved}")
+    return index, resolved
+
+
 def main(argv: list[str] | None = None) -> int:
     """Usage: spec_selector.py --repo-root DIR COMMAND [ARG ...]
 
@@ -143,20 +157,14 @@ def main(argv: list[str] | None = None) -> int:
         print("usage: spec_selector.py --repo-root DIR COMMAND [ARG ...]", file=sys.stderr)
         return 2
     repo, command, args = Path(argv[1]), argv[2], argv[3:]
-    if not human_mode(args):
-        return 0
-    index, required = spec_position(command, args)
-    if index is None:
-        return 0
     try:
-        resolved = resolve(repo, args[index], require_full=required)
+        selected = replacement(repo, command, args)
     except SelectionError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    if resolved != args[index]:
-        TerminalWriter(stream=sys.stderr).emit(f"Using spec {resolved}")
+    if selected:
         # The dispatcher replaces only this argument; every other argument is unchanged.
-        print(f"{index} {resolved}")
+        print(*selected)
     return 0
 
 

@@ -12,9 +12,11 @@ import hashlib
 import json
 import os
 import stat
-from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    from .immutable_snapshot import ImmutableDirectorySnapshot
 
 
 class ImmutableDescriptorDirectoryError(ValueError):
@@ -386,37 +388,6 @@ def read_child_file(
         close_quietly(fd)
 
 
-@dataclass
-class ImmutableDirectorySnapshot:
-    root_identity: tuple[int, int]
-    root_mode: int
-    root_names: tuple[str, ...]
-    subdirs: dict[str, tuple[int, tuple[int, int], int, tuple[str, ...]]] = field(
-        default_factory=dict
-    )
-    files: dict[str, tuple[str, bytes, tuple[int, int, int, int, int, int]]] = field(
-        default_factory=dict
-    )
-
-    def close(self) -> None:
-        for handle, _identity, _mode, _names in self.subdirs.values():
-            close_quietly(handle)
-        self.subdirs.clear()
-
-    def file_bytes(self, relative: str) -> bytes:
-        if relative not in self.files:
-            fail("candidate file is missing")
-        return self.files[relative][1]
-
-    def file_digest(self, relative: str) -> str:
-        if relative not in self.files:
-            fail("candidate file is missing")
-        return self.files[relative][0]
-
-    def relative_names(self) -> set[str]:
-        return set(self.files)
-
-
 def scan_immutable_directory(
     dest_fd: int,
     *,
@@ -425,6 +396,10 @@ def scan_immutable_directory(
     file_mode: int = 0o600,
     label: str = "candidate",
 ) -> ImmutableDirectorySnapshot:
+    # Reading a single document does not need directory snapshots or
+    # dataclasses' inspection machinery.
+    from .immutable_snapshot import ImmutableDirectorySnapshot
+
     require_fd_mode(dest_fd, dir_mode, label=f"{label} directory")
     root_stat = os.fstat(dest_fd)
     try:

@@ -42,6 +42,9 @@ class OnTheClusterDoubles(unittest.TestCase):
         cluster.env.update(PULSAR_HOME_ROOT=str(cluster.root / "homes"), PULSAR_HOT_ROOT=str(cluster.root / "views"))
         (cluster.root / "model-library/hot.lock").write_text("")
         cls.logs = {str(cluster.root / name) for name in ("docker-calls.jsonl", "ssh-calls.jsonl", "trace.log")}
+        # A normal list may cache verification. A benchmark must keep even
+        # its warm-up and subsequent hits out of the operator's cache.
+        cluster.env["XDG_CACHE_HOME"] = str(root / "user-cache")
         cls.before = files(root)
         cls.checkout = files(ROOT / ".pulsar") if (ROOT / ".pulsar").exists() else {}
         # doctor asks the Hugging Face Hub, which a test must not reach.
@@ -71,6 +74,7 @@ class OnTheClusterDoubles(unittest.TestCase):
                    if self.before.get(name) != self.after.get(name)}
         self.assertEqual(changed - self.logs, set())
         self.assertEqual(files(ROOT / ".pulsar") if (ROOT / ".pulsar").exists() else {}, self.checkout)
+        self.assertFalse((Path(self.temp.name) / "user-cache" / "pulsar" / "catalog").exists())
 
     def test_docker_is_only_read(self):
         for _, args in self.cluster.calls()["docker"]:
@@ -130,6 +134,17 @@ class Refusals(unittest.TestCase):
 
 
 class Measuring(unittest.TestCase):
+    def test_home_keeps_the_private_cache_while_reading_the_real_records(self):
+        case = benchmark.Case("home", "home", ["pulsar"], menu=True)
+        env = {name: "temporary" for name in benchmark.REDIRECTED}
+        with mock.patch.dict(os.environ, _PULSAR_CATALOG_CACHE_DIR="operator-cache",
+                             PULSAR_SERVICE_INVENTORY_FILE="operator-record"), \
+                mock.patch.object(benchmark, "run_menu", return_value=(1, 0, b"")) as run:
+            benchmark.measure(case, env)
+        settings = run.call_args.args[1]
+        self.assertEqual(settings["_PULSAR_CATALOG_CACHE_DIR"], "temporary")
+        self.assertEqual(settings["PULSAR_SERVICE_INVENTORY_FILE"], "operator-record")
+
     def test_a_time_is_not_rounded_to_a_polling_step(self):
         # Popen.wait(timeout=...) would show 113 or 163 ms here.
         times = [benchmark.run_command(["sleep", "0.115"], dict(os.environ))[0] for _ in range(5)]
