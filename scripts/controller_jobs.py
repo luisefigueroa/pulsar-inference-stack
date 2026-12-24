@@ -1,6 +1,7 @@
 """Public controller job commands. Keep the original lifecycle scripts authoritative."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -264,7 +265,20 @@ def safe_result(raw, status, *, standalone=False):
         return None
 
 
-def run(store, job, cmd, *, detached=False, bound=False, spool=None):
+@contextmanager
+def menu_interrupts(notice_fd):
+    """Retain the sender of a menu SIGINT until the child can be identified."""
+    if notice_fd is None:
+        yield None
+        return
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    try:
+        yield previous
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+def run(store, job, cmd, *, detached=False, bound=False, spool=None, notice_fd=None):
     """Signal only our still-unreaped child. Its public wrapper owns node cleanup."""
     env = os.environ.copy()
     if detached:
@@ -275,14 +289,20 @@ def run(store, job, cmd, *, detached=False, bound=False, spool=None):
         env['PULSAR_COMMAND_LINE'] = 'pulsar job ' + job['job_id']
         env['PULSAR_COMMAND_PID'] = str(os.getpid())
     parent = os.getpid()
-    with cancellation_signals() as interrupted:
+    with cancellation_signals() as interrupted, menu_interrupts(notice_fd) as child_mask:
+        def prepare_child():
+            parent_death_guard(parent)
+            if child_mask is not None:
+                signal.signal(signal.SIGINT, signal.SIG_DFL)
+                signal.pthread_sigmask(signal.SIG_SETMASK, child_mask)
+
         if detached and (store.cancelled(job['job_id']) or (bound and lost_channel(0))):
             return 143, error_output('cancelled', 'Cancelled before dispatch.')
         worker = subprocess.Popen(cmd, env=env, close_fds=True,
                                   stdin=subprocess.DEVNULL if detached else None,
                                   stdout=subprocess.PIPE if detached else spool,
                                   stderr=subprocess.DEVNULL if detached else None,
-                                  preexec_fn=lambda: parent_death_guard(parent))
+                                  preexec_fn=prepare_child)
         deadline = time.monotonic() + 15
         pending = bytearray()
         sent = False
@@ -309,6 +329,16 @@ def run(store, job, cmd, *, detached=False, bound=False, spool=None):
                 elif worker.poll() is None:
                     time.sleep(.05)
                 code = worker.poll()
+                if notice_fd is not None:
+                    # Poll first so a child that signals its waiter immediately
+                    # before exiting cannot race past the notification.
+                    info = signal.sigtimedwait({signal.SIGINT}, 0)
+                    if info is not None:
+                        os.write(notice_fd, b'!')
+                        # Terminal Ctrl-C already reaches our whole foreground
+                        # group. Do not echo a child's own notification either.
+                        if info.si_pid not in (0, worker.pid):
+                            interrupted['signal'] = signal.SIGINT
                 if code is not None and not worker.stdout:
                     break
                 if sent or code is not None:
@@ -387,7 +417,7 @@ def start_worker(store, job, argv, options, machine):
         worker.stdin.close()
 
 
-def submit(store, argv, options, machine, *, menu=False):
+def submit(store, argv, options, machine, *, menu=False, notice_fd=None):
     op = 'stop' if menu and argv[0] == 'reviewed-stop' else operation(argv)
     help_requested = any(flag in ('-h', '--help') and value is None for flag, value in flags(argv))
     # The draft image stage parser accepts --help instead of the required plan ID.
@@ -436,7 +466,7 @@ def submit(store, argv, options, machine, *, menu=False):
             store.finish(job, code, output)
             shutil.copyfileobj(spool, sys.stdout.buffer)
         return code
-    code, _ = run(store, job, cmd)
+    code, _ = run(store, job, cmd, notice_fd=notice_fd)
     store.finish(job, code)
     return code
 
@@ -445,6 +475,8 @@ def main(argv):
     machine = '--json' in argv
     try:
         store = controller_store()
+        if argv[0] == '_menu-wait':
+            return submit(store, argv[2:], {}, machine, menu=True, notice_fd=int(argv[1]))
         if argv[0] == '_menu':
             return submit(store, argv[1:], {}, machine, menu=True)
         # These families accept --json anywhere, including before a subcommand.

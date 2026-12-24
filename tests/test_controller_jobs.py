@@ -297,6 +297,67 @@ class JobCLI(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline)
             time.sleep(.05)
 
+    def menu_interrupt(self, source, expected):
+        import fcntl
+        import pty
+        import sys
+        import termios
+
+        # Only this wrapper and its synthetic command own the test terminal.
+        def terminal():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        script = self.root/'scripts/model-library.sh'
+        script.write_text("""#!/usr/bin/env python3
+import os, signal, time
+from pathlib import Path
+received = []
+signal.signal(signal.SIGINT, lambda *_: received.append('INT'))
+Path('ready').touch()
+if os.environ['INT_SOURCE'] == 'child':
+    os.kill(os.getppid(), signal.SIGINT)
+else:
+    deadline = time.monotonic() + 5
+    while not received and time.monotonic() < deadline:
+        time.sleep(.01)
+# Remain alive for multiple polls to catch any duplicated or reflected signal.
+time.sleep(.2)
+print(len(received))
+raise SystemExit(130 if received else 0)
+""")
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        with tempfile.TemporaryFile() as notice:
+            cmd = [sys.executable, 'scripts/controller_jobs.py', '_menu-wait', str(notice.fileno()),
+                   'model', 'check', SPEC, '--json']
+            process = subprocess.Popen(cmd, cwd=self.root, env=dict(self.env, INT_SOURCE=source),
+                                       stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                       pass_fds=(notice.fileno(),), preexec_fn=terminal)
+            self.addCleanup(process.wait)
+            self.addCleanup(process.kill)
+            self.wait('ready')
+            if source == 'direct':
+                process.send_signal(signal.SIGINT)
+            elif source == 'terminal':
+                os.write(master, b'\x03')
+            out, err = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, expected, err)
+            self.assertEqual(out.strip(), '1' if expected else '0')
+            notice.seek(0)
+            self.assertEqual(notice.read(), b'!')
+        self.assertEqual(json.loads(self.store.log.read_text())['exit_status'], expected)
+
+    def test_menu_child_interrupt_is_not_reflected_to_the_sender(self):
+        self.menu_interrupt('child', 0)
+
+    def test_menu_terminal_ctrl_c_interrupts_the_child_once(self):
+        self.menu_interrupt('terminal', 130)
+
+    def test_menu_direct_interrupt_reaches_the_running_child(self):
+        self.menu_interrupt('direct', 130)
+
     def test_concurrent_submissions_attach_to_one_copy_and_one_receipt(self):
         with ThreadPoolExecutor(4) as pool:
             results = list(pool.map(lambda _: self.cli(*self.args), range(4)))

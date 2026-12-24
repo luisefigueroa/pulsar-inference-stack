@@ -182,14 +182,19 @@ run_operation() {
   CATALOG_RAN=1
   # The outcome names the ./pulsar command equivalent to what ran.
   local -a command=("$@") context=()
-  # Keep the existing reviewed action and its raw output for the menu.
+  # A request to interrupt a menu action can arrive as the action exits 0.
+  # Keep that notification separate from both its raw output and exit status.
+  local managed="" notice="" notice_fd
   case "$1" in
-    "$REPO_DIR/scripts/down.sh") shift; set -- python3 "$REPO_DIR/scripts/controller_jobs.py" _menu stop "$@" ;;
-    "$REPO_DIR/scripts/model-library.sh")
-      if [ "$action" != verify ]; then
-        shift; set -- python3 "$REPO_DIR/scripts/controller_jobs.py" _menu model "$@"
-      fi ;;
+    "$REPO_DIR/scripts/down.sh") managed=stop ;;
+    "$REPO_DIR/scripts/model-library.sh") [ "$action" = verify ] || managed=model ;;
   esac
+  if [ -n "$managed" ]; then
+    notice=$(mktemp) || return 1
+    exec {notice_fd}>"$notice" || { rm -f "$notice"; return 1; }
+    shift
+    set -- python3 "$REPO_DIR/scripts/controller_jobs.py" _menu-wait "$notice_fd" "$managed" "$@"
+  fi
   [ "$BROWSE_PAGE" = 0 ] || context=(--browse)
   [ "$action" != check ] || result=$(mktemp)
   case "$action" in start|status) set -- "$REPO_DIR/scripts/with-connect-card.sh" "$@" ;; esac
@@ -211,6 +216,11 @@ run_operation() {
   rc=$?
   set -e
   trap - INT
+  if [ -n "$notice" ]; then
+    exec {notice_fd}>&-
+    [ ! -s "$notice" ] || interrupted=1
+    rm -f "$notice"
+  fi
   if [ "$action" = check ]; then
     LAST_RESULT[$spec]=check-failed
     # Check emits this result only after saving the observation. Missing files
