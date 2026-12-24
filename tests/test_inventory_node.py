@@ -132,7 +132,10 @@ class EngineHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        # A zero-length response is complete at the end of the headers.
+        # The client can close the socket as soon as it receives them.
+        if body:
+            self.wfile.write(body)
 
 
 class SocketSample(unittest.TestCase):
