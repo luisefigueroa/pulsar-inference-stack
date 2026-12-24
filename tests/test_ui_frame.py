@@ -396,6 +396,7 @@ class MenuEntries(unittest.TestCase):
         unusable = self.root / "gum-not-executable"
         unusable.write_text("")
         env.update(TERM=term, GUM_BIN=str(unusable),
+                   PULSAR_SELFTEST="1", PULSAR_JOB_TEST_ROOT=str(self.root),
                    CLUSTER_TOPOLOGY_FILE=str(self.root / "topology.json"),
                    PULSAR_MODEL_LIBRARY_DIR=str(self.root / "model-library"),
                    PULSAR_SSH="/bin/false", PULSAR_DOCKER="/bin/false", PYTHONDONTWRITEBYTECODE="1")
