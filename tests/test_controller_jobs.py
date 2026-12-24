@@ -122,6 +122,146 @@ class JobRecords(unittest.TestCase):
         for path in self.store.root.iterdir():
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
+    def test_polling_reuses_a_read_only_connection_and_checks_identity_and_damage(self):
+        job = self.record()
+        self.store.reserve(job)
+        with patch.object(sqlite3, 'connect', wraps=sqlite3.connect) as connect:
+            with self.store.reader(job['job_id']) as read:
+                for _ in range(4):
+                    self.assertEqual(read()['state'], 'running')
+                self.assertEqual(connect.call_count, 1)
+                self.assertTrue(connect.call_args.args[0].endswith('?mode=ro'))
+                # A transient SQLite lock is retryable. Damaged state is not.
+                with self.store.transaction() as db:
+                    db.commit()
+                    db.execute('BEGIN EXCLUSIVE')
+                    with self.assertRaises(job_store.StoreBusy):
+                        read()
+                self.assertEqual(read()['state'], 'running')
+                with self.store.transaction() as db:
+                    db.execute("UPDATE jobs SET record='{}'")
+                with self.assertRaisesRegex(Unknown, 'Damaged'):
+                    jobs.poll_status(read)
+                self.store.index.rename(self.store.root/'original')
+                with self.assertRaises(FileNotFoundError):
+                    jobs.poll_status(read)
+                self.assertFalse(self.store.index.exists())
+                self.store.index.touch(mode=0o600)
+                with self.assertRaisesRegex(Unknown, 'index changed'):
+                    jobs.poll_status(read)
+
+    def test_only_a_vanishing_private_rollback_journal_may_have_zero_links(self):
+        job = self.record()
+        self.store.reserve(job)
+        journal = Path(str(self.store.index) + '-journal')
+        lstat = Path.lstat
+        with self.store.reader(job['job_id']) as read, tempfile.TemporaryFile(dir=self.root) as unlinked:
+            info = os.fstat(unlinked.fileno())
+            self.assertEqual(info.st_nlink, 0)
+            with patch.object(Path, 'lstat', lambda p: info if p == journal else lstat(p)):
+                self.assertEqual(read()['state'], 'running')
+            for target in (self.store.index, Path(str(self.store.index) + '-wal'), Path(str(self.store.index) + '-shm')):
+                with self.subTest(target=target.name), patch.object(
+                        Path, 'lstat', lambda p: info if p == target else lstat(p)):
+                    with self.assertRaisesRegex(Unknown, 'Unsafe controller job file'):
+                        jobs.poll_status(read)
+
+    def test_linked_and_nonprivate_journals_still_fail_polling(self):
+        job = self.record()
+        self.store.reserve(job)
+        journal = Path(str(self.store.index) + '-journal')
+        source = self.root/'other'
+        source.touch(mode=0o600)
+        with self.store.reader(job['job_id']) as read:
+            os.link(source, journal)
+            with self.assertRaisesRegex(Unknown, 'Unsafe controller job file'):
+                jobs.poll_status(read)
+            journal.unlink()
+            journal.symlink_to(source)
+            with self.assertRaisesRegex(Unknown, 'Unsafe controller job file'):
+                jobs.poll_status(read)
+            journal.unlink()
+            journal.touch()
+            journal.chmod(0o644)
+            with self.assertRaisesRegex(Unknown, 'Unsafe controller job file'):
+                jobs.poll_status(read)
+
+    def test_stdout_activity_does_not_control_poll_rate_or_take_the_writer_lock(self):
+        import sys
+
+        job = job_request.make_record('start', ['start', SPEC], {'--detach': True})
+        self.store.reserve(job)
+        job = self.store.take(job['job_id'], job['owner'])
+        stream = """import sqlite3, sys, time
+db = sqlite3.connect(sys.argv[1])
+db.execute('BEGIN EXCLUSIVE')
+for n in range(160):
+    if n == 80:
+        db.commit()
+        db.close()
+    print(' ', end='', flush=True)
+    time.sleep(.008)
+print('{"schema_version":1,"ok":true,"result":{"ready":true}}')
+"""
+        states = []
+        check = jobs.cancellation_requested
+
+        def observe(read, record):
+            states.append(check(read, record))
+            return states[-1]
+
+        with patch.object(self.store, 'transaction', side_effect=AssertionError('writer lock')), \
+                patch.object(jobs, 'cancellation_requested', side_effect=observe) as polls:
+            start = time.monotonic()
+            code, output = jobs.run(self.store, job, [sys.executable, '-c', stream, self.store.index], detached=True)
+            elapsed = time.monotonic() - start
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(output)['result']['ready'])
+        self.assertIn(None, states)
+        self.assertIs(states[-1], False)
+        self.assertLessEqual(polls.call_count, 1 + int(elapsed / jobs.POLL_INTERVAL))
+        self.store.finish(job, code, output)
+
+    def test_transfer_timeout_preserves_the_reservation_and_does_not_start_work(self):
+        job = job_request.make_record('start', ['start', SPEC], {'--detach': True})
+        self.store.reserve(job)
+        with patch.object(jobs.time, 'monotonic', side_effect=[0, 31]), self.assertRaises(Unknown):
+            jobs.wait_for_worker(self.store, job['job_id'])
+        self.assertEqual(self.store.inspect(job['job_id'])['state'], 'starting')
+        self.assertFalse(self.store.reserve(job)[1])
+        self.assertEqual(self.lines(), [])
+
+    def test_follow_reads_live_then_completed_record_without_a_writer_lock(self):
+        job = self.record()
+        self.store.reserve(job)
+        writer = Store(self.root)
+        result = job_store.encoded({'schema_version': 1, 'ok': True, 'result': {'ready': True}})
+        with tempfile.TemporaryFile(mode='w+t') as stream, patch.object(jobs.sys, 'stdout', stream), \
+                patch.object(self.store, 'transaction', side_effect=AssertionError('writer lock')), \
+                patch.object(jobs.time, 'sleep', side_effect=lambda _: writer.finish(job, 0, result)):
+            self.assertEqual(jobs.follow(self.store, job['job_id'], True), 0)
+            stream.seek(0)
+            self.assertTrue(json.load(stream)['result']['ready'])
+
+    def test_failed_rotation_keeps_original_log_and_retries_without_temp_files(self):
+        self.enterContext(patch.object(job_store, 'MAX_LINES', 1))
+        first = self.record()
+        self.store.reserve(first)
+        self.store.finish(first, 0)
+        for operation in ('fsync', 'replace'):
+            with self.subTest(operation=operation):
+                job = self.record()
+                self.store.reserve(job)
+                before = self.store.log.read_bytes()
+                names = set(self.store.root.iterdir())
+                with patch.object(job_store.os, operation, side_effect=OSError('simulated disk failure')), \
+                        self.assertRaises(job_store.LogPending):
+                    self.store.finish(job, 1)
+                self.assertEqual(self.store.log.read_bytes(), before)
+                self.assertEqual(set(self.store.root.iterdir()), names)
+                self.assertEqual(self.store.inspect(job['job_id'])['exit_status'], 1)
+                self.assertEqual([row['req_id'] for row in self.lines()], [job['job_id']])
+
     def test_lost_owner_or_lost_log_acknowledgement_never_replays(self):
         job = self.record()
         job['owner'][2] = '0'
@@ -358,6 +498,104 @@ raise SystemExit(130 if received else 0)
     def test_menu_direct_interrupt_reaches_the_running_child(self):
         self.menu_interrupt('direct', 130)
 
+    def gated_submission(self):
+        """Hold only the original between request reservation and worker launch."""
+        import sys
+
+        driver = """from pathlib import Path
+import sys, time
+from scripts import controller_jobs as jobs
+reserve = jobs.Store.reserve
+def gated(self, *args, **kwargs):
+    record, new = reserve(self, *args, **kwargs)
+    Path('original' if new else 'duplicate').touch()
+    while new and not Path('handoff').exists():
+        time.sleep(.01)
+    return record, new
+jobs.Store.reserve = gated
+raise SystemExit(jobs.main(sys.argv[1:]))
+"""
+        process = subprocess.Popen([sys.executable, '-B', '-c', driver, *self.args, '--json'],
+                                   cwd=self.root, env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(process.communicate)
+        self.addCleanup(process.kill)
+        return process
+
+    def wait_for_duplicate(self, *, cancel=False):
+        original = self.gated_submission()
+        self.wait('original')
+        if cancel:
+            self.assertTrue(self.cli('job', 'cancel', self.key)['result']['cancellation_requested'])
+        duplicate = self.gated_submission()
+        self.wait('duplicate')
+        self.assertEqual(self.store.inspect(self.key)['state'], 'cancelling' if cancel else 'starting')
+        with self.assertRaises(subprocess.TimeoutExpired):
+            duplicate.wait(timeout=.25)
+        return original, duplicate
+
+    def test_duplicate_waits_for_the_worker_to_freeze_the_input(self):
+        source = self.root/'candidate.json'
+        source.write_text('{"fixture":true}')
+        self.args += ['--spec-file', str(source)]
+        (self.root/'scripts/model-library.sh').write_text(COPY.replace('printf second', '''
+while [ "$1" != --spec-file ]; do shift; done
+cat "$2" > observed
+printf second'''))
+        original, duplicate = self.wait_for_duplicate()
+        (self.root/'handoff').touch()
+        try:
+            out, err = duplicate.communicate(timeout=10)
+            source.unlink()
+            self.assertEqual(duplicate.returncode, 0, err)
+            self.assertEqual(json.loads(out)['result']['job_id'], self.key)
+            self.assertNotIn('worker_owned', out)
+            _, err = original.communicate(timeout=10)
+            self.assertEqual(original.returncode, 0, err)
+        finally:
+            (self.root/'release').touch()
+        self.assertTrue(self.cli('job', 'follow', self.key)['result']['complete'])
+        self.assertEqual(json.loads((self.root/'observed').read_text()), {'fixture': True})
+        self.assertEqual((self.root/'requests').read_text(), 'requested\n')
+
+    def test_only_the_original_submitter_stays_attached_to_a_bound_trial(self):
+        (self.root/'scripts/guarded-serving.sh').write_text(COPY)
+        self.args = ['guarded', 'run', '--yes', '--detach', '--bind-client', '--request-id', self.key]
+        original, duplicate = self.wait_for_duplicate()
+        (self.root/'handoff').touch()
+        try:
+            out, err = duplicate.communicate(timeout=10)
+            self.assertEqual(duplicate.returncode, 0, err)
+            self.assertEqual(json.loads(out)['result']['job_id'], self.key)
+            self.wait('staged')
+            self.assertIsNone(original.poll())
+        finally:
+            (self.root/'release').touch()
+        result, err = original.communicate(timeout=10)
+        self.assertEqual(original.returncode, 0, err)
+        self.assertTrue(json.loads(result)['result']['complete'])
+        self.assertEqual((self.root/'requests').read_text(), 'requested\n')
+
+    def test_cancellation_before_transfer_does_not_release_a_duplicate(self):
+        original, duplicate = self.wait_for_duplicate(cancel=True)
+        (self.root/'handoff').touch()
+        for process in (original, duplicate):
+            out, err = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 0, err)
+            self.assertEqual(json.loads(out)['result']['job_id'], self.key)
+        self.assertEqual(self.cli('job', 'follow', self.key, rc=143)['error']['code'], 'cancelled')
+        self.assertFalse((self.root/'requests').exists())
+
+    def test_submitter_loss_before_handoff_keeps_the_unknown_reservation(self):
+        original, duplicate = self.wait_for_duplicate()
+        original.kill()
+        original.communicate(timeout=5)
+        out, err = duplicate.communicate(timeout=10)
+        self.assertEqual(duplicate.returncode, 3, err)
+        self.assertEqual(json.loads(out)['error']['code'], 'check_incomplete')
+        self.assertEqual(self.store.inspect(self.key)['state'], 'unknown')
+        self.cli(*self.args, rc=3)
+        self.assertFalse((self.root/'requests').exists())
+
     def test_concurrent_submissions_attach_to_one_copy_and_one_receipt(self):
         with ThreadPoolExecutor(4) as pool:
             results = list(pool.map(lambda _: self.cli(*self.args), range(4)))
@@ -401,6 +639,43 @@ raise SystemExit(130 if received else 0)
         self.assertEqual(result['error']['code'], 'cancelled')
         self.assertFalse((self.root/'stops').exists())
         self.assertEqual(self.cli(*args)['result']['state'], 'cancelled')
+
+    def test_detached_job_and_follower_survive_store_contention(self):
+        self.cli(*self.args)
+        self.wait('staged')
+        active = self.store.inspect(self.key)
+        follower = subprocess.Popen(['./pulsar', 'job', 'follow', self.key, '--json'], cwd=self.root,
+                                    env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(follower.communicate)
+        self.addCleanup(follower.kill)
+        try:
+            with self.store.transaction() as db:
+                db.commit()
+                db.execute('BEGIN EXCLUSIVE')
+                # Exceed the previous five-second write-lock timeout.
+                time.sleep(5.6)
+                self.assertTrue(job_store.alive(active['owner']))
+                self.assertIsNone(follower.poll())
+        finally:
+            (self.root/'release').touch()
+        stdout, stderr = follower.communicate(timeout=15)
+        self.assertEqual(follower.returncode, 0, stderr)
+        self.assertTrue(json.loads(stdout)['result']['complete'])
+        self.assertEqual(self.store.inspect(self.key)['state'], 'succeeded')
+
+    def test_cancel_refusals_retain_only_the_fixed_explanations_on_replay(self):
+        record = job_request.make_record('start', ['start', SPEC], {})
+        self.store.reserve(record)
+        for target, status, hint in ((record['job_id'], 2, 'interrupt a foreground command in its terminal'),
+                                     (request_id(), 3, 'No confirmed record for this request')):
+            args = ['job', 'cancel', target, '--request-id', request_id()]
+            result = self.cli(*args, rc=status)
+            self.assertIn(hint, result['error']['message'])
+            self.assertEqual(self.cli(*args, rc=status), result)
+        with patch.object(self.store, 'inspect', side_effect=Unknown('arbitrary private text')):
+            code, output = jobs.cancellation(self.store, ['job', 'cancel', self.key])
+        self.assertEqual(code, 3)
+        self.assertNotIn('arbitrary private text', output)
 
     def test_foreground_replay_and_global_json_option(self):
         (self.root/'release').touch()
@@ -516,6 +791,52 @@ raise SystemExit(130 if received else 0)
         self.assertEqual(self.cli('job', 'follow', self.key), original)
         self.assertEqual(json.loads(self.store.log.read_text())['req_id'], self.key)
 
+    def test_unkeyed_machine_stops_do_not_require_a_temporary_spool(self):
+        from contextlib import ExitStack
+        import errno
+        import sys
+
+        marker = self.root/'stop-calls'
+        # More than a pipe buffer exercises draining before the child exits.
+        child = """import json,sys
+with open(sys.argv[1], 'a') as stream:
+    print(sys.argv[2], file=stream)
+print(json.dumps(dict(schema_version=1, ok=True, result=dict(receipt='x'*131072))))
+"""
+        expected = []
+        for command in (['stop', SPEC], ['guarded', 'stop', '--output-dir', 'run', '--run-id', SPEC]):
+            for scenario in ('normal', 'temp-full', 'temp-and-index-full'):
+                with self.subTest(command=command[0], scenario=scenario), ExitStack() as stack:
+                    output = stack.enter_context(tempfile.TemporaryFile(mode='w+t'))
+                    stack.enter_context(patch.object(jobs.sys, 'stdout', output))
+                    stack.enter_context(patch.object(jobs, 'controller_store', return_value=self.store))
+                    stack.enter_context(patch.object(jobs, 'command',
+                        return_value=[sys.executable, '-c', child, str(marker), command[0]]))
+                    full = OSError(errno.ENOSPC, 'synthetic storage full')
+                    if scenario != 'normal':
+                        stack.enter_context(patch.object(jobs.tempfile, 'TemporaryFile', side_effect=full))
+                    if scenario == 'temp-and-index-full':
+                        stack.enter_context(patch.object(self.store, '_terminal', side_effect=full))
+                    code = jobs.main([*command, '--json'])
+                    expected.append(command[0])
+                    self.assertEqual(marker.read_text().splitlines(), expected)
+                    output.seek(0)
+                    reply = json.load(output)  # Exactly one document.
+                    if scenario == 'temp-and-index-full':
+                        self.assertEqual(code, 3)
+                        self.assertEqual(reply['error']['code'], 'check_incomplete')
+                        self.assertNotIn('result', reply)
+                    else:
+                        self.assertEqual(code, 0)
+                        self.assertEqual(reply['result']['receipt'], 'x'*131072)
+
+    def test_failed_terminal_commit_replaces_unkeyed_result_with_one_error(self):
+        (self.root/'scripts/model-library.sh').write_text(
+            "chmod 644 .pulsar/controller-jobs/requests.sqlite\necho '{\"completed\":true}'\n")
+        result = self.cli('model', 'prepare', SPEC, '--yes', rc=3)
+        self.assertEqual(result['error']['code'], 'check_incomplete')
+        self.assertNotIn('result', result)
+
     def test_pending_log_preserves_unkeyed_failure_and_single_json_envelope(self):
         (self.root/'scripts/model-library.sh').write_text(
             "chmod 644 .pulsar/controller-jobs/changes.jsonl\necho 'synthetic failure' >&2\nexit 1\n")
@@ -539,6 +860,84 @@ raise SystemExit(130 if received else 0)
         self.assertEqual(process.returncode, 2, process.stderr)
         self.assertIn('without a request record', process.stderr)
         self.assertEqual(json.loads(process.stdout)['error']['code'], 'usage_error')
+
+    def test_unavailable_target_details_preserve_the_reviewed_stop_result(self):
+        import io
+        from contextlib import redirect_stderr
+        from unittest.mock import Mock
+        for damaged in (False, True):
+            with self.subTest(damaged=damaged):
+                def stop(store, job, cmd, *, notice_fd=None, pass_fds=()):
+                    if damaged:
+                        os.write(pass_fds[0], b'incomplete')
+                    else:
+                        self.assertFalse(pass_fds)
+                    return 0, None
+
+                store = Mock()
+                error = io.StringIO()
+                pipe = os.pipe2 if damaged else Mock(side_effect=OSError('no pipe'))
+                with patch.object(jobs, 'run', side_effect=stop) as call, \
+                        patch.object(os, 'pipe2', pipe), redirect_stderr(error):
+                    code = jobs.reviewed_stop(store, {}, ['stop-reviewed.sh', 'reviewed-apply', SPEC], None)
+                self.assertEqual(code, 0)
+                call.assert_called_once()
+                store.finish.assert_called_once_with({}, 0, targets=None)
+                self.assertIn('target details are unavailable', ' '.join(error.getvalue().split()))
+
+    def test_job_options_before_subcommands_and_attached_request_ids(self):
+        # Only the final operations are doubles. Exercise the real dispatcher,
+        # request binding and child command, including alternate ID spellings.
+        for tool in ('guarded-serving.sh', 'sync-image.sh'):
+            (self.root/'scripts'/tool).write_text(
+                'echo called >> requests\nprintf \'{"executed":true}\\n\'\n')
+        for family, action, extra in [('guarded', 'run', []), ('image', 'stage', [SPEC])]:
+            key = request_id()
+            with self.subTest(family=family):
+                refused = self.cli(family, '--detach', action, *extra, rc=2)
+                self.assertIn('--yes', refused['error']['message'])
+                receipt = self.cli(family, '--request-id='+key, '--detach', action, *extra, '--yes')
+                self.assertEqual(receipt['result']['job_id'], key)
+                self.assertTrue(self.cli('job', 'follow', key)['result']['executed'])
+                replay = self.cli(family, action, *extra, '--yes', '--detach', '--request-id', key)
+                self.assertEqual(replay['result']['job_id'], key)
+        self.assertEqual((self.root/'requests').read_text(), 'called\ncalled\n')
+        shutil.copytree(ROOT/'serving_guard', self.root/'serving_guard')
+        # A malformed stop reaches the normal approval checks under its ID.
+        self.cli('guarded', '--request-id', self.key, 'stop', rc=2)
+        self.assertEqual(self.store.inspect(self.key)['op'], 'guarded.stop')
+
+    def test_request_id_cannot_be_hidden_in_a_value_or_supplied_twice(self):
+        for args in (['--request-id='+self.key, '--request-id', self.key],
+                     ['--request-id', self.key, '--request-id='+self.key],
+                     ['--node', '--request-id='+self.key], ['--request-id=']):
+            self.assertEqual(self.cli('model', 'prepare', SPEC, '--yes', *args, rc=2)['error']['code'],
+                             'usage_error')
+        self.assertFalse((self.root/'requests').exists())
+        self.assertFalse(self.store.root.exists())
+
+    def test_leading_job_options_expand_only_a_human_spec(self):
+        (self.root/'releases').mkdir()
+        (self.root/'releases'/(SPEC+'.json')).write_text('{}')
+        # The machine child receives a result path. The human child does not.
+        (self.root/'scripts/up.sh').write_text(r'''set -eu
+printf '%s\n' "$1" >> starts
+if [ -n "${PULSAR_LAUNCH_RESULT_FILE:-}" ]; then
+    printf '{"state":"running"}\n' > "$PULSAR_LAUNCH_RESULT_FILE"
+fi
+''')
+        for options in (['--detach'], ['--request-id', request_id()], ['--request-id='+request_id()]):
+            with self.subTest(option=options[0].split('=')[0]):
+                result = subprocess.run(['./pulsar', 'start', *options, SPEC[:12]], cwd=self.root,
+                                        env=self.env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('Using spec '+SPEC, result.stderr)
+                job = self.store.inspect()[0]
+                self.assertEqual(job['spec'], SPEC)
+                if job['detached']:
+                    self.cli('job', 'follow', job['job_id'])
+        self.assertEqual(self.cli('start', '--detach', SPEC[:12], rc=2)['error']['code'], 'usage_error')
+        self.assertEqual((self.root/'starts').read_text().splitlines(), [SPEC]*3)
 
     def test_the_hidden_preview_token_and_an_invalid_id_cannot_change_consent(self):
         for args in (['--request-id', 'x'*32], ['--request-id', self.key, '--request-id', request_id()],
@@ -598,3 +997,189 @@ class DetachedStorage(unittest.TestCase):
         lines = [json.loads(line) for line in Store(fixture.repo).log.read_text().splitlines()]
         self.assertEqual([r['op'] for r in lines], ['model.acquire', 'model.prepare', 'model.archive.create'])
         self.assertEqual(lines[1]['nodes'], ['node-0'])
+
+
+class DetachedInputs(unittest.TestCase):
+    names = ('PULSAR_SPEC_FILE', 'PULSAR_OVERRIDE_FILE', 'PULSAR_OVERLAY_PATH')
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.caller = self.root/'caller'
+        self.caller.mkdir()
+        self.env = dict(PATH=os.environ['PATH'], HOME=str(self.root), PYTHONDONTWRITEBYTECODE='1')
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
+        self.enterContext(patch.object(job_request, 'ROOT', self.root))
+        self.options = {'--detach': True}
+
+    def checkout(self):
+        for directory in ('scripts', 'model_library', 'release_spec', 'platforms'):
+            shutil.copytree(ROOT/directory, self.root/directory, ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copy2(ROOT/'pulsar', self.root)
+        (self.root/'cluster').mkdir()
+        (self.root/'cluster/cluster-env.sh').write_text(':\n')
+
+    def cli(self, *words, rc=0):
+        result = subprocess.run([self.root/'pulsar', *words, '--json'], cwd=self.caller,
+                                env=self.env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, rc, (result.stdout, result.stderr))
+        return json.loads(result.stdout)
+
+    def test_physical_worker_directory_with_a_symlinked_temp_ancestor(self):
+        self.checkout()
+        (self.root/'physical'/'tmp').mkdir(parents=True)
+        (self.root/'alias').symlink_to(self.root/'physical', target_is_directory=True)
+        self.env.update(TMPDIR=str(self.root/'alias'/'tmp'), PULSAR_SPEC_FILE='unused')
+        (self.caller/'input.json').write_bytes(b'{"selected":true}\n')
+        (self.root/'scripts/guarded-serving.sh').write_text(r'''
+set -eu
+python3 - "$2" <<'PY'
+import json, sys, tempfile
+from pathlib import Path
+from release_spec.serving import load_bytes
+with tempfile.TemporaryDirectory() as work:
+    copy = Path(work)/'copy'
+    copy.write_bytes(load_bytes(sys.argv[1]))
+    print(json.dumps({'correct': load_bytes(copy) == b'{"selected":true}\n'}))
+PY
+''')
+        receipt = self.cli('guarded', 'run', '--spec-file', 'input.json', '--spec-id', SPEC,
+                           '--output-dir', 'run', '--yes', '--detach')
+        self.assertTrue(self.cli('job', 'follow', receipt['result']['job_id'])['result']['correct'])
+
+    def test_worker_keeps_relative_environment_inputs_after_acceptance_and_site_reload(self):
+        self.checkout()
+        for name in self.names:
+            self.env[name] = name + '.json'
+            (self.root/self.env[name]).write_bytes((name + '\n').encode())
+            (self.caller/self.env[name]).write_text('caller copy')
+        (self.root/'.env').write_text(''.join(f'{name}={self.env[name]}\n' for name in self.names))
+        (self.root/'scripts/model-library.sh').write_text(r'''
+set -euo pipefail
+while [[ ! -e release && $SECONDS -lt 10 ]]; do sleep .05; done
+. scripts/lib.sh
+python3 - <<'PY'
+import json, os
+from pathlib import Path
+from release_spec.serving import load_bytes
+names = ('PULSAR_SPEC_FILE', 'PULSAR_OVERRIDE_FILE', 'PULSAR_OVERLAY_PATH')
+paths = [Path(os.environ[name]) for name in names]
+correct = all(load_bytes(path) == (name + '\n').encode() for name, path in zip(names, paths))
+print(json.dumps({'correct': correct, 'only_inputs': set(paths) == set(paths[0].parent.iterdir())}))
+PY
+''')
+        self.addCleanup((self.root/'release').touch)
+        key = request_id()
+        args = ['model', 'prepare', SPEC, '--yes', '--detach', '--request-id', key]
+        self.assertEqual(self.cli(*args)['result']['job_id'], key)
+        (self.root/self.env[self.names[0]]).rename(self.root/'moved')
+        for name in self.names[1:]:
+            (self.root/self.env[name]).write_text('changed after acceptance')
+        (self.root/'release').touch()
+        result = self.cli('job', 'follow', key)['result']
+        self.assertEqual(result, {'correct': True, 'only_inputs': True})
+        (self.root/'moved').rename(self.root/self.env[self.names[0]])
+        self.assertEqual(self.cli(*args, rc=2)['error']['code'], 'usage_error')
+        for path in Store(self.root).root.iterdir():
+            data = path.read_bytes()
+            for name in self.names:
+                self.assertNotIn(self.env[name].encode(), data)
+
+    def test_conflicting_site_assignment_cannot_redirect_a_staged_input(self):
+        self.checkout()
+        self.env['PULSAR_OVERLAY_PATH'] = 'chosen.json'
+        (self.root/'chosen.json').write_text('{}')
+        (self.root/'.env').write_text('PULSAR_OVERLAY_PATH=alternate.json\n')
+        (self.root/'scripts/model-library.sh').write_text(
+            'set -eu\n. scripts/lib.sh\ntouch dispatched\necho "{}"\n')
+        receipt = self.cli('model', 'prepare', SPEC, '--yes', '--detach')
+        result = self.cli('job', 'follow', receipt['result']['job_id'], rc=1)
+        self.assertEqual(result['error']['code'], 'prerequisite_failed')
+        self.assertNotIn('alternate.json', json.dumps(result))
+        self.assertFalse((self.root/'dispatched').exists())
+
+    def test_site_fallback_preserves_a_nested_command_override_or_its_absence(self):
+        self.checkout()
+        (self.root/'.env').write_text('PULSAR_OVERLAY_PATH=${PULSAR_OVERLAY_PATH:-site.json}\n')
+        args = ['model', 'prepare', SPEC, '--yes']
+        record = job_request.make_record('model.prepare', args, self.options)
+        jobs.frozen_inputs(args, self.options, self.caller, record, environment=self.env)
+        self.env.update(_PULSAR_JOB_SOURCE_PULSAR_OVERRIDE_FILE='source.json',
+                        _PULSAR_JOB_STAGED_PULSAR_OVERRIDE_FILE='staged.json')
+        command = ['bash', '--norc', '-euc', '. scripts/lib.sh; echo "$PULSAR_OVERLAY_PATH/${PULSAR_OVERRIDE_FILE:-}"']
+        for override in ('replacement.json', ''):
+            with self.subTest(override=override):
+                if override:
+                    self.env['PULSAR_OVERRIDE_FILE'] = override
+                else:
+                    self.env.pop('PULSAR_OVERRIDE_FILE', None)
+                result = subprocess.run(command, cwd=self.root, env=self.env, text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), 'site.json/' + override)
+        (self.root/'.env').write_text('PULSAR_OVERRIDE_FILE=source.json\n')
+        result = subprocess.run(command, cwd=self.root, env=self.env, text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('conflicts with a detached input', result.stderr)
+        self.assertNotIn('source.json', result.stderr)
+
+    def test_nested_launcher_keeps_flags_already_selected_by_start(self):
+        self.checkout()
+        path = self.root/'source.json'
+        path.write_text('{}')
+        args = ['start', SPEC, '--spec-file', str(path), '--override-file', str(path)]
+        for site_value in (path, self.root/'other.json'):
+            with self.subTest(site_value=site_value):
+                (self.root/'.env').write_text(''.join(f'{name}="{site_value}"\n' for name in self.names[:2]))
+                record = job_request.make_record('start', args, self.options)
+                env = self.env.copy()
+                saved = jobs.frozen_inputs(args, self.options, self.caller, record, environment=env)
+                # up.sh exports these options before it calls a launcher that reloads lib.sh.
+                env.update(PULSAR_SPEC_FILE=saved[3], PULSAR_OVERRIDE_FILE=saved[5])
+                result = subprocess.run(
+                    ['bash', '--norc', '-euc', '. scripts/lib.sh; echo "$PULSAR_SPEC_FILE $PULSAR_OVERRIDE_FILE"'],
+                    cwd=self.root, env=env, text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), f'{saved[3]} {saved[5]}')
+
+    def test_missing_overlay_stays_absent_and_unsafe_paths_fail_before_reservation(self):
+        from scripts.release_consumer import default_overlay, load_overlay
+        args = ['model', 'prepare', SPEC, '--yes']
+        for overlay in ('', 'optional.json'):
+            with self.subTest(overlay=overlay), patch.dict(os.environ, PULSAR_OVERLAY_PATH=overlay):
+                folder = self.root/('stage-' + overlay)
+                folder.mkdir()
+                record = job_request.make_record('model.prepare', args, self.options)
+                environment = {}
+                jobs.frozen_inputs(args, self.options, folder, record, environment=environment)
+                (self.root/(overlay or '.pulsar-overlay.json')).write_text('invalid')
+                self.assertEqual(load_overlay(environment['PULSAR_OVERLAY_PATH']), default_overlay())
+        (self.root/'linked').symlink_to(self.root/'missing')
+        (self.root/'alias').symlink_to(self.caller)
+        for name in self.names:
+            invalid = ['linked', 'alias/missing', 'caller/../missing', 'caller']
+            if name != 'PULSAR_OVERLAY_PATH':
+                invalid.append('missing')
+            for value in invalid:
+                with self.subTest(name=name, value=value), patch.dict(os.environ, {name: value}):
+                    with self.assertRaises(UsageError):
+                        job_request.make_record('model.prepare', args, self.options)
+
+    def test_changed_inputs_never_update_the_worker_environment_and_flags_take_priority(self):
+        args = ['start', SPEC]
+        for name in self.names:
+            with self.subTest(name=name), patch.dict(os.environ, {name: 'input'}):
+                path = self.root/'input'
+                path.write_text('submitted')
+                record = job_request.make_record('start', args, self.options)
+                path.write_text('changed before acceptance')
+                environment = {}
+                with self.assertRaises(Unknown):
+                    jobs.frozen_inputs(args, self.options, self.caller, record, environment=environment)
+                self.assertEqual(environment, {})
+        with patch.dict(os.environ, PULSAR_SPEC_FILE='unused', PULSAR_OVERRIDE_FILE='unused'):
+            args.extend(['--spec-file', str(path), '--override-file', str(path)])
+            record = job_request.make_record('start', args, self.options)
+            environment = {}
+            saved = jobs.frozen_inputs(args, self.options, self.caller, record, environment=environment)
+            self.assertTrue(set(self.names[:2]).isdisjoint(environment))
+            for index in (3, 5):
+                self.assertEqual(Path(saved[index]).read_bytes(), path.read_bytes())

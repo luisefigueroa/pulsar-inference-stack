@@ -4,10 +4,11 @@
 set -euo pipefail
 # An executed menu action enters the request store before taking its lock.
 # A sourced call shares its caller's lifecycle context and functions.
-if [[ $1 = apply && ${BASH_SOURCE[0]} = "$0" ]]; then
+if [[ ${1:-} = apply && ${BASH_SOURCE[0]} = "$0" ]]; then
   shift
   exec python3 "$(dirname "${BASH_SOURCE[0]}")/controller_jobs.py" _menu reviewed-stop "$@"
 fi
+[ "$#" -gt 0 ] || exit 2
 # shellcheck source=lib.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
@@ -25,8 +26,13 @@ approved=()
 case "$mode" in
   preview) ;;
   apply|reviewed-apply)
-    [[ $1 =~ ^[a-f0-9]{64}$ ]] || die "Stop requires a reviewed service selection."
-    approved=(--approved "$1")
+    if [[ $mode = reviewed-apply && ${1:-} = --targets-fd ]]; then
+      [[ ${2:-} =~ ^[0-9]+$ ]] || exit 2
+      approved+=(--targets-fd "$2")
+      shift 2
+    fi
+    [[ ${1:-} =~ ^[a-f0-9]{64}$ ]] || die "Stop requires a reviewed service selection."
+    approved+=(--approved "$1")
     shift
     # A timeout here precedes every removal. Distinguish it from a
     # failure after a container command has started.
@@ -37,15 +43,17 @@ load_cluster_topology || die "Stop requires a saved cluster."
 topology=$CLUSTER_TOPOLOGY_ID
 members=("${CLUSTER_NODE_IDS[@]}")
 args=(--state-root "$PULSAR_MODEL_LIBRARY_DIR" --topology "$topology")
-if [[ $1 = --reference || $1 = --blocked-plan ]]; then
-  [ -s "$2" ] || die "The original selection is unavailable. Review the plan again." 3
+if [[ ${1:-} = --reference || ${1:-} = --blocked-plan ]]; then
+  [ -s "${2:-}" ] || die "The original selection is unavailable. Review the plan again." 3
   args+=("$1" "$2")
   shift 2
 fi
-if [ "$1" = --discovery ]; then
+if [ "${1:-}" = --discovery ]; then
+  [ -n "${2:-}" ] || exit 2
   args+=("$1" "$2")
   shift 2
 fi
+[ "$#" -gt 0 ] || exit 2
 for node in "${members[@]}"; do args+=(--node "$node"); done
 
 # No saved menu inventory here. A failed command with some output must

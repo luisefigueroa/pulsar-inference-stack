@@ -68,10 +68,11 @@ case "$command ${1:-} ${2:-}" in
   "topology setup "*|"topology configure "*|"topology forget "*|"ssh-trust enroll "*|\
   "configure archive-root set"|"configure archive-root disable")
     exec python3 "$REPO_DIR/scripts/controller_jobs.py" "$command" "$@" ;;
-  "model "*|"observe "*)
+  "model "*|"models "*|"observe "*|"guarded "*|"image "*|"evidence "*|\
+  "topology "*|"ssh-trust "*|"configure "*)
     for option in "$@"; do
       case "$option" in
-        --detach|--bind-client|--request-id)
+        --detach|--bind-client|--request-id|--request-id=*)
           exec python3 "$REPO_DIR/scripts/controller_jobs.py" "$command" "$@" ;;
       esac
     done ;;

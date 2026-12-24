@@ -59,6 +59,13 @@ class SpecSelector(unittest.TestCase):
     def test_spec_position(self):
         cases = {
             ("start", (OTHER[:12], "--dry-run")): (0, None),
+            ("start", ("--detach", OTHER[:12])): (1, None),
+            ("start", ("--request-id", FIRST[:32], OTHER[:12])): (2, None),
+            ("stop", ("--request-id=" + FIRST[:32], OTHER[:12])): (1, None),
+            ("image", ("--detach", "stage", OTHER[:12])): (2, "image stage"),
+            ("model", ("--request-id", FIRST[:32], "purge", OTHER[:12])): (3, "model purge"),
+            ("model", ("archive", "--detach", "create", OTHER[:12])): (3, None),
+            ("models", ("--request-id=" + FIRST[:32], "check", OTHER[:12])): (2, None),
             ("flare", ("check", "--check-site", "--spec", OTHER[:12])): (3, None),
             ("flare", ("check", "--draft", OTHER[:12])): (None, None),
             ("image", ("stage", OTHER[:12], "--plan")): (1, "image stage"),

@@ -287,6 +287,21 @@ class FlareRestart(Scenario):
 
 
 class ReviewedStop(Scenario):
+    def assert_logged_selection(self, spec, nodes):
+        from scripts.job_store import Store
+        store = Store(self.cluster.root)
+        event = json.loads(store.log.read_text().splitlines()[-1])
+        self.assertEqual((event["op"], event["spec"], event["nodes"]), ("stop", spec, nodes))
+        job = store.inspect(event["req_id"])
+        self.assertEqual((job["spec"], job["nodes"]), (spec, nodes))
+
+    def test_missing_mode_or_selection_does_not_probe(self):
+        for args in ((), ("preview",), ("preview", "--reference"), ("preview", "--discovery")):
+            result = self.cluster.script(COMMAND, *args)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("unbound variable", result.stderr)
+        self.assertEqual(self.cluster.removed(), [])
+
     def preview(self, *args):
         c = self.cluster
         result = c.script(COMMAND, "preview", *args)
@@ -487,6 +502,7 @@ REPO_DIR="$SERVICE_FIXTURE"
         args = ("--reference", self.reference(), "switch", *(key for key, _ in ordered))
         receipt = self.preview(*args)
         self.refuse(receipt, *args[:3], *reversed(args[3:]))
+        self.assert_logged_selection(None, None)
         original = ordered[1][1]["id"]
         ordered[1][1]["id"] = "b" * 64
         c.write()
@@ -497,6 +513,7 @@ REPO_DIR="$SERVICE_FIXTURE"
         result = c.script(COMMAND, "apply", receipt, *args)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(c.removed(), [(item["node"], item["id"]) for _, item in ordered])
+        self.assert_logged_selection(None, [item["node"] for _, item in ordered])
 
     def discovery(self, *, missing=2):
         c = self.cluster
@@ -834,6 +851,7 @@ REPO_DIR="$SERVICE_FIXTURE"
         result = c.script(COMMAND, "apply", receipt, *args)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(c.removed(), [(c.node_id(1), c.containers[1]["id"])])
+        self.assert_logged_selection(spec, [c.node_id(1)])
         self.assertTrue(c.recorded(first))
         self.assertFalse(c.recorded(second))
 
@@ -943,6 +961,7 @@ choose_stop_machine <<<"$PREVIEW"
         result = c.script(COMMAND, "apply", receipt, *args, SERVICE_SSH_READS_STDIN="1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(c.removed(), [(row["node"], row["id"]) for row in reversed(pair)])
+        self.assert_logged_selection(spec["spec_id"], [c.node_id(2), c.node_id(3)])
         self.assertEqual(c.remaining(), [kept])
         self.assertTrue(c.recorded(other))
         self.assertFalse(c.recorded(plan))

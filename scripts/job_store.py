@@ -48,6 +48,12 @@ class StoreBusy(Unknown):
     """Another controller operation holds the short request transaction lock."""
 
 
+class MissingRequest(Unknown):
+    """A valid request ID has no confirmed record."""
+
+    message = 'No confirmed record for this request. Inspect the affected files or services.'
+
+
 class UnsafeControllerDirectory(Unknown):
     """An existing controller state location needs the operator's attention."""
 
@@ -98,10 +104,15 @@ def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def private_file(path):
+def private_file(path, *, rollback_journal=False):
     info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+    # SQLite unlinks the rollback journal on commit. A concurrent lstat
+    # can observe its inode after the last name has already disappeared.
+    vanished = rollback_journal and info.st_nlink == 0
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+            or (info.st_nlink != 1 and not vanished)):
         raise Unknown('Unsafe controller job file. Inspect the private job directory.')
+    return None if vanished else info
 
 
 def sync_directory(path):
@@ -115,6 +126,7 @@ def sync_directory(path):
 class Store:
     def __init__(self, root, *, warn_pending=None):
         self.warn_pending = warn_pending
+        self._index_stat = None
         self.root = Path(root) / '.pulsar' / 'controller-jobs'
         self.index = self.root / 'requests.sqlite'
         self.log = self.root / 'changes.jsonl'
@@ -153,14 +165,30 @@ class Store:
                     raise
             sync_directory(self.root.parent)
 
-    @contextmanager
-    def transaction(self, *, create=False, immediate=False):
+    def _check_directory(self, *, create=False):
+        create = create and self._index_stat is None
         check_controller_directory(self.root.parent, create=create)
         if create and not os.path.lexists(self.root):
             self._initialize()
         info = self.root.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise Unknown('Unsafe controller job directory.')
+
+    def _check_index(self):
+        info = private_file(self.index)
+        if self._index_stat is not None and not os.path.samestat(self._index_stat, info):
+            raise Unknown('Controller request index changed during the operation.')
+        self._index_stat = info
+        for suffix in ('-journal', '-wal', '-shm'):
+            try:
+                private_file(Path(str(self.index) + suffix), rollback_journal=suffix == '-journal')
+            except FileNotFoundError:
+                # A writer may have just removed its rollback journal.
+                continue
+
+    @contextmanager
+    def transaction(self, *, create=False, immediate=False):
+        self._check_directory(create=create)
         # Serialize state transitions and publication to the separate JSONL file.
         fd = os.open(self.root, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -173,11 +201,7 @@ class Store:
                     if time.monotonic() >= deadline:
                         raise StoreBusy('Controller request store is busy.') from None
                     time.sleep(.01)
-            private_file(self.index)
-            for suffix in ('-journal', '-wal', '-shm'):
-                other = Path(str(self.index) + suffix)
-                if os.path.lexists(other):
-                    private_file(other)
+            self._check_index()
             db = sqlite3.connect(self.index.as_uri() + '?mode=rw', uri=True, isolation_level=None,
                                  timeout=0 if immediate else 5)
             try:
@@ -204,7 +228,7 @@ class Store:
     def _get(self, db, key):
         row = db.execute('SELECT id,state,record,checksum FROM jobs WHERE id=?', (key,)).fetchone()
         if row is None:
-            raise Unknown('No confirmed record for this request. Inspect the affected files or services.')
+            raise MissingRequest(MissingRequest.message)
         return self._read(row)
 
     @staticmethod
@@ -268,11 +292,16 @@ class Store:
                              time=datetime.fromtimestamp(job['ended'], timezone.utc).isoformat().replace('+00:00', 'Z'))
                 additions.append((encoded(event) + '\n').encode())
             if rotate or len(lines) + len(additions) > MAX_LINES:
-                with tempfile.NamedTemporaryFile(dir=self.root, delete=False) as tmp:
-                    tmp.writelines((lines + additions)[-MAX_LINES:])
-                    tmp.flush()
-                    os.fsync(tmp.fileno())
-                os.replace(tmp.name, self.log)
+                tmp = tempfile.NamedTemporaryFile(dir=self.root, delete=False)
+                try:
+                    with tmp:
+                        tmp.writelines((lines + additions)[-MAX_LINES:])
+                        tmp.flush()
+                        os.fsync(tmp.fileno())
+                    os.replace(tmp.name, self.log)
+                except BaseException:
+                    Path(tmp.name).unlink(missing_ok=True)
+                    raise
                 sync_directory(self.root)
             elif additions:
                 stream.writelines(additions)
@@ -319,14 +348,17 @@ class Store:
         """Transfer a reservation to its independent worker, exactly once."""
         with self.transaction() as db:
             job = self._get(db, key)
-            if job['owner'] != previous or job['state'] not in ('starting', 'cancelling'):
+            if job['owner'] != previous or job.get('worker_owned') or job['state'] not in ('starting', 'cancelling'):
                 raise Unknown('Job ownership changed before dispatch.')
-            job.update(owner=identity(), state='cancelling' if job['state'] == 'cancelling' else 'running')
+            # Cancellation may precede or follow the transfer. Publish the
+            # ownership marker only after the worker has frozen its inputs.
+            job.update(owner=identity(), worker_owned=True,
+                       state='cancelling' if job['state'] == 'cancelling' else 'running')
             self._save(db, job)
             return job
 
     def inspect(self, key=None, *, cancel=False):
-        if key is None and not os.path.lexists(self.root):
+        if key is None and self._index_stat is None and not os.path.lexists(self.root):
             return []
         with self.transaction() as db:
             self._recover(db)
@@ -341,22 +373,51 @@ class Store:
                 self._save(db, record)
             return record
 
-    def cancelled(self, key):
-        with self.transaction() as db:
-            return self._get(db, key)['state'] == 'cancelling'
+    @contextmanager
+    def reader(self, key):
+        """One read-only connection per observer. No read lock across polls."""
+        self._check_directory()
+        self._check_index()
+        with closing(sqlite3.connect(self.index.as_uri() + '?mode=ro', uri=True,
+                                     isolation_level=None, timeout=.025)) as db:
+            def poll():
+                self._check_directory()
+                self._check_index()
+                try:
+                    row = db.execute('SELECT id,state,record,checksum,output,pending FROM jobs WHERE id=?',
+                                     (key,)).fetchone()
+                except sqlite3.OperationalError as exc:
+                    # The low byte is the primary code for extended lock errors.
+                    primary = getattr(exc, 'sqlite_errorcode', 0) & 0xff
+                    if primary in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        raise StoreBusy('Controller request store is busy.') from exc
+                    raise
+                if row is None:
+                    raise MissingRequest(MissingRequest.message)
+                record = self._read(row)
+                if record['state'] in ACTIVE:
+                    if not alive(record['owner']):
+                        # Recheck under the writer lock before marking an orphan.
+                        self.inspect(key)
+                        return None
+                else:
+                    output = row[4]
+                    if (digest(output) if output else None) != record['output_digest']:
+                        raise Unknown('Damaged controller job result.')
+                    if row[5]:
+                        self.inspect(key)  # Retry a pending log entry once at completion.
+                    record['output'] = output
+                return record
 
-    def result(self, job):
-        with self.transaction() as db:
-            output, = db.execute('SELECT output FROM jobs WHERE id=?', (job['job_id'],)).fetchone()
-            if (digest(output) if output else None) != job['output_digest']:
-                raise Unknown('Damaged controller job result.')
-            return output
+            yield poll
 
-    def finish(self, job, code, output=None):
+    def finish(self, job, code, output=None, *, targets=None):
         with self.transaction() as db:
             record = self._get(db, job['job_id'])
             if record['owner'] != identity() or record['state'] not in ACTIVE:
                 raise Unknown('The controller cannot confirm job ownership.')
+            if targets is not None and record['op'] == 'stop':
+                record['spec'], record['nodes'] = targets
             state = 'succeeded' if code == 0 else 'cancelled' if 128 < code <= 160 else 'failed'
             self._terminal(db, record, state, code, output)
         # The operation and terminal record have both completed. A failure to

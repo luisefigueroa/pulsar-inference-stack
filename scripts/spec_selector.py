@@ -91,7 +91,28 @@ def _first_positional(args: list[str], start: int = 0) -> int | None:
     return None
 
 
+def job_option(word: str) -> str | None:
+    if word.startswith("--request-id="):
+        return "--request-id"
+    return word if word in ("--request-id", "--detach", "--bind-client") else None
+
+
 def spec_position(command: str, args: list[str]) -> tuple[int | None, str | None]:
+    """Locate the spec as the operation sees it, retaining the original index."""
+    if command in ("start", "stop", "image", "model", "models") and any(map(job_option, args)):
+        positions = []
+        words = iter(enumerate(args))
+        for index, word in words:
+            if word == "--request-id":
+                next(words, None)
+            elif not job_option(word):
+                positions.append(index)
+        index, required = _spec_position(command, [args[i] for i in positions])
+        return (positions[index] if index is not None else None), required
+    return _spec_position(command, args)
+
+
+def _spec_position(command: str, args: list[str]) -> tuple[int | None, str | None]:
     """Locate the spec argument and whether its operation requires the full ID."""
     if command == "flare" and args[:1] == ["check"] and "--spec" in args:
         index = args.index("--spec") + 1

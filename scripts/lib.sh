@@ -39,10 +39,55 @@ if [ -e "$_pulsar_env_file" ] || [ -L "$_pulsar_env_file" ]; then
     unset _pulsar_cold_root_process_defined _pulsar_cold_root_process_value
     return 1 2>/dev/null || exit 1
   fi
+  _pulsar_inherited_inputs=("${PULSAR_SPEC_FILE:-}" "${PULSAR_OVERRIDE_FILE:-}" "${PULSAR_OVERLAY_PATH:-}")
+  # A staged default must not mask a site-only overlay or a shell fallback.
+  _pulsar_default_overlay=""
+  if [[ -n ${PULSAR_OVERLAY_PATH:-} && $PULSAR_OVERLAY_PATH == "${_PULSAR_JOB_STAGED_PULSAR_OVERLAY_PATH:-}" &&
+        -z ${_PULSAR_JOB_SOURCE_PULSAR_OVERLAY_PATH:-} ]]; then
+    _pulsar_default_overlay=$PULSAR_OVERLAY_PATH
+    if [[ -n ${_PULSAR_JOB_SOURCE_PULSAR_OVERLAY_PATH+x} ]]; then
+      PULSAR_OVERLAY_PATH=""
+    else
+      unset PULSAR_OVERLAY_PATH
+    fi
+  fi
   set -a
   # shellcheck disable=SC1091
   . "$_pulsar_env_file"
   set +a
+  if [[ -n $_pulsar_default_overlay && -z ${PULSAR_OVERLAY_PATH:-} ]]; then
+    export PULSAR_OVERLAY_PATH=$_pulsar_default_overlay
+  fi
+  unset _pulsar_default_overlay
+  # A site assignment may repeat a detached input's original name. Keep the
+  # inherited copy only while it is still selected. A nested command can
+  # intentionally replace or unset an input, including a recipe override.
+  _pulsar_check_job_inputs() {
+    local name inherited flag staged source_name
+    for name in PULSAR_SPEC_FILE PULSAR_OVERRIDE_FILE PULSAR_OVERLAY_PATH; do
+      inherited=$1
+      shift
+      [[ ${!name:-} == "$inherited" ]] && continue
+      flag="_PULSAR_JOB_FLAG_$name"
+      if [[ -n $inherited && $inherited == "${!flag:-}" ]]; then
+        # The parent already selected an explicit flag over the site value.
+        export "$name=$inherited"
+        continue
+      fi
+      staged="_PULSAR_JOB_STAGED_$name"
+      source_name="_PULSAR_JOB_SOURCE_$name"
+      [[ -n ${!staged:-} && -n ${!source_name:-} ]] || continue
+      if [[ $inherited == "${!staged}" && ${!name:-} == "${!source_name}" ]]; then
+        export "$name=$inherited"
+      elif [[ $inherited == "${!staged}" || ${!name:-} == "${!source_name}" ]]; then
+        printf 'error: .env conflicts with a detached input file\n' >&2
+        return 1
+      fi
+    done
+  }
+  _pulsar_check_job_inputs "${_pulsar_inherited_inputs[@]}" || return 1
+  unset -f _pulsar_check_job_inputs
+  unset _pulsar_inherited_inputs
 fi
 if [ "$_pulsar_cold_root_process_defined" = 1 ]; then
   PULSAR_COLD_ROOT="$_pulsar_cold_root_process_value"

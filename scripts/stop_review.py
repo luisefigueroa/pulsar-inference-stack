@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 
 from model_library.catalog_menu import STOP_KEEPS
@@ -381,11 +382,21 @@ def selections(review):
     return [review]
 
 
-def steps(review, approved):
+def steps(review, approved, *, targets_fd=None):
     """Bind each engine's stop procedure to the reviewed container IDs."""
     matches = [option for option in selections(review) if fingerprint(option) == approved]
     require(len(matches) == 1, "the reviewed services or machines changed")
     review = matches[0]
+    if targets_fd is not None:
+        # Only the matched option identifies an individual machine. A group
+        # with different specs has no single spec ID for the change log.
+        specs = {target["conf"] for target in review["services"]}
+        nodes = list(dict.fromkeys(node for target in review["services"] for node in target["placement"]))
+        receipt = json.dumps([next(iter(specs)) if len(specs) == 1 else None, nodes]).encode()
+        try:
+            os.write(targets_fd, receipt)
+        except OSError:
+            print("Warning: Stop could not report its targets to the controller.", file=sys.stderr)
     for target in review["services"]:
         record = target["record"]
         if record and record["container_name"].startswith("flare-cluster-"):
@@ -410,6 +421,7 @@ def main():
     parser.add_argument("--topology")
     parser.add_argument("--node", action="append", default=[])
     parser.add_argument("--approved")
+    parser.add_argument("--targets-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--discovery", help="the change selected for a membership save")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--reference", help="the inventory used to select the service or build the plan")
@@ -459,7 +471,7 @@ def main():
                     machine = target_machines(option, option["services"][0])
                     print(fingerprint(option), option["selected_machine"], machine, question(option, width), sep="\t")
         else:
-            steps(review, args.approved)
+            steps(review, args.approved, targets_fd=args.targets_fd)
         return 0
     except Refusal as exc:
         print(f"Stop refused. {exc}.", file=sys.stderr)

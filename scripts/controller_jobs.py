@@ -1,7 +1,8 @@
 """Public controller job commands. Keep the original lifecycle scripts authoritative."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+import io
 import json
 import os
 from pathlib import Path
@@ -22,7 +23,8 @@ from model_library.verification_process import cancellation_signals, parent_deat
 from scripts.document_cli import ERROR_CODES, UsageError, emit, failure
 from scripts.job_request import (CHANGES, allowed, binding, flags, is_preview,
                                  make_record, operation, parse)
-from scripts.job_store import ACTIVE, MAX_OUTPUT, Store, Unknown, UnsafeControllerDirectory, checked_id, encoded
+from scripts.job_store import (ACTIVE, MAX_OUTPUT, MissingRequest, Store, StoreBusy, Unknown,
+                               UnsafeControllerDirectory, checked_id, encoded)
 from scripts.terminal_format import TerminalWriter, emit_help
 
 HELP = """\
@@ -109,13 +111,24 @@ def display(rows, machine, *, listing=False):
     return 0
 
 
+POLL_INTERVAL = .25
+
+
+def poll_status(read):
+    """Contention postpones a poll. Missing or damaged state is still an error."""
+    try:
+        return read()
+    except StoreBusy:
+        return None
+
+
 def follow(store, key, machine, *, bound=None, replay=False):
     if bound:
         os.set_blocking(bound.fileno(), False)
-    with cancellation_signals() as interrupted:
+    with cancellation_signals() as interrupted, store.reader(key) as read:
         while True:
-            job = store.inspect(key)
-            if job['state'] not in ACTIVE:
+            job = poll_status(read)
+            if job is not None and job['state'] not in ACTIVE:
                 break
             signum = interrupted['signal']
             if signum:
@@ -130,14 +143,14 @@ def follow(store, key, machine, *, bound=None, replay=False):
                     os.write(bound.fileno(), b'.')
                 except BlockingIOError:
                     # A queued heartbeat already exists. Never block the client.
-                    time.sleep(.2)
+                    time.sleep(POLL_INTERVAL)
                     continue
                 except BrokenPipeError:
                     bound = None
-            time.sleep(.2)
+            time.sleep(POLL_INTERVAL)
     if job['state'] == 'unknown':
         raise Unknown(UNCERTAIN)
-    output = store.result(job)
+    output = job['output']
     if output:
         if machine:
             if job['document'] and not replay:
@@ -191,17 +204,19 @@ def job_command(store, argv, options, machine):
 
 def cancellation(store, argv):
     key = next(word for word in argv[2:] if word != '--json')
+    # Only fixed, argument-free diagnostics may be retained verbatim.
     try:
         record = store.inspect(key, cancel=True)
-        if not record['detached']:
-            raise UsageError('job', 'interrupt a foreground command in its terminal')
-        if record['state'] == 'unknown':
-            raise Unknown(UNCERTAIN)
-        result = dict(summary(record), cancellation_requested=record['state'] == 'cancelling')
-        return 0, encoded({'schema_version': 1, 'ok': True, 'result': result})
-    except (UsageError, Unknown) as exc:
-        error = 'usage_error' if isinstance(exc, UsageError) else 'check_incomplete'
-        return (2 if isinstance(exc, UsageError) else 3), error_output(error, str(exc))
+    except MissingRequest:
+        return 3, error_output('check_incomplete', MissingRequest.message)
+    except Unknown:
+        return 3, error_output('check_incomplete', UNCERTAIN)
+    if not record['detached']:
+        return 2, error_output('usage_error', 'job: interrupt a foreground command in its terminal')
+    if record['state'] == 'unknown':
+        return 3, error_output('check_incomplete', UNCERTAIN)
+    result = dict(summary(record), cancellation_requested=record['state'] == 'cancelling')
+    return 0, safe_result(encoded({'schema_version': 1, 'ok': True, 'result': result}), 0)
 
 
 def error_output(code, message):
@@ -278,7 +293,16 @@ def menu_interrupts(notice_fd):
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
-def run(store, job, cmd, *, detached=False, bound=False, spool=None, notice_fd=None):
+def cancellation_requested(read, job):
+    current = poll_status(read)
+    if current is None:
+        return None
+    if current['owner'] != job['owner'] or current['state'] not in ('running', 'cancelling'):
+        raise Unknown('The controller cannot confirm job ownership.')
+    return current['state'] == 'cancelling'
+
+
+def run(store, job, cmd, *, detached=False, bound=False, spool=None, notice_fd=None, pass_fds=()):
     """Signal only our still-unreaped child. Its public wrapper owns node cleanup."""
     env = os.environ.copy()
     if detached:
@@ -289,21 +313,36 @@ def run(store, job, cmd, *, detached=False, bound=False, spool=None, notice_fd=N
         env['PULSAR_COMMAND_LINE'] = 'pulsar job ' + job['job_id']
         env['PULSAR_COMMAND_PID'] = str(os.getpid())
     parent = os.getpid()
-    with cancellation_signals() as interrupted, menu_interrupts(notice_fd) as child_mask:
+    memory_reply = isinstance(spool, io.BytesIO)
+    reader = store.reader(job['job_id']) if detached else nullcontext()
+    with cancellation_signals() as interrupted, menu_interrupts(notice_fd) as child_mask, reader as read:
         def prepare_child():
             parent_death_guard(parent)
             if child_mask is not None:
                 signal.signal(signal.SIGINT, signal.SIG_DFL)
                 signal.pthread_sigmask(signal.SIG_SETMASK, child_mask)
 
-        if detached and (store.cancelled(job['job_id']) or (bound and lost_channel(0))):
-            return 143, error_output('cancelled', 'Cancelled before dispatch.')
-        worker = subprocess.Popen(cmd, env=env, close_fds=True,
+        if detached:
+            # Never start on an unconfirmed reservation. Once running, a busy
+            # index delays only the next cancellation check, not the command.
+            until = time.monotonic() + 5
+            while True:
+                cancel = cancellation_requested(read, job)
+                if cancel or interrupted['signal'] or (bound and lost_channel(0)):
+                    signum = interrupted['signal'] or signal.SIGTERM
+                    return 128 + signum, error_output('cancelled', 'Cancelled before dispatch.')
+                if cancel is not None:
+                    break
+                if time.monotonic() >= until:
+                    return 3, error_output('check_incomplete', 'Request store busy. Nothing was dispatched.')
+                time.sleep(POLL_INTERVAL)
+        worker = subprocess.Popen(cmd, env=env, close_fds=True, pass_fds=pass_fds,
                                   stdin=subprocess.DEVNULL if detached else None,
-                                  stdout=subprocess.PIPE if detached else spool,
+                                  stdout=subprocess.PIPE if detached or memory_reply else spool,
                                   stderr=subprocess.DEVNULL if detached else None,
                                   preexec_fn=prepare_child)
         deadline = time.monotonic() + 15
+        next_poll = time.monotonic() + POLL_INTERVAL
         pending = bytearray()
         sent = False
         try:
@@ -324,6 +363,8 @@ def run(store, job, cmd, *, detached=False, bound=False, spool=None, notice_fd=N
                         if not block:
                             worker.stdout.close()
                             worker.stdout = None
+                        elif memory_reply:
+                            spool.write(block)
                         elif len(pending) <= MAX_OUTPUT:
                             pending.extend(block)
                 elif worker.poll() is None:
@@ -344,8 +385,12 @@ def run(store, job, cmd, *, detached=False, bound=False, spool=None, notice_fd=N
                 if sent or code is not None:
                     continue
                 lost_client = not detached and 'SSH_CONNECTION' in env and lost_channel(sys.stdout.fileno())
-                if interrupted['signal'] or lost_client or (detached and (
-                        (bound and time.monotonic() >= deadline) or not deadline or store.cancelled(job['job_id']))):
+                now = time.monotonic()
+                stop = interrupted['signal'] or lost_client or (bound and now >= deadline) or not deadline
+                if detached and not stop and now >= next_poll:
+                    next_poll = now + POLL_INTERVAL
+                    stop = cancellation_requested(read, job)
+                if stop:
                     worker.send_signal(interrupted['signal'] or signal.SIGTERM)
                     sent = True
         finally:
@@ -358,6 +403,8 @@ def run(store, job, cmd, *, detached=False, bound=False, spool=None, notice_fd=N
         code = 128 - code
     if spool:
         spool.seek(0)
+        if not job['result_required']:
+            return code, None
         pending = spool.read(MAX_OUTPUT + 1)
         spool.seek(0)
     result = safe_result(pending, code, standalone=job['document'])
@@ -368,11 +415,17 @@ def run(store, job, cmd, *, detached=False, bound=False, spool=None, notice_fd=N
     return code, result
 
 
-def frozen_inputs(argv, options, folder, job):
-    """Stage explicit documents before the submitter can disconnect or remove them."""
-    fingerprint, args = binding(argv, options, folder=folder)
+def frozen_inputs(argv, options, folder, job, *, environment=None):
+    """Stage input documents before the submitter can disconnect or remove them."""
+    fingerprint, args, staged = binding(argv, options, folder=folder)
     if fingerprint != job['fingerprint']:
         raise Unknown('Input documents changed during submission.')
+    if environment is not None:
+        for name, value in staged.items():
+            if value is None:
+                environment.pop(name, None)
+            else:
+                environment[name] = value
     if args[:2] == ['models', 'check']:
         args[0] = 'model'
     if '--json' not in args:
@@ -384,13 +437,41 @@ def worker_main():
     # The worker command line contains no operator arguments or credentials.
     store = controller_store()
     argv, options, key, previous = json.loads(sys.stdin.buffer.readline())
-    with tempfile.TemporaryDirectory(prefix='pulsar-job-') as folder:
+    # Strict readers reject symlinks in every component of a staged path.
+    base = Path(tempfile.gettempdir()).resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix='pulsar-job-', dir=base) as folder:
         record = store.inspect(key)
-        args = frozen_inputs(argv, options, folder, record)
+        args = frozen_inputs(argv, options, folder, record, environment=os.environ)
+        os.environ['TMPDIR'] = str(base)
         job = store.take(key, previous)
         code, output = run(store, job, command(args), detached=True, bound='--bind-client' in options)
         store.finish(job, code, output)
     return code
+
+
+def awaiting_transfer(job):
+    return job['state'] == 'starting' or (job['state'] == 'cancelling' and not job.get('worker_owned'))
+
+
+def wait_for_worker(store, key, worker=None):
+    """Both submitters and duplicate requests acknowledge the same handoff."""
+    deadline = time.monotonic() + 30
+    with store.reader(key) as read:
+        while True:
+            # Observe exit before checking the durable receipt. A fast worker
+            # can finish and publish its result between two consecutive polls.
+            exited = worker is not None and worker.poll() is not None
+            current = poll_status(read)
+            if current is not None:
+                if current['state'] == 'unknown':
+                    raise Unknown(UNCERTAIN)
+                if not awaiting_transfer(current):
+                    return current
+                if exited:
+                    raise Unknown(UNCERTAIN)
+            if time.monotonic() >= deadline:
+                raise Unknown(UNCERTAIN)
+            time.sleep(.05)
 
 
 def start_worker(store, job, argv, options, machine):
@@ -401,20 +482,54 @@ def start_worker(store, job, argv, options, machine):
     try:
         worker.stdin.write((encoded([argv, options, job['job_id'], job['owner']]) + '\n').encode())
         worker.stdin.flush()
-        deadline = time.monotonic() + 30
-        while True:
-            current = store.inspect(job['job_id'])
-            if current['state'] == 'unknown':
-                raise Unknown(UNCERTAIN)
-            if current['owner'] != job['owner']:
-                if '--bind-client' in options:
-                    return follow(store, job['job_id'], machine, bound=worker.stdin)
-                return display([summary(current)], machine)
-            if worker.poll() is not None or time.monotonic() >= deadline:
-                raise Unknown(UNCERTAIN)
-            time.sleep(.02)
+        current = wait_for_worker(store, job['job_id'], worker)
+        if '--bind-client' in options:
+            return follow(store, job['job_id'], machine, bound=worker.stdin)
+        return display([summary(current)], machine)
     finally:
         worker.stdin.close()
+
+
+@contextmanager
+def stop_target_pipe():
+    """Optional accounting must never prevent an emergency Stop."""
+    try:
+        reader, writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError:
+        yield None
+        return
+    with os.fdopen(reader, 'rb', buffering=0) as receipt, os.fdopen(writer, 'wb'):
+        # Never repurpose a standard stream that the caller closed.
+        yield (receipt, writer) if writer >= 3 else None
+
+
+def reviewed_stop(store, job, cmd, notice_fd):
+    """Receive only the approved spec and machine IDs, separately from menu output."""
+    warning = 'Warning: Stop target details are unavailable for the change log.'
+    targets = None
+    with stop_target_pipe() as pipe:
+        if pipe is None:
+            TerminalWriter(stream=sys.stderr).emit(warning, role='warn')
+            code, _ = run(store, job, cmd, notice_fd=notice_fd)
+        else:
+            receipt, writer = pipe
+            cmd[2:2] = ['--targets-fd', str(writer)]
+            code, _ = run(store, job, cmd, notice_fd=notice_fd, pass_fds=(writer,))
+            # A refusal before the locked review produces no receipt. Never
+            # wait for a descriptor inherited by another process to close.
+            try:
+                raw = receipt.read(4096)
+                if raw or code == 0:
+                    spec, nodes = json.loads(raw or b'')
+                    if (spec is not None and not re.fullmatch('[a-f0-9]{64}', spec)
+                            or not isinstance(nodes, list) or not nodes
+                            or not all(re.fullmatch('[A-Za-z0-9_.-]{1,128}', node) for node in nodes)):
+                        raise ValueError('Invalid reviewed Stop targets')
+                    targets = spec, nodes
+            except (OSError, ValueError, TypeError, RecursionError):
+                TerminalWriter(stream=sys.stderr).emit(warning, role='warn')
+    store.finish(job, code, targets=targets)
+    return code
 
 
 def submit(store, argv, options, machine, *, menu=False, notice_fd=None):
@@ -451,20 +566,26 @@ def submit(store, argv, options, machine, *, menu=False, notice_fd=None):
         if job['state'] == 'unknown':
             raise Unknown(UNCERTAIN)
         if job['detached']:
+            if awaiting_transfer(job):
+                job = wait_for_worker(store, job['job_id'])
             return display([summary(job)], machine)
         return follow(store, job['job_id'], machine, replay=True)
     if job['detached']:
         return start_worker(store, job, argv, options, machine)
     if op == 'job.cancel':
         code, output = cancellation(store, argv)
-        store.finish(job, code, safe_result(output, code))
+        store.finish(job, code, output)
         return follow(store, job['job_id'], machine)
     cmd = command(argv, menu=menu)
-    if job['result_required']:
-        # The retention limit must never truncate a foreground JSON response.
-        # Save only the bounded sanitized result, then return every original byte.
-        with tempfile.TemporaryFile() as spool:
-            code, output = run(store, job, cmd, spool=spool)
+    if menu and argv[0] == 'reviewed-stop':
+        return reviewed_stop(store, job, cmd, notice_fd)
+    if machine or job['result_required']:
+        # Emit exactly one JSON document, even if the terminal record fails
+        # to commit. Unkeyed commands do not retain their spool in the index.
+        # The two unkeyed Stop replies are compact. Never make emergency
+        # dispatch depend on allocating a temporary file for the receipt.
+        with (io.BytesIO() if op in EMERGENCY and not options else tempfile.TemporaryFile()) as spool:
+            code, output = run(store, job, cmd, spool=spool, notice_fd=notice_fd)
             store.finish(job, code, output)
             shutil.copyfileobj(spool, sys.stdout.buffer)
         return code
