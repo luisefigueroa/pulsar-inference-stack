@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import subprocess
@@ -1015,18 +1016,58 @@ list_managed_container_ids_remote() { :; }
             self.assertLess(time.monotonic(), deadline, 'guarded job did not reach the expected state')
             time.sleep(.1)
 
+    def guard_writers(self, key=None):
+        """Pin the active writers before a kill can orphan the execute batch."""
+        from model_library.verification_process import process_identity
+        from scripts import job_store
+
+        owner = json.loads((self.output/'controller.json').read_text())['owner']
+        controller_pid = owner[0]
+        self.assertEqual(process_identity(controller_pid), owner)
+        children = Path(f'/proc/{controller_pid}/task/{controller_pid}/children').read_text().split()
+        tasks = os.fsencode(self.output/'execute/tasks.json')
+        batch, = [int(pid) for pid in children
+                  if tasks in Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')]
+        writers = {'execute batch': batch, 'controller': controller_pid}
+        if key is not None:
+            job = job_store.Store(self.root).inspect(key)['owner']
+            writers['job'] = job[1]
+        descriptors = {}
+        for name, pid in writers.items():
+            fd = os.pidfd_open(pid)
+            self.addCleanup(os.close, fd)
+            descriptors[name] = fd
+        # Check the recorded identities after pinning the processes. A reused
+        # PID must never turn the simulated job loss into an unrelated kill.
+        self.assertEqual(process_identity(controller_pid), owner)
+        if key is not None:
+            self.assertTrue(job_store.alive(job))
+        return descriptors
+
+    def wait_guard_writers(self, descriptors):
+        # The last guard marker disappears before the batch reaps transports
+        # and writes execute/batch.json. Wait for exit, not just file creation.
+        deadline = time.monotonic() + 5
+        for name, fd in descriptors.items():
+            ready, _, _ = select.select([fd], [], [], max(0, deadline - time.monotonic()))
+            self.assertEqual(ready, [fd], f'guard evidence writer still running: {name}')
+        report = json.loads((self.output/'execute/batch.json').read_text())
+        self.assertEqual(len(report['results']), self.ranks)
+
     def test_detached_job_owns_trial_until_exact_stop(self):
         process = self.public_run('--detach', '--json')
         out, err = process.communicate(timeout=10)
         self.assertEqual(process.returncode, 0, err)
         key = json.loads(out)['result']['job_id']
         self.wait_job(lambda: all((self.root/f'docker-state/guard-{rank}').exists() for rank in range(self.ranks)))
+        writers = self.guard_writers(key)
         plan = json.loads((self.output/'active-plan.json').read_text())
         controller.stop(self.output, plan['guard_run_id'])
         result = subprocess.run(['bash', str(self.root/'pulsar'), 'job', 'follow', key, '--json'],
                                 env=self.env, cwd=self.root, timeout=30, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
         self.assertEqual(json.loads(result.stdout)['result']['status'], 'stopped')
+        self.wait_guard_writers(writers)
         self.assertFalse(list((self.root/'docker-state').glob('guard-*')))
 
     def test_detached_job_death_stops_the_trial(self):
@@ -1037,10 +1078,10 @@ list_managed_container_ids_remote() { :; }
         key = json.loads(out)['result']['job_id']
         self.wait_job(lambda: all((self.root/f'docker-state/guard-{rank}').exists() for rank in range(self.ranks)))
         store = job_store.Store(self.root)
-        owner = store.inspect(key)['owner']
-        self.assertTrue(job_store.alive(owner))
-        os.kill(owner[1], signal.SIGKILL)
+        writers = self.guard_writers(key)
+        signal.pidfd_send_signal(writers['job'], signal.SIGKILL)
         self.wait_job(lambda: not list((self.root/'docker-state').glob('guard-*')))
+        self.wait_guard_writers(writers)
         self.assertEqual(store.inspect(key)['state'], 'unknown')
 
     def test_bound_guard_stops_after_submitting_process_dies(self):
@@ -1049,19 +1090,24 @@ list_managed_container_ids_remote() { :; }
         process = self.public_run('--detach', '--bind-client', '--request-id', key, '--json')
         self.processes.append(process)
         self.wait_started(process)
+        writers = self.guard_writers(key)
         process.kill()
         process.wait(timeout=5)
         store = job_store.Store(self.root)
         self.wait_job(lambda: store.inspect(key)['state'] not in job_store.ACTIVE)
         self.assertEqual(store.inspect(key)['exit_status'], 143)
+        self.wait_guard_writers(writers)
         self.assertFalse(list((self.root/'docker-state').glob('guard-*')))
 
     def test_controller_sigkill_cancels_owned_node_workers(self):
-        p=self.start();self.wait_started(p);p.kill();p.wait(timeout=5)
+        p=self.start();self.wait_started(p)
+        writers = self.guard_writers()
+        p.kill();p.wait(timeout=5)
         deadline=time.monotonic()+12
         while list((self.root/'docker-state').glob('guard-*')) and time.monotonic()<deadline:
             time.sleep(.1)
         self.assertFalse(list((self.root/'docker-state').glob('guard-*')))
+        self.wait_guard_writers(writers)
         self.assertFalse((self.output/'result.json').exists())
 
 
