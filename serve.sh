@@ -122,7 +122,7 @@ _api_key="${VLLM_API_KEY:-${API_KEY:-}}"
 if [ "$DRY_RUN" = "1" ]; then
   if [ "$SINGLE_NODE_REMOTE" = 1 ]; then
     remote_redacted=$(shell_join_q_redacted "${CMD[@]}")
-    print_shell_command_redacted "$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- \
+    print_shell_command_redacted "$PULSAR_SSH" "${PULSAR_SSH_FRESH_OPTS[@]}" -- \
       "$SINGLE_NODE_SSH_HOST" "$remote_redacted"
   else
     CMD[0]="$PULSAR_DOCKER"
@@ -209,7 +209,8 @@ SERVICE_ID=$(launch_plan_service_id "$PLAN_FILE")
 launch_rc=0
 if [ "$SINGLE_NODE_REMOTE" = 1 ]; then
   remote_cmd=$(shell_join_q "${CMD[@]}")
-  CMD=("$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$SINGLE_NODE_SSH_HOST" "$remote_cmd")
+  ssh_management_command "$SINGLE_NODE_SSH_HOST" || exit $?
+  CMD=("${SSH_NODE_COMMAND[@]}" "$remote_cmd")
 else
   CMD[0]="$PULSAR_DOCKER"
 fi

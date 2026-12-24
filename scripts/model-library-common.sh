@@ -28,7 +28,7 @@ model_node_command() {
     MODEL_NODE_COMMAND=("${PULSAR_NODE_PYTHON:-python3}" -c "$bootstrap")
   else
     require_topology_ssh_trust >/dev/null || return 2
-    ssh_node_command "$rank"
+    ssh_node_command "$rank" || return $?
     MODEL_NODE_COMMAND=("${SSH_NODE_COMMAND[@]}" "$(shell_join_q "${PULSAR_NODE_PYTHON:-python3}" -c "$bootstrap")")
   fi
 }

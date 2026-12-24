@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -127,6 +128,87 @@ class Refusals(unittest.TestCase):
         self.assertIn("preview", self.blocker({"result": {"ranks": []}}))
         self.assertIn("preview", self.blocker({"ok": False}, code=1))
         self.assertIn("did not finish", self.blocker({}, code=None))
+
+
+class SharedConnections(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp")))
+        self.directory = self.work / "ssh"
+        self.directory.mkdir(mode=0o700)
+        self.socket = self.directory / ("a" * 40)
+        self.command = ["ssh", "-o", "ControlMaster=auto", "-o", f"ControlPath={self.socket}", "--", "fixture"]
+        self.args = benchmark.parse(["--only", "references", "--runs", "1"])
+        self.values = {"nodes": 2, "ssh": [self.command]}
+        self.cases = benchmark.build_cases(self.args, self.values, {}, self.work, {})
+        self.warm, = [case for case in self.cases if case.name == "ssh-warm-1"]
+
+    def test_only_the_benchmark_master_is_closed(self):
+        other = self.work / ("b" * 40)
+        for path in (self.socket, other):
+            self.enterContext(socket.socket(socket.AF_UNIX)).bind(str(path))
+
+        def stop(argv, **kwargs):
+            self.assertEqual(argv[argv.index("-O") + 1], "exit")
+            self.assertEqual(argv[argv.index("-S") + 1], str(self.socket))
+            self.assertIn("ProxyCommand=false", argv)
+            self.socket.unlink()
+
+        with mock.patch.object(benchmark.subprocess, "run", side_effect=stop) as run:
+            benchmark.close_connections(self.directory)
+        run.assert_called_once()
+        self.assertTrue(other.is_socket())
+
+    def test_a_symlink_to_an_unrelated_socket_is_never_followed(self):
+        self.socket.symlink_to(self.work / "other")
+        with mock.patch.object(benchmark.subprocess, "run") as run, self.assertRaises(benchmark.BenchmarkError):
+            benchmark.close_connections(self.directory)
+        run.assert_not_called()
+
+    def test_only_the_empty_command_over_an_open_connection_is_timed(self):
+        replies = [(400, 0, b"5120\n"), (8, 0, b"Master running (pid=123)\n"), (9, 0, b"")]
+        with mock.patch.object(benchmark, "run_command", side_effect=replies) as run, \
+                mock.patch.object(Path, "read_text", return_value="VmRSS: 6192 kB\n"):
+            benchmark.measure(self.warm, {})
+        self.assertEqual(self.warm.samples, [9])
+        self.assertEqual(self.warm.ssh_memory, [{"idle_master_kib": 6192, "sshd_session_kib": 5120}])
+        warm = run.call_args.args[0]
+        self.assertEqual(warm[-1], "true")
+        self.assertIn("ProxyCommand=false", warm)
+        self.assertLess(warm.index("ControlMaster=no"), warm.index("ControlMaster=auto"))
+        report = benchmark.document([self.warm], {}, self.values, self.args, "start", {})
+        self.assertNotIn("fixture", json.dumps(report))
+        self.assertNotIn(str(self.work), json.dumps(report))
+        with mock.patch.dict(os.environ, COLUMNS="44", NO_COLOR="1"), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            benchmark.render(report)
+        self.assertLessEqual(max(map(len, output.getvalue().splitlines())), 44)
+        self.assertIn("6192 KiB", " ".join(output.getvalue().split()))
+
+    def test_a_missing_or_lost_connection_never_counts_as_warm(self):
+        for codes in ((255,), (0, 255), (0, 0, 255)):
+            with self.subTest(codes=codes), mock.patch.object(benchmark, "run_command",
+                                                            side_effect=[(1, code, b"") for code in codes]):
+                benchmark.measure(self.warm, {})
+                self.assertEqual(self.warm.samples, [])
+        self.assertEqual(sum(self.warm.failures.values()), 3)
+
+    def test_every_run_and_the_final_cleanup_close_their_own_sockets(self):
+        events = []
+
+        def measure(case, env, trace=None):
+            events.append("traced" if trace else "plain")
+            return 1.0
+
+        def values(env):
+            return {"settings": {key: env[key] for key in benchmark.REDIRECTED}, "nodes": 1, "ssh": []}
+
+        with mock.patch.object(benchmark, "lib_values", side_effect=values), \
+                mock.patch.object(benchmark, "close_connections", side_effect=lambda path: events.append(path)), \
+                mock.patch.object(benchmark, "measure", side_effect=measure), contextlib.redirect_stderr(io.StringIO()):
+            benchmark.benchmark(benchmark.parse(["--only", "inventory", "--runs", "1", "--traced-runs", "1"]),
+                                self.work)
+        self.assertEqual(events, [self.directory, "plain", self.directory, "plain", self.directory, "traced",
+                                  self.directory])
 
 
 class Measuring(unittest.TestCase):

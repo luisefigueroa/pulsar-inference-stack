@@ -43,7 +43,7 @@ for rank in 0 1 2 3; do
   if [ "$rank" = 0 ]; then
     python3 -I -B "$work/flare_node.py" "$request" >"$work/host-$rank" 2>/dev/null || continue
   else
-    ssh_control_endpoint "${CLUSTER_NODE_SSH_HOSTS[$rank]}" "${CLUSTER_NODE_CONTROL_IPS[$rank]}" \
+    confirmed_control_ssh "${CLUSTER_NODE_SSH_HOSTS[$rank]}" "${CLUSTER_NODE_CONTROL_IPS[$rank]}" \
       "python3 -I -B - $request" <"$work/flare_node.py" >"$work/host-$rank" 2>/dev/null || continue
   fi
   date -u +%Y-%m-%dT%H:%M:%SZ >"$work/time-$rank"
