@@ -12,10 +12,14 @@ from contextlib import contextmanager, nullcontext
 import os
 import sys
 import time
+from typing import Callable
 
 TRACE_ENV = '_PULSAR_TRACE_DIR'
 _started: int | None = None
 _hashing = [0, 0, 0]  # nanoseconds, bytes, files
+_lock = None
+_active = 0
+_busy_since = 0
 
 
 def tracing() -> bool:
@@ -24,25 +28,36 @@ def tracing() -> bool:
 
 
 def begin(started: int) -> None:
-    global _started
+    from threading import Lock
+    global _started, _lock, _active
+    _lock = Lock()
+    _active = 0
     _started = started
     _hashing[:] = [0, 0, 0]
 
 
-def hashing(size: int):
-    """Time the reading and hashing of one file of SIZE bytes."""
+def hashing(size: int | Callable[[], int]):
+    """Time a file. A callable supplies actual bytes on a partial or cancelled read."""
     return nullcontext() if _started is None else _timed(size)
 
 
 @contextmanager
-def _timed(size: int):
-    start = time.monotonic_ns()
+def _timed(size: int | Callable[[], int]):
+    global _active, _busy_since
+    # Node work is elapsed time. Count overlapping file reads only once.
+    with _lock:
+        if _active == 0:
+            _busy_since = time.monotonic_ns()
+        _active += 1
     try:
         yield
     finally:
-        _hashing[0] += time.monotonic_ns() - start
-        _hashing[1] += size
-        _hashing[2] += 1
+        with _lock:
+            _active -= 1
+            if _active == 0:
+                _hashing[0] += time.monotonic_ns() - _busy_since
+            _hashing[1] += size() if callable(size) else size
+            _hashing[2] += 1
 
 
 def report(token: str) -> None:

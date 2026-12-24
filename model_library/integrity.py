@@ -14,8 +14,9 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from release_spec import build_snapshot_manifest, pretty_json_bytes
 from . import node_timing
@@ -137,6 +138,128 @@ def inspect_tree(path: str | Path, manifest: dict) -> dict:
             'contents_checked': False}
 
 
+def verification_threads() -> int:
+    """Bound file hashing within one snapshot independently of node jobs."""
+    value = os.environ.get('PULSAR_VERIFY_THREADS', '4')
+    return int(value) if value in ('1', '2', '3', '4') else 1
+
+
+def _slow_cpus() -> set[int]:
+    """Restrict workers only when the kernel identifies a slower group."""
+    if sys.platform != 'linux' or not hasattr(os, 'sched_getaffinity'):
+        return set()
+    try:
+        allowed = os.sched_getaffinity(0)
+        capacities = {int(path.parent.name[3:]): int(path.read_text())
+                      for path in Path('/sys/devices/system/cpu').glob('cpu[0-9]*/cpu_capacity')}
+    except (OSError, ValueError):
+        return set()  # Missing or incomplete topology leaves the inherited mask in place.
+    if not allowed.issubset(capacities) or len(set(capacities.values())) < 2:
+        return set()
+    lowest = min(capacities.values())
+    return {cpu for cpu in allowed if capacities[cpu] == lowest} if lowest > 0 else set()
+
+
+def _schedule_hash_thread(cpus: set[int]) -> None:
+    # On Linux, zero targets this calling thread. Never lower the priority of
+    # the supervisor or the thread that will publish the verification record.
+    if sys.platform != 'linux':
+        return
+    if cpus and hasattr(os, 'sched_setaffinity'):
+        with contextlib.suppress(OSError):  # A cpuset can change after discovery.
+            os.sched_setaffinity(0, cpus)
+    try:
+        os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+    except (AttributeError, OSError):
+        with contextlib.suppress(AttributeError, OSError):  # Both settings are optional.
+            os.setpriority(os.PRIO_PROCESS, 0, 19)
+
+
+def _hash_snapshot_file(root_fd: int, item: dict, fingerprint: list[int],
+                        cancelled: Callable[[], bool]) -> None:
+    name = item['path']
+    with file_at(root_fd, name) as source:
+        before = metadata(os.fstat(source))
+        if before != fingerprint:
+            raise StorageError(f"snapshot changed during verification: {name}")
+        digest = hashlib.sha256()
+        advise = getattr(os, 'posix_fadvise', None) if sys.platform == 'linux' else None
+        drop = getattr(os, 'POSIX_FADV_DONTNEED', None)
+        offset = 0
+        with node_timing.hashing(lambda: offset):
+            while True:
+                if cancelled():
+                    return
+                chunk = os.read(source, 4 * 1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                if advise is not None and drop is not None:
+                    try:
+                        advise(source, offset, len(chunk), drop)
+                    except OSError as exc:
+                        if exc.errno not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP,
+                                             errno.EACCES, errno.EPERM):
+                            raise
+                        advise = None  # Unsupported filesystem or restricted system call.
+                offset += len(chunk)
+                del chunk  # Release this buffer before allocating the next one.
+        if before != metadata(os.fstat(source)):
+            raise StorageError(f"snapshot changed during verification: {name}")
+        if digest.hexdigest() != item['sha256']:
+            raise StorageError(f"snapshot SHA-256 differs: {name}")
+
+
+def _hash_snapshot(root_fd: int, files: list[dict], fingerprints: dict[str, list[int]]) -> None:
+    # Import and start the pool only after the supervised node has forked,
+    # and only for a full hash. Even serial hashing runs in its own thread.
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Lock
+
+    workers = min(verification_threads(), len(files))
+    cpus = _slow_cpus()
+    pending = enumerate(files)
+    lock = Lock()
+    failure: tuple[int, StorageError] | None = None
+    interrupted = False
+
+    def cancelled(index: int) -> bool:
+        with lock:
+            return interrupted or (failure is not None and failure[0] < index)
+
+    def worker():
+        nonlocal failure
+        _schedule_hash_thread(cpus)
+        while True:
+            with lock:
+                if interrupted or failure is not None:
+                    return
+                entry = next(pending, None)
+            if entry is None:
+                return
+            index, item = entry
+            try:
+                _hash_snapshot_file(root_fd, item, fingerprints[item['path']], lambda: cancelled(index))
+            except StorageError as exc:
+                # Earlier entries are already assigned. Let them finish so the
+                # same manifest failure wins regardless of completion order.
+                with lock:
+                    if failure is None or index < failure[0]:
+                        failure = (index, exc)
+                return
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        try:
+            futures = [executor.submit(worker) for _ in range(workers)]
+            for future in futures:
+                future.result()
+        finally:
+            with lock:
+                interrupted = True
+    if failure is not None:
+        raise failure[1]
+
+
 def verify_tree(path: str | Path, manifest: dict, *, stamp: dict | None = None,
                 full: bool = True) -> dict:
     manifest = verify_manifest(manifest)
@@ -164,17 +287,7 @@ def verify_tree(path: str | Path, manifest: dict, *, stamp: dict | None = None,
                 and stamp.get('root') == root_before
                 and stamp.get('files') == fingerprints)
         if not fast:
-            for item in manifest['files']:
-                with file_at(fd, item['path']) as source:
-                    before = metadata(os.fstat(source))
-                    digest = hashlib.sha256()
-                    with node_timing.hashing(item['size']):
-                        while chunk := os.read(source, 4 * 1024 * 1024):
-                            digest.update(chunk)
-                    if before != metadata(os.fstat(source)) or before != fingerprints[item['path']]:
-                        raise StorageError(f"snapshot changed during verification: {item['path']}")
-                    if digest.hexdigest() != item['sha256']:
-                        raise StorageError(f"snapshot SHA-256 differs: {item['path']}")
+            _hash_snapshot(fd, manifest['files'], fingerprints)
         # Re-open paths: replacement after reading an open descriptor is not verification.
         for item in manifest['files']:
             with file_at(fd, item['path']) as source:
