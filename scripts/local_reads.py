@@ -5,9 +5,11 @@ import os
 from pathlib import Path
 import sys
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+# The dispatcher passes its logical checkout path, including directory links.
+# Keep that spelling for $0, $REPO_DIR and $PWD in checkout settings.
+ROOT = Path(__file__).absolute().parents[1]
+# Another checkout may precede this one on PYTHONPATH even when both appear.
+sys.path.insert(0, str(ROOT))
 
 # Bash evaluates the same checkout settings as lib.sh, including expansions
 # and unset. Pass only values consumed here through the private pipe.
@@ -15,10 +17,12 @@ SETTINGS = (
     "PULSAR_MODEL_LIBRARY_DIR", "MODEL_LIBRARY_DIR", "CLUSTER_TOPOLOGY_FILE",
     "PULSAR_COLD_ROOT", "PULSAR_PLATFORM", "PULSAR_PLATFORM_FILE",
     "PULSAR_COLOR", "PULSAR_VERBOSE", "PULSAR_ACCENT", "NO_COLOR", "TERM", "COLUMNS",
+    "XDG_CACHE_HOME",
 )
 
 
-def load_settings(args: list[str]) -> int:
+def load_settings(command: str, args: list[str]) -> int | None:
+    """Return an exit status if configuration stopped the command, else None."""
     path = ROOT / ".env"
     if os.environ.get("PULSAR_SELFTEST") == "1" and os.environ.get("PULSAR_COLD_STORAGE_TEST_DOTENV"):
         path = Path(os.environ["PULSAR_COLD_STORAGE_TEST_DOTENV"])
@@ -29,10 +33,15 @@ def load_settings(args: list[str]) -> int:
         print("error: .env must not be a symlink", file=sys.stderr)
         return 1
     if not path.exists():
-        return 0
+        return None
     if not path.is_file():
         print("error: .env is not a regular file", file=sys.stderr)
         return 1
+    # Preserve the script name and arguments visible to checkout settings.
+    # topology.sh shifts the action before it loads the file.
+    program = ROOT / "scripts" / ("model-storage.sh" if command == "models" else "topology.sh")
+    if command == "topology":
+        args = args[1:]
     # Keep the file's stdout and stderr separate from the settings. Only
     # Bash evaluates shell expressions. The Python process never loads lib.sh.
     script = r'''
@@ -44,6 +53,8 @@ shift 2
 set -a
 . "$_pulsar_env_file" >&"$_output_fd"
 set +a
+builtin pwd -P
+printf '\0'
 for name in ''' + " ".join(SETTINGS) + r'''; do
     if [[ -v $name ]]; then printf '%s\0%s\0' "$name" "${!name}"; fi
 done
@@ -51,21 +62,24 @@ done
     reader, writer = os.pipe()
     with os.fdopen(reader, "rb") as pipe:
         # Keep the original stdout during .env (also for any children it
-        # starts). Only the final loop writes to the settings pipe.
+        # starts). Only the resulting directory and settings use the pipe.
         actions = [(os.POSIX_SPAWN_DUP2, 1, reader), (os.POSIX_SPAWN_DUP2, writer, 1)]
         try:
-            pid = os.posix_spawnp("bash", ["bash", "-c", script, "pulsar", str(path), str(reader), *args],
-                                  os.environ, file_actions=actions)
+            pid = os.posix_spawnp("bash", ["bash", "-c", script, str(program), str(path), str(reader), *args],
+                                  {**os.environ, "PWD": str(ROOT)}, file_actions=actions)
         finally:
             os.close(writer)
         try:
             data = pipe.read()
         finally:
             _, status = os.waitpid(pid, 0)
-    if status:
+    # An explicit exit (including exit 0) skips the directory and settings.
+    if status or not data:
         code = os.waitstatus_to_exitcode(status)
         return 128 - code if code < 0 else code
-    parts = os.fsdecode(data).split("\0")
+    # Relative paths follow any directory change made by the site file.
+    directory, *parts = os.fsdecode(data).split("\0")[:-1]
+    os.chdir(directory.removesuffix("\n"))
     values = dict(zip(parts[::2], parts[1::2]))
     for name in SETTINGS:
         # The process value wins, even when explicitly empty.
@@ -75,7 +89,7 @@ done
             os.environ[name] = values[name]
         else:
             os.environ.pop(name, None)
-    return 0
+    return None
 
 
 def models_list(args: list[str], *, cache: bool = False) -> int:
@@ -98,8 +112,8 @@ def main(argv: list[str]) -> int:
             args[index] = args_value
 
     os.chdir(ROOT)
-    status = load_settings(args if command == "models" else args[1:])
-    if status:
+    status = load_settings(command, args)
+    if status is not None:
         return status
     from scripts import platform_reference
     try:

@@ -57,6 +57,86 @@ class LocalReads(unittest.TestCase):
         self.assertEqual(self.cluster.calls(), [])
         return expected[1:]
 
+    def test_invoked_checkout_wins_even_if_it_is_second_in_pythonpath(self):
+        self.checkout()
+        other = self.root / "other"
+        shutil.copytree(self.repo, other, symlinks=True, ignore=shutil.ignore_patterns("releases"))
+        (other / "releases").mkdir()
+        # Use the real interpreter. The fixture's Python shim imports a
+        # topology module of its own before running the selected command.
+        self.env["PATH"] = os.environ["PATH"]
+        self.env["PYTHONPATH"] = os.pathsep.join([str(other), str(self.repo)])
+        for words in (("list",), ("show", self.sid)):
+            with self.subTest(words=words):
+                output, _ = self.compare("models", *words, "--json", warm=True)
+                self.assertEqual([row["spec_id"] for row in json.loads(output)["entries"]], [self.sid])
+        # An incompatible formatter in another checkout must never run.
+        (other / "scripts/terminal_format.py").write_text('raise RuntimeError("other checkout")\n')
+        (other / "model_library/catalog_menu.py").write_text('raise RuntimeError("other checkout")\n')
+        for command in (("models", "show", self.sid[:12]), ("help", "terms"),
+                        ("contract", "--json"), ("topology", "show")):
+            with self.subTest(command=command):
+                self.compare(*command)
+
+    def test_dotenv_sees_the_same_script_name_and_positional_arguments(self):
+        self.checkout()
+        self.fixture.observe(self.spec, checked_at=None, local_state="changed")
+        self.env.update(PULSAR_MODEL_LIBRARY_DIR="missing", CLUSTER_TOPOLOGY_FILE="missing")
+        self.dotenv.write_text('printf "%s\\n" "$0" "$@" >&2\n'
+                               'PULSAR_MODEL_LIBRARY_DIR="$(dirname "$0")/../../state"\n'
+                               'CLUSTER_TOPOLOGY_FILE="$(dirname "$0")/../../topology.json"\n')
+        output, _ = self.compare("models", "list", "--json")
+        self.assertEqual(json.loads(output)["entries"][0]["local_state"], "changed")
+        self.compare("models", "show", self.sid[:12])
+        self.compare("topology", "show", "--json")
+
+    def test_dotenv_exit_stops_dispatch_even_when_successful(self):
+        self.checkout()
+        for status in (0, 17):
+            self.dotenv.write_text(f'echo before-exit\nexit {status}\n')
+            for command in ("models list", "topology show"):
+                with self.subTest(command=command, status=status):
+                    output, _ = self.compare(*command.split(), "--json", status=status)
+                    self.assertEqual(output, b"before-exit\n")
+        self.assertFalse(self.cache.exists())
+
+    def test_dotenv_keeps_the_logical_checkout_path(self):
+        self.checkout()
+        self.fixture.observe(self.spec, checked_at=None, local_state="changed")
+        site = self.root / "site"
+        site.mkdir()
+        (site / "library").symlink_to(self.store.root, target_is_directory=True)
+        (site / "saved-topology.json").symlink_to(self.cluster.path)
+        (site / "checkout").symlink_to(self.repo, target_is_directory=True)
+        self.repo = site / "checkout"
+        self.dotenv.write_text('printf "%s\\n" "$0" "$REPO_DIR" "$PWD" >&2\n'
+                               'PULSAR_MODEL_LIBRARY_DIR="$(dirname "$REPO_DIR")/library"\n'
+                               'CLUSTER_TOPOLOGY_FILE="$(dirname "$PWD")/saved-topology.json"\n')
+        output, _ = self.compare("models", "list", "--json")
+        self.assertEqual(json.loads(output)["entries"][0]["local_state"], "changed")
+        self.compare("topology", "show", "--json")
+
+    def test_dotenv_directory_change_applies_to_relative_settings(self):
+        self.checkout()
+        self.fixture.observe(self.spec, checked_at=None, local_state="changed")
+        self.dotenv.write_text('cd ..\nPULSAR_MODEL_LIBRARY_DIR=state\nCLUSTER_TOPOLOGY_FILE=topology.json\n')
+        output, _ = self.compare("models", "list", "--json")
+        self.assertEqual(json.loads(output)["entries"][0]["local_state"], "changed")
+        self.compare("topology", "show", "--json")
+
+    def test_dotenv_cache_location_respects_benchmark_redirection(self):
+        self.checkout()
+        self.env["SITE_ROOT"] = str(self.root)
+        self.dotenv.write_text('XDG_CACHE_HOME="$SITE_ROOT/site cache"\n')
+        self.compare("models", "list", "--json")
+        self.assertTrue((self.root / "site cache/pulsar/catalog").is_dir())
+        self.assertFalse(self.cache.exists())
+        self.env["_PULSAR_CATALOG_CACHE_DIR"] = str(self.root / "temporary")
+        self.dotenv.write_text('XDG_CACHE_HOME="$SITE_ROOT/other"\nunset _PULSAR_CATALOG_CACHE_DIR\n')
+        self.compare("models", "list", "--json")
+        self.assertTrue((self.root / "temporary").is_dir())
+        self.assertFalse((self.root / "other").exists())
+
     def test_cold_and_warm_catalog_and_fresh_saved_records(self):
         self.checkout()
         self.fixture.add_spec(historical=True)
