@@ -651,11 +651,18 @@ def execute(context,root):
 
     def stop_processes(self):
         for p in self.processes:
-            if p.poll() is None:p.terminate()
-            try:p.wait(timeout=10)
-            except subprocess.TimeoutExpired:p.kill();p.wait(timeout=5)
-            for stream in (p.stdout,p.stderr):
-                if stream:stream.close()
+            if p.poll() is None:
+                p.terminate()
+            elif all(stream is None or stream.closed for stream in (p.stdout, p.stderr)):
+                continue
+            # A failed assertion can leave the batch writing after its controller
+            # exits. Drain its inherited pipes before removing the fixture.
+            try:
+                p.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                if p.poll() is None:
+                    p.kill()
+                p.communicate(timeout=20)
 
     def start(self,extra=None,placement=None):
         p=subprocess.Popen(['bash',str(self.root/'scripts/guarded-serving.sh'),
@@ -1016,9 +1023,11 @@ list_managed_container_ids_remote() { :; }
         self.assertFalse((self.output/'result.json').exists())
         # The execute batch inherits the controller's pipes and writes its
         # report after the last guard exits. Wait for EOF before teardown.
-        p.communicate(timeout=5)
-        report = json.loads((self.output/'execute/batch.json').read_text())
-        self.assertEqual([row['index'] for row in report['results']], list(range(self.ranks)))
+        out, err = p.communicate(timeout=20)
+        path = self.output/'execute/batch.json'
+        self.assertTrue(path.is_file(), f'Missing {path}\n{out}\n{err}')
+        report = json.loads(path.read_text())
+        self.assertEqual([row['index'] for row in report['results']], list(range(self.ranks)), out+'\n'+err)
 
 
 if __name__ == '__main__':
