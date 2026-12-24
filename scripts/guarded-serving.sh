@@ -22,11 +22,13 @@ while [ "$#" -gt 0 ]; do
     --help|-h)
       cat <<'HELP'
 usage: pulsar guarded run --spec-file FILE --spec-id SHA256
-       --output-dir NEW_DIR --yes [--json]
+       --output-dir NEW_DIR --yes [--detach [--bind-client]] [--request-id ID] [--json]
        [--memory-estimate-file FILE --memory-estimate-id ID]
        [--accept-memory-warn] [--placement-nodes NODE_ID,NODE_ID]
 
-Foreground lease owner. No pulls, replacement or acquisition.
+The foreground command or detached controller job owns the lease.
+Use --bind-client to stop the detached trial on client disconnect.
+No pulls, replacement or acquisition.
 Stop through guarded stop with the exact run ID.
 HELP
       exit 0 ;;

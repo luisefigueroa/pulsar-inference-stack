@@ -17,6 +17,7 @@ from release_spec.serving import SUPPORTED_SPEC_SCHEMAS
 from release_spec.contribution import APPROVED_POLICY_DIGEST
 from release_spec.baseline_policy import SUPPORTED_POLICY_DIGESTS
 from scripts.document_cli import ERROR_CODES, EXIT_STATUSES
+from scripts.job_request import CHANGES
 from scripts.start_blockers import BLOCKERS
 from scripts.start_checks import CHECK_IDS
 from scripts.terminal_format import TerminalWriter
@@ -137,7 +138,8 @@ def contract() -> dict:
                        'guarded.template', 'guarded.validate', 'guarded.run', 'guarded.stop', 'guarded.reconcile',
                        'image.check', 'image.stage', 'models.list', 'models.show', 'model.check', 'model.budget',
                        'model.files', 'inventory', 'doctor', 'topology.show', 'topology.check', 'topology.detect',
-                       'ssh-trust.check', 'configure.archive-root.show', 'spec.preview', 'spec.plan', 'flare.check'],
+                       'ssh-trust.check', 'configure.archive-root.show', 'spec.preview', 'spec.plan', 'flare.check',
+                       'job.list', 'job.show', 'job.follow', 'job.cancel'],
         'baseline_policy_digest': APPROVED_POLICY_DIGEST,  # Legacy baseline-v1 field.
         'baseline_policies': dict(SUPPORTED_POLICY_DIGESTS),
         'catalog': {
@@ -180,6 +182,7 @@ def contract() -> dict:
         },
     }
     document['operation_outputs'] = operation_outputs(document['operations'])
+    document['operation_access'] = {name: 'change' if name in CHANGES else 'read' for name in document['operations']}
     return document
 
 

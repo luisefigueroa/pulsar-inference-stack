@@ -318,6 +318,7 @@ list_managed_container_ids_local() { return 0; }
 list_managed_container_ids_remote() { return 0; }
 ''')
         env={**os.environ,'BASH_ENV':str(envfile),'PULSAR_MODEL_LIBRARY_DIR':str(self.store.root),
+                 'PULSAR_SELFTEST':'1','PULSAR_JOB_TEST_ROOT':str(self.root),
              'FIXTURE_TOPOLOGY':self.plan['topology_id'],'PYTHONDONTWRITEBYTECODE':'1'}
         for nodes in (1,2):
             plan=fixture(nodes)[3]
@@ -385,6 +386,7 @@ stop_named_service_by_labels() {{ touch '{marker}'; STOP_NAMED_NOTHING_FOUND=1; 
 ''')
         result = subprocess.run([str(ROOT/'pulsar'), 'stop', spec['spec_id'], '--json'],
             env={**os.environ, 'BASH_ENV':str(envfile), 'PULSAR_MODEL_LIBRARY_DIR':str(self.store.root),
+                 'PULSAR_SELFTEST':'1','PULSAR_JOB_TEST_ROOT':str(self.root),
                  'PULSAR_DOCKER': str(docker), 'PULSAR_TEST_ROOT': str(self.root), 'PYTHONDONTWRITEBYTECODE': '1'},
             text=True, capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)

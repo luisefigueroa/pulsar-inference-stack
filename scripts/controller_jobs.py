@@ -1,0 +1,455 @@
+"""Public controller job commands. Keep the original lifecycle scripts authoritative."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from model_library.verification_process import cancellation_signals, parent_death_guard
+from scripts.document_cli import ERROR_CODES, UsageError, emit, failure
+from scripts.job_request import (CHANGES, allowed, binding, flags, is_preview,
+                                 make_record, operation, parse)
+from scripts.job_store import ACTIVE, MAX_OUTPUT, Store, Unknown, checked_id, encoded
+from scripts.terminal_format import TerminalWriter, emit_help
+
+HELP = """\
+usage: pulsar job list [--json]
+       pulsar job show ID [--json]
+       pulsar job follow ID [--json]
+       pulsar job cancel ID [--request-id NEW_ID] [--json]
+
+Use the request ID to inspect a controller job.
+
+  list       List the recorded jobs.
+  show       Check one job and its exit status.
+  follow     Wait for the final result. Ctrl-C leaves the job running.
+  cancel     Request interruption. Check the final result for cleanup.
+
+Use --detach for acquire, prepare, restore, archive, full verification, image stage, start or guarded run.
+Use --bind-client with guarded run --detach to end the trial on client disconnect.
+A request ID starts with eight lowercase hexadecimal Unix time digits followed by 24 random hexadecimal digits.
+"""
+STORE_ERRORS = (Unknown, OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError, RecursionError)
+UNCERTAIN = 'Cannot confirm the controller job record. Inspect the affected files or services before retrying.'
+EMERGENCY = {'stop', 'guarded.stop'}
+
+
+def controller_store():
+    root = ROOT
+    if os.environ.get('PULSAR_SELFTEST') == '1' and 'PULSAR_JOB_TEST_ROOT' in os.environ:
+        root = Path(os.environ['PULSAR_JOB_TEST_ROOT'])
+        if not root.is_absolute():
+            raise Unknown('Use an absolute test directory.')
+    return Store(root)
+
+
+def command(argv, *, menu=False):
+    """Fixed executable choices only. No command string or inherited dispatch bypass."""
+    scripts = ROOT / 'scripts'
+    if menu:
+        name = argv[0]
+        if name == 'reviewed-stop':
+            return ['bash', str(scripts/'stop-reviewed.sh'), 'reviewed-apply', *argv[1:]]
+        if name == 'model':
+            return [str(scripts/'model-library.sh'), *argv[1:]]
+        if name == 'stop':
+            return [str(scripts/'down.sh'), *argv[1:]]
+        raise UsageError('command', 'invalid menu operation')
+    if argv[0] in ('topology', 'ssh-trust', 'models'):
+        path = {'topology': 'topology.sh', 'ssh-trust': 'topology-ssh-trust.sh', 'models': 'model-storage.sh'}
+        return [str(scripts/path[argv[0]]), *argv[1:]]
+    if argv[:2] == ['configure', 'archive-root']:
+        return [str(scripts/'configure-archive-root.sh'), *argv[2:]]
+    return [sys.executable, str(scripts/'public_cli.py'), *argv]
+
+
+def summary(job):
+    return {name: job[name] for name in ('job_id', 'op', 'state', 'spec', 'nodes', 'exit_status', 'detached')}
+
+
+def display(rows, machine, *, listing=False):
+    if machine:
+        emit({'jobs': rows} if listing else rows[0], json_output=True)
+    else:
+        out = TerminalWriter()
+        if not rows:
+            out.emit('No controller jobs recorded.')
+        for row in rows:
+            out.emit(row['op'].replace('.', ' '), role='heading')
+            if out.width < 42:
+                out.emit(row['job_id'])
+            else:
+                out.field('Job', row['job_id'])
+            out.field('State', row['state'].replace('_', ' '))
+            if row['exit_status'] is not None:
+                out.field('Exit status', str(row['exit_status']))
+    return 0
+
+
+def follow(store, key, machine, *, bound=None, replay=False):
+    if bound:
+        os.set_blocking(bound.fileno(), False)
+    with cancellation_signals() as interrupted:
+        while True:
+            job = store.inspect(key)
+            if job['state'] not in ACTIVE:
+                break
+            signum = interrupted['signal']
+            if signum:
+                return failure(RuntimeError('Stopped waiting for the job.'), json_output=machine,
+                               code='cancelled', exit_code=128 + signum)
+            # SSH can disappear without signaling the process. Disconnecting
+            # an ordinary observer must not leave a polling process behind.
+            if lost_channel(sys.stdout.fileno()):
+                return 129
+            if bound:
+                try:
+                    os.write(bound.fileno(), b'.')
+                except BlockingIOError:
+                    # A queued heartbeat already exists. Never block the client.
+                    time.sleep(.2)
+                    continue
+                except BrokenPipeError:
+                    bound = None
+            time.sleep(.2)
+    if job['state'] == 'unknown':
+        raise Unknown(UNCERTAIN)
+    output = store.result(job)
+    if output:
+        if machine:
+            if job['document'] and not replay:
+                if job['exit_status']:
+                    code = 'check_incomplete' if job['exit_status'] == 3 else 'prerequisite_failed'
+                    exc = RuntimeError(ERROR_CODES[code][1])
+                    exc.envelope_details = [json.loads(output)]
+                    return failure(exc, json_output=True, code=code, exit_code=job['exit_status'])
+                emit(json.loads(output), json_output=True)
+            else:
+                print(output)
+        else:
+            print(json.dumps(json.loads(output), indent=2))
+    elif job['result_required']:
+        raise Unknown('The complete result is unavailable. Inspect the operation before submitting another request.')
+    elif machine:
+        if job['exit_status']:
+            return failure(RuntimeError('The recorded command failed. Inspect its original output.'),
+                           json_output=True, code='prerequisite_failed', exit_code=job['exit_status'])
+        emit(summary(job), json_output=True)
+    else:
+        display([summary(job)], False)
+    return job['exit_status']
+
+
+def lost_channel(fd):
+    poll = select.poll()
+    poll.register(fd, select.POLLERR | select.POLLHUP)
+    return bool(poll.poll(0))
+
+
+def job_command(store, argv, options, machine):
+    words = [word for word in argv[1:] if word != '--json']
+    if '-h' in words or '--help' in words:
+        emit_help(HELP)
+        return 0
+    if words == ['list'] and not options:
+        return display([summary(j) for j in store.inspect()], machine, listing=True)
+    if len(words) != 2 or words[0] not in ('show', 'follow', 'cancel'):
+        raise UsageError('command', 'use pulsar job list, show ID, follow ID or cancel ID')
+    action, key = words
+    checked_id(key)
+    if action == 'cancel':
+        if options.get('--request-id') == key:
+            raise UsageError('--request-id', 'use a separate request ID for cancellation')
+        return submit(store, argv, options, machine)
+    if options:
+        raise UsageError('command', 'job inspection accepts only --json')
+    return follow(store, key, machine) if action == 'follow' else display([summary(store.inspect(key))], machine)
+
+
+def cancellation(store, argv):
+    key = next(word for word in argv[2:] if word != '--json')
+    try:
+        record = store.inspect(key, cancel=True)
+        if not record['detached']:
+            raise UsageError('job', 'interrupt a foreground command in its terminal')
+        if record['state'] == 'unknown':
+            raise Unknown(UNCERTAIN)
+        result = dict(summary(record), cancellation_requested=record['state'] == 'cancelling')
+        return 0, encoded({'schema_version': 1, 'ok': True, 'result': result})
+    except (UsageError, Unknown) as exc:
+        error = 'usage_error' if isinstance(exc, UsageError) else 'check_incomplete'
+        return (2 if isinstance(exc, UsageError) else 3), error_output(error, str(exc))
+
+
+def error_output(code, message):
+    return encoded({'schema_version': 1, 'ok': False,
+                    'error': {'code': code, 'message': message, 'details': []}})
+
+
+# Diagnostics may contain another command's complete argv, including
+# lock-holder descriptions from /proc. An error can also be truncated before
+# the command name. Persist typed facts and a fixed explanation, never try
+# to recover argument boundaries from a free-form diagnostic.
+PRIVATE_FIELDS = re.compile(
+    r'(?i)(?:^|[_-])(?:api[_-]?key|authorization|token|password|secret|credentials?|env|environ(?:ment)?|'
+    r'cmd(?:line)?|command(?:[_-]?line)?|argv|arguments|stdout|stderr|traceback)$')
+DIAGNOSTICS = {'message', 'detail', 'details', 'diagnostic', 'diagnostics', 'reason', 'error', 'errors',
+               'blockers', 'note', 'fix', 'warning', 'warnings', 'failure', 'log', 'logs'}
+
+
+def stored_text(text, field, explanation):
+    words = ' '.join(text.split()).lower()
+    for busy in ('the model library is busy', 'the prepared model files are busy'):
+        if busy in words:
+            return busy + '. Check the active operation before retrying.'
+    if field in DIAGNOSTICS or 'left behind by ' in words or re.search(
+            r'(?i)(?:^|[ /])pulsar\s+[-a-z]|\bpids? [0-9]+, started ', words):
+        return explanation
+    from scripts.public_cli import redact_diagnostic
+    return re.sub(r'(?i)(--review-token(?:=|\s+))\S+', r'\1<redacted>', redact_diagnostic(text))
+
+
+def safe_result(raw, status, *, standalone=False):
+    """Only persist a bounded JSON result. No traces, raw streams or process arguments."""
+    if not raw or len(raw) > MAX_OUTPUT:
+        return None
+    try:
+        value = json.loads(raw)
+        if not isinstance(value, dict):
+            return None
+        if not standalone:
+            if value.get('schema_version') != 1 or value.get('ok') is not (status == 0):
+                return None
+            if not isinstance(value.get('result' if status == 0 else 'error'), dict):
+                return None
+        error = value.get('error')
+        code = error.get('code') if isinstance(error, dict) else None
+        explanation = ERROR_CODES.get(code, (None, 'Diagnostic text omitted from the stored result.'))[1]
+
+        def clean(item, field=''):
+            if isinstance(item, list):
+                return [clean(x, field) for x in item]
+            if isinstance(item, dict):
+                return {stored_text(k, '', explanation): '<redacted>' if PRIVATE_FIELDS.search(k)
+                        else clean(v, k.lower()) for k, v in item.items()}
+            if isinstance(item, str):
+                return stored_text(item, field, explanation)
+            return item
+
+        result = encoded(clean(value))
+        return result if len(result) <= MAX_OUTPUT else None
+    except (ValueError, TypeError, RecursionError):
+        return None
+
+
+def run(store, job, cmd, *, detached=False, bound=False, spool=None):
+    """Signal only our still-unreaped child. Its public wrapper owns node cleanup."""
+    env = os.environ.copy()
+    if detached:
+        for key in ('PULSAR_VERIFICATION_OWNER', 'PULSAR_VERIFICATION_REPORT', 'PULSAR_VERIFICATION_REPORT_FD',
+                    'PULSAR_MODEL_LIBRARY_LOCK_FD', 'PULSAR_ARCHIVE_CONFIG_LOCKED', 'PULSAR_TRACE_TIMING',
+                    '_PULSAR_TRACE_DIR'):
+            env.pop(key, None)
+        env['PULSAR_COMMAND_LINE'] = 'pulsar job ' + job['job_id']
+        env['PULSAR_COMMAND_PID'] = str(os.getpid())
+    parent = os.getpid()
+    with cancellation_signals() as interrupted:
+        if detached and (store.cancelled(job['job_id']) or (bound and lost_channel(0))):
+            return 143, error_output('cancelled', 'Cancelled before dispatch.')
+        worker = subprocess.Popen(cmd, env=env, close_fds=True,
+                                  stdin=subprocess.DEVNULL if detached else None,
+                                  stdout=subprocess.PIPE if detached else spool,
+                                  stderr=subprocess.DEVNULL if detached else None,
+                                  preexec_fn=lambda: parent_death_guard(parent))
+        deadline = time.monotonic() + 15
+        pending = bytearray()
+        sent = False
+        try:
+            while True:
+                readers = [worker.stdout] if worker.stdout else []
+                if bound:
+                    readers.append(0)
+                if readers:
+                    ready = select.select(readers, [], [], .1)[0]
+                    if 0 in ready:
+                        if os.read(0, 4096):
+                            deadline = time.monotonic() + 15
+                        else:
+                            deadline = 0
+                            bound = False
+                    if worker.stdout in ready:
+                        block = os.read(worker.stdout.fileno(), 65536)
+                        if not block:
+                            worker.stdout.close()
+                            worker.stdout = None
+                        elif len(pending) <= MAX_OUTPUT:
+                            pending.extend(block)
+                elif worker.poll() is None:
+                    time.sleep(.05)
+                code = worker.poll()
+                if code is not None and not worker.stdout:
+                    break
+                if sent or code is not None:
+                    continue
+                lost_client = not detached and 'SSH_CONNECTION' in env and lost_channel(sys.stdout.fileno())
+                if interrupted['signal'] or lost_client or (detached and (
+                        (bound and time.monotonic() >= deadline) or not deadline or store.cancelled(job['job_id']))):
+                    worker.send_signal(interrupted['signal'] or signal.SIGTERM)
+                    sent = True
+        finally:
+            if worker.poll() is None:
+                worker.terminate()
+                worker.wait()
+            if worker.stdout:
+                worker.stdout.close()
+    if code < 0:
+        code = 128 - code
+    if spool:
+        spool.seek(0)
+        pending = spool.read(MAX_OUTPUT + 1)
+        spool.seek(0)
+    result = safe_result(pending, code, standalone=job['document'])
+    if detached and not result:
+        if 128 < code <= 160:
+            return code, error_output('cleanup_incomplete', 'Worker cleanup could not be confirmed.')
+        return 3, error_output('check_incomplete', 'Cannot confirm a bounded operation result. Inspect its effects.')
+    return code, result
+
+
+def frozen_inputs(argv, options, folder, job):
+    """Stage explicit documents before the submitter can disconnect or remove them."""
+    fingerprint, args = binding(argv, options, folder=folder)
+    if fingerprint != job['fingerprint']:
+        raise Unknown('Input documents changed during submission.')
+    if args[:2] == ['models', 'check']:
+        args[0] = 'model'
+    if '--json' not in args:
+        args.append('--json')
+    return args
+
+
+def worker_main():
+    # The worker command line contains no operator arguments or credentials.
+    store = controller_store()
+    argv, options, key, previous = json.loads(sys.stdin.buffer.readline())
+    with tempfile.TemporaryDirectory(prefix='pulsar-job-') as folder:
+        record = store.inspect(key)
+        args = frozen_inputs(argv, options, folder, record)
+        job = store.take(key, previous)
+        code, output = run(store, job, command(args), detached=True, bound='--bind-client' in options)
+        store.finish(job, code, output)
+    return code
+
+
+def start_worker(store, job, argv, options, machine):
+    environment = dict(os.environ, PULSAR_COMMAND_LINE='pulsar job ' + job['job_id'])
+    worker = subprocess.Popen([sys.executable, __file__, '_worker'], start_new_session=True,
+                              close_fds=True, stdin=subprocess.PIPE, env=environment,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        worker.stdin.write((encoded([argv, options, job['job_id'], job['owner']]) + '\n').encode())
+        worker.stdin.flush()
+        deadline = time.monotonic() + 30
+        while True:
+            current = store.inspect(job['job_id'])
+            if current['state'] == 'unknown':
+                raise Unknown(UNCERTAIN)
+            if current['owner'] != job['owner']:
+                if '--bind-client' in options:
+                    return follow(store, job['job_id'], machine, bound=worker.stdin)
+                return display([summary(current)], machine)
+            if worker.poll() is not None or time.monotonic() >= deadline:
+                raise Unknown(UNCERTAIN)
+            time.sleep(.02)
+    finally:
+        worker.stdin.close()
+
+
+def submit(store, argv, options, machine, *, menu=False):
+    op = 'stop' if menu and argv[0] == 'reviewed-stop' else operation(argv)
+    help_requested = any(flag in ('-h', '--help') and value is None for flag, value in flags(argv))
+    # The draft image stage parser accepts --help instead of the required plan ID.
+    if argv[:3] == ['image', 'stage', '--flare-plan'] and ('--help' in argv or '-h' in argv):
+        help_requested = True
+    if not menu and (op not in CHANGES and not options or is_preview(op, argv) or help_requested):
+        if options:
+            raise UsageError('command', 'job options require an action or full verification')
+        cmd = command(argv)
+        os.execv(cmd[0], cmd)
+    if not menu:
+        allowed(op, argv, options)
+        if machine and argv[0] in ('start', 'stop', 'model', 'image'):
+            from scripts.public_cli import require_complete_spec_id
+            require_complete_spec_id(argv[0], [word for word in argv[1:] if word != '--json'])
+    record = make_record(op, argv, options)
+    try:
+        job, new = store.reserve(record, immediate=op in EMERGENCY and not options)
+    except UsageError:
+        raise
+    except STORE_ERRORS:
+        if op not in EMERGENCY or options:
+            raise Unknown(UNCERTAIN) from None
+        TerminalWriter(stream=sys.stderr).emit('Warning: Stop will run without a request record. '
+                                               'Inspect the service before repeating Stop.', role='warn')
+        cmd = command(argv, menu=menu)
+        os.execv(cmd[0], cmd)
+    if not new:
+        if job['state'] == 'unknown':
+            raise Unknown(UNCERTAIN)
+        if job['detached']:
+            return display([summary(job)], machine)
+        return follow(store, job['job_id'], machine, replay=True)
+    if job['detached']:
+        return start_worker(store, job, argv, options, machine)
+    if op == 'job.cancel':
+        code, output = cancellation(store, argv)
+        store.finish(job, code, safe_result(output, code))
+        return follow(store, job['job_id'], machine)
+    cmd = command(argv, menu=menu)
+    if job['result_required']:
+        # The retention limit must never truncate a foreground JSON response.
+        # Save only the bounded sanitized result, then return every original byte.
+        with tempfile.TemporaryFile() as spool:
+            code, output = run(store, job, cmd, spool=spool)
+            store.finish(job, code, output)
+            shutil.copyfileobj(spool, sys.stdout.buffer)
+        return code
+    code, _ = run(store, job, cmd)
+    store.finish(job, code)
+    return code
+
+
+def main(argv):
+    machine = '--json' in argv
+    try:
+        store = controller_store()
+        if argv[0] == '_menu':
+            return submit(store, argv[1:], {}, machine, menu=True)
+        # These families accept --json anywhere, including before a subcommand.
+        if machine and argv[0] in ('guarded', 'model', 'evidence', 'image', 'start', 'stop', 'observe', 'job'):
+            argv = [word for word in argv if word != '--json'] + ['--json']
+        argv, options = parse(argv)
+        if argv[0] == 'job':
+            return job_command(store, argv, options, machine)
+        return submit(store, argv, options, machine)
+    except UsageError as exc:
+        return failure(exc, json_output=machine)
+    except STORE_ERRORS as exc:
+        return failure(exc if isinstance(exc, Unknown) else Unknown(UNCERTAIN),
+                       json_output=machine, code='check_incomplete')
+
+
+if __name__ == '__main__':
+    raise SystemExit(worker_main() if sys.argv[1:] == ['_worker'] else main(sys.argv[1:]))

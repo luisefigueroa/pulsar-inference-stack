@@ -168,7 +168,7 @@ class Fixture:
         self.env = dict(env, PATH=str(binary)+os.pathsep+os.environ['PATH'],
             TOPOLOGY_FIXTURE=str(root), CLUSTER_TOPOLOGY_FILE=str(self.path),
             CLUSTER_SSH_CONFIG_FILE=str(self.config), PULSAR_SSH=str(binary/'ssh'),
-            PULSAR_DOCKER=str(binary/'docker'), PULSAR_SELFTEST='1',
+            PULSAR_DOCKER=str(binary/'docker'), PULSAR_SELFTEST='1', PULSAR_JOB_TEST_ROOT=str(root),
             PULSAR_MODEL_LIBRARY_DIR=str(root/'model-library'),
             PULSAR_COLD_STORAGE_TEST_DOTENV=str(root/'absent-env'),
             # Saved observations and backups stay in the fixture, never the checkout.

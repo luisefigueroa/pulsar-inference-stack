@@ -180,13 +180,24 @@ def check_report(stdout, is_report):
     return document if isinstance(document, dict) and is_report(document) else None
 
 
+def guarded_stop_verified(output):
+    try:
+        result = json.loads(output)
+        return (isinstance(result, dict) and result.get('kind') == 'pulsar-guarded-serving-result'
+                and result.get('requested_stop') is True and result.get('status') == 'stopped'
+                and result['phases']['cleanup']['complete'] is True)
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
 def execute(script, args, *, json_result=False, env=None, report=None, preserve_signals=False):
     """Run a Stack script. report, for a check command, recognizes the report the
     check printed when its condition failed: under --json that report is the
     result, not an error, so callers read what it found."""
     env = {**(os.environ if env is None else env), 'PULSAR_USAGE_EXIT': str(USAGE_EXIT)}
     try:
-        result = run_command(['bash', str(ROOT / script), *map(str, args)], env=env, cwd=ROOT)
+        policy = {'accepted_cancellation': guarded_stop_verified} if script == 'scripts/guarded-serving.sh' else {}
+        result = run_command(['bash', str(ROOT / script), *map(str, args)], env=env, cwd=ROOT, **policy)
     except Cancelled as exc:
         if exc.diagnostic:
             detail = redact_diagnostic(exc.diagnostic)[-4000:]
@@ -311,7 +322,7 @@ SPEC is the complete 64-character spec ID. A multi-node spec uses its confirmed 
     'guarded': """\
 usage: pulsar guarded template --entrypoint-json ARRAY [--json]
        pulsar guarded validate --spec-file FILE [--json]
-       pulsar guarded run --spec-file FILE --spec-id SHA256 --output-dir NEW_DIR --yes [--json]
+       pulsar guarded run --spec-file FILE --spec-id SHA256 --output-dir NEW_DIR --yes [--detach [--bind-client]] [--request-id ID] [--json]
        pulsar guarded stop --output-dir DIR --run-id SHA256 [--json]
        pulsar guarded reconcile --output-dir DIR --run-id SHA256 [--json]
 
@@ -319,7 +330,7 @@ Run a bounded serving trial of a guarded spec, separately from ordinary start; i
 
   template   Generate a serving-guard policy for the image's entrypoint
   validate   Check that a spec selects this Stack's serving-guard program; nothing runs
-  run        Own a bounded trial in the foreground until it ends or is stopped
+  run        Run a bounded trial in the foreground or as a controller job
   stop       Ask a running trial to stop; its final result.json records cleanup
   reconcile  After verified cleanup, retire the trial's remaining service locator
   --json     Print the result as JSON
@@ -446,10 +457,10 @@ def dispatch(command, args):
         if not args or args in (['--help'], ['-h']):
             return {'template': 'guarded template --entrypoint-json ARRAY [--json]',
                     'validate': 'guarded validate --spec-file FILE [--json]',
-                    'run': 'guarded run --spec-file FILE --spec-id SHA256 --output-dir NEW_DIR --yes [--json]',
+                    'run': 'guarded run --spec-file FILE --spec-id SHA256 --output-dir NEW_DIR --yes [--detach [--bind-client]] [--request-id ID] [--json]',
                     'stop': 'guarded stop --output-dir DIR --run-id SHA256 [--json]',
                     'reconcile': 'guarded reconcile --output-dir DIR --run-id SHA256 [--json]',
-                    'scope': 'Foreground bounded serving; no image pulls, acquisition or replacement.'}
+                    'scope': 'Bounded serving with an optional controller job. No image pulls, acquisition or replacement.'}
         if args[0] == 'run':
             return execute('scripts/guarded-serving.sh', args[1:], json_result=True)
         if args[0] == 'reconcile':

@@ -48,7 +48,7 @@ WRAPPER_JSON_HELP = {"spec.example", "spec.freeze", "spec.verify", "spec.show", 
                      "evidence.verify", "evidence.summary", "contribution.verify", "privacy.check",
                      "privacy.commits", "start", "memory.verify", "guarded.template", "guarded.validate"}
 EXCLUSIONS = {"spec.preview", "spec.plan", "flare.check", "evidence.measurement", "evidence.evaluate", "selftest", "resources", "stop",
-              "guarded.run", "guarded.stop", "guarded.reconcile"}
+              "guarded.run", "guarded.stop", "guarded.reconcile", "job.list", "job.show", "job.follow", "job.cancel"}
 
 
 class ShippedTable(unittest.TestCase):

@@ -309,6 +309,10 @@ EXCLUDED_OPERATIONS = {
     "guarded.run": "Runs a serving trial.",
     "guarded.stop": "Stops a serving trial.",
     "guarded.reconcile": "Retires a service locator.",
+    "job.list": "Controller job history is private to the operator.",
+    "job.show": "Controller job records are private to the operator.",
+    "job.follow": "A recorded operation result can contain private data.",
+    "job.cancel": "Requests interruption of a controller job.",
 }
 
 # Each description says what the tool does, then where it reads and what it

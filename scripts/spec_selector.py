@@ -30,7 +30,7 @@ VALUE_OPTIONS = {
     "--revision", "--node", "--placement-nodes", "--manifest-out", "--verification-jobs",
     "--override-file", "--settings-file", "--settings-id", "--memory-estimate-file", "--memory-estimate-id",
     "--backend", "--transport", "--copy-streams", "--repo-root", "--state-root",
-    "--service-id", "--rank", "--tail",
+    "--service-id", "--rank", "--tail", "--request-id",
 }
 
 

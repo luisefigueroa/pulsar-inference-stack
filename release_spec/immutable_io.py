@@ -65,10 +65,16 @@ def close_quietly(fd: int | None) -> None:
         pass
 
 
-def read_fd(fd: int) -> bytes:
+def read_fd(fd: int, *, limit: int | None = None) -> bytes:
     chunks: list[bytes] = []
+    remaining = limit
     while True:
-        chunk = os.read(fd, 1024 * 1024)
+        size = 1024 * 1024 if remaining is None else min(1024 * 1024, remaining + 1)
+        chunk = os.read(fd, size)
+        if remaining is not None:
+            remaining -= len(chunk)
+            if remaining < 0:
+                fail("input exceeds the size limit")
         if not chunk:
             break
         chunks.append(chunk)
@@ -210,6 +216,7 @@ def stable_read_fd(
     preview: os.stat_result,
     label: str,
     hook_key: str | None = None,
+    limit: int | None = None,
 ) -> bytes:
     opened = os.fstat(fd)
     if stat.S_ISLNK(opened.st_mode):
@@ -217,10 +224,12 @@ def stable_read_fd(
     if not stat.S_ISREG(opened.st_mode):
         fail(f"{label} must be a regular file")
     require_same_file(opened, preview, label=label)
+    if limit is not None and opened.st_size > limit:
+        fail(f"{label} exceeds the size limit")
     hook = READ_STABILITY_HOOK
     if hook is not None:
         hook(hook_key)
-    data = read_fd(fd)
+    data = read_fd(fd, limit=limit)
     after = os.fstat(fd)
     require_same_file(after, preview, label=label)
     if after.st_size != len(data):
@@ -320,7 +329,9 @@ def open_file_from_root(
         close_quietly(parent)
 
 
-def read_absolute_file(path: Path, *, label: str, hook_key: str | None = None) -> bytes:
+def read_absolute_file(
+    path: Path, *, label: str, hook_key: str | None = None, limit: int | None = None
+) -> bytes:
     absolute = safe_absolute(path, label=label)
     fd, preview = open_file_from_root(
         lexical_parts(absolute, label=label),
@@ -328,7 +339,7 @@ def read_absolute_file(path: Path, *, label: str, hook_key: str | None = None) -
         hook_key=hook_key,
     )
     try:
-        return stable_read_fd(fd, preview=preview, label=label, hook_key=hook_key)
+        return stable_read_fd(fd, preview=preview, label=label, hook_key=hook_key, limit=limit)
     finally:
         close_quietly(fd)
 

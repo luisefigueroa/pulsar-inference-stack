@@ -157,12 +157,12 @@ change_membership() {
       1)
         if PULSAR_MENU_PARENT="$path" review_candidates; then
           # Configure can be cancelled. Enrollment stays a separate choice.
-          "$0" configure "${REVIEW_CANDIDATES[@]}" || rc=$?
+          "$REPO_DIR/pulsar" topology configure "${REVIEW_CANDIDATES[@]}" || rc=$?
         else
           rc=$?; [[ $rc != 90 && $rc != 130 ]] || return "$rc"
           rc=0
         fi ;;
-      2) "$REPO_DIR/scripts/topology-ssh-trust.sh" enroll || rc=$? ;;
+      2) "$REPO_DIR/pulsar" ssh-trust enroll || rc=$? ;;
       *) return 0 ;;
     esac
     [[ $rc != 90 && $rc != 130 ]] || return "$rc"
@@ -198,17 +198,17 @@ manage_machines() {
         while true; do
           PULSAR_MENU_PARENT="$path" review_candidates "${candidates[@]}" || { rc=$?; break; }
           rc=0
-          _PULSAR_SETUP_CONFIGURE=1 "$0" configure "${REVIEW_CANDIDATES[@]}" || rc=$?
+          _PULSAR_SETUP_CONFIGURE=1 "$REPO_DIR/pulsar" topology configure "${REVIEW_CANDIDATES[@]}" || rc=$?
           [ "$rc" -ne 0 ] || return 90
           [ "$rc" = 125 ] || break
           candidates=("${REVIEW_CANDIDATES[@]}")
         done ;;
       4)
         # Configure shows a fresh proposal and asks before it saves.
-        _PULSAR_SETUP_CONFIGURE=1 "$0" configure || rc=$?
+        _PULSAR_SETUP_CONFIGURE=1 "$REPO_DIR/pulsar" topology configure || rc=$?
         [ "$rc" -ne 0 ] || return 90 ;;
       5) _UI_PAGER_LINES=0 page_output "Checking SSH identities…" "$REPO_DIR/scripts/topology-ssh-trust.sh" check || rc=$? ;;
-      6) "$REPO_DIR/scripts/topology-ssh-trust.sh" enroll || rc=$? ;;
+      6) "$REPO_DIR/pulsar" ssh-trust enroll || rc=$? ;;
       7)
         PULSAR_MENU_PARENT="$path › Run guided setup" "$0" setup || rc=$?
         [ "$rc" -ne 130 ] || return 130
@@ -370,7 +370,7 @@ INTRO
         # Standalone configure keeps exit 0 for a declined save. The menus
         # request a distinct cancellation result because file existence
         # cannot tell a save from a concurrent writer after a declined prompt.
-        if _PULSAR_SETUP_CONFIGURE=1 "$0" configure \
+        if _PULSAR_SETUP_CONFIGURE=1 "$REPO_DIR/pulsar" topology configure \
             "${setup_detect_flags[@]}" "${setup_configure_flags[@]}"; then
           break
         else
@@ -406,7 +406,7 @@ SAVED
     else
       rc=$?; [ "$rc" -ne 130 ] || exit 130
       echo 'SSH enrollment is missing or needs attention. Review the identities before confirming enrollment.'
-      "$REPO_DIR/scripts/topology-ssh-trust.sh" enroll || exit $?
+      "$REPO_DIR/pulsar" ssh-trust enroll || exit $?
       "$REPO_DIR/scripts/topology-ssh-trust.sh" check || exit $?
     fi
     if "$0" check; then

@@ -43,7 +43,7 @@ require_gum "the archive storage menu" \
 ui_keep_styles
 
 archive_cli() {
-  python3 -m model_library.configuration --repo-root "$CONFIG_ROOT" "$@"
+  "$STACK_ROOT/pulsar" configure archive-root "$@"
 }
 
 set_archive_location() {

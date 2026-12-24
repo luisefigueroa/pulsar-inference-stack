@@ -2,6 +2,12 @@
 # Internal TUI stop. Preview has no lock. Apply receives a fingerprint, never
 # a list to sweep. Only a fresh match under the lifecycle lock emits steps.
 set -euo pipefail
+# An executed menu action enters the request store before taking its lock.
+# A sourced call shares its caller's lifecycle context and functions.
+if [[ $1 = apply && ${BASH_SOURCE[0]} = "$0" ]]; then
+  shift
+  exec python3 "$(dirname "${BASH_SOURCE[0]}")/controller_jobs.py" _menu reviewed-stop "$@"
+fi
 # shellcheck source=lib.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
@@ -18,7 +24,7 @@ shift
 approved=()
 case "$mode" in
   preview) ;;
-  apply)
+  apply|reviewed-apply)
     [[ $1 =~ ^[a-f0-9]{64}$ ]] || die "Stop requires a reviewed service selection."
     approved=(--approved "$1")
     shift

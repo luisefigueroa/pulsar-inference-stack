@@ -1,5 +1,6 @@
 """The stack advertises public commands instead of private Python imports."""
 import hashlib
+import os
 import json
 from pathlib import Path
 import subprocess
@@ -258,7 +259,8 @@ class IntegrationContract(unittest.TestCase):
                                         'payload':golden['validate-soak']}))
             output=Path(temp)/'measurement.json'
             result=subprocess.run([str(ROOT/'pulsar'),'evidence','measurement','--operation','validate-soak',
-                '--input',str(path),'--out',str(output),'--json'],text=True,capture_output=True)
+                '--input',str(path),'--out',str(output),'--json'],text=True,capture_output=True,
+                env=dict(os.environ, PULSAR_SELFTEST='1', PULSAR_JOB_TEST_ROOT=temp))
             self.assertEqual(result.returncode,0,result.stderr+result.stdout)
             self.assertEqual(json.loads(output.read_text()),golden)
 

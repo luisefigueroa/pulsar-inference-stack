@@ -572,6 +572,7 @@ class GuardTransport(unittest.TestCase):
         for name in ('guarded-serving.sh', 'container_runtime.py', 'node-bundle.py',
                      'model-library-common.sh', 'resource_sample.py', 'service_state.py',
                      'public_cli.py', 'document_cli.py', 'terminal_format.py', 'spec_selector.py',
+                     'controller_jobs.py', 'job_store.py', 'job_request.py',
                      'check_publishable_privacy.py'):
             shutil.copyfile(ROOT/'scripts'/name,self.root/'scripts'/name)
         with (self.root/'scripts/resource_sample.py').open('a') as stream:
@@ -601,7 +602,8 @@ resolve_single_node_placement() {
         (self.root/'docker-state').mkdir()
         self.env = {**os.environ, 'PYTHONPATH': str(self.root),
                     'PULSAR_TEST_DOCKER_STATE': str(self.root/'docker-state'), 'PYTHONDONTWRITEBYTECODE': '1',
-                    'PULSAR_MODEL_LIBRARY_DIR': str(self.root/'state')}
+                    'PULSAR_MODEL_LIBRARY_DIR': str(self.root/'state'),
+                    'PULSAR_SELFTEST': '1', 'PULSAR_JOB_TEST_ROOT': str(self.root)}
         for key in ('BASH_ENV', 'PULSAR_VERIFICATION_OWNER', 'PULSAR_VERIFICATION_REPORT', 'PULSAR_VERIFICATION_REPORT_FD'):
             self.env.pop(key, None)
         with (self.root/'scripts/lib.sh').open('a') as f:
@@ -1006,6 +1008,53 @@ list_managed_container_ids_remote() { :; }
             self.assertFalse((output/'controller.json').exists())
             self.assertFalse((output/'execute').exists())
         self.assertFalse(Store(self.env['PULSAR_MODEL_LIBRARY_DIR']).records('services'))
+
+    def wait_job(self, condition):
+        deadline = time.monotonic() + 30
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, 'guarded job did not reach the expected state')
+            time.sleep(.1)
+
+    def test_detached_job_owns_trial_until_exact_stop(self):
+        process = self.public_run('--detach', '--json')
+        out, err = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 0, err)
+        key = json.loads(out)['result']['job_id']
+        self.wait_job(lambda: all((self.root/f'docker-state/guard-{rank}').exists() for rank in range(self.ranks)))
+        plan = json.loads((self.output/'active-plan.json').read_text())
+        controller.stop(self.output, plan['guard_run_id'])
+        result = subprocess.run(['bash', str(self.root/'pulsar'), 'job', 'follow', key, '--json'],
+                                env=self.env, cwd=self.root, timeout=30, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+        self.assertEqual(json.loads(result.stdout)['result']['status'], 'stopped')
+        self.assertFalse(list((self.root/'docker-state').glob('guard-*')))
+
+    def test_detached_job_death_stops_the_trial(self):
+        from scripts import job_store
+        process = self.public_run('--detach', '--json')
+        out, err = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 0, err)
+        key = json.loads(out)['result']['job_id']
+        self.wait_job(lambda: all((self.root/f'docker-state/guard-{rank}').exists() for rank in range(self.ranks)))
+        store = job_store.Store(self.root)
+        owner = store.inspect(key)['owner']
+        self.assertTrue(job_store.alive(owner))
+        os.kill(owner[1], signal.SIGKILL)
+        self.wait_job(lambda: not list((self.root/'docker-state').glob('guard-*')))
+        self.assertEqual(store.inspect(key)['state'], 'unknown')
+
+    def test_bound_guard_stops_after_submitting_process_dies(self):
+        from scripts import job_store
+        key = job_store.request_id()
+        process = self.public_run('--detach', '--bind-client', '--request-id', key, '--json')
+        self.processes.append(process)
+        self.wait_started(process)
+        process.kill()
+        process.wait(timeout=5)
+        store = job_store.Store(self.root)
+        self.wait_job(lambda: store.inspect(key)['state'] not in job_store.ACTIVE)
+        self.assertEqual(store.inspect(key)['exit_status'], 143)
+        self.assertFalse(list((self.root/'docker-state').glob('guard-*')))
 
     def test_controller_sigkill_cancels_owned_node_workers(self):
         p=self.start();self.wait_started(p);p.kill();p.wait(timeout=5)

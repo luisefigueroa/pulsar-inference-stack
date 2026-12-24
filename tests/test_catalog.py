@@ -809,7 +809,7 @@ raise SystemExit(rc)
             (self.repo / "releases" / f"{extra['spec_id']}.json").write_bytes(pretty_json_bytes(extra))
         shell_root = self.root / "shell"; scripts = shell_root / "scripts"; scripts.mkdir(parents=True)
         shutil.copyfile(ROOT / "scripts/model-storage.sh", scripts / "model-storage.sh")
-        for name in ("with-connect-card.sh", "connect_card.py", "service-check.sh"):
+        for name in ("with-connect-card.sh", "connect_card.py", "service-check.sh", "controller_jobs.py"):
             shutil.copy(ROOT / "scripts" / name, scripts / name)
         nodes = nodes or {"fixture-node": "fixture-host"}
         (scripts / "lib.sh").write_text(

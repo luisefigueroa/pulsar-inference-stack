@@ -137,6 +137,7 @@ ssh_node() {{
 
         # Start and weight checks must use only this test's library and locks.
         self.env['PULSAR_SELFTEST'] = '1'
+        self.env['PULSAR_JOB_TEST_ROOT'] = str(self.root)
         self.env['PULSAR_COLD_STORAGE_TEST_DOTENV'] = str(self.root / 'absent-env')
         self.env['PULSAR_MODEL_LIBRARY_DIR'] = str(self.root / 'diagnostic-library')
         self.env.pop('PULSAR_MODEL_LIBRARY_LOCK_FILE', None)

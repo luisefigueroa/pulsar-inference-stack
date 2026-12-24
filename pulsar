@@ -56,6 +56,26 @@ case "$command" in
     fi
     ;;
 esac
+# The controller owns each changing call, including non-envelope commands.
+# Other reads keep their existing dispatcher and do not open the request index.
+case "$command ${1:-} ${2:-}" in
+  "model --json "*|"guarded --json "*|"evidence --json "*|"image --json "*|"model archive --json")
+    exec python3 "$REPO_DIR/scripts/controller_jobs.py" "$command" "$@" ;;
+  "job "*|"start "*|"stop "*|"guarded run "*|"guarded stop "*|"guarded reconcile "*|\
+  "evidence measurement "*|"evidence evaluate "*|"image stage "*|"models check "*|\
+  "model acquire "*|"model prepare "*|"model restore "*|"model archive create"|\
+  "model check "*|"model pin "*|"model unpin "*|"model move "*|"model purge "*|"model remove "*|\
+  "topology setup "*|"topology configure "*|"topology forget "*|"ssh-trust enroll "*|\
+  "configure archive-root set"|"configure archive-root disable")
+    exec python3 "$REPO_DIR/scripts/controller_jobs.py" "$command" "$@" ;;
+  "model "*|"observe "*)
+    for option in "$@"; do
+      case "$option" in
+        --detach|--bind-client|--request-id)
+          exec python3 "$REPO_DIR/scripts/controller_jobs.py" "$command" "$@" ;;
+      esac
+    done ;;
+esac
 case "$command" in
   start|stop|status|model)
     exec python3 "$REPO_DIR/scripts/public_cli.py" "$command" "$@"

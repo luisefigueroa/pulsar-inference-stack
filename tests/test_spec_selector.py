@@ -104,6 +104,11 @@ class SpecSelector(unittest.TestCase):
     def test_dispatcher_replaces_only_the_spec_argument(self):
         shell = self.root / "shell"
         (shell / "scripts").mkdir(parents=True)
+        # Keep the real request boundary in front of the stubbed Start command.
+        for package in ("model_library", "release_spec"):
+            (shell / package).symlink_to(ROOT / package, target_is_directory=True)
+        for helper in ("controller_jobs.py", "job_store.py", "job_request.py", "document_cli.py"):
+            shutil.copyfile(ROOT / "scripts" / helper, shell / "scripts" / helper)
         shutil.copytree(self.root / "releases", shell / "releases")
         shutil.copyfile(ROOT / "pulsar", shell / "pulsar")
         (shell / "pulsar").chmod(0o755)

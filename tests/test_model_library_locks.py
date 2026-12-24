@@ -1,4 +1,5 @@
 """A busy model library names the command holding it; launch releases its locks."""
+import json
 import os
 from pathlib import Path
 import shlex
@@ -54,6 +55,41 @@ class ModelLibraryLocks(unittest.TestCase):
         # Check scripts report a busy library as a check that could not run.
         waiter = self.run_library("acquire_model_library_lifecycle_lock shared", PULSAR_LOCK_BUSY_EXIT="3")
         self.assertEqual(waiter.returncode, 3)
+
+    def test_controller_records_omit_the_lock_holder_but_foreground_output_names_it(self):
+        from scripts.job_store import Store, request_id
+
+        self.hold_as_command("acquire_model_library_lifecycle_lock exclusive; echo held; exec sleep 60")
+        env = dict(self.env, PULSAR_SELFTEST="1", PULSAR_JOB_TEST_ROOT=self.temp.name,
+                   PULSAR_DOCKER="/bin/false", PULSAR_SSH="/bin/false",
+                   PULSAR_COLD_STORAGE_TEST_DOTENV=str(self.state / "absent"))
+
+        def invoke(*args, status):
+            result = subprocess.run([str(ROOT / "pulsar"), *args, "--json"], env=env,
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, status, result.stdout+result.stderr)
+            return json.loads(result.stdout)
+
+        for detached in (False, True):
+            key = request_id()
+            args = ["start", "a"*64, "--request-id", key]
+            if detached:
+                invoke(*args, "--detach", status=0)
+            else:
+                foreground = invoke(*args, status=1)
+                self.assertIn(PREPARE, foreground["error"]["message"])
+            saved = invoke("job", "follow", key, status=1)
+            self.assertEqual(saved["error"]["code"], "prerequisite_failed")
+            self.assertIn("the model library is busy", saved["error"]["message"])
+            self.assertNotIn(PREPARE, json.dumps(saved))
+            self.assertNotIn("139908cf23bb", json.dumps(saved))
+            if not detached:
+                self.assertEqual(invoke(*args, status=1), saved)
+        store = Store(self.temp.name)
+        self.assertEqual(len(store.log.read_text().splitlines()), 2)
+        for path in store.root.iterdir():
+            self.assertNotIn(b"139908cf23bb", path.read_bytes())
+            self.assertNotIn(b"pulsar model prepare", path.read_bytes())
 
     def test_a_process_left_behind_by_a_finished_command_is_named_as_such(self):
         holder = self.hold("acquire_model_library_hot_lock exclusive; echo held; exec sleep 60",

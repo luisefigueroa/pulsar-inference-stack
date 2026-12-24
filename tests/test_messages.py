@@ -60,7 +60,9 @@ class Prefixes(unittest.TestCase):
                 self.assertEqual(stream.getvalue(), expected)
 
     def test_start_verbose_tags_even_argument_errors(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
         result = subprocess.run([str(ROOT / "pulsar"), "start", "ab" * 32, "--verbose", "--bogus"],
+                                env=dict(os.environ, PULSAR_SELFTEST='1', PULSAR_JOB_TEST_ROOT=root),
                                 text=True, capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 2)
         self.assertIn("[up] error: unknown argument: --bogus", result.stderr)

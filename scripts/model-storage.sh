@@ -182,6 +182,14 @@ run_operation() {
   CATALOG_RAN=1
   # The outcome names the ./pulsar command equivalent to what ran.
   local -a command=("$@") context=()
+  # Keep the existing reviewed action and its raw output for the menu.
+  case "$1" in
+    "$REPO_DIR/scripts/down.sh") shift; set -- python3 "$REPO_DIR/scripts/controller_jobs.py" _menu stop "$@" ;;
+    "$REPO_DIR/scripts/model-library.sh")
+      if [ "$action" != verify ]; then
+        shift; set -- python3 "$REPO_DIR/scripts/controller_jobs.py" _menu model "$@"
+      fi ;;
+  esac
   [ "$BROWSE_PAGE" = 0 ] || context=(--browse)
   [ "$action" != check ] || result=$(mktemp)
   case "$action" in start|status) set -- "$REPO_DIR/scripts/with-connect-card.sh" "$@" ;; esac

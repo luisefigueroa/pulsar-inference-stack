@@ -533,7 +533,7 @@ def run_download_adapter(lock_fd, arguments, paths):
                           input=paths, pass_fds=(lock_fd,)).returncode
 
 
-def run_command(command, *, env=None, cwd=None):
+def run_command(command, *, env=None, cwd=None, accepted_cancellation=None):
     """Public-envelope child ownership; never invokes a service-stop command."""
     own_descendants()
     with cancellation_signals() as cancelled, tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
@@ -569,13 +569,17 @@ def run_command(command, *, env=None, cwd=None):
         states, diagnostic = worker_reports(stderr.read().decode(errors='replace'), prefix)
         if any(value not in ('confirmed','cancelled','peer_cancelled','failed') for value in states.values()):
             raise Cancelled('Stack command ended with unconfirmed worker cleanup', confirmed=False, diagnostic=diagnostic)
-        if 'cancelled' in states.values():
+        output = stdout.read().decode(errors='replace')
+        # A requested end of a bounded trial cancels its execute batch. Require
+        # a successful finalizer and its explicit cleanup proof. The unconfirmed
+        # and failed-worker checks still apply, as does caller cancellation.
+        if 'cancelled' in states.values() and not (
+                code == 0 and accepted_cancellation and accepted_cancellation(output)):
             raise Cancelled('Stack verification cancelled; tracked node workers reaped', diagnostic=diagnostic)
         if code == 0 and any(value in ('peer_cancelled','failed') for value in states.values()):
             code = 2
             diagnostic = diagnostic or 'Stack verification did not cover the complete prepared set'
-        return subprocess.CompletedProcess(command, code, stdout.read().decode(errors='replace'),
-                                           diagnostic)
+        return subprocess.CompletedProcess(command, code, output, diagnostic)
 
 
 def main():

@@ -11,6 +11,7 @@ tests/support/ssh_containers.py says what a run creates and removes.
 """
 import json
 from pathlib import Path
+import shlex
 import tempfile
 import time
 import unittest
@@ -290,3 +291,113 @@ class ControlsCheckThemselves(Scenario):
         self.assertEqual(set(nodes.observe_all().values()), {ANSWERS})
         self.assertNotEqual(held.wait(timeout=30), 0)
         self.assertEqual(nodes.on(3, 'pgrep', '-u', 'pulsar', '-f', 'docker info', check=False).stdout, '')
+
+
+class ControllerJobs(Scenario):
+    """Kill the client-to-controller session, independently of node transport."""
+
+    def setUp(self):
+        from scripts.job_store import request_id
+        from tests.support.ssh_containers import UID, archive
+        from tests.test_controller_jobs import COPY, LAUNCH, SPEC
+        from tests.test_serving_guard import GuardTransport
+        super().setUp()
+        nodes.load(self.cluster)
+        # Use the same real controller and supervised CPU-only guard as local
+        # tests. The model, Docker operations and Start script stay synthetic.
+        guard = GuardTransport()
+        self.addCleanup(guard.doCleanups)
+        guard.setUp()
+        guard.select_ranks(1)
+        self.site = f'{STATE}/job-site'
+        self.key = request_id()
+        self.spec = SPEC
+        self.guarded = ['guarded', 'run', '--spec-id', guard.spec_id, '--spec-file', 'guard-spec.json',
+                        '--output-dir', 'run', '--yes']
+        entries = {self.site: (None, 0o700, UID)}
+        for path in sorted(guard.root.rglob('*')):
+            if '__pycache__' in path.parts:
+                continue
+            name = f'{self.site}/{path.relative_to(guard.root)}'
+            entries[name] = (None if path.is_dir() else path.read_bytes(), 0o700, UID)
+        entries[f'{self.site}/scripts/model-library.sh'] = (COPY, 0o700, UID)
+        for helper in ('start_checks.py', 'start_blockers.py'):
+            source = Path(__file__).resolve().parents[1] / 'scripts' / helper
+            entries[f'{self.site}/scripts/{helper}'] = (source.read_bytes(), 0o600, UID)
+        # Guarded preflight supplies a plan output. Ordinary Start receives
+        # the held launch double, so a duplicate would leave a second marker.
+        preflight = (guard.root/'scripts/up.sh').read_text()
+        script = 'if [ -n "${PULSAR_LAUNCH_PLAN_OUT:-}" ]; then\n' + preflight + 'exit $?\nfi\n' + LAUNCH
+        entries[f'{self.site}/scripts/up.sh'] = (script, 0o700, UID)
+        nodes.docker('cp', '-', f'{nodes.ids[1]}:/', data=archive(entries))
+        self.setup = (f'cd {self.site} && export PULSAR_TEST_DOCKER_STATE={self.site}/docker-state '
+                      f'PULSAR_MODEL_LIBRARY_DIR={self.site}/state PULSAR_TEST_PLAN_SOURCE={self.site}/fixture-plan.json '
+                      'HF_TOKEN=synthetic-private-value && ')
+
+    def submit(self, args, *, bound=False):
+        options = ['--bind-client'] if bound else []
+        submit = shlex.join(['./pulsar', *args, '--detach', *options, '--request-id', self.key, '--json'])
+        command = self.setup + submit
+        if not bound:
+            # Retain the SSH session while the client waits for the operation.
+            command += f' && exec ./pulsar job follow {self.key} --json'
+        return self.background(nodes.start(4, 'ssh', 'node-1', command))
+
+    def client(self, *args, status=0):
+        result = nodes.on(4, 'ssh', 'node-1', self.setup + shlex.join(['./pulsar', *args, '--json']),
+                          check=False, timeout=60)
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def wait_for_file(self, name, present=True):
+        deadline = time.monotonic() + 30
+        while (nodes.on(1, 'test', '-f', f'{self.site}/{name}', check=False).returncode == 0) != present:
+            self.assertLess(time.monotonic(), deadline, name)
+            time.sleep(.1)
+
+    def drop(self, client):
+        self.wait_for_session(4, 1, self.key)
+        nodes.kill_session(4, 1, self.key)
+        self.assertEqual(client.wait(timeout=20), 255)
+
+    def test_killed_client_during_copy_can_reattach(self):
+        args = ['model', 'prepare', self.spec, '--yes']
+        client = self.submit(args)
+        self.wait_for_file('staged')
+        self.drop(client)
+        self.assertEqual(self.client(*args, '--detach', '--request-id', self.key)['result']['job_id'], self.key)
+        nodes.on(1, 'touch', f'{self.site}/release')
+        self.assertTrue(self.client('job', 'follow', self.key)['result']['complete'])
+        self.assertEqual(nodes.on(1, 'cat', f'{self.site}/requests').stdout, 'requested\n')
+        self.assertEqual(nodes.on(1, 'cat', f'{self.site}/staged').stdout, 'firstsecond')
+        log = nodes.on(1, 'cat', f'{self.site}/.pulsar/controller-jobs/changes.jsonl').stdout
+        self.assertEqual(json.loads(log)['req_id'], self.key)
+        self.assertNotIn('synthetic-private-value', log)
+
+    def test_duplicate_start_and_cancel(self):
+        args = ['start', self.spec, '--detach', '--request-id', self.key]
+        self.client(*args)
+        self.wait_for_file('starts')
+        self.client(*args)
+        self.assertEqual(nodes.on(1, 'cat', f'{self.site}/starts').stdout, 'started\n')
+        self.client('job', 'cancel', self.key)
+        self.assertEqual(self.client('job', 'follow', self.key, status=143)['error']['code'], 'cancelled')
+
+    def test_guard_survives_client_loss_then_expires_on_owner_loss(self):
+        client = self.submit(self.guarded)
+        self.wait_for_file('docker-state/guard-0')
+        self.drop(client)
+        self.assertEqual(self.client('job', 'show', self.key)['result']['state'], 'running')
+        script = ('import os,signal,sys; from pathlib import Path; from scripts.job_store import Store,alive; '
+                  'owner = Store(Path.cwd()).inspect(sys.argv[1])["owner"]; assert alive(owner); '
+                  'os.kill(owner[1], signal.SIGKILL)')
+        nodes.on(1, 'sh', '-c', self.setup + shlex.join(['python3', '-c', script, self.key]))
+        self.wait_for_file('docker-state/guard-0', False)
+        self.assertEqual(self.client('job', 'follow', self.key, status=3)['error']['code'], 'check_incomplete')
+
+    def test_bound_guard_stops_on_client_loss(self):
+        client = self.submit(self.guarded, bound=True)
+        self.wait_for_file('docker-state/guard-0')
+        self.drop(client)
+        self.wait_for_file('docker-state/guard-0', False)
+        self.assertEqual(self.client('job', 'follow', self.key, status=143)['error']['code'], 'cancelled')

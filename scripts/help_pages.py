@@ -89,6 +89,10 @@ REFERENCE = [
          "Stop every Stack-managed service on all confirmed nodes; retain model files and pins."),
         ("pulsar inventory", "Inspect service ownership and current resource use; read-only."),
         ("pulsar inventory menu", "Select a running catalog service for live status or a confirmed stop.")]),
+    ("Controller jobs", [
+        ("pulsar job list", "List controller jobs. Use --detach to submit a long operation."),
+        ("pulsar job show|follow ID", "Inspect a job or wait for its final result."),
+        ("pulsar job cancel ID", "Request interruption. Check the final result for cleanup.")]),
     ("Contributors and integrations", [
         ("pulsar contract", "Show the versioned stack/workbench integration contract."),
         ("pulsar mcp", "Serve read-only tools to an agent harness over standard input and output; each tool "

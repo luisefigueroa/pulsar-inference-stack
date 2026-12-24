@@ -83,7 +83,8 @@ class Menu(Harness):
             'if [ "$*" = "configure archive-root menu" ]; then\n'
             '  exec bash "$ARCHIVE_EDITOR" menu\nfi\ncase ', 1))
         return dict(ARCHIVE_EDITOR=str(ROOT / "scripts/configure-archive.sh"),
-                    PULSAR_SETUP_ROOT=str(self.root), PULSAR_HOME_UI=str(self.root / "scripts/ui.sh"))
+                    PULSAR_SETUP_ROOT=str(self.root), PULSAR_HOME_UI=str(self.root / "scripts/ui.sh"),
+                    PULSAR_SELFTEST="1", PULSAR_JOB_TEST_ROOT=str(self.root))
 
     def storage_destination(self, name):
         # The real Storage screen writes one selection and exits with 20.

@@ -50,6 +50,7 @@ confirm() {
                 "PYTHONPATH": str(ROOT),
                 "PULSAR_HOME_UI": str(self.ui),
                 "PULSAR_SETUP_ROOT": str(self.root),
+                "PULSAR_SELFTEST": "1", "PULSAR_JOB_TEST_ROOT": str(self.root),
                 "ARCHIVE_PATH": str(path),
                 "CONFIRM_LOG": str(self.confirm_log),
                 "CONFIRM_RC": str(confirm_rc),

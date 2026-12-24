@@ -18,7 +18,9 @@ from scripts import document_cli, public_cli
 
 
 def pulsar(*args):
-    result = subprocess.run([str(ROOT / "pulsar"), *args, "--json"], text=True, capture_output=True)
+    with tempfile.TemporaryDirectory() as root:
+        result = subprocess.run([str(ROOT / "pulsar"), *args, "--json"], text=True, capture_output=True,
+                                env=dict(os.environ, PULSAR_SELFTEST='1', PULSAR_JOB_TEST_ROOT=root))
     return result.returncode, json.loads(result.stdout)
 
 
@@ -88,6 +90,7 @@ class ErrorCodes(unittest.TestCase):
             probe.chmod(0o755)
             env = {**os.environ, "PULSAR_SSH": str(probe), "PULSAR_DOCKER": str(probe),
                    "PULSAR_MODEL_LIBRARY_DIR": str(root / "library"),
+                   "PULSAR_SELFTEST": "1", "PULSAR_JOB_TEST_ROOT": temp,
                    "CLUSTER_TOPOLOGY_FILE": str(root / "absent-topology.json")}
             for args, detail in (((spec[:12],), f"{spec[:12]} matches {spec}"),
                                  ((absent,), f"{absent} is not a catalog spec ID; see ./pulsar models list --json"),
