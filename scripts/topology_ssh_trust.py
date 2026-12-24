@@ -292,6 +292,10 @@ def check_remote_endpoint(
     argv = [
         ssh_bin,
         "-vv",
+        "-o", "ControlMaster=no",
+        "-o", "ControlPath=none",
+        "-o", "ControlPersist=no",
+        "-o", "ForwardAgent=no",
         "-F",
         str(config_path),
         "-o",

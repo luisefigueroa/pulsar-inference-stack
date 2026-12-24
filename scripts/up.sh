@@ -909,7 +909,7 @@ else
   [ "$SINGLE_NODE_REMOTE" != 1 ] || state_host="$SINGLE_NODE_SSH_HOST"
   service_logs() {
     if [ "$SINGLE_NODE_REMOTE" = 1 ]; then
-      "$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$SINGLE_NODE_SSH_HOST" "$(shell_join_q docker logs --tail "$1" "$CONTAINER")" >&2 || true
+      ssh_management "$SINGLE_NODE_SSH_HOST" "$(shell_join_q docker logs --tail "$1" "$CONTAINER")" >&2 || true
     else
       "$PULSAR_DOCKER" logs --tail "$1" "$CONTAINER" >&2 || true
     fi
@@ -976,7 +976,7 @@ if [ "$SERVING_ENGINE" != flare ]; then
     fi
     error_line "the test completion failed ($smoke_detail); the service is still running; last logs:"
     if [ "$NODES" -gt 1 ] && [ "$FIRST_INDEX" != 0 ]; then
-      "$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "${CLUSTER_NODE_SSH_HOSTS[$FIRST_INDEX]}" \
+      ssh_management "${CLUSTER_NODE_SSH_HOSTS[$FIRST_INDEX]}" \
         "$(shell_join_q docker logs --tail 80 "$CONTAINER")" >&2 || true
     elif [ "$NODES" -gt 1 ]; then
       "$PULSAR_DOCKER" logs --tail 80 "$CONTAINER" >&2 || true

@@ -130,6 +130,7 @@ PY
 # ---------------------------------------------------------------------------
 collect_live_snapshot() (
   local dir rank host name rc
+  local -a SSH_NODE_COMMAND=()
   dir=$(mktemp -d "${TMPDIR:-/tmp}/pulsar-inventory.XXXXXX") || return 1
   trap 'rm -rf -- "$dir"' EXIT
   build_profile_catalog_json >"$dir/profiles.json" || return 1
@@ -144,7 +145,8 @@ collect_live_snapshot() (
         >"$dir/$rank.json" || return 1
     else
       if [[ $rank == 1 ]]; then name=worker; else name=rank-$rank; fi
-      "$INVENTORY_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host" "python3 -" \
+      ssh_management_command "$host" "$INVENTORY_SSH" || return $?
+      "${SSH_NODE_COMMAND[@]}" "python3 -" \
         <"$REPO_DIR/scripts/inventory_node.py" >"$dir/$rank.json" 2>/dev/null || rc=$?
     fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$rank" "$name" "${CLUSTER_NODE_HOSTNAMES[$rank]}" \
