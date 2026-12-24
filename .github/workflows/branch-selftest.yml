@@ -6,11 +6,6 @@ on:
       - 'integration/**'
 permissions:
   contents: read
-# Queue rather than cancel so an older re-run cannot cancel the latest push
-# on main or an integration branch.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
 jobs:
   suite:
     uses: ./.github/workflows/selftest-suite.yml

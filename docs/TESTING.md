@@ -102,8 +102,8 @@ under its own `branch-selftest` check so it never overrides the required PR
 `selftest` check. The `selftest` job passes only when the checks, every
 shard and `ssh-containers` passed; it is the check the `main` and integration
 rulesets require, so keep its name. The separate Branch privacy workflow runs on branch pushes. A new push to a pull request cancels the run
-for its previous commit; `Branch selftest` and manual dispatches queue rather
-than cancelling an in-progress run. Workflow enablement is an operator setting, separate
+for its previous commit; `Branch selftest` and manual dispatches run
+independently so an older re-run never cancels a newer commit. Workflow enablement is an operator setting, separate
 from these event rules.
 
 The third kind, `ssh-containers`, runs the
