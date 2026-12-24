@@ -34,7 +34,8 @@ usage: pulsar inventory [--json] [--verbose] [--from-fixture path]
 
   Read-only inventory of Docker containers on this node and every other
   confirmed cluster node. Reports ownership, safe_to_stop, MemAvailable, and
-  best-effort GPU/unified memory via nvidia-smi + docker top (never docker stats).
+  best-effort GPU/unified memory via nvidia-smi and Docker process lists.
+  Set PULSAR_INVENTORY_DOCKER_CLI=1 to use the Docker CLI on every node.
 
   --json            machine-readable output (schema_version=1; full inventory)
   --verbose         human mode: show every inactive unknown/legacy container
@@ -129,7 +130,11 @@ PY
 # Rank order and identity come from the confirmed topology on this controller.
 # ---------------------------------------------------------------------------
 collect_live_snapshot() (
-  local dir rank host name rc
+  local dir rank host name rc remote_probe="python3 -"
+  if [[ ${PULSAR_INVENTORY_DOCKER_CLI:-} == 1 ]]; then
+    remote_probe="PULSAR_INVENTORY_DOCKER_CLI=1 python3 -"
+  fi
+  local -a SSH_NODE_COMMAND=()
   dir=$(mktemp -d "${TMPDIR:-/tmp}/pulsar-inventory.XXXXXX") || return 1
   trap 'rm -rf -- "$dir"' EXIT
   build_profile_catalog_json >"$dir/profiles.json" || return 1
@@ -144,7 +149,8 @@ collect_live_snapshot() (
         >"$dir/$rank.json" || return 1
     else
       if [[ $rank == 1 ]]; then name=worker; else name=rank-$rank; fi
-      "$INVENTORY_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host" "python3 -" \
+      ssh_management_command "$host" "$INVENTORY_SSH" || return $?
+      "${SSH_NODE_COMMAND[@]}" "$remote_probe" \
         <"$REPO_DIR/scripts/inventory_node.py" >"$dir/$rank.json" 2>/dev/null || rc=$?
     fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$rank" "$name" "${CLUSTER_NODE_HOSTNAMES[$rank]}" \

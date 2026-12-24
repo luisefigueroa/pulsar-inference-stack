@@ -72,7 +72,7 @@ node_exec() {
     bash -c "$1"
   else
     local host="${CLUSTER_NODE_SSH_HOSTS[$rank]}"
-    "$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host" "$1"
+    ssh_management "$host" "$1"
   fi
 }
 
