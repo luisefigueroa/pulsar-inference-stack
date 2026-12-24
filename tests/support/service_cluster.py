@@ -325,13 +325,13 @@ if node in os.environ.get("SERVICE_UNREACHABLE", "").split(","):
     print(f"ssh: connect to host {alias} port 22: Connection timed out", file=sys.stderr)
     sys.exit(255)
 command = args[-1]
-if command == "python3 -":
+if command in ("python3 -", "PULSAR_INVENTORY_DOCKER_CLI=1 python3 -"):
     if node == os.environ.get("SERVICE_TRUNCATED_INVENTORY"):
         sys.stdin.read()
         print('{"containers":')
         sys.exit(0)
     # Run the shipped node collector with this node's Docker, GPU and memory fixtures.
-    command = 'python3 - docker nvidia-smi "$SERVICE_FIXTURE/meminfo"'
+    command += ' docker nvidia-smi "$SERVICE_FIXTURE/meminfo"'
 if args[args.index("--") + 2:] == ["python3", "-"]:
     # The host versions an observation records, from the fixture.
     with open(os.path.join(root, "trace.log"), "a") as stream:
