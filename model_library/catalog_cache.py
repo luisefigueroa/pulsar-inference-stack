@@ -33,8 +33,18 @@ def cache_directory(repo: Path) -> Path:
     if redirected:
         root = Path(redirected)
     else:
-        base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
-        root = Path(base) / "pulsar" / "catalog"
+        xdg = os.environ.get("XDG_CACHE_HOME")
+        base = Path(xdg or os.environ.get("HOME", ""))
+        if not base.is_absolute() or ".." in base.parts:
+            raise StorageError("cache base must be absolute without parent traversal")
+        # Follow system aliases above the configured base only. The base
+        # itself and all created descendants retain the no-follow checks.
+        base = base.parent.resolve(strict=True) / base.name
+        if not xdg:
+            if not stat.S_ISDIR(base.lstat().st_mode):
+                raise StorageError("home must be an existing directory")
+            base = base / ".cache"
+        root = base / "pulsar" / "catalog"
     checkout = hashlib.sha256(os.fsencode(repo.absolute())).hexdigest()
     return ensure_directory(root / checkout)
 

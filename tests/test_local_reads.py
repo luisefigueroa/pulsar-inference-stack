@@ -137,6 +137,101 @@ class LocalReads(unittest.TestCase):
         self.assertTrue((self.root / "temporary").is_dir())
         self.assertFalse((self.root / "other").exists())
 
+    def test_dotenv_closed_standard_streams_and_binary_output(self):
+        self.checkout()
+        self.env["PATH"] = os.environ["PATH"]
+        self.dotenv.write_text('printf "site banner\\0XDG_CACHE_HOME\\0unexpected\\0\\0"\n'
+                               'bash -c \'printf "child banner\\0HOME\\0unexpected\\0\\0"\'\n')
+
+        def read(closures, mode):
+            return subprocess.run(["bash", "-c", 'exec "$@" ' + closures, "fixture",
+                                   str(self.repo / "pulsar"), "models", "list", "--json"],
+                                  env=dict(self.env, PULSAR_LOCAL_READS=mode),
+                                  cwd=self.root, capture_output=True, timeout=15)
+
+        for closures in (">&-", "<&- >&-", ">&- 2>&-", "<&- >&- 2>&-", "<&-", "2>&-", "<&- 2>&-", ""):
+            with self.subTest(closures=closures):
+                old, new = read(closures, "legacy"), read(closures, "")
+                self.assertEqual((new.returncode, new.stdout, new.stderr),
+                                 (old.returncode, old.stdout, old.stderr))
+                if ">&-" in closures.split():
+                    self.assertEqual(new.returncode, 1)
+                    self.assertFalse(self.cache.exists())
+                else:
+                    self.assertEqual(new.returncode, 0)
+                    self.assertTrue(new.stdout.startswith(b"site banner\0XDG_CACHE_HOME\0unexpected\0\0"
+                                                          b"child banner\0HOME\0unexpected\0\0"))
+                    self.assertTrue((self.cache / "pulsar/catalog").is_dir())
+
+    def test_invalid_settings_are_rejected_before_changing_directory(self):
+        from scripts import local_reads
+
+        path = self.root / "settings"
+        path.touch()
+        valid_directory = os.fsencode(self.root) + b"\n\0"
+        for data in (b"banner\n\0\0", valid_directory + b"HOME\0truncated\0",
+                     valid_directory + b"HOME\0one\0HOME\0two\0\0",
+                     valid_directory + b"UNEXPECTED\0value\0\0"):
+            def reply(*args, file_actions):
+                os.write(file_actions[0][1], data)
+                return 17
+
+            with self.subTest(data=data), patch.dict(os.environ, PULSAR_SELFTEST="1",
+                                                     PULSAR_COLD_STORAGE_TEST_DOTENV=str(path)), \
+                    patch.object(os, "posix_spawnp", side_effect=reply), \
+                    patch.object(os, "waitpid", return_value=(17, 0)), \
+                    patch.object(os, "chdir") as change, patch.object(sys, "stderr"):
+                self.assertEqual(local_reads.load_settings("models", ["list"]), 1)
+                change.assert_not_called()
+
+    def test_dotenv_home_selects_the_default_cache(self):
+        self.checkout()
+        process, site = self.root / "process", self.root / "site"
+        process.mkdir()
+        site.mkdir()
+        self.env.update(HOME=str(process), SITE_HOME=str(site))
+        self.dotenv.write_text('unset XDG_CACHE_HOME\nHOME="$SITE_HOME"\n')
+        self.compare("models", "list", "--json", warm=True)
+        self.assertTrue((site / ".cache/pulsar/catalog").is_dir())
+        self.assertFalse((process / ".cache").exists())
+        self.assertFalse(self.cache.exists())
+        self.dotenv.write_text('HOME="$SITE_HOME"\n')
+        self.compare("models", "list", "--json")
+        self.assertTrue((self.cache / "pulsar/catalog").is_dir())
+
+    def test_cache_accepts_only_ancestor_links_of_the_configured_base(self):
+        physical, alias = self.root / "physical", self.root / "alias"
+        physical.mkdir()
+        alias.symlink_to(physical, target_is_directory=True)
+        for key in ("HOME", "XDG_CACHE_HOME"):
+            base = physical / key
+            base.mkdir()
+            with self.subTest(key=key), patch.dict(os.environ, {"XDG_CACHE_HOME": "", key: str(alias / key)}), \
+                    patch.object(verify, "verify_spec", wraps=verify.verify_spec) as verify_call:
+                for _ in range(2):
+                    self.assertEqual(catalog_cache.SpecCache(self.repo).load(self.path), self.spec)
+                verify_call.assert_called_once()
+                cache = base / ".cache" if key == "HOME" else base
+                self.assertTrue((cache / "pulsar/catalog").is_dir())
+
+    def test_cache_does_not_follow_links_below_the_base_or_create_missing_homes(self):
+        redirect = self.root / "outside"
+        redirect.mkdir()
+        home = self.root / "home"
+        home.mkdir()
+        (home / ".cache").symlink_to(redirect, target_is_directory=True)
+        xdg = self.root / "xdg"
+        xdg.mkdir()
+        (xdg / "pulsar").symlink_to(redirect, target_is_directory=True)
+        absent = self.root / "absent"
+        for key, value in (("HOME", home), ("HOME", absent), ("XDG_CACHE_HOME", xdg),
+                           ("XDG_CACHE_HOME", absent / "cache"), ("XDG_CACHE_HOME", home / "../escaped")):
+            with self.subTest(value=value), patch.dict(os.environ, {"XDG_CACHE_HOME": "", key: str(value)}):
+                self.assertIsNone(catalog_cache.SpecCache(self.repo).root)
+        self.assertEqual(list(redirect.iterdir()), [])
+        self.assertFalse(absent.exists())
+        self.assertFalse((self.root / "escaped").exists())
+
     def test_cold_and_warm_catalog_and_fresh_saved_records(self):
         self.checkout()
         self.fixture.add_spec(historical=True)

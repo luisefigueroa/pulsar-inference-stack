@@ -17,8 +17,25 @@ SETTINGS = (
     "PULSAR_MODEL_LIBRARY_DIR", "MODEL_LIBRARY_DIR", "CLUSTER_TOPOLOGY_FILE",
     "PULSAR_COLD_ROOT", "PULSAR_PLATFORM", "PULSAR_PLATFORM_FILE",
     "PULSAR_COLOR", "PULSAR_VERBOSE", "PULSAR_ACCENT", "NO_COLOR", "TERM", "COLUMNS",
-    "XDG_CACHE_HOME",
+    "HOME", "XDG_CACHE_HOME",
 )
+
+
+def settings_pipe() -> tuple[int, int]:
+    """Reserve the read end's number for the child's settings output."""
+    reader, writer = os.pipe()
+    if reader < 3:
+        # A closed standard stream must stay closed in the shell. Both
+        # original pipe ends are close-on-exec, including a low writer.
+        import fcntl
+        try:
+            return fcntl.fcntl(reader, fcntl.F_DUPFD_CLOEXEC, 3), writer
+        except OSError:
+            os.close(writer)
+            raise
+        finally:
+            os.close(reader)
+    return reader, writer
 
 
 def load_settings(command: str, args: list[str]) -> int | None:
@@ -48,22 +65,25 @@ def load_settings(command: str, args: list[str]) -> int | None:
 set -euo pipefail
 REPO_DIR=$PWD
 _pulsar_env_file=$1
-_output_fd=$2
+readonly _pulsar_settings_fd=$2
 shift 2
 set -a
-. "$_pulsar_env_file" >&"$_output_fd"
+. "$_pulsar_env_file" {_pulsar_settings_fd}>&-
 set +a
-builtin pwd -P
-printf '\0'
-for name in ''' + " ".join(SETTINGS) + r'''; do
-    if [[ -v $name ]]; then printf '%s\0%s\0' "$name" "${!name}"; fi
-done
+{
+    builtin pwd -P
+    builtin printf '\0'
+    for name in ''' + " ".join(SETTINGS) + r'''; do
+        if [[ -v $name ]]; then builtin printf '%s\0%s\0' "$name" "${!name}"; fi
+    done
+    builtin printf '\0'
+} >&"$_pulsar_settings_fd"
 '''
-    reader, writer = os.pipe()
+    reader, writer = settings_pipe()
     with os.fdopen(reader, "rb") as pipe:
-        # Keep the original stdout during .env (also for any children it
-        # starts). Only the resulting directory and settings use the pipe.
-        actions = [(os.POSIX_SPAWN_DUP2, 1, reader), (os.POSIX_SPAWN_DUP2, writer, 1)]
+        # Leave all standard descriptors untouched. Close this private
+        # descriptor while evaluating .env, including for its children.
+        actions = [(os.POSIX_SPAWN_DUP2, writer, reader)]
         try:
             pid = os.posix_spawnp("bash", ["bash", "-c", script, str(program), str(path), str(reader), *args],
                                   {**os.environ, "PWD": str(ROOT)}, file_actions=actions)
@@ -77,10 +97,19 @@ done
     if status or not data:
         code = os.waitstatus_to_exitcode(status)
         return 128 - code if code < 0 else code
-    # Relative paths follow any directory change made by the site file.
-    directory, *parts = os.fsdecode(data).split("\0")[:-1]
-    os.chdir(directory.removesuffix("\n"))
-    values = dict(zip(parts[::2], parts[1::2]))
+    directory, *fields = os.fsdecode(data).split("\0")
+    names = fields[:-2:2]
+    if (not directory.startswith("/") or not directory.endswith("\n") or fields[-2:] != ["", ""]
+            or len(fields) % 2 or len(names) != len(set(names)) or not set(names) <= set(SETTINGS)):
+        print("error: incomplete site settings", file=sys.stderr)
+        return 1
+    # Relative settings follow any directory change made by the site file.
+    try:
+        os.chdir(directory.removesuffix("\n"))
+    except OSError as exc:
+        print(f"error: cannot access site directory: {exc.strerror}", file=sys.stderr)
+        return 1
+    values = dict(zip(names, fields[1:-2:2]))
     for name in SETTINGS:
         # The process value wins, even when explicitly empty.
         if name == "PULSAR_COLD_ROOT" and name in os.environ:
