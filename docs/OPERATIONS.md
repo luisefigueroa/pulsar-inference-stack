@@ -1405,6 +1405,10 @@ node's hostname. A multi-node service's nodes are listed in role order, each
 with its rank, and the first is marked `serves the API`, as in
 `spark-3 · rank 0, serves the API`. `inventory --json` keeps its own order.
 
+By default, `inventory` reads Docker through `/var/run/docker.sock` on each node.
+It uses the Docker CLI for custom connections, command overrides and unsupported API versions.
+To use the Docker CLI on every node, run `PULSAR_INVENTORY_DOCKER_CLI=1 ./pulsar inventory --json`.
+
 Open [Running services…](#running-services) and select a service.
 The card gives the machines, model and observed port with the age of the inventory.
 Pulsar checks that the inventory matches the launch record before offering
