@@ -608,6 +608,9 @@ Topology and SSH files stay private in the selected stack checkout. Host and
 fabric diagnostics are also available through `./pulsar doctor`. Catalog
 browsing works before topology is configured.
 
+Pulsar can reuse an enrolled SSH management connection for up to 60 idle
+seconds. Set `PULSAR_SSH_REUSE=0` to open a fresh connection for each call.
+
 ### Archive location
 
 A **home** is the complete local copy of one exact snapshot on a confirmed member. Serving
@@ -1561,6 +1564,8 @@ such as `hf`, counts for the program that started them.
 `scripts/benchmark_read_commands.py` runs the read commands many times and
 reports the median and the spread. It contacts every confirmed node and changes
 no saved record. Do not run it during a download, a preparation or a start.
+Each timed read command starts with no open benchmark connection. Separate
+empty-command measurements show the cost of reusing a connection.
 
 `scripts/measure-ssh-latency.sh TARGET` runs on the computer that you connect
 from, and needs no other file there. It compares an empty SSH command over a new
