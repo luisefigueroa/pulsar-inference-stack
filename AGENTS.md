@@ -31,6 +31,10 @@ manifests; benchmark reorganization does not relabel their historical results.
   and actual verification establish their identity. Reuse the shared schema.
 - `mcp_server/` owns the local MCP transport and read tool table. It calls the
   public CLI and imports no lifecycle code.
+- Run `models list`, `models show`, `topology show`, `contract` and `help`
+  in one Python process per command. Do not load shell libraries for these reads.
+  Only `models list` and `models show` may reuse cached spec verification.
+  Recheck every change under its required lock without using the cache.
 - Reuse `scripts/lib.sh` and shared adapters for confirmed node identity,
   management SSH, rank placement, and ownership. Keep control traffic, model
   transfer, and inference traffic distinct. Never infer serving geometry from

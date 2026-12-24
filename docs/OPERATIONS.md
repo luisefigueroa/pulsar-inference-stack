@@ -651,6 +651,13 @@ Pulsar lists verified specs in `releases/` whose filenames match their complete 
 State, review and measurements do not control membership or serving.
 A local `--spec-file` selection leaves the catalog unchanged.
 
+`models list` and `models show` can reuse spec verification from a private
+cache for this checkout. Pulsar stores it under `$XDG_CACHE_HOME/pulsar/catalog/`
+or `~/.cache/pulsar/catalog/` by default. An edit to a spec forces a new
+verification. Each command reads saved records again. Commands that change
+state ignore the cache. Set `PULSAR_LOCAL_READS=legacy` in the process
+environment to use the previous dispatcher for these commands and `topology show`.
+
 Commands typed by a person accept a unique catalog spec ID prefix of at least
 12 characters, as `models list` shows it, and print the complete ID they
 selected. An ambiguous or unknown prefix fails and names the matching IDs.

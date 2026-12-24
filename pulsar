@@ -44,6 +44,18 @@ if [[ $command == flare && ${1:-} == check ]]; then
     REPO_DIR=$dispatcher_root
   fi
 fi
+# These commands read saved data only. Resolve human spec IDs in the same
+# process. Leave topology usage and invalid options to its existing handler.
+if [[ ${PULSAR_LOCAL_READS:-} != legacy ]]; then
+  case "$command/${1:-}" in
+    models/list|models/show)
+      exec python3 "$REPO_DIR/scripts/local_reads.py" "$command" "$@" ;;
+    topology/show)
+      case "${*:2}" in
+        ""|--json) exec python3 "$REPO_DIR/scripts/local_reads.py" "$command" "$@" ;;
+      esac ;;
+  esac
+fi
 case "$command" in
   start|stop|status|model|models|logs|flare|image)
     # Human mode accepts a unique shortened catalog spec ID and prints the

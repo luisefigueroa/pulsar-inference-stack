@@ -65,6 +65,7 @@ REDIRECTED = {ssh_control.BENCHMARK_DIR: "ssh",
               "PULSAR_SERVICE_INVENTORY_FILE": "service-inventory.json",
               "PULSAR_STORAGE_BUDGET_FILE": "storage-budget.json",
               "PULSAR_MODEL_LIBRARY_LOCK_FILE": "lifecycle.lock",
+              "_PULSAR_CATALOG_CACHE_DIR": "catalog-cache",
               "PULSAR_MODEL_LIBRARY_HOT_LOCK_FILE": "hot.lock"}
 # Name, arguments of ./pulsar, and the exit statuses of a complete run. doctor
 # exits 1 when it finds a problem, after the same checks.
@@ -417,7 +418,7 @@ def measure(case: Case, env: dict[str, str], trace: Path | None = None) -> float
     """One run; its time is kept only when the command did all its work. TRACE is a new file for this run."""
     if case.menu:
         # Home reads the saved records, and writes none: it needs the real ones.
-        saved = set(REDIRECTED) - {ssh_control.BENCHMARK_DIR}
+        saved = set(REDIRECTED) - {ssh_control.BENCHMARK_DIR, "_PULSAR_CATALOG_CACHE_DIR"}
         env = {name: value for name, value in env.items() if name not in saved}
         env.update({name: os.environ[name] for name in saved if name in os.environ})
     if trace is not None:
@@ -658,7 +659,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.save:
             saved = os.open(args.save, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with tempfile.TemporaryDirectory(dir="/tmp", prefix="pulsar-benchmark.") as work:
+        # Resolve only the system root before creating the private directory.
+        # Catalog receipts and SSH sockets reject links in redirected paths.
+        with tempfile.TemporaryDirectory(dir=ssh_control.benchmark_root(), prefix="pulsar-benchmark.") as work:
             result = benchmark(args, Path(work))
     except (BenchmarkError, OSError) as exc:
         reason = exc.strerror if isinstance(exc, OSError) else exc

@@ -9,6 +9,9 @@ import json
 from pathlib import Path
 import sys
 
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 import topology_manifest as manifest
 from terminal_format import TerminalWriter
 
@@ -413,7 +416,7 @@ def render_summary(document, now=None):
     field("SSH trust", trust)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=("show", "check", "discovery", "changes", "summary",
                                               "notice", "notice-saved", "untrusted"))
@@ -425,7 +428,7 @@ def main():
     parser.add_argument("--remove-missing", action="store_true",
                         help="discovery: confirmed members that did not answer may be left out")
     parser.add_argument("--json", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.operation == "untrusted":
         # PATH is the saved membership, or a path that does not exist before
         # first use; one address per line that SSH here does not trust.

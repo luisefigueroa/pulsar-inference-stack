@@ -21,7 +21,7 @@ def option(args, key):
 
 class Management(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp")))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=control.benchmark_root())))
         self.fixture = Fixture(self.root, nodes=3)
         self.env = {control.BENCHMARK_DIR: str(self.root / "sockets")}
         self.node = self.fixture.topology["nodes"][1]
@@ -82,6 +82,24 @@ class Management(unittest.TestCase):
                       "StrictHostKeyChecking=yes", "ProxyJump=none", "UpdateHostKeys=no"):
             self.assertLess(args.index(value), args.index("-F"))
         self.assertEqual(option(args, "ControlPath"), self.path())
+
+    def test_benchmark_follows_only_the_system_temporary_root_alias(self):
+        physical, alias = self.root / "t", self.root / "alias"
+        physical.mkdir()
+        alias.symlink_to(physical, target_is_directory=True)
+        work = physical / "run"
+        work.mkdir(mode=0o700)
+        with mock.patch.object(control, "BENCHMARK_ROOT", alias):
+            selected = {control.BENCHMARK_DIR: str(work / "ssh")}
+            self.assertEqual(Path(self.path(env=selected)).parent, work / "ssh")
+            # An override outside this run cannot select the operator's socket.
+            self.fresh(self.command())
+            (physical / "link").symlink_to(work, target_is_directory=True)
+            (work / "link").symlink_to(work / "ssh", target_is_directory=True)
+            for unsafe in (physical / "link/ssh", work / "link"):
+                self.fresh(self.command(env={control.BENCHMARK_DIR: str(unsafe)}))
+            work.chmod(0o755)
+            self.fresh(self.command(env=selected))
 
     def test_trust_config_endpoint_and_identity_changes_do_not_reuse(self):
         original = self.path()

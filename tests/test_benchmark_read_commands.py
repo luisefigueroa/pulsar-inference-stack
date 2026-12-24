@@ -43,6 +43,9 @@ class OnTheClusterDoubles(unittest.TestCase):
         cluster.env.update(PULSAR_HOME_ROOT=str(cluster.root / "homes"), PULSAR_HOT_ROOT=str(cluster.root / "views"))
         (cluster.root / "model-library/hot.lock").write_text("")
         cls.logs = {str(cluster.root / name) for name in ("docker-calls.jsonl", "ssh-calls.jsonl", "trace.log")}
+        # A normal list may cache verification. A benchmark must keep even
+        # its warm-up and subsequent hits out of the operator's cache.
+        cluster.env["XDG_CACHE_HOME"] = str(root / "user-cache")
         cls.before = files(root)
         cls.checkout = files(ROOT / ".pulsar") if (ROOT / ".pulsar").exists() else {}
         # doctor asks the Hugging Face Hub, which a test must not reach.
@@ -72,6 +75,7 @@ class OnTheClusterDoubles(unittest.TestCase):
                    if self.before.get(name) != self.after.get(name)}
         self.assertEqual(changed - self.logs, set())
         self.assertEqual(files(ROOT / ".pulsar") if (ROOT / ".pulsar").exists() else {}, self.checkout)
+        self.assertFalse((Path(self.temp.name) / "user-cache" / "pulsar" / "catalog").exists())
 
     def test_docker_is_only_read(self):
         for _, args in self.cluster.calls()["docker"]:
@@ -108,6 +112,50 @@ class Refusals(unittest.TestCase):
             self.assertEqual(self.run_main("--save", str(path))[0], 2)
             self.assertEqual(path.read_text(), "mine")
 
+    def test_private_cache_and_sockets_use_the_physical_temporary_root(self):
+        from model_library.catalog_cache import SpecCache
+        from release_spec import verify
+        from tests.test_catalog import Catalog
+
+        fixture = Catalog()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        spec = fixture.add_spec()
+        source = fixture.repo / "releases" / f"{spec['spec_id']}.json"
+        physical = fixture.root.resolve() / "tmp"
+        physical.mkdir()
+        alias = fixture.root / "alias"
+        alias.symlink_to(physical, target_is_directory=True)
+        operator = fixture.root / "operator"
+
+        def inspect_run(args, work, env, sockets):
+            self.assertEqual(work.parent, physical)
+            self.assertEqual(benchmark.ssh_control._directory(env), sockets)
+            self.assertEqual(sockets, work / "ssh")
+            self.assertEqual(Path(env["_PULSAR_CATALOG_CACHE_DIR"]), work / "catalog-cache")
+            with mock.patch.dict(os.environ, env), mock.patch.object(verify, "verify_spec",
+                                                                    wraps=verify.verify_spec) as check:
+                for _ in range(2):
+                    self.assertEqual(SpecCache(fixture.repo).load(source), spec)
+                check.assert_called_once()
+                # A link created below the run directory is still unsafe.
+                link = work / "linked"
+                link.symlink_to(operator, target_is_directory=True)
+                os.environ["_PULSAR_CATALOG_CACHE_DIR"] = str(link)
+                self.assertIsNone(SpecCache(fixture.repo).root)
+            return {"commands": []}
+
+        operator.mkdir()
+        for root in (physical, alias):
+            with self.subTest(root=root), mock.patch.object(benchmark.ssh_control, "BENCHMARK_ROOT", root), \
+                    mock.patch.dict(os.environ, XDG_CACHE_HOME=str(operator)), \
+                    mock.patch.object(benchmark, "run_cases", side_effect=inspect_run) as run:
+                code, _, err = self.run_main("--only", "models-list", "--json")
+                self.assertEqual(code, 0, err)
+                run.assert_called_once()
+                self.assertEqual(list(physical.iterdir()), [])
+                self.assertEqual(list(operator.iterdir()), [])
+
     def blocker(self, info, code=0, located=None):
         """What stands against status when the preview of its model files is INFO."""
         located = located or {"selected_spec": {}, "ranks": [{"node_id": "n0"}, {"node_id": "n1"}]}
@@ -132,7 +180,7 @@ class Refusals(unittest.TestCase):
 
 class SharedConnections(unittest.TestCase):
     def setUp(self):
-        self.work = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp")))
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory(dir=benchmark.ssh_control.benchmark_root())))
         self.directory = self.work / "ssh"
         self.directory.mkdir(mode=0o700)
         self.socket = self.directory / ("a" * 40)
@@ -212,6 +260,20 @@ class SharedConnections(unittest.TestCase):
 
 
 class Measuring(unittest.TestCase):
+    def test_home_keeps_the_private_cache_while_reading_the_real_records(self):
+        case = benchmark.Case("home", "home", ["pulsar"], menu=True)
+        env = {name: "temporary" for name in benchmark.REDIRECTED}
+        env[benchmark.ssh_control.BENCHMARK_DIR] = "private-sockets"
+        with mock.patch.dict(os.environ, _PULSAR_CATALOG_CACHE_DIR="operator-cache",
+                             _PULSAR_SSH_BENCHMARK_DIR="operator-sockets",
+                             PULSAR_SERVICE_INVENTORY_FILE="operator-record"), \
+                mock.patch.object(benchmark, "run_menu", return_value=(1, 0, b"")) as run:
+            benchmark.measure(case, env)
+        settings = run.call_args.args[1]
+        self.assertEqual(settings["_PULSAR_CATALOG_CACHE_DIR"], "temporary")
+        self.assertEqual(settings[benchmark.ssh_control.BENCHMARK_DIR], "private-sockets")
+        self.assertEqual(settings["PULSAR_SERVICE_INVENTORY_FILE"], "operator-record")
+
     def test_a_time_is_not_rounded_to_a_polling_step(self):
         # Popen.wait(timeout=...) would show 113 or 163 ms here.
         times = [benchmark.run_command(["sleep", "0.115"], dict(os.environ))[0] for _ in range(5)]
