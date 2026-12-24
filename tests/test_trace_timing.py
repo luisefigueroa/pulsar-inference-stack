@@ -200,6 +200,7 @@ python3 -c 'import os,signal; os.kill(os.getpid(), signal.SIGTERM)'; echo $?
         result = self.traced_shell("command -v docker; docker ps; echo $?", PATH=str(tools))
         self.assertEqual(result.stdout, "127\n")
         self.assertIn("command not found", result.stderr)
+        self.assert_cleaned()
 
     def test_a_command_inside_joins_the_open_trace(self):
         result = self.traced_shell('"$1/pulsar" help >/dev/null; echo $?')
