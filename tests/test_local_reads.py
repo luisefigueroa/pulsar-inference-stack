@@ -14,6 +14,7 @@ from tests import test_catalog
 from tests.support.topology_fixture import Fixture
 
 ROOT = Path(__file__).resolve().parents[1]
+CLOSED_STDOUT = (">&-", "<&- >&-", ">&- 2>&-", "<&- >&- 2>&-")
 
 
 class LocalReads(unittest.TestCase):
@@ -137,31 +138,55 @@ class LocalReads(unittest.TestCase):
         self.assertTrue((self.root / "temporary").is_dir())
         self.assertFalse((self.root / "other").exists())
 
-    def test_dotenv_closed_standard_streams_and_binary_output(self):
-        self.checkout()
-        self.env["PATH"] = os.environ["PATH"]
-        self.dotenv.write_text('printf "site banner\\0XDG_CACHE_HOME\\0unexpected\\0\\0"\n'
-                               'bash -c \'printf "child banner\\0HOME\\0unexpected\\0\\0"\'\n')
-
-        def read(closures, mode):
+    def compare_standard_streams(self, closures):
+        def read(mode):
             return subprocess.run(["bash", "-c", 'exec "$@" ' + closures, "fixture",
                                    str(self.repo / "pulsar"), "models", "list", "--json"],
                                   env=dict(self.env, PULSAR_LOCAL_READS=mode),
                                   cwd=self.root, capture_output=True, timeout=15)
 
-        for closures in (">&-", "<&- >&-", ">&- 2>&-", "<&- >&- 2>&-", "<&-", "2>&-", "<&- 2>&-", ""):
+        old, new = read("legacy"), read("")
+        self.assertEqual((new.returncode, new.stdout, new.stderr),
+                         (old.returncode, old.stdout, old.stderr))
+        return new
+
+    def test_dotenv_closed_standard_streams_and_binary_output(self):
+        self.checkout()
+        self.env["PATH"] = os.environ["PATH"]
+        self.dotenv.write_text('printf "site banner\\0XDG_CACHE_HOME\\0unexpected\\0\\0"\n'
+                               'bash -c \'printf "child banner\\0HOME\\0unexpected\\0\\0"\'\n')
+        for closures in CLOSED_STDOUT:
             with self.subTest(closures=closures):
-                old, new = read(closures, "legacy"), read(closures, "")
-                self.assertEqual((new.returncode, new.stdout, new.stderr),
-                                 (old.returncode, old.stdout, old.stderr))
-                if ">&-" in closures.split():
-                    self.assertEqual(new.returncode, 1)
-                    self.assertFalse(self.cache.exists())
-                else:
-                    self.assertEqual(new.returncode, 0)
-                    self.assertTrue(new.stdout.startswith(b"site banner\0XDG_CACHE_HOME\0unexpected\0\0"
-                                                          b"child banner\0HOME\0unexpected\0\0"))
-                    self.assertTrue((self.cache / "pulsar/catalog").is_dir())
+                self.compare_standard_streams(closures)
+        for closures in ("<&-", "2>&-", "<&- 2>&-", ""):
+            with self.subTest(closures=closures):
+                new = self.compare_standard_streams(closures)
+                self.assertEqual(new.returncode, 0)
+                self.assertTrue(new.stdout.startswith(b"site banner\0XDG_CACHE_HOME\0unexpected\0\0"
+                                                      b"child banner\0HOME\0unexpected\0\0"))
+                self.assertTrue((self.cache / "pulsar/catalog").is_dir())
+
+    def test_dotenv_write_error_stops_before_cache_creation(self):
+        self.checkout()
+        self.env["PATH"] = os.environ["PATH"]
+        # A shell or a utility can reopen a closed descriptor at startup.
+        # Close it inside the writer and require an actual bad-descriptor error.
+        self.dotenv.write_text("""python3 - > /dev/null <<'PY'
+import errno, os
+os.close(1)
+try:
+    os.write(1, b"site banner")
+except OSError as error:
+    if error.errno != errno.EBADF:
+        raise
+    raise SystemExit(1)
+PY
+""")
+        for closures in CLOSED_STDOUT:
+            with self.subTest(closures=closures):
+                new = self.compare_standard_streams(closures)
+                self.assertEqual(new.returncode, 1)
+                self.assertFalse(self.cache.exists())
 
     def test_invalid_settings_are_rejected_before_changing_directory(self):
         from scripts import local_reads
