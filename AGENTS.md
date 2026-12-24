@@ -35,6 +35,8 @@ manifests; benchmark reorganization does not relabel their historical results.
   management SSH, rank placement, and ownership. Keep control traffic, model
   transfer, and inference traffic distinct. Never infer serving geometry from
   spare discovered nodes or silently change a transport.
+  Use the shared SSH adapter for confirmed management calls. Open fresh
+  connections for discovery, SSH identity checks and model transfers.
 - The home belongs to confirmed membership and may be outside the selected GPU
   job. Verify that home separately and require complete prepared copies on every
   serving rank. Home movement is explicit. Stop preserves files; purge respects

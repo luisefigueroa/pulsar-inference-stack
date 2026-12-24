@@ -129,6 +129,8 @@ ratios matter for the split.
 real SSH. Each has its own `sshd`, its own files and the Docker double. Use them
 for behavior that the SSH double cannot show: a node without power, an SSH
 session killed during a command, or a network split two against two.
+The tests also check connection reuse, idle expiry and cancellation while
+another command uses the same connection.
 
 ```sh
 python3 -m unittest -v tests.ssh_container_tests

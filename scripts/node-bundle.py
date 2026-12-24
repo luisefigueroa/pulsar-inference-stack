@@ -25,6 +25,7 @@ if options.bootstrap:
     print(BOOTSTRAP)
     raise SystemExit(0)
 from model_library import node_timing
+from model_library.integrity import verification_threads
 request=json.load(sys.stdin)
 data=io.BytesIO()
 with zipfile.ZipFile(data,'w',compression=zipfile.ZIP_DEFLATED) as bundle:
@@ -41,7 +42,8 @@ argument=base64.b64encode(json.dumps(request,separators=(',',':')).encode()).dec
 # A timing trace asks a supervised program for its working and hashing time.
 timed=options.supervised and node_timing.tracing()
 print(('import time\n_pulsar_started=time.monotonic_ns()\n' if timed else '')
-      + 'import base64,io,json,pathlib,sys,tempfile\n'
+      + 'import base64,io,json,os,pathlib,sys,tempfile\n'
+      f'os.environ["PULSAR_VERIFY_THREADS"]="{verification_threads()}"\n'
       'with tempfile.TemporaryDirectory(prefix="pulsar-node-") as work:\n'
       ' p=pathlib.Path(work)/"modules.zip"\n'
       f' p.write_bytes(base64.b64decode({encoded!r}))\n'

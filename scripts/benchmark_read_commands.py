@@ -7,6 +7,9 @@
 It runs each command many times and reports the median and the spread, then
 runs it a few more times with the timing trace (scripts/trace_timing.py) to
 show where the time goes. The traced runs are never part of the medians.
+Each command starts with no benchmark connection open. On enrolled nodes
+the references also time an empty command on an open connection. They
+sample the resident memory of its idle master and the node's session process.
 
 What the commands do here:
   models list, Home     read local files only
@@ -18,7 +21,7 @@ What the commands do here:
   references            an empty command and an empty Python program on this
                         node and over SSH on every other confirmed node
 
-Nothing is started, stopped, copied or downloaded, and no record changes. Two
+No service is started or stopped, no file is copied or downloaded, and no record changes. Two
 commands save what they saw for the menu, and two take the model library's
 shared lock; both go to a private temporary directory instead, so a start or a
 preparation neither waits for this script nor delays it. status can hash every
@@ -42,6 +45,7 @@ import pty
 import re
 import select
 import signal
+import stat
 import statistics
 import struct
 import subprocess
@@ -52,12 +56,13 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from scripts import trace_timing  # noqa: E402
+from scripts import ssh_control, trace_timing  # noqa: E402
 
 KIND = "pulsar-read-benchmark"
 # Where each redirected file goes, by the setting that names it. lib.sh loads
 # .env over the process environment, so the values are checked before a run.
-REDIRECTED = {"PULSAR_SERVICE_INVENTORY_FILE": "service-inventory.json",
+REDIRECTED = {ssh_control.BENCHMARK_DIR: "ssh",
+              "PULSAR_SERVICE_INVENTORY_FILE": "service-inventory.json",
               "PULSAR_STORAGE_BUDGET_FILE": "storage-budget.json",
               "PULSAR_MODEL_LIBRARY_LOCK_FILE": "lifecycle.lock",
               "PULSAR_MODEL_LIBRARY_HOT_LOCK_FILE": "hot.lock"}
@@ -84,9 +89,11 @@ class Case:
     """One measured command and its samples in milliseconds."""
 
     def __init__(self, name: str, title: str, argv: list[str], *, accepted=(0,), pulsar=True, menu=False,
-                 document=False):
+                 document=False, open_connection=None):
         self.name, self.title, self.argv, self.accepted = name, title, argv, accepted
         self.pulsar, self.menu, self.document = pulsar, menu, document
+        self.open_connection = open_connection
+        self.ssh_memory: list[dict] = []
         self.samples: list[float] = []
         self.traced: list[float] = []
         self.traces: list[dict] = []
@@ -130,12 +137,13 @@ def stop(pid: int, ended) -> None:
             raise KeyboardInterrupt
 
 
-def run_command(argv: list[str], env: dict[str, str]) -> tuple[float, int | None, bytes]:
+def run_command(argv: list[str], env: dict[str, str], *, include_stderr=False) -> tuple[float, int | None, bytes]:
     """Milliseconds, exit status (None after the time limit) and stdout."""
     with tempfile.TemporaryFile() as output:
         start = time.perf_counter_ns()
         process = subprocess.Popen(argv, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=output,
-                                   stderr=subprocess.DEVNULL, start_new_session=True)
+                                   stderr=subprocess.STDOUT if include_stderr else subprocess.DEVNULL,
+                                   start_new_session=True)
         # Popen.wait(timeout=...) looks again only every few milliseconds, up to
         # 50, and would round every time up to one of those moments.
         code = None
@@ -329,11 +337,73 @@ def build_cases(args, values: dict, env: dict[str, str], work: Path, skipped: di
         cases.append(Case("lib", "bash that loads scripts/lib.sh",
                           ["bash", "-c", '. "$1/scripts/lib.sh"', "benchmark", str(ROOT)], pulsar=False))
         for number, command in enumerate(values["ssh"], 1):
-            cases.append(Case(f"ssh-{number}", f"SSH to remote node {number}, empty command",
+            cases.append(Case(f"ssh-{number}", f"SSH to remote node {number}, empty command, new connection",
                               [*command, "true"], pulsar=False))
+            if "ControlMaster=auto" in command:
+                # Force failure if ssh would reconnect, as in measure-ssh-latency.sh.
+                warm = [command[0], "-o", "ControlMaster=no", "-o", "ProxyCommand=false", *command[1:]]
+                cases.append(Case(f"ssh-warm-{number}", f"SSH to remote node {number}, empty command, open connection",
+                                  [*warm, "true"], pulsar=False, open_connection=command))
             cases.append(Case(f"ssh-python-{number}", f"SSH to remote node {number}, empty python3",
                               [*command, "python3 -c pass"], pulsar=False))
     return cases
+
+
+def close_connections(directory: Path) -> None:
+    """Only the private sockets inside this run's temporary directory."""
+    if not directory.exists():
+        return
+    if not ssh_control._private(directory, os.geteuid()):
+        raise BenchmarkError("the private SSH directory changed during the benchmark")
+    for path in directory.iterdir():
+        try:
+            info = path.lstat()
+        except FileNotFoundError:  # a master reached its idle limit
+            continue
+        if not (re.fullmatch(r"[0-9a-f]{40}", path.name) and stat.S_ISSOCK(info.st_mode)
+                and info.st_uid == os.geteuid()):
+            raise BenchmarkError("unexpected file in the benchmark SSH directory")
+        try:
+            subprocess.run(["/usr/bin/ssh", "-F", "none", "-S", str(path), "-O", "exit",
+                            "-o", "ProxyCommand=false", "unused"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except subprocess.TimeoutExpired as exc:
+            raise BenchmarkError("a benchmark SSH master did not answer") from exc
+        deadline = time.monotonic() + 5
+        while path.exists():
+            if time.monotonic() >= deadline:
+                raise BenchmarkError("a benchmark SSH master did not close")
+            time.sleep(.02)
+
+
+# The parent of the login shell is the session process, not the node's
+# listener. A missing or hidden reading is unknown, never zero.
+SESSION_MEMORY = """case $(cat /proc/$PPID/comm) in
+    sshd|sshd-session) awk '/^VmRSS:/ {print $2}' /proc/$PPID/status ;;
+esac
+exit 0"""
+
+
+def open_connection(case: Case, env: dict) -> bool:
+    """Prime the reference outside its timer. Measure the idle master after that channel closes."""
+    command = case.open_connection
+    _, code, output = run_command([*command, SESSION_MEMORY], env)
+    if code != 0:
+        return False
+    _, code, reply = run_command([command[0], "-O", "check", *command[1:]], env, include_stderr=True)
+    if code != 0:
+        return False
+    master = None
+    if pid := re.search(rb"pid=(\d+)", reply):
+        try:
+            status = Path(f"/proc/{int(pid[1])}/status").read_text()
+        except (FileNotFoundError, PermissionError):
+            status = ""
+        if found := re.search(r"^VmRSS:\s+(\d+)", status, re.MULTILINE):
+            master = int(found[1])
+    session = int(output) if re.fullmatch(rb"\d{1,12}\s*", output) else None
+    case.ssh_memory.append({"idle_master_kib": master, "sshd_session_kib": session})
+    return True
 
 
 def unanswered_nodes(output: bytes) -> int:
@@ -347,10 +417,15 @@ def measure(case: Case, env: dict[str, str], trace: Path | None = None) -> float
     """One run; its time is kept only when the command did all its work. TRACE is a new file for this run."""
     if case.menu:
         # Home reads the saved records, and writes none: it needs the real ones.
-        env = {name: value for name, value in env.items() if name not in REDIRECTED}
-        env.update({name: os.environ[name] for name in REDIRECTED if name in os.environ})
+        saved = set(REDIRECTED) - {ssh_control.BENCHMARK_DIR}
+        env = {name: value for name, value in env.items() if name not in saved}
+        env.update({name: os.environ[name] for name in saved if name in os.environ})
     if trace is not None:
         env = {**env, "PULSAR_TRACE_TIMING": str(trace)}
+    if case.open_connection and not open_connection(case, env):
+        problem = "shared connection unavailable"
+        case.failures[problem] = case.failures.get(problem, 0) + 1
+        return 0
     elapsed, code, output = (run_menu if case.menu else run_command)(case.argv, env)
     outcome = "time limit" if code is None else f"exit {code}"
     case.exits[outcome] = case.exits.get(outcome, 0) + 1
@@ -435,6 +510,7 @@ def document(cases: list[Case], skipped: dict[str, str], values: dict, args, sta
                      "samples_ms": [round(value, 1) for value in case.samples],
                      "warm_up_ms": None if case.warm_up is None else round(case.warm_up, 1),
                      "exits": case.exits, "failures": case.failures,
+                     **({"ssh_memory": case.ssh_memory} if case.open_connection else {}),
                      "traced": traced and {**traced, **breakdown(case.traces),
                                            "added_by_trace_ms": plain and round(
                                                traced["median_ms"] - plain["median_ms"], 1)}})
@@ -467,6 +543,12 @@ def render(result: dict) -> None:
         if row["failures"]:
             what = ", ".join(f"{count} × {name}" for name, count in row["failures"].items())
             out.emit(f"left out of the times: {what}", "  ", "    ", role="warn")
+        if "ssh_memory" in row:
+            for name, label in (("idle_master_kib", "Idle SSH master on controller"),
+                                ("sshd_session_kib", "SSH session on node")):
+                readings = [value[name] for value in row["ssh_memory"] if value[name] is not None]
+                amount = f"up to {max(readings)} KiB resident" if readings else "memory unknown"
+                out.emit(f"{label}, {amount} ({len(readings)} readings)", "  ", "    ")
         traced = row["traced"]
         if traced:
             parts = [f"{trace_timing.STAGE_LABELS[name]} {duration(value)}"
@@ -516,6 +598,14 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
 def benchmark(args: argparse.Namespace, work: Path) -> dict:
     env = {key: value for key, value in os.environ.items() if key != "PULSAR_TRACE_TIMING"}
     env.update({name: str(work / file) for name, file in REDIRECTED.items()}, PYTHONDONTWRITEBYTECODE="1")
+    sockets = work / REDIRECTED[ssh_control.BENCHMARK_DIR]
+    try:
+        return run_cases(args, work, env, sockets)
+    finally:
+        close_connections(sockets)
+
+
+def run_cases(args: argparse.Namespace, work: Path, env: dict, sockets: Path) -> dict:
     values = lib_values(env)
     lost = [name for name in REDIRECTED if values["settings"].get(name) != env[name]]
     if lost:
@@ -532,7 +622,9 @@ def benchmark(args: argparse.Namespace, work: Path) -> dict:
     before = machine()
     say(f"warm-up: one run of each of {len(cases)} commands")
     for case in cases:
+        close_connections(sockets)
         case.warm_up = measure(case, env)
+        case.ssh_memory.clear()
         case.samples.clear()
         case.exits.clear()
         case.failures.clear()
@@ -543,10 +635,12 @@ def benchmark(args: argparse.Namespace, work: Path) -> dict:
     # One run of every command per round, so that a busy moment does not fall on one command.
     for number in range(args.runs):
         for case in cases:
+            close_connections(sockets)
             measure(case, env)
         say(f"round {number + 1} of {args.runs} done")
     for number in range(args.traced_runs):
         for case in traced:
+            close_connections(sockets)
             measure(case, env, work / f"trace-{number}-{case.name}.jsonl")
         say(f"traced round {number + 1} of {args.traced_runs} done")
     return document(cases, skipped, values, args, started, before)
@@ -564,7 +658,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.save:
             saved = os.open(args.save, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with tempfile.TemporaryDirectory(prefix="pulsar-benchmark.") as work:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="pulsar-benchmark.") as work:
             result = benchmark(args, Path(work))
     except (BenchmarkError, OSError) as exc:
         reason = exc.strerror if isinstance(exc, OSError) else exc

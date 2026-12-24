@@ -311,7 +311,7 @@ case "$action" in
       while IFS=$'\t' read -r ssh_host name; do
         [ -n "$ssh_host" ] || continue
         answer="$SETUP_WORK/prerequisites-$ssh_host.json"
-        "$PULSAR_SSH" -o StrictHostKeyChecking=yes -o UpdateHostKeys=no "${PULSAR_SSH_OPTS[@]}" -- "$ssh_host" \
+        "$PULSAR_SSH" -o StrictHostKeyChecking=yes -o UpdateHostKeys=no "${PULSAR_SSH_FRESH_OPTS[@]}" -- "$ssh_host" \
           "$(probe_node_remote_python_command "$ssh_host" --prerequisites-only)" \
           <"$REPO_DIR/scripts/probe-node.py" >"$answer" 2>/dev/null \
           || { [ "$?" != 130 ] || return 130; rm -f "$answer"; }
@@ -515,7 +515,7 @@ if load_cluster_topology; then
       probe_node_json_for_rank "$rank" >"$temporary/rank-$rank.json" 2>/dev/null || rm -f "$temporary/rank-$rank.json"
     else
       host="${CLUSTER_NODE_SSH_HOSTS[$rank]}"
-      topology_control_ssh "$host" "${CLUSTER_NODE_CONTROL_IPS[$rank]}" \
+      confirmed_control_ssh "$host" "${CLUSTER_NODE_CONTROL_IPS[$rank]}" \
         "$(probe_node_remote_python_command "$host")" <"$REPO_DIR/scripts/probe-node.py" \
         >"$temporary/rank-$rank.json" 2>/dev/null || rm -f "$temporary/rank-$rank.json"
     fi

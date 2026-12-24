@@ -1074,7 +1074,7 @@ mem_total_gib_local() {
 # mem_total_gib_remote HOST — MemTotal in GiB; fails like mem_available_gib_remote.
 mem_total_gib_remote() {
   local host="${1:?}" out
-  out=$("$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host" \
+  out=$(ssh_management "$host" \
     "awk '/MemTotal:/ {printf \"%.2f\", \$2/1048576}' /proc/meminfo" 2>/dev/null </dev/null) || return 1
   [ -n "$out" ] || return 1
   printf '%s\n' "$out"
@@ -1084,7 +1084,7 @@ mem_total_gib_remote() {
 # when the node cannot be read; an unreadable node is not a node with 0 GiB.
 mem_available_gib_remote() {
   local host="${1:?}" out
-  out=$("$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host" \
+  out=$(ssh_management "$host" \
     "awk '/MemAvailable:/ {printf \"%.2f\", \$2/1048576}' /proc/meminfo" 2>/dev/null) || return 1
   [ -n "$out" ] || return 1
   printf '%s\n' "$out"
@@ -1423,13 +1423,19 @@ PULSAR_HOT_ROOT_EXPLICIT=0
 [ -z "${PULSAR_HOT_ROOT+x}" ] || PULSAR_HOT_ROOT_EXPLICIT=1
 PULSAR_HOT_ROOT="${PULSAR_HOT_ROOT:-$HOME/.cache/pulsar-inference-stack/views}"
 PULSAR_SSH_CONNECT_TIMEOUT="${PULSAR_SSH_CONNECT_TIMEOUT:-8}"
-PULSAR_SSH_OPTS=(
+# Make per-call transport explicit, including when the operator normally
+# shares connections. Discovery and every rsync hop use this fresh policy.
+PULSAR_SSH_FRESH=(-o ControlMaster=no -o ControlPath=none -o ControlPersist=no)
+PULSAR_SSH_BASE=(
   -o BatchMode=yes
   -o "ConnectTimeout=${PULSAR_SSH_CONNECT_TIMEOUT}"
   -o ConnectionAttempts=1
   -o ServerAliveInterval=5
   -o ServerAliveCountMax=2
 )
+PULSAR_SSH_OPTS=("${PULSAR_SSH_BASE[@]}")
+PULSAR_SSH_BASE+=(-o ForwardAgent=no)
+PULSAR_SSH_FRESH_OPTS=("${PULSAR_SSH_FRESH[@]}" "${PULSAR_SSH_BASE[@]}")
 PULSAR_TOPOLOGY_SSH_CONFIGURED=0
 
 # Called by load_cluster_topology after schema/config validation. Schema 1 keeps
@@ -1438,7 +1444,7 @@ PULSAR_TOPOLOGY_SSH_CONFIGURED=0
 _pulsar_configure_topology_ssh() {
   [ "${CLUSTER_TOPOLOGY_SSH_TRUSTED:-0}" = 1 ] || return 0
   [ "$PULSAR_TOPOLOGY_SSH_CONFIGURED" = 0 ] || return 0
-  PULSAR_SSH_OPTS+=(
+  PULSAR_SSH_BASE+=(
     -F "$CLUSTER_SSH_CONFIG_FILE"
     -o AddressFamily=inet
     -o CanonicalizeHostname=no
@@ -1449,13 +1455,16 @@ _pulsar_configure_topology_ssh() {
     -o UpdateHostKeys=no
     -o VerifyHostKeyDNS=no
   )
+  PULSAR_SSH_FRESH_OPTS=("${PULSAR_SSH_FRESH[@]}" "${PULSAR_SSH_BASE[@]}")
+  # The transfer adapter requires enrollment before it constructs a route.
+  PULSAR_SSH_OPTS=("${PULSAR_SSH_FRESH_OPTS[@]}")
   PULSAR_TOPOLOGY_SSH_CONFIGURED=1
 }
 
 # Build the remote-shell command consumed by rsync from the same injectable
 # SSH binary and confirmed-topology options used by direct SSH callers.
 pulsar_rsync_remote_shell() {
-  shell_join_q "$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}"
+  shell_join_q "$PULSAR_SSH" "${PULSAR_SSH_FRESH_OPTS[@]}"
 }
 
 # Probe a known control address with its saved alias for identity and host keys.
@@ -1472,7 +1481,44 @@ ssh_control_endpoint() {
   "$PULSAR_SSH" -o "HostName=$control" -o "HostKeyAlias=$host" \
     -o StrictHostKeyChecking=yes -o UpdateHostKeys=no \
     -o CanonicalizeHostname=no -o ProxyCommand=none -o ProxyJump=none \
-    "${PULSAR_SSH_OPTS[@]}" -- "$host" "$@"
+    "${PULSAR_SSH_FRESH_OPTS[@]}" -- "$host" "$@"
+}
+
+# Only a confirmed management endpoint can reuse a connection. Keep this
+# argument order in sync with scripts/ssh_control.py:management_argv.
+ssh_management_command() {
+  local host="${1:?management host required}" binary="${2:-$PULSAR_SSH}" control="${3:-}" rank socket
+  local -a options=() policy=("${PULSAR_SSH_FRESH[@]}")
+  if [ -n "$control" ]; then
+    options+=(-o "HostName=$control" -o "HostKeyAlias=$host" -o StrictHostKeyChecking=yes
+      -o UpdateHostKeys=no -o CanonicalizeHostname=no -o ProxyCommand=none -o ProxyJump=none)
+  fi
+  options+=("${PULSAR_SSH_BASE[@]}")
+  if [ "$PULSAR_TOPOLOGY_SSH_CONFIGURED" = 1 ] && [ "$CLUSTER_TOPOLOGY_SSH_TRUSTED" = 1 ]; then
+    options+=(-o ClearAllForwardings=yes -o ForwardX11=no)
+    if [[ ${PULSAR_SSH_REUSE:-1} == 1 && ( $binary == ssh || $binary == /usr/bin/ssh || $binary == /bin/ssh ) ]]; then
+      for ((rank=1; rank<CLUSTER_TOPOLOGY_COUNT; rank++)); do
+        [ "${CLUSTER_NODE_SSH_HOSTS[$rank]}" = "$host" ] || continue
+        [[ -z $control || $control == "${CLUSTER_NODE_CONTROL_IPS[$rank]}" ]] || break
+        socket=$(python3 "$REPO_DIR/scripts/ssh_control.py" "$CLUSTER_TOPOLOGY_ID" \
+          "$CLUSTER_TOPOLOGY_FILE" "$CLUSTER_SSH_CONFIG_FILE" "${CLUSTER_NODE_CONTROL_IPS[$rank]}" \
+          "$binary" "${options[@]}" -- "$host" </dev/null) || return $?
+        if [ -n "$socket" ]; then
+          policy=(-o ControlMaster=auto -o ControlPersist=60s -o "ControlPath=$socket")
+        fi
+        break
+      done
+    fi
+  fi
+  SSH_NODE_COMMAND=("$binary" "${policy[@]}" "${options[@]}" -- "$host")
+}
+
+# Direct calls preserve the caller's stdin, redirections and exit status.
+ssh_management() {
+  local host="$1"; shift
+  local -a SSH_NODE_COMMAND=()
+  ssh_management_command "$host" || return $?
+  "${SSH_NODE_COMMAND[@]}" "$@"
 }
 
 ssh_node_command() {
@@ -1481,7 +1527,7 @@ ssh_node_command() {
   require_cluster_nodes "$((rank + 1))" \
     || die "rank $rank is not present in the confirmed topology"
   local host="${CLUSTER_NODE_SSH_HOSTS[$rank]}"
-  SSH_NODE_COMMAND=("$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host")
+  ssh_management_command "$host"
 }
 
 # Standard input stays with the caller. OpenSSH would read it, and a caller
@@ -1489,7 +1535,7 @@ ssh_node_command() {
 ssh_node() {
   local rank="${1:?rank required}"; shift
   local -a SSH_NODE_COMMAND=()
-  ssh_node_command "$rank"
+  ssh_node_command "$rank" || return $?
   if [ -n "${PULSAR_SSH_NODE_STDIN:-}" ]; then
     "${SSH_NODE_COMMAND[@]}" "$@"
   else
@@ -1799,7 +1845,7 @@ probe_node_json_for_rank() {
   require_cluster_nodes "$((rank + 1))" \
     || die "rank $rank is not present in the confirmed topology"
   host="${CLUSTER_NODE_SSH_HOSTS[$rank]}"
-  "$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host" \
+  ssh_management "$host" \
     "$(probe_node_remote_python_command "$host" "$@")" \
     <"$REPO_DIR/scripts/probe-node.py"
 }
@@ -2674,7 +2720,7 @@ container_ownership_inspect_remote() {
   remote_cmd+="printf '%s\\n' ABSENT; exit 0"
 
   # A probe reads nothing; without the redirect SSH would take a caller's loop input.
-  out=$("$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host" "$remote_cmd" 2>/dev/null </dev/null) \
+  out=$(ssh_management "$host" "$remote_cmd" 2>/dev/null </dev/null) \
     || { [ "$?" != 130 ] || return 130; return 1; }
   status=$(printf '%s\n' "$out" | head -n1 | tr -d '\r')
   case "$status" in
@@ -2811,7 +2857,7 @@ remove_stack_owned_container_remote() {
 
   log "removing $name on $host id=$short (managed $(conf_label_display "$conf") rank=${rank})"
   remote_rm="docker rm -f $(printf '%q' "$id") >/dev/null"
-  if ! "$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host" "$remote_rm"; then
+  if ! "$PULSAR_SSH" "${PULSAR_SSH_FRESH_OPTS[@]}" -- "$host" "$remote_rm"; then
     warn "docker rm -f failed for $name id=$short on $host"
     return 1
   fi
@@ -2909,7 +2955,7 @@ remove_container_id_remote() {
     warn "refusing remote id cleanup: invalid container id"
     return 0
   fi
-  "$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host" \
+  "$PULSAR_SSH" "${PULSAR_SSH_FRESH_OPTS[@]}" -- "$host" \
     "docker rm -f $(printf '%q' "$normalized") >/dev/null 2>&1 || true" 2>/dev/null || true
 }
 
@@ -2932,7 +2978,7 @@ list_managed_container_ids_remote() {
   remote_cmd+="if [ -n \"\$ids\" ]; then printf '%s\\n' \"\$ids\"; fi"
 
   # A probe reads nothing; without the redirect SSH would take a caller's loop input.
-  out=$("$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host" "$remote_cmd" 2>/dev/null </dev/null) \
+  out=$(ssh_management "$host" "$remote_cmd" 2>/dev/null </dev/null) \
     || { [ "$?" != 130 ] || return 130; return 1; }
   status=$(printf '%s\n' "$out" | head -n1 | tr -d '\r')
   [ "$status" = OK ] || return 1
@@ -2995,7 +3041,7 @@ remove_safe_managed_id_on_node() {
     return 0
   fi
   host="${CLUSTER_NODE_SSH_HOSTS[$index]}"
-  "$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host" \
+  "$PULSAR_SSH" "${PULSAR_SSH_FRESH_OPTS[@]}" -- "$host" \
       "docker rm -f $(printf '%q' "$id") >/dev/null" || {
     [ "$?" != 130 ] || return 130
     warn "docker rm -f failed for id=$short on $(human_node_name "$index")"
@@ -3050,6 +3096,10 @@ docker_on_node() {
   local index="$1"; shift
   if [ "$index" = 0 ]; then
     "$PULSAR_DOCKER" "$@"
+  elif [ "$1" = rm ]; then
+    # A direct connection preserves OpenSSH's disconnect diagnostic during
+    # removal. A shared connection can lose that reason with its master.
+    PULSAR_SSH_REUSE=0 ssh_node "$index" "$(shell_join_q docker "$@")" </dev/null
   else
     ssh_node "$index" "$(shell_join_q docker "$@")" </dev/null
   fi
@@ -3696,7 +3746,7 @@ remove_all_stack_managed_remote() {
     }
     log "removing stack-managed on $node id=$short $(conf_label_display "$conf") rank=$rank"
     remote_rm="docker rm -f $(printf '%q' "$id") >/dev/null"
-    "$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host" "$remote_rm" || {
+    "$PULSAR_SSH" "${PULSAR_SSH_FRESH_OPTS[@]}" -- "$host" "$remote_rm" || {
       [ "$?" != 130 ] || return 130
       warn "docker rm -f failed for id=$short on $node"
       rc=$(lifecycle_merge_rc "$rc" 1)
@@ -3804,7 +3854,7 @@ remove_stack_owned_cluster() {
     [ -n "${ids[$rank]:-}" ] || continue
     host="${CLUSTER_NODE_SSH_HOSTS[$rank]}"
     log "removing rank $rank $cname id=${ids[$rank]:0:12} on $host"
-    if ! "$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host" \
+    if ! "$PULSAR_SSH" "${PULSAR_SSH_FRESH_OPTS[@]}" -- "$host" \
       "docker rm -f $(printf '%q' "${ids[$rank]}") >/dev/null"; then
       warn "failed to remove rank $rank id=${ids[$rank]:0:12}"
       return 1
@@ -3870,7 +3920,7 @@ container_running_exact() {
 }
 container_running_exact_remote() {
   local host="${1:?}" want="${2:?}"
-  "$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host" \
+  ssh_management "$host" \
     "docker ps --format '{{.Names}}'" 2>/dev/null \
     | filter_exact_container_name "$want" | grep -q .
 }
@@ -3925,7 +3975,7 @@ container_profile_owned_remote() {
   local format metadata remote_cmd
   format='{"running":{{json .State.Running}},"labels":{{json .Config.Labels}},"cmd":{{json .Config.Cmd}}}'
   remote_cmd="docker inspect --format $(printf '%q' "$format") $(printf '%q' "$name")"
-  metadata=$("$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host" "$remote_cmd" 2>/dev/null) \
+  metadata=$(ssh_management "$host" "$remote_cmd" 2>/dev/null) \
     || return 1
   container_metadata_matches_profile "$metadata" "$conf" "$model" "$served" "$rank"
 }
@@ -4129,7 +4179,7 @@ except OSError as error:
     sys.exit(10 if error.errno==errno.EADDRINUSE else 3)
 s.close()'
   if [ -n "$host" ]; then
-    "$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host" \
+    ssh_management "$host" \
       "python3 -c $(printf '%q' "$probe") $(printf '%q' "$port")" >/dev/null 2>&1 || rc=$?
   else
     python3 -c "$probe" "$port" >/dev/null 2>&1 || rc=$?
@@ -4160,7 +4210,7 @@ container_state_exact() {
   remote="if out=\$(docker inspect --type container --format '{{.State.Running}}' $(printf '%q' "$ref") 2>/dev/null); then "
   remote+="printf '%s\\n' \"\$out\"; elif docker info >/dev/null 2>&1; then printf '%s\\n' ABSENT; "
   remote+="else printf '%s\\n' DOCKER_ERROR; fi"
-  out=$("$PULSAR_SSH" "${PULSAR_SSH_OPTS[@]}" -- "$host" "$remote" 2>/dev/null | head -n1 | tr -d '\r') || out=""
+  out=$(ssh_management "$host" "$remote" 2>/dev/null | head -n1 | tr -d '\r') || out=""
   case "$out" in
     true) echo running ;;
     false) echo exited ;;

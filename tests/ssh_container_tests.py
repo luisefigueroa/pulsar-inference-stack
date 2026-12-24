@@ -10,6 +10,7 @@ PULSAR_REQUIRE_CONTAINER_TESTS=1, which turns that skip into a failure.
 tests/support/ssh_containers.py says what a run creates and removes.
 """
 import json
+import re
 from pathlib import Path
 import shlex
 import tempfile
@@ -18,7 +19,7 @@ import unittest
 from unittest import mock
 
 from tests.support.ssh_containers import (
-    ANSWERS, NODES, STATE, TIMED_OUT, NodeStateError, SSHContainers, require_containers)
+    ANSWERS, NODES, STACK, STATE, TIMED_OUT, NodeStateError, SSHContainers, require_containers)
 
 nodes = None
 
@@ -213,6 +214,106 @@ class Failures(Scenario):
         retry = nodes.pulsar('stop', plan['selected_spec_id'])
         self.assertEqual(retry.returncode, 0, retry.stderr)
         self.assertEqual([nodes.containers(number) for number in NODES], [[], [], [], []])
+
+
+class SharedConnections(Scenario):
+    """These checks need real OpenSSH channels and independent caller processes."""
+
+    setup_command = f'set -euo pipefail; . {STACK}/scripts/lib.sh; load_cluster_topology; ssh_node_command 1; '
+    connection = """ssh_node 1 'printf "%s\\n" "$SSH_CONNECTION"'"""
+    check = 'ssh -O check "${SSH_NODE_COMMAND[@]:1}" 2>&1'
+
+    def setUp(self):
+        super().setUp()
+        nodes.load(self.cluster)
+
+    def command(self, body, **env):
+        return nodes.on(1, 'bash', '-c', self.setup_command + body,
+                        env={**nodes.environment, **env}).stdout.strip()
+
+    def master(self):
+        answer = self.command(self.check)
+        self.assertRegex(answer, r'Master running \(pid=\d+\)')
+        return int(re.search(r'pid=(\d+)', answer)[1])
+
+    def test_reuse_fallback_lock_release_and_expiry(self):
+        # Open a master while the controller owns a lock. The lock must be
+        # available to another process as soon as this command returns.
+        first = self.command(f'exec 9>{STATE}/lock; flock -x 9; ' + self.connection)
+        self.assertEqual(len(first.split()), 4)
+        nodes.on(1, 'flock', '-n', f'{STATE}/lock', 'true')
+        master = self.master()
+        self.assertEqual(self.command(self.connection), first)
+        self.assertEqual(self.master(), master)
+        path = self.command('for arg in "${SSH_NODE_COMMAND[@]}"; do '
+                            'case "$arg" in ControlPath=*) echo "${arg#*=}" ;; esac; done')
+        nodes.on(1, 'test', '-S', path)
+        self.assertNotEqual(self.command(self.connection, PULSAR_SSH_REUSE='0'), first)
+        self.assertEqual(self.command(self.connection), first)
+        # Do not poll -O check: it would itself use the socket. Allow for
+        # OpenSSH's one-second clock resolution and test runner scheduling.
+        last = time.monotonic()
+        time.sleep(55)
+        self.assertEqual(nodes._alive(1, [master]), [master])
+        while nodes._alive(1, [master]):
+            self.assertLess(time.monotonic() - last, 65, 'master did not expire after 60 idle seconds')
+            time.sleep(.2)
+        nodes.on(1, 'test', '!', '-e', path)
+
+    def test_cancel_or_kill_the_caller_leaves_its_peer_and_master_running(self):
+        connection = self.command(self.connection)
+        master = self.master()
+        peer = self.background(nodes.start(1, 'bash', '-c', self.setup_command +
+            f"""ssh_node 1 'while [ ! -f {STATE}/release-peer ]; do sleep .1; done; echo "$SSH_CONNECTION"'""",
+            env=nodes.environment))
+        self.wait_for_session(1, 2, 'release-peer')
+        for sig in ('INT', 'KILL'):
+            with self.subTest(sig=sig):
+                # The regular verifier delivers a heartbeat on this channel.
+                # Keep synthetic work running until interruption or lease loss.
+                work = f"""import os, sys, time
+from pathlib import Path
+sys.path.insert(0, {STACK!r})
+from model_library.verification_process import supervise_node
+def work():
+    Path('{STATE}/ready-{sig}').write_text(f'{{os.getpid()}} {{os.getppid()}} ' + os.environ['SSH_CONNECTION'])
+    time.sleep(120)
+    return 0
+raise SystemExit(supervise_node(work, _pulsar_control.fileno(), _pulsar_token))
+"""
+                body = self.setup_command + f"""
+bootstrap=$(python3 scripts/node-bundle.py --bootstrap)
+# Keep a live owner inside the container. The docker exec shell can
+# itself have a parent outside the container's PID namespace.
+rc=0
+(
+echo "$BASHPID" >{STATE}/caller
+exec python3 -m model_library.verification_process --owner "$$" -- "${{SSH_NODE_COMMAND[@]}}" \\
+    "$(shell_join_q python3 -c "$bootstrap")" <<'WORK'
+{work}
+WORK
+) || rc=$?
+exit "$rc" """
+                caller = self.background(nodes.start(1, 'bash', '-c', body, env=nodes.environment))
+                deadline = time.monotonic() + 20
+                while not (ready := nodes.on(2, 'cat', f'{STATE}/ready-{sig}', check=False).stdout.strip()):
+                    self.assertIsNone(caller.poll())
+                    self.assertLess(time.monotonic(), deadline, 'the remote verifier did not start')
+                    time.sleep(.1)
+                worker, supervisor, shared = ready.split(' ', 2)
+                self.assertEqual(shared, connection)
+                nodes.on(1, 'sh', '-c', f'kill -{sig} "$(cat {STATE}/caller)"')
+                output, errors = caller.communicate(timeout=12)
+                self.assertEqual(output, '')
+                self.assertEqual(caller.returncode, 130 if sig == 'INT' else 137, errors)
+                if sig == 'INT':
+                    self.assertIn('worker cleanup confirmed', errors)
+                nodes._wait_ended(2, [int(worker), int(supervisor)], 'a cancelled verifier is still running')
+                self.assertIsNone(peer.poll())
+                self.assertEqual(self.master(), master)
+        nodes.on(2, 'touch', f'{STATE}/release-peer')
+        output, errors = peer.communicate(timeout=10)
+        self.assertEqual((peer.returncode, output.strip()), (0, connection), errors)
 
 
 class ControlsCheckThemselves(Scenario):
