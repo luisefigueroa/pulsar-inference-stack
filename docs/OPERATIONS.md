@@ -849,6 +849,10 @@ For an emergency, `stop` and `guarded stop` without `--request-id` can
 still run. Stack warns when it cannot record the request. Inspect the
 service before repeating an unrecorded Stop.
 
+Stack stores controller jobs under `.pulsar/controller-jobs/`. The current
+user must own `.pulsar/`. If group or other users can write to `.pulsar/`,
+review that directory’s permissions before retrying.
+
 To return to foreground execution, omit `--detach` on subsequent commands.
 Check existing jobs before changing the controller installation.
 
