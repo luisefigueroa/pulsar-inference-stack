@@ -112,6 +112,50 @@ class Refusals(unittest.TestCase):
             self.assertEqual(self.run_main("--save", str(path))[0], 2)
             self.assertEqual(path.read_text(), "mine")
 
+    def test_private_cache_and_sockets_use_the_physical_temporary_root(self):
+        from model_library.catalog_cache import SpecCache
+        from release_spec import verify
+        from tests.test_catalog import Catalog
+
+        fixture = Catalog()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        spec = fixture.add_spec()
+        source = fixture.repo / "releases" / f"{spec['spec_id']}.json"
+        physical = fixture.root.resolve() / "tmp"
+        physical.mkdir()
+        alias = fixture.root / "alias"
+        alias.symlink_to(physical, target_is_directory=True)
+        operator = fixture.root / "operator"
+
+        def inspect_run(args, work, env, sockets):
+            self.assertEqual(work.parent, physical)
+            self.assertEqual(benchmark.ssh_control._directory(env), sockets)
+            self.assertEqual(sockets, work / "ssh")
+            self.assertEqual(Path(env["_PULSAR_CATALOG_CACHE_DIR"]), work / "catalog-cache")
+            with mock.patch.dict(os.environ, env), mock.patch.object(verify, "verify_spec",
+                                                                    wraps=verify.verify_spec) as check:
+                for _ in range(2):
+                    self.assertEqual(SpecCache(fixture.repo).load(source), spec)
+                check.assert_called_once()
+                # A link created below the run directory is still unsafe.
+                link = work / "linked"
+                link.symlink_to(operator, target_is_directory=True)
+                os.environ["_PULSAR_CATALOG_CACHE_DIR"] = str(link)
+                self.assertIsNone(SpecCache(fixture.repo).root)
+            return {"commands": []}
+
+        operator.mkdir()
+        for root in (physical, alias):
+            with self.subTest(root=root), mock.patch.object(benchmark.ssh_control, "BENCHMARK_ROOT", root), \
+                    mock.patch.dict(os.environ, XDG_CACHE_HOME=str(operator)), \
+                    mock.patch.object(benchmark, "run_cases", side_effect=inspect_run) as run:
+                code, _, err = self.run_main("--only", "models-list", "--json")
+                self.assertEqual(code, 0, err)
+                run.assert_called_once()
+                self.assertEqual(list(physical.iterdir()), [])
+                self.assertEqual(list(operator.iterdir()), [])
+
     def blocker(self, info, code=0, located=None):
         """What stands against status when the preview of its model files is INFO."""
         located = located or {"selected_spec": {}, "ranks": [{"node_id": "n0"}, {"node_id": "n1"}]}
@@ -136,7 +180,7 @@ class Refusals(unittest.TestCase):
 
 class SharedConnections(unittest.TestCase):
     def setUp(self):
-        self.work = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp")))
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory(dir=benchmark.ssh_control.benchmark_root())))
         self.directory = self.work / "ssh"
         self.directory.mkdir(mode=0o700)
         self.socket = self.directory / ("a" * 40)

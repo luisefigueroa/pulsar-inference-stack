@@ -18,8 +18,14 @@ import sys
 
 FRESH = ["-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no"]
 BENCHMARK_DIR = "_PULSAR_SSH_BENCHMARK_DIR"
+BENCHMARK_ROOT = Path("/tmp")
 # OpenSSH adds a dot and 16 random characters while binding its socket.
 MAX_PATH = 107 - 17
+
+
+def benchmark_root() -> Path:
+    """Follow the system /tmp alias only, never a path supplied by a caller."""
+    return BENCHMARK_ROOT.resolve(strict=True)
 
 
 def _private(directory: Path, uid: int) -> bool:
@@ -34,7 +40,7 @@ def _directory(env) -> Path | None:
         # The benchmark creates its own private parent under /tmp. Never
         # fall back to a live socket if its isolated directory is unusable.
         directory = Path(env[BENCHMARK_DIR])
-        if directory.parent.parent != Path("/tmp") or not _private(directory.parent, uid):
+        if directory.parent.parent != benchmark_root() or not _private(directory.parent, uid):
             return None
     else:
         runtime = Path(f"/run/user/{uid}")
