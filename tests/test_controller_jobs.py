@@ -421,6 +421,24 @@ raise SystemExit(130 if received else 0)
         self.assertFalse((self.root/'requests').exists())
         self.assertFalse((self.root/'stops').exists())
 
+    def test_existing_group_writable_controller_directory_is_refused_without_permission_changes(self):
+        parent = self.store.root.parent
+        previous = os.umask(0o002)
+        try:
+            parent.mkdir()
+        finally:
+            os.umask(previous)
+        (parent/'prior-record').write_text('keep')
+        self.assertEqual(parent.stat().st_mode & 0o777, 0o775)
+        result = self.cli(*self.args, rc=3)
+        self.assertEqual(result['error']['code'], 'check_incomplete')
+        self.assertIn('Group or other users can write to .pulsar', result['error']['message'])
+        self.assertIn('that directory only', result['error']['message'])
+        self.assertFalse((self.root/'requests').exists())
+        self.assertFalse(self.store.root.exists())
+        self.assertEqual(parent.stat().st_mode & 0o777, 0o775)
+        self.assertEqual((parent/'prior-record').read_text(), 'keep')
+
     def test_emergency_stop_has_no_wait_for_an_unavailable_index(self):
         self.store.reserve(job_request.make_record('start', ['start', SPEC], {}))
         with self.store.transaction():

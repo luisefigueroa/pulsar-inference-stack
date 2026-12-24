@@ -682,6 +682,31 @@ download_form() {
   done
 }
 
+# A first download or recovery can create .pulsar before the job runner
+# opens it. Keep each new directory private regardless of the caller's umask.
+prepare_manifest_directory() {
+  python3 - "$REPO_DIR" "$1" <<'PY_MANIFEST'
+from pathlib import Path
+import sys
+from model_library.integrity import StorageError
+from model_library.state import ensure_directory
+from scripts.job_store import UnsafeControllerDirectory, check_controller_directory
+from scripts.terminal_format import error_line
+
+try:
+    checkout = Path(sys.argv[1])
+    # The manifest writer rejects links anywhere in the supplied path.
+    # Refuse before the work starts, without changing the reviewed location.
+    if checkout.resolve(strict=True) != checkout:
+        raise StorageError('Open the checkout at its physical path to save a manifest.')
+    check_controller_directory(checkout/'.pulsar', create=True)
+    ensure_directory(Path(sys.argv[2]).parent)
+except (OSError, StorageError, UnsafeControllerDirectory) as exc:
+    error_line(f'Cannot prepare the manifest directory. {exc}', tag='models')
+    raise SystemExit(1)
+PY_MANIFEST
+}
+
 review_download() {
   local model="$1" ref="$2" host="$3" selected="$4" destination="$5" mode="${6:-}"
   local title="Download a model" rc=0 interrupted
@@ -747,7 +772,7 @@ review_download() {
   ran=(./pulsar model acquire --model-id "$model" --model-commit "$commit" --node "$destination")
   manifest_args=(--manifest "$manifest")
   if [ "$save" = 1 ]; then
-    mkdir -p -- "$(dirname "$manifest")"
+    prepare_manifest_directory "$manifest" || return 1
     ran+=(--manifest-out "$manifest")
   else
     manifest_args+=(--kept)
@@ -877,7 +902,7 @@ unfinished_download() {
     return $?
   fi
   if [[ $action = recover && -z $expected ]]; then
-    mkdir -p -- "$(dirname "$manifest")" || return 1
+    prepare_manifest_directory "$manifest" || return 1
     command+=(--manifest-out "$manifest")
   fi
   printf '\n→ %s. Ctrl-C requests interruption.\n' "$title" | text

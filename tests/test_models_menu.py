@@ -11,7 +11,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from model_library.state import now  # noqa: E402
+from model_library.state import ensure_directory, now  # noqa: E402
 from tests.test_models_page import (DRAFT, G, MODEL, OTHER, OTHER_FILES, SPEC, archived, binding, budget,  # noqa: E402
                                     copy_record, entry, files, found_home, home, location, lost_copy, mixed_originals,
                                     node, prepare_preview, purge_preview, ready_model, recipe, restore_preview, write_backup)
@@ -1373,7 +1373,8 @@ class FilesWithNoRecipe(Menu):
             {"path": "weights.bin", "size": 3, "sha256": "b" * 64}])
         self.files_id = manifest["manifest_id"]
         self.manifest = self.root / ".pulsar" / "manifests" / "new" / "model@cccccccccccc.json"
-        self.manifest.parent.mkdir(parents=True)
+        # As on the download and recovery paths, .pulsar must be private.
+        ensure_directory(self.manifest.parent)
         self.manifest.write_text(json.dumps(manifest))
         self.scan()
         for key, kind in (("remove-plan", "pulsar-home-removal-plan"), ("archive-plan", "pulsar-archive-plan")):
@@ -2514,6 +2515,53 @@ class DownloadWithoutARecipe(Menu):
         self.assertEqual(self.ran(), [self.CHECK.replace("--plan --json", f"--manifest-out {self.manifest()} --yes")])
         self.assertIn("same revision to the same machine", self.text(result))
         self.assertNotIn("Manage model", [menu[0] for menu in self.menus()])
+
+    def test_download_creates_private_manifest_directories_with_a_group_writable_umask(self):
+        self.fixture("acquire-plan", acquire_plan())
+        previous = os.umask(0o002)
+        try:
+            result = self.go("Download 212 GiB to spark-2", "Continue", "Back")
+        finally:
+            os.umask(previous)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.ran()), 1)
+        for directory in self.manifest().parents[:3]:
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700, directory)
+
+    def test_download_refuses_a_checkout_alias_before_the_no_follow_manifest_write(self):
+        self.fixture("acquire-plan", acquire_plan())
+        actual = self.root
+        alias = Path(self.enterContext(tempfile.TemporaryDirectory())) / "checkout"
+        alias.symlink_to(actual, target_is_directory=True)
+        self.root = alias
+        result = self.go("Download 212 GiB to spark-2", "Back")
+        self.assertIn("Open the checkout at its physical path", result.stderr)
+        self.assertEqual(self.ran(), [])
+        self.assertFalse((actual / ".pulsar").exists())
+
+    def test_download_never_uses_a_linked_organization_directory(self):
+        self.fixture("acquire-plan", acquire_plan())
+        ensure_directory(self.manifest().parent.parent)
+        target = self.root / "another-organization"
+        target.mkdir()
+        self.manifest().parent.symlink_to(target, target_is_directory=True)
+        result = self.go("Download 212 GiB to spark-2", "Back")
+        self.assertIn("Cannot prepare the manifest directory", result.stderr)
+        self.assertEqual(self.ran(), [])
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_download_never_creates_a_manifest_directory_through_a_symlink(self):
+        self.fixture("acquire-plan", acquire_plan())
+        state = self.root / ".pulsar"
+        state.mkdir(mode=0o700)
+        target = self.root / "elsewhere"
+        target.mkdir()
+        (state / "manifests").symlink_to(target, target_is_directory=True)
+        result = self.go("Download 212 GiB to spark-2", "Back")
+        self.assertIn("Cannot prepare the manifest directory", result.stderr)
+        self.assertEqual(self.ran(), [])
+        self.assertEqual(list(target.iterdir()), [])
+        self.assertTrue((state / "manifests").is_symlink())
 
     def test_it_asks_model_commit_and_node_then_runs_the_exact_commit_and_saves_the_manifest(self):
         self.fixture("acquire-plan", acquire_plan())

@@ -1,4 +1,5 @@
 """Archive menu reports a missing directory and does not create it."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -107,6 +108,23 @@ confirm() {
                          "  ./pulsar configure archive-root disable --yes   # turn archives off; no archive is "
                          "deleted\n")
         self.assertFalse((self.root / ".env").exists())
+
+    def test_only_confirmed_archive_changes_create_job_and_log_records(self):
+        from scripts.job_store import Store
+
+        archive = self.root / "archives"
+        archive.mkdir()
+        store = Store(self.root)
+        shown = self.run_menu(archive, choices="2")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertFalse(store.root.exists())
+        changed = self.run_menu(archive, confirm_rc=0, choices="0,1,2")
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        events = [json.loads(row) for row in store.log.read_text().splitlines()]
+        self.assertEqual([row["op"] for row in events],
+                         ["configure.archive-root.set", "configure.archive-root.disable"])
+        self.assertEqual([row["exit_status"] for row in events], [0, 0])
+        self.assertEqual([row["req_id"] for row in events], [job["job_id"] for job in reversed(store.inspect())])
 
     def test_existing_directory_can_be_saved(self):
         archive = self.root / "archives"

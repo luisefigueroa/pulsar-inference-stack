@@ -43,7 +43,12 @@ require_gum "the archive storage menu" \
 ui_keep_styles
 
 archive_cli() {
-  "$STACK_ROOT/pulsar" configure archive-root "$@"
+  # Read the selected configuration in place. Only confirmed changes need
+  # the controller's request reservation and change log.
+  case "$1" in
+    show) python3 -m model_library.configuration --repo-root "$CONFIG_ROOT" "$@" ;;
+    set|disable) "$STACK_ROOT/pulsar" configure archive-root "$@" ;;
+  esac
 }
 
 set_archive_location() {

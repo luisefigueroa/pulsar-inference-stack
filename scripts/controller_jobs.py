@@ -22,7 +22,7 @@ from model_library.verification_process import cancellation_signals, parent_deat
 from scripts.document_cli import ERROR_CODES, UsageError, emit, failure
 from scripts.job_request import (CHANGES, allowed, binding, flags, is_preview,
                                  make_record, operation, parse)
-from scripts.job_store import ACTIVE, MAX_OUTPUT, Store, Unknown, checked_id, encoded
+from scripts.job_store import ACTIVE, MAX_OUTPUT, Store, Unknown, UnsafeControllerDirectory, checked_id, encoded
 from scripts.terminal_format import TerminalWriter, emit_help
 
 HELP = """\
@@ -438,8 +438,10 @@ def submit(store, argv, options, machine, *, menu=False, notice_fd=None):
         job, new = store.reserve(record, immediate=op in EMERGENCY and not options)
     except UsageError:
         raise
-    except STORE_ERRORS:
+    except STORE_ERRORS as exc:
         if op not in EMERGENCY or options:
+            if isinstance(exc, UnsafeControllerDirectory):
+                raise
             raise Unknown(UNCERTAIN) from None
         TerminalWriter(stream=sys.stderr).emit('Warning: Stop will run without a request record. '
                                                'Inspect the service before repeating Stop.', role='warn')

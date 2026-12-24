@@ -21,6 +21,7 @@ import stat
 import tempfile
 import time
 
+from model_library.integrity import StorageError
 from model_library.state import ensure_directory
 from model_library.verification_process import process_identity
 from scripts.document_cli import UsageError
@@ -45,6 +46,28 @@ class Unknown(RuntimeError):
 
 class StoreBusy(Unknown):
     """Another controller operation holds the short request transaction lock."""
+
+
+class UnsafeControllerDirectory(Unknown):
+    """An existing controller state location needs the operator's attention."""
+
+
+def check_controller_directory(path, *, create=False):
+    """Apply the same parent-directory boundary for job records and manifests."""
+    if create:
+        try:
+            ensure_directory(path)
+        except StorageError as exc:
+            raise UnsafeControllerDirectory(
+                'Cannot open .pulsar safely. Check that the checkout and .pulsar are accessible directories without symlinks.'
+            ) from exc
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise UnsafeControllerDirectory('Check that .pulsar is a directory owned by the current user.')
+    if info.st_mode & 0o022:
+        raise UnsafeControllerDirectory(
+            'Group or other users can write to .pulsar. Review its permissions. '
+            'Remove group and other write access on that directory only before retrying.')
 
 
 def request_id():
@@ -132,11 +155,7 @@ class Store:
 
     @contextmanager
     def transaction(self, *, create=False, immediate=False):
-        if create:
-            ensure_directory(self.root.parent)
-        parent = self.root.parent.lstat()
-        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid() or parent.st_mode & 0o022:
-            raise Unknown('Unsafe controller job directory.')
+        check_controller_directory(self.root.parent, create=create)
         if create and not os.path.lexists(self.root):
             self._initialize()
         info = self.root.lstat()
