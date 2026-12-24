@@ -650,12 +650,57 @@ def execute(context,root):
         self.addCleanup(self.stop_processes)
 
     def stop_processes(self):
+        first_timeout = None
         for p in self.processes:
-            if p.poll() is None:p.terminate()
-            try:p.wait(timeout=10)
-            except subprocess.TimeoutExpired:p.kill();p.wait(timeout=5)
-            for stream in (p.stdout,p.stderr):
-                if stream:stream.close()
+            streams = (p.stdout, p.stderr)
+            try:
+                if p.poll() is None:
+                    p.terminate()
+                    try:
+                        p.communicate(timeout=10)
+                        continue
+                    except subprocess.TimeoutExpired:
+                        if p.poll() is None:
+                            p.kill()
+                            # Reap the controller even if its batch holds the pipes.
+                            p.wait(timeout=5)
+                # A failed assertion can leave the batch writing after its
+                # controller exits. Give those inherited pipes one final drain.
+                if any(stream is not None and not stream.closed for stream in streams):
+                    p.communicate(timeout=20)
+            except subprocess.TimeoutExpired as exc:
+                if first_timeout is None:
+                    first_timeout = exc
+            finally:
+                for stream in streams:
+                    if stream is not None and not stream.closed:
+                        stream.close()
+        if first_timeout is not None:
+            raise first_timeout
+
+    def test_cleanup_reports_the_first_drain_timeout_after_reaping_every_controller(self):
+        running, exited = MagicMock(), MagicMock()
+        running.poll.return_value = None
+        exited.poll.return_value = 0
+        for process in (running, exited):
+            process.stdout = self.enterContext(tempfile.TemporaryFile())
+            process.stderr = self.enterContext(tempfile.TemporaryFile())
+        first = subprocess.TimeoutExpired('exited controller pipes', 20)
+        exited.communicate.side_effect = first
+        running.communicate.side_effect = [subprocess.TimeoutExpired('terminate', 10),
+                                           subprocess.TimeoutExpired('surviving writer', 20)]
+        with patch.object(self, 'processes', [exited, running]), self.assertRaises(subprocess.TimeoutExpired) as failure:
+            self.stop_processes()
+        self.assertIs(failure.exception, first)
+        exited.communicate.assert_called_once_with(timeout=20)
+        exited.kill.assert_not_called()
+        running.terminate.assert_called_once()
+        running.kill.assert_called_once()
+        running.wait.assert_called_once_with(timeout=5)
+        self.assertEqual(running.communicate.call_count, 2)
+        for process in (running, exited):
+            self.assertTrue(process.stdout.closed)
+            self.assertTrue(process.stderr.closed)
 
     def start(self,extra=None,placement=None):
         p=subprocess.Popen(['bash',str(self.root/'scripts/guarded-serving.sh'),
@@ -1014,6 +1059,13 @@ list_managed_container_ids_remote() { :; }
             time.sleep(.1)
         self.assertFalse(list((self.root/'docker-state').glob('guard-*')))
         self.assertFalse((self.output/'result.json').exists())
+        # The execute batch inherits the controller's pipes and writes its
+        # report after the last guard exits. Wait for EOF before teardown.
+        out, err = p.communicate(timeout=20)
+        path = self.output/'execute/batch.json'
+        self.assertTrue(path.is_file(), f'Missing {path}\n{out}\n{err}')
+        report = json.loads(path.read_text())
+        self.assertEqual([row['index'] for row in report['results']], list(range(self.ranks)), out+'\n'+err)
 
 
 if __name__ == '__main__':
