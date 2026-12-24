@@ -947,6 +947,34 @@ choose_stop_machine <<<"$PREVIEW"
         self.assertTrue(c.recorded(other))
         self.assertFalse(c.recorded(plan))
 
+    def assert_emergency_reviewed_stop(self):
+        c = self.cluster
+        spec, plan, (selected,) = self.service(1, [0])
+        _, other, (kept,) = self.service(1, [1], variant=1)
+        args = ("--reference", self.reference(), "stop", spec["spec_id"])
+        receipt = self.preview(*args)
+        # An unavailable job index never authorizes a different Stop.
+        self.refuse(receipt, "stop-all")
+        result = c.script(COMMAND, "apply", receipt, *args)
+        self.assertIn("without a request record", " ".join(result.stderr.split()))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(c.removed(), [(selected["node"], selected["id"])])
+        self.assertEqual(c.remaining(), [kept])
+        self.assertFalse(c.recorded(plan))
+        self.assertTrue(c.recorded(other))
+
+    def test_reviewed_stop_when_the_request_store_is_busy(self):
+        from scripts.job_store import Store
+        with Store(self.cluster.root).transaction(create=True):
+            self.assert_emergency_reviewed_stop()
+
+    def test_reviewed_stop_when_the_request_store_is_unavailable(self):
+        unusable = self.cluster.root / "unavailable"
+        unusable.write_text("not a directory")
+        self.cluster.env["PULSAR_JOB_TEST_ROOT"] = str(unusable)
+        self.assert_emergency_reviewed_stop()
+        self.assertEqual(unusable.read_text(), "not a directory")
+
     def test_a_claimed_inherited_lock_cannot_bypass_the_comparison(self):
         c = self.cluster
         self.service(1, [0])

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import signal
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -29,6 +30,61 @@ class JobRecords(unittest.TestCase):
 
     def lines(self):
         return [json.loads(line) for line in self.store.log.read_text().splitlines()]
+
+    def test_first_request_interrupted_before_schema_commit_can_retry(self):
+        job = self.record()
+        with patch.object(job_store.sqlite3, 'connect', side_effect=OSError('interrupted setup')):
+            with self.assertRaises(OSError):
+                self.store.reserve(job)
+        self.assertFalse(self.store.index.exists())
+        # A killed process can leave a private staging directory, which never
+        # becomes a second index or a reason to overwrite existing files.
+        abandoned = self.store.root.parent/'.controller-jobs-unpublished'
+        abandoned.mkdir(mode=0o700)
+        scratch = abandoned/self.store.index.name
+        scratch.write_bytes(b'partial')
+        with patch.object(job_store.os, 'rename', side_effect=OSError('publication interrupted')):
+            with self.assertRaises(OSError):
+                self.store.reserve(job)
+        self.assertFalse(self.store.index.exists())
+        self.assertTrue(self.store.reserve(job)[1])
+        self.store.finish(job, 0)
+        self.assertEqual(self.lines()[0]['req_id'], job['job_id'])
+        self.assertEqual(scratch.read_bytes(), b'partial')
+
+    def test_an_existing_schemaless_index_is_not_reinitialized(self):
+        self.store.root.parent.mkdir(mode=0o700)
+        self.store.root.mkdir(mode=0o700)
+        self.store.index.touch(mode=0o600)
+        self.store.log.write_text('prior history\n')
+        before = self.store.index.stat().st_ino
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.store.reserve(self.record())
+        self.assertEqual(self.store.index.stat().st_ino, before)
+        self.assertEqual(self.store.index.read_bytes(), b'')
+        self.assertEqual(self.store.log.read_text(), 'prior history\n')
+
+    def test_unconfirmed_terminal_commit_is_not_a_pending_log_warning(self):
+        warnings = []
+        store = Store(self.root, warn_pending=lambda: warnings.append(True))
+        job = self.record()
+        store.reserve(job)
+        with patch.object(store, '_terminal', side_effect=OSError('write failed')), self.assertRaises(OSError):
+            store.finish(job, 0)
+        self.assertEqual(warnings, [])
+        self.assertEqual(store.inspect(job['job_id'])['state'], 'running')
+
+    def test_log_transaction_contention_preserves_a_confirmed_terminal_result(self):
+        warnings = []
+        store = Store(self.root, warn_pending=lambda: warnings.append(True))
+        job = self.record()
+        store.reserve(job)
+        with patch.object(store, '_flush', side_effect=job_store.StoreBusy('lock timeout')):
+            result = store.finish(job, 1)
+        self.assertEqual(result['exit_status'], 1)
+        self.assertEqual(warnings, [True])
+        self.assertEqual(store.inspect(job['job_id'])['state'], 'failed')
+        self.assertEqual(self.lines()[0]['exit_status'], 1)
 
     def test_clock_window_and_rollback_cannot_reopen_an_id(self):
         now = int(time.time())
@@ -359,6 +415,39 @@ class JobCLI(unittest.TestCase):
         self.assertEqual(self.cli(*args, rc=3)['error']['code'], 'check_incomplete')
         self.assertEqual(self.cli('job', 'follow', self.key, rc=3)['error']['code'], 'check_incomplete')
         self.assertEqual((self.root/'requests').read_text(), 'called\n')
+
+    def test_pending_log_preserves_keyed_output_and_refuses_a_new_change(self):
+        (self.root/'scripts/model-library.sh').write_text(
+            "echo called >> requests\nchmod 644 .pulsar/controller-jobs/changes.jsonl\n"
+            "echo '{\"kind\":\"fixture-completion\"}'\n")
+        args = ['model', 'prepare', SPEC, '--yes', '--request-id', self.key]
+        first = subprocess.run(['./pulsar', *args, '--json'], cwd=self.root, env=self.env,
+                               text=True, capture_output=True, timeout=10)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn('change log entry is pending', ' '.join(first.stderr.split()))
+        original = json.loads(first.stdout)
+        self.assertEqual(original['result']['kind'], 'fixture-completion')
+        self.assertEqual(self.cli(*args), original)
+        self.assertEqual(self.cli('job', 'follow', self.key), original)
+        self.assertEqual(self.cli(*args[:-1], request_id(), rc=3)['error']['code'], 'check_incomplete')
+        self.assertEqual((self.root/'requests').read_text(), 'called\n')
+        self.assertEqual(self.store.log.read_bytes(), b'')
+        self.store.log.chmod(0o600)
+        self.assertEqual(self.cli(*args), original)
+        self.assertEqual(self.cli('job', 'follow', self.key), original)
+        self.assertEqual(json.loads(self.store.log.read_text())['req_id'], self.key)
+
+    def test_pending_log_preserves_unkeyed_failure_and_single_json_envelope(self):
+        (self.root/'scripts/model-library.sh').write_text(
+            "chmod 644 .pulsar/controller-jobs/changes.jsonl\necho 'synthetic failure' >&2\nexit 1\n")
+        result = subprocess.run(['./pulsar', 'model', 'prepare', SPEC, '--yes', '--json'],
+                                cwd=self.root, env=self.env, text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['error']['code'], 'prerequisite_failed')
+        self.assertIn('change log entry is pending', ' '.join(result.stderr.split()))
+        self.store.log.chmod(0o600)
+        self.assertEqual(self.store.inspect()[0]['exit_status'], 1)
+        self.assertEqual(json.loads(self.store.log.read_text())['exit_status'], 1)
 
     def test_guarded_stop_is_available_without_an_index(self):
         self.store.root.mkdir(parents=True, mode=0o700)

@@ -6,8 +6,9 @@ can repeat publication of a line, but can never repeat the operation.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+import errno
 import fcntl
 import hashlib
 import json
@@ -34,8 +35,16 @@ def boot_id():
     return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
 
 
+class LogPending(OSError):
+    """The durable request index has a change that still needs a JSONL entry."""
+
+
 class Unknown(RuntimeError):
     """The action or the durability of its record could not be established."""
+
+
+class StoreBusy(Unknown):
+    """Another controller operation holds the short request transaction lock."""
 
 
 def request_id():
@@ -81,21 +90,59 @@ def sync_directory(path):
 
 
 class Store:
-    def __init__(self, root):
+    def __init__(self, root, *, warn_pending=None):
+        self.warn_pending = warn_pending
         self.root = Path(root) / '.pulsar' / 'controller-jobs'
         self.index = self.root / 'requests.sqlite'
         self.log = self.root / 'changes.jsonl'
 
+    def _initialize(self):
+        """Publish both empty files together, only after the schema is durable.
+
+        An abandoned staging directory is outside the request namespace. Never
+        try to repair an existing index by guessing it was an interrupted setup.
+        """
+        with tempfile.TemporaryDirectory(dir=self.root.parent, prefix='.controller-jobs-') as stage:
+            directory = Path(stage)
+            index = directory/self.index.name
+            os.close(os.open(index, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            with closing(sqlite3.connect(index)) as db:
+                db.execute('PRAGMA synchronous=FULL')
+                db.execute('BEGIN IMMEDIATE')
+                db.execute('CREATE TABLE clock (latest INTEGER NOT NULL, entries INTEGER NOT NULL)')
+                db.execute('INSERT INTO clock VALUES (0,0)')
+                db.execute('CREATE TABLE jobs (id TEXT PRIMARY KEY, state TEXT, record TEXT, checksum TEXT, '
+                           'output TEXT, pending INTEGER)')
+                db.execute('CREATE INDEX active ON jobs(state)')
+                db.execute('CREATE INDEX outbox ON jobs(pending)')
+                db.commit()
+            with (directory/self.log.name).open('xb') as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                os.fsync(stream.fileno())
+            sync_directory(directory)
+            sync_directory(self.root.parent.parent)
+            try:
+                # A concurrent initializer always publishes a nonempty directory.
+                # Linux directory rename cannot replace that directory or a file.
+                os.rename(directory, self.root)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                    raise
+            sync_directory(self.root.parent)
+
     @contextmanager
     def transaction(self, *, create=False, immediate=False):
         if create:
-            ensure_directory(self.root)
-        for path in (self.root.parent, self.root):
-            info = path.lstat()
-            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022 or (
-                    path == self.root and info.st_mode & 0o077):
-                raise Unknown('Unsafe controller job directory.')
-        # Serialize first use, including creating the file with private permissions.
+            ensure_directory(self.root.parent)
+        parent = self.root.parent.lstat()
+        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid() or parent.st_mode & 0o022:
+            raise Unknown('Unsafe controller job directory.')
+        if create and not os.path.lexists(self.root):
+            self._initialize()
+        info = self.root.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise Unknown('Unsafe controller job directory.')
+        # Serialize state transitions and publication to the separate JSONL file.
         fd = os.open(self.root, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             deadline = time.monotonic() + (0 if immediate else 5)
@@ -105,11 +152,8 @@ class Store:
                     break
                 except BlockingIOError:
                     if time.monotonic() >= deadline:
-                        raise Unknown('Controller request store is busy.') from None
+                        raise StoreBusy('Controller request store is busy.') from None
                     time.sleep(.01)
-            fresh = create and not os.listdir(fd)
-            if fresh:
-                os.close(os.open(self.index, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
             private_file(self.index)
             for suffix in ('-journal', '-wal', '-shm'):
                 other = Path(str(self.index) + suffix)
@@ -120,20 +164,6 @@ class Store:
             try:
                 db.execute('PRAGMA synchronous=FULL')
                 db.execute('BEGIN IMMEDIATE')
-                if fresh:
-                    db.execute('CREATE TABLE clock (latest INTEGER NOT NULL, entries INTEGER NOT NULL)')
-                    db.execute('INSERT INTO clock VALUES (0,0)')
-                    db.execute('CREATE TABLE jobs (id TEXT PRIMARY KEY, state TEXT, record TEXT, checksum TEXT, '
-                               'output TEXT, pending INTEGER)')
-                    db.execute('CREATE INDEX active ON jobs(state)')
-                    db.execute('CREATE INDEX outbox ON jobs(pending)')
-                    os.close(os.open(self.log, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-                    # A validation error on the first request must not roll
-                    # back the schema, leaving an unusable empty database.
-                    db.commit()
-                    db.execute('BEGIN IMMEDIATE')
-                    for directory in (self.root.parent.parent, self.root.parent, self.root):
-                        sync_directory(directory)
                 yield db
                 db.commit()
             finally:
@@ -179,6 +209,16 @@ class Store:
                 self._terminal(db, record, 'unknown', None)
 
     def _flush(self, db, now):
+        """Keep integrity and SQL errors distinct from a failed log write."""
+        pending = [self._read(row) for row in db.execute(
+            'SELECT id,state,record,checksum FROM jobs WHERE pending=1 ORDER BY rowid')]
+        try:
+            self._write_log(pending, now)
+        except (Unknown, OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+            raise LogPending('Controller change log unavailable.') from exc
+        db.execute('UPDATE jobs SET pending=0 WHERE pending=1')
+
+    def _write_log(self, pending, now):
         """Replay only pending log entries. Rotate by atomic rename under the writer lock."""
         private_file(self.log)
         with self.log.open('a+b') as stream:
@@ -201,8 +241,7 @@ class Store:
                 seen.add(item['req_id'])
                 lines.append(raw)
             additions = []
-            for row in db.execute('SELECT id,state,record,checksum FROM jobs WHERE pending=1 ORDER BY rowid'):
-                job = self._read(row)
+            for job in pending:
                 if job['job_id'] in seen or job['ended'] < now - WINDOW:
                     continue
                 event = {k: job[k] for k in ('op', 'spec', 'nodes', 'client_host', 'exit_status')}
@@ -220,7 +259,16 @@ class Store:
                 stream.writelines(additions)
                 stream.flush()
                 os.fsync(stream.fileno())
-        db.execute('UPDATE jobs SET pending=0 WHERE pending=1')
+
+    def _retry_log(self, db, now):
+        # Never discard a confirmed result because publishing its audit entry
+        # failed. The pending flag clears only in the successful transaction.
+        try:
+            self._flush(db, now)
+        except LogPending:
+            if self.warn_pending is None:
+                raise
+            self.warn_pending()
 
     def reserve(self, record, *, immediate=False):
         checked_id(record['job_id'], int(time.time()))
@@ -233,17 +281,20 @@ class Store:
                 raise Unknown('Controller clock moved backward. Check the clock before submitting changes.')
             key = checked_id(record['job_id'], now)
             self._recover(db)
+            if db.execute('SELECT 1 FROM jobs WHERE id=?', (key,)).fetchone():
+                old = self._get(db, key)
+                if old['fingerprint'] != record['fingerprint']:
+                    raise UsageError('request ID', 'this ID already identifies different inputs or permissions')
+                self._retry_log(db, now)
+                return old, False
+            # A new change still needs writable accounting before dispatch.
             self._flush(db, now)
             expired = db.execute('DELETE FROM jobs WHERE id < ? AND state NOT IN (?,?,?)',
                                  (f'{now-WINDOW:08x}', *ACTIVE)).rowcount
             text = encoded(record)
-            inserted = db.execute('INSERT INTO jobs VALUES (?,?,?,?,NULL,0) ON CONFLICT(id) DO NOTHING',
-                                  (key, record['state'], text, digest(text))).rowcount
-            db.execute('UPDATE clock SET latest=?,entries=?', (now, entries + inserted - expired))
-            old = self._get(db, key)
-            if old['fingerprint'] != record['fingerprint']:
-                raise UsageError('request ID', 'this ID already identifies different inputs or permissions')
-            return old, bool(inserted)
+            db.execute('INSERT INTO jobs VALUES (?,?,?,?,NULL,0)', (key, record['state'], text, digest(text)))
+            db.execute('UPDATE clock SET latest=?,entries=?', (now, entries + 1 - expired))
+            return record, True
 
     def take(self, key, previous):
         """Transfer a reservation to its independent worker, exactly once."""
@@ -261,7 +312,7 @@ class Store:
         with self.transaction() as db:
             self._recover(db)
             if db.execute('SELECT 1 FROM jobs WHERE pending=1 LIMIT 1').fetchone():
-                self._flush(db, int(time.time()))
+                self._retry_log(db, int(time.time()))
             if key is None:
                 return [self._read(row) for row in db.execute(
                     'SELECT id,state,record,checksum FROM jobs ORDER BY rowid DESC')]
@@ -289,6 +340,13 @@ class Store:
                 raise Unknown('The controller cannot confirm job ownership.')
             state = 'succeeded' if code == 0 else 'cancelled' if 128 < code <= 160 else 'failed'
             self._terminal(db, record, state, code, output)
-        with self.transaction() as db:
-            self._flush(db, int(time.time()))
+        # The operation and terminal record have both completed. A failure to
+        # enter or commit this second transaction can only delay log delivery.
+        try:
+            with self.transaction() as db:
+                self._flush(db, int(time.time()))
+        except (OSError, sqlite3.OperationalError, StoreBusy):
+            if self.warn_pending is None:
+                raise
+            self.warn_pending()
         return record

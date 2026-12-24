@@ -52,7 +52,17 @@ def controller_store():
         root = Path(os.environ['PULSAR_JOB_TEST_ROOT'])
         if not root.is_absolute():
             raise Unknown('Use an absolute test directory.')
-    return Store(root)
+    warned = False
+
+    def warn_pending():
+        nonlocal warned
+        if not warned:
+            TerminalWriter(stream=sys.stderr).emit(
+                'Warning: The controller saved the change record. Its change log entry is pending. '
+                'Check the log directory before submitting another change.', role='warn')
+            warned = True
+
+    return Store(root, warn_pending=warn_pending)
 
 
 def command(argv, *, menu=False):
@@ -61,7 +71,7 @@ def command(argv, *, menu=False):
     if menu:
         name = argv[0]
         if name == 'reviewed-stop':
-            return ['bash', str(scripts/'stop-reviewed.sh'), 'reviewed-apply', *argv[1:]]
+            return [str(scripts/'stop-reviewed.sh'), 'reviewed-apply', *argv[1:]]
         if name == 'model':
             return [str(scripts/'model-library.sh'), *argv[1:]]
         if name == 'stop':
