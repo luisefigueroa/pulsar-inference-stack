@@ -1014,6 +1014,11 @@ list_managed_container_ids_remote() { :; }
             time.sleep(.1)
         self.assertFalse(list((self.root/'docker-state').glob('guard-*')))
         self.assertFalse((self.output/'result.json').exists())
+        # The execute batch inherits the controller's pipes and writes its
+        # report after the last guard exits. Wait for EOF before teardown.
+        p.communicate(timeout=5)
+        report = json.loads((self.output/'execute/batch.json').read_text())
+        self.assertEqual([row['index'] for row in report['results']], list(range(self.ranks)))
 
 
 if __name__ == '__main__':
