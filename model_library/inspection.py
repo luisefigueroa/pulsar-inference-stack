@@ -14,6 +14,7 @@ from release_spec.serving import required_snapshots, verify_spec
 from .integrity import StorageError, read_json
 from .preparation_verification import cache_path
 from .state import validate_home, validate_view
+from .verification_process import write_batch_report
 
 
 def plan(store, spec, node_ids, topology_id, *, full=False, cache=None, confirmed_node_ids=None):
@@ -93,7 +94,7 @@ def write_jobs(value, directory):
         batch={'first_error':None,'returncode':1,'results':[
             {'index':job['index'],'returncode':125,'error':'verification not started because the prepared set is incomplete'}
             for job in value['jobs']]}
-        (Path(directory)/'batch.json').write_text(json.dumps(batch))
+        write_batch_report(directory,batch)
         return assemble(value,directory,batch)
     for job in value['jobs']:
         record=job['candidate']

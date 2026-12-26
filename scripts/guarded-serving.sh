@@ -67,7 +67,7 @@ phase() {
   done
   python3 -m serving_guard.controller tasks --output "$output" --phase "$action" || return $?
   [ "$action" != cleanup ] || options+=(--keep-going)
-  setsid python3 -m model_library.verification_process batch --tasks "$output/$action/tasks.json" \
+  setsid python3 -m model_library.verification_process batch --owner "$$" --tasks "$output/$action/tasks.json" \
     --directory "$output/$action" --jobs "$serving_ranks" "${options[@]}" &
   batch_pid=$!
   wait "$batch_pid" || rc=$?

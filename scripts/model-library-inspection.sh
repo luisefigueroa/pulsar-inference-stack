@@ -28,7 +28,9 @@ from pathlib import Path
 root=Path(sys.argv[1]);plan=json.loads((root/'plan.json').read_text())
 (root/'tasks.json').write_text(json.dumps([json.loads((root/'jobs'/f'{j["index"]}.task.json').read_text()) for j in plan['jobs']]))
 PY
-  python3 -m model_library.verification_process batch --tasks "$work/tasks.json" --directory "$work" --jobs "$VERIFICATION_JOBS" || batch_rc=$?
+  # In a subshell $$ still names the outer caller. Track both shells from startup.
+  python3 -m model_library.verification_process batch --owner "$$" --owner "$BASHPID" \
+    --tasks "$work/tasks.json" --directory "$work" --jobs "$VERIFICATION_JOBS" || batch_rc=$?
   [ -f "$work/batch.json" ] || return 2
   outcome=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["outcome"])' "$work/batch.json") || return 2
   # Only cancellation of the caller skips record updates and assembly. A
@@ -53,10 +55,11 @@ PY
       python3 - "$work" "$index" "$rc" <<'PY' || return 2
 import json,sys
 from pathlib import Path
+from model_library.verification_process import write_batch_report
 root=Path(sys.argv[1]); index=int(sys.argv[2]);path=root/'batch.json';value=json.loads(path.read_text())
 row=value['results'][index];row.update(returncode=int(sys.argv[3]),error='could not refresh verified record')
 if value['first_error'] is None: value['first_error']=index
-path.write_text(json.dumps(value))
+write_batch_report(root,value)
 PY
     fi
   done 3<"$work/succeeded.tsv"

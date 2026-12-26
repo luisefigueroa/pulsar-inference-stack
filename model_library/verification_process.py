@@ -415,36 +415,43 @@ def run_batch(tasks, directory, *, jobs=3, owners=(), keep_going=False):
     results = {}
     first_error = None
     deadline = None
-    owner_dead = False
+    cancel_signal = None
     parent = os.getpid()
 
     def cancel_peers():
         for process, _task in active.values():
             signal_group(process.pid, signal.SIGTERM)
 
-    def failed(index, code, error):
+    def check_cancellation():
+        nonlocal cancel_signal, deadline
+        if cancel_signal is not None:
+            return cancel_signal
+        owner_dead = any(identity is None or process_identity(identity[0]) != identity for identity in owners)
+        cancel_signal = cancelled['signal'] or (signal.SIGHUP if owner_dead else None)
+        if cancel_signal is not None:
+            cancellation.touch(exist_ok=False)
+            # Record caller cancellation independently of worker cleanup receipts.
+            report_worker(secrets.token_hex(16), 'cancelled')
+            if deadline is None:
+                deadline = time.monotonic() + GRACE_SECONDS + 2
+                cancel_peers()
+        return cancel_signal
+
+    def record_failure(index):
         nonlocal first_error, deadline
-        if first_error is None:
+        # A transport can observe caller death and exit while we collect it.
+        # Keep its diagnostic without treating it as the first peer failure.
+        if check_cancellation() is None and first_error is None:
             first_error = index
             if not keep_going:
                 failure.touch(exist_ok=False)
                 deadline = time.monotonic() + GRACE_SECONDS + 2
                 cancel_peers()
-        results[index] = {'index': index, 'returncode': code, 'error': error}
 
     try:
         with cancellation_signals() as cancelled:
             while pending or active:
-                owner_dead = any(identity is None or process_identity(identity[0]) != identity for identity in owners)
-                if cancelled['signal'] is not None or owner_dead:
-                    if not cancellation.exists():
-                        cancellation.touch(exist_ok=False)
-                        # This is the caller's cancellation, independent of
-                        # whether any worker has already reported its cleanup.
-                        report_worker(secrets.token_hex(16), 'cancelled')
-                    if deadline is None:
-                        deadline = time.monotonic() + GRACE_SECONDS + 2
-                        cancel_peers()
+                check_cancellation()
                 # Collect before launching: an observed failure prevents new work.
                 for index, (process, task) in list(active.items()):
                     if not exited(process.pid):
@@ -454,25 +461,26 @@ def run_batch(tasks, directory, *, jobs=3, owners=(), keep_going=False):
                         code = 4
                         error = 'verification client did not finish cleanup; worker cleanup unconfirmed'
                         if confirmed: process.returncode = 128 + signal.SIGKILL
-                        report_worker(client_tokens[index], 'incomplete')
+                        receipt = 'incomplete'
                     else:
                         try:
                             code = finish_worker(process.pid)
                             process.returncode = code
                             code = code if code >= 0 else 128-code
-                            error = (root/'jobs'/f'{index}.err').read_text().strip()
-                            report_worker(client_tokens[index], 'confirmed')
+                            receipt = 'confirmed'
                         except Cancelled as exc:
                             code, error = 4, str(exc)
-                            report_worker(client_tokens[index], 'incomplete')
+                            receipt = 'incomplete'
                     del active[index]
+                    # A later interrupt during receipt or diagnostic I/O must
+                    # not erase a failure already observed at collection.
                     if code:
-                        # A user interruption is different from cleanup following
-                        # a failed hash. Do not manufacture a peer-failure latch.
-                        if deadline is None:
-                            failed(index, code, error)
-                        else:
-                            results[index] = {'index': index, 'returncode': code, 'error': error}
+                        record_failure(index)
+                    report_worker(client_tokens[index], receipt)
+                    if code:
+                        if receipt == 'confirmed':
+                            error = (root/'jobs'/f'{index}.err').read_text().strip()
+                        results[index] = {'index': index, 'returncode': code, 'error': error}
                     else:
                         from .state import now
                         results[index] = {'index': index, 'returncode': 0, 'verified_at': now()}
@@ -483,6 +491,7 @@ def run_batch(tasks, directory, *, jobs=3, owners=(), keep_going=False):
                     for task in list(pending):
                         if len(active) >= jobs: break
                         if task['node_slot'] in busy: continue
+                        if check_cancellation() is not None: break
                         pending.remove(task)
                         index = task['index']
                         client_tokens[index] = secrets.token_hex(16)
@@ -497,19 +506,24 @@ def run_batch(tasks, directory, *, jobs=3, owners=(), keep_going=False):
                             active[index] = (process, task)
                             busy.add(task['node_slot'])
                         except OSError as exc:
+                            record_failure(index)
                             report_worker(client_tokens[index], 'confirmed')
-                            failed(index, 2, str(exc)); break
+                            results[index] = {'index': index, 'returncode': 2, 'error': str(exc)}
+                            break
                 if active: time.sleep(.02)
             for task in pending:
                 results[task['index']] = {'index': task['index'], 'returncode': 125,
                     'error': 'verification not started after batch failure or cancellation'}
-            code = (128 + (cancelled['signal'] or signal.SIGHUP)) if cancelled['signal'] or owner_dead else 0
-            if not code and first_error is not None:
-                code = results[first_error]['returncode']
-            outcome = 'cancelled' if cancelled['signal'] or owner_dead else 'failed' if first_error is not None else 'complete'
+            signum = check_cancellation()
+            if signum is not None:
+                code, outcome = 128 + signum, 'cancelled'
+            elif first_error is not None:
+                code, outcome = results[first_error]['returncode'], 'failed'
+            else:
+                code, outcome = 0, 'complete'
             report = {'returncode': code, 'outcome': outcome, 'first_error': first_error,
                       'results': [results[index] for index in range(len(tasks))]}
-            (root/'batch.json').write_text(json.dumps(report))
+            write_batch_report(root, report)
             return code
     finally:
         # Unexpected exceptions must close ownership, too. Transport clients
@@ -523,6 +537,22 @@ def run_batch(tasks, directory, *, jobs=3, owners=(), keep_going=False):
                 process.returncode = 128 + signal.SIGKILL
                 report_worker(client_tokens[index], 'incomplete')
         os.close(report_fd)
+
+
+def write_batch_report(directory, report):
+    """Publish a complete report even when inspection revises an earlier result."""
+    # Resolve the parent once so aliases and '..' select the same directory
+    # for the private temporary file and the final name.
+    root = Path(directory).resolve(strict=True)
+    stream = tempfile.NamedTemporaryFile('w', dir=root, prefix='.batch.json.', suffix='.tmp',
+                                         delete=False, encoding='utf-8')
+    try:
+        with stream:
+            json.dump(report, stream)
+        os.replace(stream.name, root/'batch.json')
+    except BaseException:
+        Path(stream.name).unlink(missing_ok=True)
+        raise
 
 
 def run_download_adapter(lock_fd, arguments, paths):
@@ -583,9 +613,12 @@ def main():
         parser = argparse.ArgumentParser(description='Run an invocation-owned verification batch')
         parser.add_argument('batch'); parser.add_argument('--tasks', required=True)
         parser.add_argument('--directory', required=True); parser.add_argument('--jobs', type=int, default=3)
+        parser.add_argument('--owner', type=int, action='append', default=[])
         parser.add_argument('--keep-going', action='store_true', help='attempt all cleanup tasks after a peer failure')
         args = parser.parse_args()
-        owners = [process_identity(os.getppid())]
+        # The immediate shell can differ from the outer caller. Explicit
+        # owners also cover a shell that exited before we sampled getppid().
+        owners = [process_identity(pid) for pid in dict.fromkeys([os.getppid(), *args.owner])]
         if OWNER_ENV in os.environ: owners.append(json.loads(os.environ[OWNER_ENV]))
         return run_batch(json.loads(Path(args.tasks).read_text()), args.directory, jobs=args.jobs,
                          owners=owners, keep_going=args.keep_going)
