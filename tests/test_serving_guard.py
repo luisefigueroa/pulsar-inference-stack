@@ -725,10 +725,27 @@ def execute(context,root):
         self.assertFalse(list((self.root/'docker-state').glob('guard-*')))
 
     def public_run(self, *extra_args, extra=None):
-        return subprocess.Popen(['bash', str(self.root/'pulsar'), 'guarded', 'run',
+        process = subprocess.Popen(['bash', str(self.root/'pulsar'), 'guarded', 'run',
             '--spec-file', str(self.root/'guard-spec.json'), '--spec-id', self.spec_id,
             '--output-dir', str(self.output), '--yes', *extra_args], cwd=self.root,
             env={**self.env, **(extra or {})}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.processes.append(process)
+        return process
+
+    def test_public_run_cleanup_before_communicate(self):
+        (self.root/'pulsar').write_text('exec sleep 30\n')
+        with self.public_run() as process:
+            try:
+                self.assertEqual(self.processes, [process])
+                self.assertIsNone(process.poll())
+                # An early test failure runs fixture cleanup before communicate().
+                self.assertTrue(self.doCleanups())
+                self.assertIsNotNone(process.returncode)
+                self.assertTrue(process.stdout.closed)
+                self.assertTrue(process.stderr.closed)
+            finally:
+                if process.poll() is None:
+                    process.kill()
 
     def test_a_person_gets_a_run_summary_and_json_stays_json(self):
         process = self.public_run(extra={'PULSAR_TEST_REJECT_RANK': '1'})
